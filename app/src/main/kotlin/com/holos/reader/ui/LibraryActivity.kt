@@ -301,7 +301,7 @@ class LibraryActivity : Activity() {
             modelProgress.progress = status.percent ?: 0
             downloadModelBtn.isEnabled = true
             downloadModelBtn.alpha = 1f
-            downloadModelBtn.text = AppStrings.t(this, "Обрати та завантажити модель TTS", "Choose & Download TTS Model")
+            downloadModelBtn.text = tr("Обрати голос", "Choose a voice")
             modelStatusTv.text = if (status.running) "${status.title} · ${status.message}" else status.message
             modelBanner.visibility = if (status.running || status.failed) View.VISIBLE else View.GONE
         }
@@ -427,12 +427,18 @@ class LibraryActivity : Activity() {
             }
         }
 
+        val stackToolbar = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
         val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (stackToolbar) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(searchPill, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(topRightNormal)
-            addView(selectAllBtn)
+            addView(searchPill, if (stackToolbar) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(topRightNormal, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (stackToolbar) gravity = Gravity.END
+            })
+            addView(selectAllBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (stackToolbar) gravity = Gravity.END
+            })
         }
 
         // Compact HolosTTS model status banner (auto-hides once model is downloaded)
@@ -442,7 +448,7 @@ class LibraryActivity : Activity() {
             visibility = View.GONE
         }
         downloadModelBtn = TextView(this).apply {
-            text = AppStrings.t(this@LibraryActivity, "Завантажити голос HolosTTS (~320 МБ)", "Download HolosTTS Voice (~320 MB)")
+            text = tr("Обрати голос", "Choose a voice")
             textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -738,7 +744,7 @@ class LibraryActivity : Activity() {
 
     private fun updateMiniPlayer() {
         val last = prefs.lastBookId?.let { db.getBook(it) } ?: currentBooks.firstOrNull { it.lastReadAtMs > 0L }
-        if (last != null && !selectionMode && !miniPlayerDismissed) {
+        if (last != null && !selectionMode && !miniPlayerDismissed && currentBooks.isNotEmpty()) {
             miniTitle.text = last.title
             miniPlayerPill.contentDescription = tr("Продовжити читання: ${last.title}", "Continue reading: ${last.title}")
             bindCoverAsync(miniCover, db.getCoverFile(last)?.absolutePath, d(64), d(96))
@@ -1400,7 +1406,7 @@ class LibraryActivity : Activity() {
                             tr("Читайте офлайн. Додайте голос, щоб слухати книги.", "Read offline. Add a voice to listen to your books."),
                             "Read offline. Add a voice to listen to your books.",
                         )
-                        downloadModelBtn.text = AppStrings.t(this, "Обрати та завантажити модель TTS", "Choose & Download TTS Model")
+                        downloadModelBtn.text = tr("Обрати голос", "Choose a voice")
                         modelBanner.visibility = View.VISIBLE
                         if (!prefs.firstLaunchModelPromptShown && !isFinishing) {
                             prefs.firstLaunchModelPromptShown = true
