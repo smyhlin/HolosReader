@@ -277,6 +277,7 @@ object UiTheme {
         title: String,
         items: List<IconMenuItem>,
         cancelLabel: String? = null,
+        singleChoice: Boolean = false,
     ): AlertDialog {
         val p = palette(theme)
         val dp = activity.resources.displayMetrics.density
@@ -316,8 +317,11 @@ object UiTheme {
                 accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                         super.onInitializeAccessibilityNodeInfo(host, info)
-                        info.className = if (item.checked != null) android.widget.RadioButton::class.java.name
-                            else android.widget.Button::class.java.name
+                        info.className = when {
+                            item.checked == null -> android.widget.Button::class.java.name
+                            singleChoice -> android.widget.RadioButton::class.java.name
+                            else -> android.widget.CheckBox::class.java.name
+                        }
                         item.checked?.let { checked ->
                             info.isCheckable = true
                             info.isChecked = checked

@@ -1827,6 +1827,7 @@ class ReaderSettingsActivity : Activity() {
                             ) { pick(key) }
                         },
                         cancelLabel = tr("Скасувати", "Cancel"),
+                        singleChoice = true,
                     )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
