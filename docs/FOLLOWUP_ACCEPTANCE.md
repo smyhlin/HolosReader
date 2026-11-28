@@ -1,6 +1,6 @@
 # HolosReader follow-up and issue acceptance
 
-This document tracks the Android polish candidate and the evidence still needed for its issue-specific acceptance. The 2026-11-28 inventory started with issues #131–#142. Refresh the tracker before handoff and add links for newly confirmed follow-ups. Keep issues open until their actual acceptance gates pass; a successful build or a smaller issue count does not establish completion.
+This document tracks the Android polish candidate and the evidence still needed for its issue-specific acceptance. The 2026-11-28 inventory started with issues #131–#142. The polish pass added #143–#149 for catalog/import acceptance, remaining playback qualification, and planned content intake. Keep issues open until their actual acceptance gates pass; a successful build or a smaller issue count does not establish completion.
 
 The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2fa1`. Its installation on a phone does not verify the current candidate or complete the individual device checks below.
 
@@ -11,9 +11,9 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 | JVM regression suites | **223 Debug and 226 Diagnostic tests passed** in the integrated candidate. |
 | Android builds | Debug/Diagnostic lint and APK assembly passed. The R8 release build passed; this is build evidence, not a published release. |
 | Diagnostic isolation | The APK checker found the diagnostic logger in Diagnostic and confirmed its absence from Debug and Release. |
-| Real Android SQLite/import instrumentation | **Seven tests passed on the API 30 emulator.** The eighth test for the fresh-install and version-6-to-7 content-hash index migration is added; its final run is pending. The runner uses isolated synthetic books and databases. |
+| Real Android SQLite/import instrumentation | **Eight tests passed on the API 30 emulator**, including the fresh-install and version-6-to-7 content-hash index migration, query-plan use, and preservation of existing books/progress/bookmarks. The runner uses isolated synthetic books and databases. |
 | Library interaction on API 30, 360 dp | Pasted-text creation/opening, search restoration after rotation, selection and checked-state restoration after rotation, and Back exiting selection were exercised successfully. |
-| Large text | The 200% layout adjustment is implemented; final verification is pending. |
+| Large text | At 200% system text on the 360 dp API 30 emulator, the library toolbar reflows and the filtered-empty action remains reachable without a floating-player overlap. Settings rows stack and named 48 dp steppers remain reachable. Full TalkBack listening and every menu combination remain device acceptance work. |
 | Physical-device acceptance | Current-candidate TTS listening, accelerator execution and real catalog/server journeys remain the gates stated below. Emulator and JVM results do not establish those outcomes. |
 
 ## Existing issues
@@ -39,7 +39,7 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 
 The candidate retains import work across activity recreation, keeps cancellation separate from import failure, cleans abandoned staging files and serializes content-identity publication. Schema 7 gives fresh and upgraded databases the content-hash index used by deduplication. Reimport/relink retains the existing book ID, progress and bookmarks. Search and selection state survive rotation; Back exits selection.
 
-Finish the eighth SQLite instrumentation check and the 200% font-scale layout check. Exercise document-provider folder/multi-select imports with mixed valid, duplicate, detached and malformed EPUBs, cancellation, provider errors and activity recreation. Verify counts reflect actual outcomes and cancellation never presents a failure or success for work that did not complete.
+The eight SQLite tests and targeted 200% library/settings layout checks passed. Exercise document-provider folder/multi-select imports with mixed valid, duplicate, detached and malformed EPUBs, cancellation, provider errors and activity recreation. Verify counts reflect actual outcomes and cancellation never presents a failure or success for work that did not complete.
 
 ### OPDS 1.x and OPDS 2
 
@@ -61,10 +61,34 @@ Distinguish confirmed unsupported hardware, unverified support, missing compatib
 
 ### Web articles, web-novel chapters and feed subscriptions
 
-These are planned follow-ups, not implemented features of this candidate. URL import should retrieve bounded user-selected content, show a review before import, preserve supported chapter order and deduplicate confirmed imports. Track RSS, Atom and JSON Feed subscriptions separately, with explicit refresh, new/seen-entry, deduplication and removal behavior. Add final tracker links after deduplication; do not promise universal site support.
+These are planned follow-ups, not implemented features of this candidate. URL import should retrieve bounded user-selected content, show a review before import, preserve supported chapter order and deduplicate confirmed imports. Track RSS, Atom and JSON Feed subscriptions separately, with explicit refresh, new/seen-entry, deduplication and removal behavior. Track URL intake in [#148](https://github.com/smyhlin/HolosReader/issues/148) and subscriptions in [#149](https://github.com/smyhlin/HolosReader/issues/149); do not promise universal site support.
 
 ### #142 Android remote client
 
 Use the separate server project's versioned capabilities, authentication, stream framing, render-job and cancellation contract. The Android client needs a user-entered domain/IP endpoint, explicit disclosure of where book text goes, a connection test, trusted HTTPS and origin-safe redirects. Keep app-wide cleartext blocking.
 
 Live playback must reject stale/out-of-order chunks and preserve position on stop, seek and disconnect. Save Audio must submit a job, expose progress/cancel/retry, validate the downloaded audio/index/manifest and atomically publish it into the existing leased cache with original block IDs and offsets. Valid downloaded chapters must seek and highlight offline without contacting the server or bootstrapping local synthesis. Real-phone acceptance follows API availability; server containers, hosting and Linux/Windows deployment belong to the server project.
+
+## Follow-up tracker
+
+| Issue | State after this implementation pass |
+| --- | --- |
+| [#143 OPDS catalogs](https://github.com/smyhlin/HolosReader/issues/143) | OPDS 1/2 implementation and parser/transport regression coverage present; public/private live catalog acceptance remains. |
+| [#145 Library import lifecycle/storage](https://github.com/smyhlin/HolosReader/issues/145) | Retained session, cancellation, atomic cleanup, schema-7 index, and eight Android storage regressions implemented; document-provider lifecycle cases remain. |
+| [#144 FlashSR-on stalls](https://github.com/smyhlin/HolosReader/issues/144) | Prior reported handset symptom; requires a fresh matched device investigation and actual listening acceptance. |
+| [#146 FlashSR-off starvation](https://github.com/smyhlin/HolosReader/issues/146) | Prior reported handset symptom; cause remains unproven. |
+| [#147 Supertonic Pacing](https://github.com/smyhlin/HolosReader/issues/147) | Existing lookahead needs matched paragraph-boundary qualification; not a newly proven regression. |
+| [#148 Web URL import](https://github.com/smyhlin/HolosReader/issues/148) | Planned, not implemented. |
+| [#149 Feed subscriptions](https://github.com/smyhlin/HolosReader/issues/149) | Planned, not implemented. |
+
+### Reproduce the local gates
+
+With JDK 17 and Android SDK 35 configured, run:
+
+```sh
+./gradlew :app:testDebugUnitTest :app:testDiagnosticUnitTest :app:lintDebug :app:lintDiagnostic :app:assembleDebug :app:assembleDiagnostic :app:assembleDiagnosticAndroidTest :app:assembleRelease
+python3 -m unittest discover -s tools/tests -v
+python3 tools/verify_diagnostic_apks.py app/build/outputs/apk/diagnostic/app-diagnostic.apk app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
+```
+
+For the framework-only Android tests, install the Diagnostic and Diagnostic AndroidTest APKs on an explicit emulator target and run `am instrument -w -r com.holos.reader.diagnostic.test/com.holos.reader.test.RegressionInstrumentation`. The runner refuses the normal app and isolates its synthetic files/database. The three provider-profile Python tests also pass. Local release assembly is an R8/build check, not authorization or evidence of production signing or publication.
