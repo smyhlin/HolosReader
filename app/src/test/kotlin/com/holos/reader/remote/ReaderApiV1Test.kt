@@ -1,6 +1,8 @@
 package com.holos.reader.remote
 
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
 import java.net.URI
 import java.security.cert.Certificate
 import javax.net.ssl.HttpsURLConnection
@@ -99,6 +101,57 @@ class ReaderApiV1Test {
         assertEquals(260, result.offline?.pauseMs)
     }
 
+    @Test
+    fun postsOnlyWithConsentAndKeepsPcmOrderAcrossOddReadBoundaries() {
+        val reply = pcmReply(byteArrayOf(0, -128, 0, 0, -1, 127))
+        val voice = ReaderVoice("fixture", "recipe", "cpu", 24_000)
+        val caps = ReaderCapabilities(2000, voice, null)
+        var calls = 0
+        val api = ReaderApiV1(origin, "fixture-token") { url ->
+            assertEquals("/v1/synthesize", url.path)
+            calls++
+            reply
+        }
+        val samples = mutableListOf<Float>()
+        assertThrows(IllegalStateException::class.java) {
+            api.stream(caps, "Example", 1f, ReaderRequestCancellation(), { false }) { error("Unexpected PCM") }
+        }
+        assertEquals(0, calls)
+        api.stream(caps, "Line\n\"quote\"", 1.25f, ReaderRequestCancellation(), { true }) { samples.addAll(it.toList()) }
+        assertEquals("POST", reply.requestMethod)
+        assertFalse(reply.instanceFollowRedirects)
+        assertEquals(listOf(-1f, 0f, 32767 / 32768f), samples)
+        assertEquals("""{"text":"Line\u000a\"quote\"","voice":"fixture","speed":1.25}""", reply.sent.toString("UTF-8"))
+    }
+
+    @Test
+    fun truncatedOrIncompatiblePcmCannotCompleteAndCancelledStreamsStopDelivering() {
+        val caps = ReaderCapabilities(2000, ReaderVoice("fixture", "recipe", "cpu", 24_000), null)
+        val truncated = pcmReply(byteArrayOf(1, 2, 3))
+        val incompatible = pcmReply(byteArrayOf(1, 2), recipe = "different")
+        for (reply in listOf(truncated, incompatible)) {
+            val error = assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { reply }.stream(caps, "Sample", 1f, ReaderRequestCancellation(), { true }) {}
+            }
+            assertEquals(ReaderApiProblem.INCOMPATIBLE, error.problem)
+        }
+        var cancel = false
+        var chunks = 0
+        assertThrows(InterruptedIOException::class.java) {
+            ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2, 3, 4, 5, 6)) }.stream(
+                caps, "Sample", 1f, ReaderRequestCancellation { cancel }, { true },
+            ) {
+                chunks++
+                cancel = true
+            }
+        }
+        assertEquals(1, chunks)
+    }
+
+    private fun pcmReply(pcm: ByteArray, recipe: String = "recipe") = Reply(
+        200, "", mime = "audio/pcm", pcm = pcm, recipe = recipe,
+    )
+
     private fun capabilities(version: Int = 1, offline: String = "null") =
         """{"apiVersion":$version,"maxTextCodePoints":2000,"live":$live,"offline":$offline}"""
 
@@ -107,13 +160,24 @@ class ReaderApiV1Test {
         private val body: String,
         private val mime: String = "application/json; charset=utf-8",
         private val location: String? = null,
+        private val pcm: ByteArray? = null,
+        private val recipe: String? = null,
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
-        override fun getInputStream() = ByteArrayInputStream(body.toByteArray())
+        val sent = ByteArrayOutputStream()
+        override fun getOutputStream() = sent
+        override fun getInputStream() = object : ByteArrayInputStream(pcm ?: body.toByteArray()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                super.read(b, off, if (pcm == null) len else minOf(3, len))
+        }
         override fun getHeaderField(name: String) = when (name) {
             "Content-Type" -> mime
             "Location" -> location
+            "X-Holos-Audio-Format" -> "pcm_s16le"
+            "X-Holos-Sample-Rate" -> "24000"
+            "X-Holos-Channels" -> "1"
+            "X-Holos-Recipe" -> recipe
             else -> null
         }
         override fun connect() = Unit

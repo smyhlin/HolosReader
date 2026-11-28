@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
+import com.holos.reader.remote.ReaderServerInstrumentedTests
 import java.io.PrintWriter
 import java.io.StringWriter
 
@@ -28,7 +29,10 @@ class RegressionInstrumentation : Instrumentation() {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
-        }
+        } + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "narrationConsentIsBoundToTheSavedOriginAndToken",
+        ) { ReaderServerInstrumentedTests.narrationConsentIsBoundToTheSavedOriginAndToken(targetContext) }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {

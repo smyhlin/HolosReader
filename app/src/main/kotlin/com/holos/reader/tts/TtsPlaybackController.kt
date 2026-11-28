@@ -4,10 +4,17 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.BionicTextHelper
 import java.io.File
@@ -71,6 +78,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
     @Volatile
     private var activeCancel: AtomicBoolean? = null
+    @Volatile private var activeRemote: ReaderRequestCancellation? = null
     private val pausedFlag = AtomicBoolean(false)
     private val pauseLock = ReentrantLock()
     private val pauseChanged = pauseLock.newCondition()
@@ -151,6 +159,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     fun onAudioFocusDenied(generation: Long) {
         if (focusGate.onFocusDenied(generation) && sessionGen.get() == generation) {
             activeCancel?.set(true)
+            activeRemote?.disconnect()
             playingFlag.set(false)
             pausedFlag.set(false)
             signalPauseWaiters()
@@ -199,6 +208,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         if (!sleepTracker.consumeIfExpired()) return false
         cancelScheduledSleep()
         sessionCancel.set(true)
+        if (activeCancel === sessionCancel) activeRemote?.disconnect()
         playingFlag.set(false)
         pausedFlag.set(false)
         signalPauseWaiters()
@@ -229,6 +239,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val gen = sessionGen.incrementAndGet()
         val sessionCancel = AtomicBoolean(false)
         activeCancel = sessionCancel
+        val remoteCancellation = ReaderRequestCancellation { !isCurrent(gen, sessionCancel) }
+        activeRemote = remoteCancellation
         focusGate.beginSession(gen, requireFocusGrant)
         pausedFlag.set(false)
         playingFlag.set(true)
@@ -281,6 +293,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (!handedOff) readLease.close()
                     }
                 }
+            }
+
+            val remoteSettings = ReaderServerSettings(appContext)
+            val remote = remoteSettings.forNarration()
+            if (remote != null) {
+                startRemotePipeline(
+                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession,
+                )
+                return@Thread
             }
 
             // Live ONNX streaming pipeline
@@ -579,6 +600,109 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         return gen
     }
 
+    private fun startRemotePipeline(
+        endpoint: ReaderServerSettings.Endpoint,
+        settings: ReaderServerSettings,
+        request: ReaderRequestCancellation,
+        gen: Long,
+        sessionCancel: AtomicBoolean,
+        blocks: List<ReaderBlock>,
+        startIdx: Int,
+        speed: Float,
+        diagnosticSession: Long,
+    ) {
+        fun fail(error: Exception) {
+            if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
+            request.disconnect()
+            signalPauseWaiters()
+            Handler(Looper.getMainLooper()).post {
+                if (sessionGen.get() != gen) return@post
+                playingFlag.set(false)
+                pausedFlag.set(false)
+                val detail = when ((error as? ReaderApiException)?.problem) {
+                    ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
+                    ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
+                    ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
+                    else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
+                }
+                listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
+            }
+        }
+
+        val api: ReaderApiV1
+        val capabilities = try {
+            api = ReaderApiV1(endpoint.origin, endpoint.token)
+            api.discover(request)
+        } catch (error: Exception) {
+            fail(error)
+            return
+        }
+        if (!isCurrent(gen, sessionCancel)) return
+
+        val queue = LinkedBlockingQueue<Packet>(48)
+        val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+        val rate = capabilities.live.sampleRate
+        perfModeTag = "REMOTE"
+        perfEmotionOn = false
+        perfFlashSrOn = false
+        val producer = Thread({
+            try {
+                // Do not send book text until this playback generation has audio focus.
+                if (!focusGate.awaitGrant(gen, sessionCancel)) {
+                    fail(IllegalStateException("Audio focus unavailable"))
+                    return@Thread
+                }
+                var i = startIdx
+                while (i < blocks.size && isCurrent(gen, sessionCancel)) {
+                    val block = blocks[i]
+                    if (block.isSpeakable) {
+                        var speechFrames = 0L
+                        val text = block.text
+                        var start = 0
+                        while (start < text.length) {
+                            if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                            check(settings.isAllowed(endpoint))
+                            val points = text.codePointCount(start, text.length).coerceAtMost(capabilities.maxTextCodePoints)
+                            val end = text.offsetByCodePoints(start, points)
+                            val segment = text.substring(start, end)
+                            if (segment.isNotBlank()) {
+                                api.stream(capabilities, segment, speed, request, { settings.isAllowed(endpoint) }) { pcm ->
+                                    request.check()
+                                    check(settings.isAllowed(endpoint))
+                                    speechFrames += pcm.size
+                                    offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
+                                }
+                            }
+                            start = end
+                        }
+                        if (speechFrames > 0) {
+                            val pause = FloatArray(rate * 260 / 1000)
+                            producedSamplesAtomic.addAndGet(speechFrames + pause.size)
+                            offerBlocking(queue, Packet.Audio(i, pause), gen, sessionCancel)
+                            offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
+                        }
+                    }
+                    val loopStart = abLoopStart
+                    val loopEnd = abLoopEnd
+                    i = if (loopStart in blocks.indices && loopEnd >= loopStart && i >= loopEnd &&
+                        (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { blocks[it].isSpeakable }
+                    ) loopStart else i + 1
+                }
+                if (isCurrent(gen, sessionCancel)) offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
+            } catch (error: Exception) {
+                fail(error)
+            }
+        }, "ReaderRemoteProducer")
+
+        launchConsumer(
+            gen, sessionCancel, diagnosticSession, blocks, rate, speed, queue, blockSpeechFrames, producer,
+            prebufferMs = 1200,
+            recoverFromStarvation = true,
+            playingLabel = AppStrings.t(appContext, "Віддалене озвучення…", "Remote narration…"),
+            onConsumerStopped = request::disconnect,
+        )
+    }
+
     /**
      * Streams a pre-rendered 16-bit PCM WAV chapter directly from disk without invoking ONNX!
      */
@@ -711,6 +835,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         recoverFromStarvation: Boolean = false,
         playingLabel: String,
         onProducerNotStarted: (() -> Unit)? = null,
+        onConsumerStopped: (() -> Unit)? = null,
     ) {
         val cons = Thread({
             if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
@@ -743,6 +868,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             (t.message ?: t.javaClass.simpleName)
                     )
                 }
+                onConsumerStopped?.invoke()
                 return@Thread
             } finally {
                 if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.TRACK_INIT, trackInitStarted)
@@ -1125,6 +1251,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     )
                 }
             } finally {
+                onConsumerStopped?.invoke()
                 syncRunning.set(false)
                 sync.interrupt()
                 try { sync.join(120) } catch (_: Exception) {}
@@ -1319,6 +1446,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         cancelScheduledSleep()
         activeCancel?.set(true)
         activeCancel = null
+        activeRemote?.disconnect()
+        activeRemote = null
         if (TtsDiagnostics.ENABLED) {
             TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
             diagnosticSystemSession = 0L

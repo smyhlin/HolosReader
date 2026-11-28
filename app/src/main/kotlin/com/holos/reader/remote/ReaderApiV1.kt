@@ -10,6 +10,7 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 
@@ -66,21 +67,96 @@ internal class ReaderApiV1(
         }
     }
 
-    fun discover(): ReaderCapabilities =
-        getCapabilities { readCapabilities(it.readLimited(64 * 1024)) }
+    fun discover(cancel: ReaderRequestCancellation = ReaderRequestCancellation()): ReaderCapabilities =
+        request("/v1/capabilities", "application/json", null, cancel) { connection, input ->
+            if (connection.contentLengthLong > 64 * 1024 || !connection.hasMime("application/json")) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            readCapabilities(input.readLimited(64 * 1024))
+        }
 
-    private fun <T> getCapabilities(read: (InputStream) -> T): T {
+    fun stream(
+        capabilities: ReaderCapabilities,
+        text: String,
+        speed: Float,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+        onPcm: (FloatArray) -> Unit,
+    ) {
+        val voice = capabilities.live
+        require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
+        require(speed in 0.5f..2.5f)
+        val body = """{"text":${quote(text)},"voice":${quote(voice.voice)},"speed":$speed}""".toByteArray(Charsets.UTF_8)
+        require(body.size <= 16_384)
+        request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
+            if (!connection.hasMime("audio/pcm") ||
+                connection.getHeaderField("X-Holos-Audio-Format") != "pcm_s16le" ||
+                connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
+                connection.getHeaderField("X-Holos-Channels") != "1" ||
+                connection.getHeaderField("X-Holos-Recipe") != voice.recipe
+            ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            var trailing = 0
+            var frames = 0L
+            val buffer = ByteArray(8192)
+            while (true) {
+                cancel.check()
+                val count = input.read(buffer, trailing, buffer.size - trailing)
+                cancel.check()
+                if (count < 0) break
+                val end = count + trailing
+                val complete = end / 2
+                if (complete > 0) {
+                    frames += complete
+                    val pcm = FloatArray(complete) { i ->
+                        val lo = buffer[i * 2].toInt() and 0xff
+                        val hi = buffer[i * 2 + 1].toInt()
+                        ((hi shl 8) or lo) / 32768f
+                    }
+                    onPcm(pcm)
+                }
+                trailing = end % 2
+                if (trailing != 0) buffer[0] = buffer[end - 1]
+            }
+            val bytes = connection.contentLengthLong
+            if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+        }
+    }
+
+    private fun <T> request(
+        path: String,
+        accept: String,
+        body: ByteArray?,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean = { false },
+        read: (HttpsURLConnection, InputStream) -> T,
+    ): T {
         try {
-            val connection = connect(origin.uri.resolve("/v1/capabilities"))
+            cancel.check()
+            check(body == null || maySendText()) { "Remote narration consent is required" }
+            val connection = connect(origin.uri.resolve(path))
             try {
+                cancel.attach(connection)
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 8_000
-                connection.readTimeout = 8_000
+                connection.readTimeout = if (body == null) 8_000 else 130_000
                 connection.useCaches = false
-                connection.requestMethod = "GET"
-                connection.setRequestProperty("Accept", "application/json")
+                connection.requestMethod = if (body == null) "GET" else "POST"
+                connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+                cancel.check()
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    connection.setFixedLengthStreamingMode(body.size)
+                    connection.outputStream.use {
+                        cancel.check()
+                        check(maySendText()) { "Remote narration consent is required" }
+                        it.write(body)
+                    }
+                }
                 when (connection.responseCode) {
                     200 -> Unit
                     in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT)
@@ -89,24 +165,27 @@ internal class ReaderApiV1(
                     503 -> throw ReaderApiException(ReaderApiProblem.BUSY)
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER)
                 }
-                if (connection.contentLengthLong > 64 * 1024 ||
-                    connection.getHeaderField("Content-Type")?.substringBefore(';')?.trim() != "application/json"
-                ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
-                return connection.inputStream.use(read)
+                cancel.check()
+                return connection.inputStream.use { read(connection, it) }
             } finally {
-                connection.disconnect()
+                if (cancel.detach(connection)) connection.disconnect()
             }
         } catch (error: ReaderApiException) {
             throw error
         } catch (error: InterruptedIOException) {
-            if (Thread.currentThread().isInterrupted) throw error
+            cancel.check()
             throw ReaderApiException(ReaderApiProblem.NETWORK)
         } catch (_: SSLException) {
+            cancel.check()
             throw ReaderApiException(ReaderApiProblem.TLS)
         } catch (_: IOException) {
+            cancel.check()
             throw ReaderApiException(ReaderApiProblem.NETWORK)
         }
     }
+
+    private fun HttpsURLConnection.hasMime(type: String): Boolean =
+        getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
 
     private fun readCapabilities(bytes: ByteArray): ReaderCapabilities {
         try {
@@ -150,6 +229,16 @@ internal class ReaderApiV1(
             require(it.length in 1..256 && it.all { char -> char in '!'..'~' })
         }
 
+    private fun quote(text: String): String = buildString {
+        append('"')
+        for (char in text) when (char) {
+            '"', '\\' -> append('\\').append(char)
+            in '\u0000'..'\u001f' -> append("\\u").append(char.code.toString(16).padStart(4, '0'))
+            else -> append(char)
+        }
+        append('"')
+    }
+
     private fun InputStream.readLimited(maxBytes: Int): ByteArray {
         val deadline = System.nanoTime() + 12_000_000_000L
         val buffer = ByteArray(4096)
@@ -160,6 +249,30 @@ internal class ReaderApiV1(
             if (size < 0) return out.toByteArray()
             if (out.size() + size > maxBytes) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             out.write(buffer, 0, size)
+        }
+    }
+}
+
+internal class ReaderRequestCancellation(private val ended: () -> Boolean = { false }) {
+    private val active = AtomicReference<HttpsURLConnection?>()
+
+    fun check() {
+        if (ended() || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+    }
+
+    fun attach(connection: HttpsURLConnection) {
+        check(active.compareAndSet(null, connection))
+        check()
+    }
+
+    fun detach(connection: HttpsURLConnection): Boolean = active.compareAndSet(connection, null)
+
+    /** Stop/seek may run on the UI thread, so transport teardown runs off it. */
+    fun disconnect() {
+        val connection = active.getAndSet(null) ?: return
+        Thread({ runCatching { connection.disconnect() } }, "ReaderRemoteDisconnect").apply {
+            isDaemon = true
+            start()
         }
     }
 }

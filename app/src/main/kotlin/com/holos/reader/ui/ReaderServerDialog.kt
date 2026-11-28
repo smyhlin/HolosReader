@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.text.InputType
 import android.view.View
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -36,12 +37,43 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         }
         val status = TextView(activity).apply {
             text = tr(
-                "Перевірка запитує можливості сервера без тексту книги. Озвучення і далі працює локально.",
-                "The connection test requests server capabilities without book text. Narration still uses the local engine.",
+                "Перевірка запитує можливості сервера без тексту книги.",
+                "The connection test requests server capabilities without book text.",
             )
             setTextColor(UiTheme.palette(theme).primaryText)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        val narration = Button(activity)
+        fun updateNarrationAction() {
+            val current = settings.configured()
+            val enabled = settings.forNarration() != null
+            narration.visibility = if (current == null) View.GONE else View.VISIBLE
+            narration.text = if (enabled) tr("Повернути локальне озвучення", "Use local narration")
+                else tr("Увімкнути віддалене озвучення", "Enable remote narration")
+        }
+        narration.setOnClickListener {
+            if (settings.forNarration() != null) {
+                settings.disableNarration()
+                updateNarrationAction()
+                return@setOnClickListener
+            }
+            val current = settings.configured() ?: return@setOnClickListener
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(activity, theme)
+                    .setTitle(tr("Дозволити надсилання тексту?", "Allow sending book text?"))
+                    .setMessage(tr(
+                        "Під час віддаленого озвучення вибрані уривки надсилатимуться на ${current.origin.address}.",
+                        "During remote narration, selected passages will be sent to ${current.origin.address}.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Дозволити", "Allow")) { _, _ ->
+                        settings.enableNarration(current)
+                        updateNarrationAction()
+                    },
+                theme,
+            )
+        }
+        updateNarrationAction()
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (20 * resources.displayMetrics.density).toInt()
@@ -49,6 +81,7 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             addView(address)
             addView(token)
             addView(status)
+            addView(narration)
         }
         var worker: Thread? = null
         val dialog = UiTheme.showThemedDialog(
@@ -78,6 +111,7 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             }
             val test = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            narration.isEnabled = false
             test.isEnabled = false
             remove.isEnabled = false
             address.isEnabled = false
@@ -98,6 +132,8 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                         },
                         onFailure = { status.text = message((it as? ReaderApiException)?.problem) },
                     )
+                    updateNarrationAction()
+                    narration.isEnabled = true
                     test.isEnabled = true
                     remove.isEnabled = settings.configured() != null
                     address.isEnabled = true
