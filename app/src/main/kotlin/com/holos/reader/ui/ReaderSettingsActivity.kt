@@ -942,13 +942,27 @@ class ReaderSettingsActivity : Activity() {
                 onPlus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() + 1) / 20f },
             ),
             pickerRow(
-                label = tr("Прискорення ONNX", "ONNX Accelerator"),
+                label = tr("Прискорення озвучення", "Speech acceleration"),
                 subtitle = tr(
                     "Активний рушій: ${HolosEngineHolder.activeAccelerator}",
                     "Active runtime: ${HolosEngineHolder.activeAccelerator}",
                 ),
                 currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
                 selectedKey = { prefs.onnxAccelerator },
+                itemIcon = { R.drawable.ic_speed },
+                unavailableItems = listOf("LiteRT", "Qualcomm QNN").map { name ->
+                    IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = name,
+                        subtitle = tr("Недоступно в цій збірці", "Not available in this build"),
+                        checked = false,
+                        enabled = false,
+                        disabledExplanation = tr(
+                            "Підтримку на цьому пристрої ще не перевірено. Потрібні сумісні рушій і модель та підтверджене виконання на пристрої.",
+                            "Device support is not yet verified. Requires a compatible runtime, a compatible model, and confirmed execution on this device.",
+                        ),
+                    ) {}
+                },
                 options = listOf(
                     HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI → XNNPACK → CPU)", "Auto (NNAPI → XNNPACK → CPU)"),
                     HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
@@ -1737,6 +1751,7 @@ class ReaderSettingsActivity : Activity() {
         itemSample: String? = null,
         itemTypeface: ((String) -> Typeface)? = null,
         currentTypeface: (() -> Typeface)? = null,
+        unavailableItems: List<IconMenuItem> = emptyList(),
         onPicked: (String) -> Unit,
     ): LinearLayout {
         val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
@@ -1811,21 +1826,21 @@ class ReaderSettingsActivity : Activity() {
             updateDescription()
             setOnClickListener {
                 val selected = selectedKey?.invoke() ?: options.firstOrNull { it.second == currentLabel() }?.first
-                if (itemIcon != null) {
+                if (itemIcon != null || unavailableItems.isNotEmpty()) {
                     UiTheme.showIconMenuDialog(
                         this@ReaderSettingsActivity,
                         prefs.theme,
                         label,
                         options.map { (key, title) ->
                             IconMenuItem(
-                                iconRes = itemIcon(key),
+                                iconRes = itemIcon?.invoke(key) ?: R.drawable.ic_settings,
                                 tintIcon = tintItemIcon(key),
                                 title = title,
                                 subtitle = itemSample,
                                 checked = selected?.let { it == key },
                                 subtitleTypeface = itemTypeface?.invoke(key),
                             ) { pick(key) }
-                        },
+                        } + unavailableItems.map { it.copy(enabled = false) },
                         cancelLabel = tr("Скасувати", "Cancel"),
                         singleChoice = true,
                     )

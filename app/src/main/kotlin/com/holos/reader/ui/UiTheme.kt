@@ -51,6 +51,8 @@ data class IconMenuItem(
     val checked: Boolean? = null,
     val subtitleTypeface: Typeface? = null,
     val tintIcon: Boolean = true,
+    val enabled: Boolean = true,
+    val disabledExplanation: String? = null,
     val onClick: () -> Unit,
 )
 
@@ -300,19 +302,26 @@ object UiTheme {
         })
 
         items.forEachIndexed { idx, item ->
+            val detail = listOfNotNull(item.subtitle, item.disabledExplanation.takeIf { !item.enabled })
+                .filter(String::isNotBlank).joinToString("\n").takeIf(String::isNotBlank)
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(d(8), d(12), d(8), d(12))
                 val out = TypedValue()
-                if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
+                if (item.enabled && activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
                     setBackgroundResource(out.resourceId)
                 }
+                isEnabled = item.enabled
                 isFocusable = true
-                contentDescription = listOfNotNull(item.title, item.subtitle).joinToString(", ")
-                setOnClickListener {
-                    dialog.dismiss()
-                    item.onClick()
+                isScreenReaderFocusable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                contentDescription = listOfNotNull(item.title, detail).joinToString(", ")
+                if (item.enabled) {
+                    setOnClickListener {
+                        dialog.dismiss()
+                        item.onClick()
+                    }
                 }
                 accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
@@ -326,6 +335,11 @@ object UiTheme {
                             info.isCheckable = true
                             info.isChecked = checked
                         }
+                        if (!item.enabled) {
+                            info.isEnabled = false
+                            info.isClickable = false
+                            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+                        }
                     }
                 }
             }
@@ -336,7 +350,11 @@ object UiTheme {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(d(7), d(7), d(7), d(7))
                 background = rounded(p.cardBg, d(10).toFloat())
-                if (item.tintIcon) setColorFilter(if (item.checked == true) p.accentBlue else p.primaryText)
+                if (item.tintIcon) setColorFilter(when {
+                    !item.enabled -> p.secondaryText
+                    item.checked == true -> p.accentBlue
+                    else -> p.primaryText
+                })
             }
             row.addView(iconBox, LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(12) })
 
@@ -346,11 +364,11 @@ object UiTheme {
                 addView(TextView(activity).apply {
                     text = item.title
                     textSize = 15f
-                    setTextColor(p.primaryText)
+                    setTextColor(if (item.enabled) p.primaryText else p.secondaryText)
                 })
-                if (!item.subtitle.isNullOrBlank()) {
+                if (detail != null) {
                     addView(TextView(activity).apply {
-                        text = item.subtitle
+                        text = detail
                         textSize = if (item.subtitleTypeface != null) 14f else 12f
                         item.subtitleTypeface?.let { typeface = it }
                         setTextColor(p.secondaryText)
