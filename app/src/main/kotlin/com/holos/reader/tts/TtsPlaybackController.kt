@@ -426,6 +426,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             supertonicSteps = prefs.supertonicSteps,
                                             flashSr = flashSr,
                                             readyEmotion = pacing,
+                                            streamLiveFlashSr = true,
                                         ) { chunk ->
                                             val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
                                             speechFrames += output.size.toLong()
@@ -450,6 +451,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                         supertonicSteps = prefs.supertonicSteps,
                                         flashSr = flashSr,
                                         readyEmotion = pacing,
+                                        streamLiveFlashSr = true,
                                     ) { chunk ->
                                         speechFrames += chunk.size.toLong()
                                         offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
