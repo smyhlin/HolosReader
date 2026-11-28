@@ -755,6 +755,12 @@ class ReaderSettingsActivity : Activity() {
                     "ELASTIC_CAPSULE_BADGE" to tr("Еластична капсула", "Elastic Capsule & Badge"),
                     "PROGRESS_RING_POP" to tr("Кільце прогресу", "Progress Ring & Pop"),
                 ),
+                selectedKey = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") "PROGRESS_RING_POP" else "ELASTIC_CAPSULE_BADGE"
+                },
+                itemIcon = {
+                    if (it == "PROGRESS_RING_POP") R.drawable.ic_chapter_pull_ring else R.drawable.ic_chapter_pull_capsule
+                },
                 onPicked = { prefs.chapterPullStyle = it },
             ),
             toggleRow(
