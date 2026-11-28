@@ -24,6 +24,7 @@ import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
+import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.OnnxAddonCatalog
 import com.holos.reader.tts.OnnxAddonId
@@ -70,6 +71,8 @@ class ReaderSettingsActivity : Activity() {
     private lateinit var contentHost: LinearLayout
 
     private lateinit var downloadStrip: TextView
+    private lateinit var downloadQueue: DownloadQueueView
+    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = { downloadQueue.render(it) }
     private var downloadPopup: android.app.AlertDialog? = null
     private var downloadPopupText: TextView? = null
     private var renderedDownloadRevision = -1L
@@ -128,6 +131,7 @@ class ReaderSettingsActivity : Activity() {
                 } else false
             },
         )
+        ModelDownloadService.observeQueue(queueObserver)
         refreshSpeechDownloadUi()
     }
 
@@ -143,6 +147,7 @@ class ReaderSettingsActivity : Activity() {
 
     override fun onStop() {
         ModelDownloadService.removeObserver(downloadObserver)
+        ModelDownloadService.removeQueueObserver(queueObserver)
         downloadPopup?.dismiss()
         super.onStop()
     }
@@ -315,6 +320,8 @@ class ReaderSettingsActivity : Activity() {
         }
         rootCol.addView(downloadStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         renderDownloadStatus(ModelDownloadService.status)
+        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        rootCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         contentHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         rootCol.addView(contentHost, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -1353,7 +1360,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun downloadModelFromSettings(modelId: TtsModelId) {
-        if (ModelDownloadService.startModel(this, modelId)) {
+        if (ModelDownloadService.startModel(this, modelId) == DownloadRequestResult.STARTED) {
             prefs.selectedTtsModelId = modelId
             if (prefs.showModelDownloadPopup) showDownloadDetails()
         }
@@ -1441,7 +1448,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {
-        if (ModelDownloadService.startAddon(this, addonId, preferFp16) && prefs.showModelDownloadPopup) {
+        if (ModelDownloadService.startAddon(this, addonId, preferFp16) == DownloadRequestResult.STARTED && prefs.showModelDownloadPopup) {
             showDownloadDetails()
         }
     }

@@ -34,21 +34,31 @@ class ModelDownloadService : Service() {
         val isModel: Boolean,
     )
 
+    internal data class QueuedDownload(val key: String, val title: String)
+
     private class Task(
         val title: String,
         val model: TtsModelId?,
         val addon: OnnxAddonId?,
         val preferFp16: Boolean,
     ) {
+        val key = if (model != null) "model/${model.name}" else "addon/${checkNotNull(addon).name}/$preferFp16"
+        val queueEntry = QueuedDownload(
+            key,
+            if (addon == OnnxAddonId.CONTEXTUAL_STRESS) "$title · ${if (preferFp16) "FP16" else "INT8"}" else title,
+        )
         @Volatile var cancelled = false
     }
 
+    private var foregroundReady = false
+    private var lastStartId = 0
     private var ownedTask: Task? = null
     private var downloadThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (ownedTask != null) return START_NOT_STICKY
         val task = activeTask
         val initial = status
@@ -64,9 +74,14 @@ class ModelDownloadService : Service() {
             return START_NOT_STICKY
         }
         notifications.cancel(RESULT_NOTIFICATION_ID)
+        foregroundReady = true
+        launchTransfer(task)
+        return START_NOT_STICKY
+    }
+
+    private fun launchTransfer(task: Task) {
         ownedTask = task
         downloadThread = Thread({ download(task) }, "HolosModelDownload").apply { start() }
-        return START_NOT_STICKY
     }
 
     private fun download(task: Task) {
@@ -128,13 +143,25 @@ class ModelDownloadService : Service() {
         )
         ownedTask = null
         downloadThread = null
-        activeTask = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val next = requests.finish(task, canContinue = foregroundReady)
+        if (next == null) {
+            foregroundReady = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
         if (!events.finish(result)) postNotification(RESULT_NOTIFICATION_ID, result)
-        stopSelf()
+        publishQueue()
+        if (next != null) {
+            val initial = preparing(this, next)
+            publish(initial)
+            postNotification(NOTIFICATION_ID, initial)
+            launchTransfer(next)
+        } else {
+            stopSelf(lastStartId)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        foregroundReady = false
         ownedTask?.cancelled = true
         downloadThread?.interrupt()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -142,6 +169,7 @@ class ModelDownloadService : Service() {
     }
 
     override fun onDestroy() {
+        foregroundReady = false
         ownedTask?.cancelled = true
         downloadThread?.interrupt()
         super.onDestroy()
@@ -190,7 +218,10 @@ class ModelDownloadService : Service() {
         private val main = Handler(Looper.getMainLooper())
         private val fileLock = ReentrantLock()
         private val events = ModelDownloadEvents()
-        private var activeTask: Task? = null
+        private val requests = ModelDownloadQueue<Task> { it.key }
+        private val queueObservers = LinkedHashSet<(List<QueuedDownload>) -> Unit>()
+        private val activeTask: Task? get() = requests.active
+        internal val queuedDownloads: List<QueuedDownload> get() = requests.pending.map { it.queueEntry }
 
         internal val status: Status? get() = events.status
         internal val installedRevision: Long get() = events.installedRevision
@@ -214,26 +245,65 @@ class ModelDownloadService : Service() {
 
         private fun publish(value: Status) = events.publish(value)
 
-        internal fun startModel(activity: Activity, model: TtsModelId): Boolean =
+        internal fun observeQueue(listener: (List<QueuedDownload>) -> Unit) {
+            queueObservers += listener
+            listener(queuedDownloads)
+        }
+
+        internal fun removeQueueObserver(listener: (List<QueuedDownload>) -> Unit) {
+            queueObservers -= listener
+        }
+
+        internal fun removeQueued(key: String) {
+            if (requests.remove(key)) publishQueue()
+        }
+
+        private fun publishQueue() {
+            val queued = queuedDownloads
+            queueObservers.toList().forEach { it(queued) }
+        }
+
+        internal fun startModel(activity: Activity, model: TtsModelId): DownloadRequestResult =
             start(activity, Task(TtsModelCatalog.byId(model).displayName(AppStrings.isEnglish(activity)), model, null, false))
 
-        internal fun startAddon(activity: Activity, addon: OnnxAddonId, preferFp16: Boolean): Boolean =
+        internal fun startAddon(activity: Activity, addon: OnnxAddonId, preferFp16: Boolean): DownloadRequestResult =
             start(activity, Task(OnnxAddonCatalog.byId(addon).title(AppStrings.isEnglish(activity)), null, addon, preferFp16))
 
-        private fun start(activity: Activity, task: Task): Boolean {
-            if (activeTask != null) {
-                Toast.makeText(activity, AppStrings.t(activity, "Завантаження вже триває", "A download is already running"), Toast.LENGTH_SHORT).show()
-                return false
+        private fun preparing(context: Context, task: Task) = Status(
+            task.title,
+            AppStrings.t(context, "Підготовка завантаження…", "Preparing download…"),
+            null,
+            running = true,
+            isModel = task.model != null,
+        )
+
+        private fun start(activity: Activity, task: Task): DownloadRequestResult {
+            val request = requests.offer(task)
+            when (request) {
+                DownloadRequestResult.QUEUED -> {
+                    publishQueue()
+                    Toast.makeText(activity, AppStrings.t(activity, "Додано до черги", "Added to download queue"), Toast.LENGTH_SHORT).show()
+                    return request
+                }
+                DownloadRequestResult.DUPLICATE -> {
+                    Toast.makeText(
+                        activity,
+                        AppStrings.t(activity, "Це завантаження вже триває або в черзі", "This download is already running or queued"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    return request
+                }
+                else -> Unit
             }
-            activeTask = task
-            val preparing = AppStrings.t(activity, "Підготовка завантаження…", "Preparing download…")
-            publish(Status(task.title, preparing, null, true, isModel = task.model != null))
+            val initial = preparing(activity, task)
+            publish(initial)
             try {
                 activity.startForegroundService(Intent(activity, ModelDownloadService::class.java))
             } catch (error: RuntimeException) {
-                activeTask = null
-                publish(Status(task.title, error.localizedMessage ?: preparing, null, false, failed = true, isModel = task.model != null))
-                return false
+                requests.finish(task, canContinue = false)
+                publishQueue()
+                publish(initial.copy(message = error.localizedMessage ?: initial.message, running = false, failed = true))
+                return DownloadRequestResult.FAILED
             }
             if (Build.VERSION.SDK_INT >= 33 &&
                 activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
@@ -242,7 +312,7 @@ class ModelDownloadService : Service() {
                 ReaderPreferences(activity).modelDownloadNotificationPermissionAsked = true
                 activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 420)
             }
-            return true
+            return request
         }
     }
 }

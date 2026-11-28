@@ -43,6 +43,7 @@ import com.holos.reader.epub.ReadingStatus
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
+import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.TtsModelId
 import com.holos.reader.tts.ReaderPreferences
@@ -142,6 +143,8 @@ class LibraryActivity : Activity() {
     private lateinit var modelStatusTv: TextView
     private lateinit var modelProgress: ProgressBar
     private lateinit var downloadModelBtn: TextView
+    private lateinit var downloadQueue: DownloadQueueView
+    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = { downloadQueue.render(it) }
     private lateinit var booksHost: FrameLayout
     private lateinit var booksGridView: GridView
     private lateinit var booksListView: ListView
@@ -232,8 +235,8 @@ class LibraryActivity : Activity() {
             modelProgress.visibility = if (status.running) View.VISIBLE else View.GONE
             modelProgress.isIndeterminate = status.running && status.percent == null
             modelProgress.progress = status.percent ?: 0
-            downloadModelBtn.isEnabled = !status.running
-            downloadModelBtn.alpha = if (status.running) 0.55f else 1f
+            downloadModelBtn.isEnabled = true
+            downloadModelBtn.alpha = 1f
             downloadModelBtn.text = AppStrings.t(this, "Обрати та завантажити модель TTS", "Choose & Download TTS Model")
             modelStatusTv.text = if (status.running) "${status.title} · ${status.message}" else status.message
             modelBanner.visibility = if (status.running || status.failed) View.VISIBLE else View.GONE
@@ -252,11 +255,13 @@ class LibraryActivity : Activity() {
                 } else false
             },
         )
+        ModelDownloadService.observeQueue(queueObserver)
         if (ModelDownloadService.status?.isModel != true) checkModelStatus()
     }
 
     override fun onStop() {
         ModelDownloadService.removeObserver(modelDownloadObserver)
+        ModelDownloadService.removeQueueObserver(queueObserver)
         super.onStop()
     }
 
@@ -390,6 +395,8 @@ class LibraryActivity : Activity() {
 
         mainCol.addView(topRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         mainCol.addView(modelBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(10) })
+        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        mainCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(10) })
         mainCol.addView(booksHost, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         // Persistent Floating Mini-Player Pill (bottom)
@@ -505,6 +512,7 @@ class LibraryActivity : Activity() {
         downloadModelBtn.background = UiTheme.rounded(p.accentBlue, d(12).toFloat())
         modelProgress.progressTintList = ColorStateList.valueOf(p.accentBlue)
         modelProgress.progressBackgroundTintList = ColorStateList.valueOf(p.divider)
+        downloadQueue.render(ModelDownloadService.queuedDownloads)
 
         fun walk(v: View) {
             when (v.tag) {
@@ -1140,7 +1148,7 @@ class LibraryActivity : Activity() {
     }
 
     private fun downloadModel(modelId: TtsModelId) {
-        if (ModelDownloadService.startModel(this, modelId)) {
+        if (ModelDownloadService.startModel(this, modelId) == DownloadRequestResult.STARTED) {
             prefs.selectedTtsModelId = modelId
         }
     }
