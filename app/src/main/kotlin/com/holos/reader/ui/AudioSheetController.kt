@@ -33,6 +33,13 @@ import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderChapterRender
+import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
 import com.holos.reader.tts.AdaptiveVoicePlan
@@ -92,9 +99,11 @@ class AudioSheetController(
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
+    private val remoteRenderWorker = Executors.newSingleThreadExecutor()
     private var voicePreview: PreviewAudioRequests.Request? = null
     private val offlineRenderCancel = AtomicBoolean(false)
     private val offlineRendering = AtomicBoolean(false)
+    @Volatile private var remoteRenderRequest: ReaderRequestCancellation? = null
 
     @Volatile
     private var previewingVoice: String? = null
@@ -349,6 +358,8 @@ class AudioSheetController(
     fun destroy() {
         stopPreview()
         offlineRenderCancel.set(true)
+        remoteRenderRequest?.disconnect()
+        remoteRenderWorker.shutdownNow()
         previewWorker.shutdownNow()
     }
 
@@ -387,13 +398,22 @@ class AudioSheetController(
 
         if (!offlineRendering.get()) {
             val wavFile = getChapterWavFile()
-            val cacheKey = "${callbacks.getBookId()}:${callbacks.getChapterIndex()}:${wavFile.name}:${wavFile.lastModified()}"
+            val bookId = callbacks.getBookId()
+            val chapter = callbacks.getChapterIndex()
+            val remote = ReaderServerSettings(activity).forNarration()
+            val renderSpeed = prefs.speechSpeed
+            val cacheKey = "$bookId:$chapter:${wavFile.name}:${wavFile.lastModified()}:${remote?.origin?.address}:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
                 previewWorker.execute {
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
-                    val ok = spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
+                    val hasRemote = remote != null && runCatching {
+                        ReaderChapterCache(
+                            TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks,
+                        ).find() != null
+                    }.getOrDefault(false)
+                    val ok = hasRemote || spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
                         activity.runOnUiThread {
@@ -1629,8 +1649,33 @@ class AudioSheetController(
     private fun preRenderChapterOffline() {
         if (offlineRendering.get()) {
             offlineRenderCancel.set(true)
+            remoteRenderRequest?.disconnect()
             offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
             Toast.makeText(activity, tr("Генерацію офлайн-аудіо зупинено", "Offline audio generation stopped"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        if (remote != null) {
+            val bookId = callbacks.getBookId()
+            val chapter = callbacks.getChapterIndex()
+            val blocks = callbacks.getCurrentBlocks()
+            val speed = prefs.speechSpeed
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(activity, prefs.theme)
+                    .setTitle(tr("Зберегти аудіо з сервера?", "Save audio from the server?"))
+                    .setMessage(tr(
+                        "Увесь текст цього розділу буде надіслано на ${remote.origin.address}. Готове аудіо збережеться на пристрої.",
+                        "The full text of this chapter will be sent to ${remote.origin.address}. The finished audio will be saved on this device.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
+                        if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
+                            server.isAllowed(remote) && offlineRendering.compareAndSet(false, true)
+                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed)
+                    },
+                prefs.theme,
+            )
             return
         }
         val allBlocks = callbacks.getCurrentBlocks()
@@ -1803,6 +1848,63 @@ class AudioSheetController(
                 }
             } finally {
                 offlineRendering.set(false)
+            }
+        }
+    }
+
+    private fun renderRemoteChapter(
+        settings: ReaderServerSettings,
+        endpoint: ReaderServerSettings.Endpoint,
+        bookId: String,
+        chapter: Int,
+        blocks: List<ReaderBlock>,
+        speed: Float,
+    ) {
+        offlineRenderCancel.set(false)
+        val request = ReaderRequestCancellation { offlineRenderCancel.get() }
+        remoteRenderRequest = request
+        offlineSubTv.text = tr("Підключення до сервера…", "Connecting to the server…")
+        offlineBadgeTv.text = tr("Зупинити", "Stop")
+        offlineBadgeTv.setTextColor(0xFFE53935.toInt())
+        fun onCurrentChapter(): Boolean =
+            !activity.isDestroyed && !activity.isFinishing &&
+                callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter
+
+        remoteRenderWorker.execute {
+            val result = runCatching {
+                val cache = ReaderChapterCache(
+                    TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
+                )
+                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token)).render(
+                    cache, request, { settings.isAllowed(endpoint) },
+                ) { phase, done, total ->
+                    activity.runOnUiThread {
+                        if (remoteRenderRequest !== request || offlineRenderCancel.get() || !onCurrentChapter()) return@runOnUiThread
+                        offlineSubTv.text = when (phase) {
+                            ReaderChapterRender.Phase.RENDERING ->
+                                tr("Сервер готує аудіо ($done/$total)…", "Server rendering ($done/$total)…")
+                            ReaderChapterRender.Phase.DOWNLOADING ->
+                                tr("Завантаження аудіо ($done/$total)…", "Downloading audio ($done/$total)…")
+                        }
+                    }
+                }
+            }
+            activity.runOnUiThread {
+                if (remoteRenderRequest !== request) return@runOnUiThread
+                remoteRenderRequest = null
+                offlineRendering.set(false)
+                cachedOfflineKey = ""
+                if (!onCurrentChapter()) return@runOnUiThread
+                cachedOfflineReady = result.isSuccess
+                offlineBadgeTv.text = if (result.isSuccess) tr("Готово", "Ready") else tr("Повторити ›", "Retry ›")
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                offlineSubTv.text = when {
+                    result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
+                    offlineRenderCancel.get() -> tr("Збереження скасовано", "Save cancelled")
+                    (result.exceptionOrNull() as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED ->
+                        tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+                    else -> tr("Серверне аудіо не збережено. Натисніть, щоб повторити.", "Server audio was not saved. Tap to retry.")
+                }
             }
         }
     }

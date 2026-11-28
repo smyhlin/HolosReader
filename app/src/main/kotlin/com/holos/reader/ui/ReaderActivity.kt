@@ -1108,7 +1108,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
         val offlineFile = book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
-        val gen = controller.startFrom(currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true)
+        val gen = controller.startFrom(
+            currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
+            remoteCacheBook = book?.let { it.id to chapterIndex },
+        )
         if (gen > 0L) {
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
             val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)

@@ -13,6 +13,7 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.ui.AppStrings
@@ -227,6 +228,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         startBlockIndex: Int,
         offlineWavFile: File? = null,
         requireFocusGrant: Boolean = false,
+        remoteCacheBook: Pair<String, Int>? = null,
     ): Long {
         internalPreviewAudio.bookPlaybackRequested()
         stop()
@@ -278,12 +280,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return@Thread
             }
-            if (offlineWavFile != null) {
-                val readLease = OfflineStorageManager.acquireRead(offlineWavFile)
+            val remoteSettings = ReaderServerSettings(appContext)
+            val remote = remoteSettings.forNarration()
+            val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
+                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks).find()
+            }.getOrNull() else null
+            for (cachedFile in listOfNotNull(remoteFile, offlineWavFile)) {
+                val readLease = OfflineStorageManager.acquireRead(cachedFile)
                 if (readLease != null) {
                     var handedOff = false
                     try {
-                        val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds)
+                        val validated = OfflineAudioCache.validate(cachedFile, spokenIds)
                         if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
                             startOfflineWavPipeline(gen, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession)
                             handedOff = true
@@ -295,8 +302,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
             }
 
-            val remoteSettings = ReaderServerSettings(appContext)
-            val remote = remoteSettings.forNarration()
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession,
