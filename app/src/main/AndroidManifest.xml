@@ -95,12 +95,12 @@
         </activity>
 
         <service
-            android:name=".tts.ModelDownloadService"
+            android:name="com.holos.reader.tts.ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <service
-            android:name=".tts.ReaderAudioService"
+            android:name="com.holos.reader.tts.ReaderAudioService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
