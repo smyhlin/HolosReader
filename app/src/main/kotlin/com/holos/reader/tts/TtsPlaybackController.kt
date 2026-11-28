@@ -333,7 +333,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val customDir = HolosEngineHolder.getCustomVoicesDir(appContext)
             val flashSrLease = if (roleEngines.hasHolos) HolosEngineHolder.acquireFlashSrLease(appContext) else null
-            val liveEmotion = if (roleEngines.hasHolos && prefs.emotionPacingEnabled) {
+            val liveEmotion = if (prefs.emotionPacingEnabled) {
                 LiveEmotionPacing(emotionWorker, { !isCurrent(gen, sessionCancel) }) { text ->
                     try {
                         HolosEngineHolder.acquireEmotionLease(appContext)?.use { lease ->
@@ -345,12 +345,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                 }
             } else null
-            val emotionLease = if (roleEngines.hasHolos) null else HolosEngineHolder.acquireEmotionLease(appContext)
             val flashSr = flashSrLease?.engine
-            val emotionClassifier = emotionLease?.engine
             val releaseAllLeases = {
                 liveEmotion?.close()
-                emotionLease?.close()
                 flashSrLease?.close()
                 roleEngines.close()
                 engineLease.close()
@@ -390,7 +387,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (block.isSpeakable) {
                             val blockSynthStartMs = SystemClock.elapsedRealtime()
                             val pacing = liveEmotion?.readyEmotion(block.text)
-                            if (liveEmotion != null && totalProducedFrames > 0L) {
+                            if (liveEmotion != null && !roleEngines.hasHolos) {
+                                val loopStart = abLoopStart
+                                val loopEnd = abLoopEnd
+                                val end = loopEnd.takeIf { loopStart >= 0 && it >= loopStart } ?: blocks.lastIndex
+                                liveEmotion.prefetchNext(blocks, i, end) {
+                                    abLoopStart == loopStart && abLoopEnd == loopEnd
+                                }
+                            } else if (liveEmotion != null && totalProducedFrames > 0L) {
                                 // Aim past the next block so slow inference has time to finish.
                                 val end = abLoopEnd.takeIf { abLoopStart >= 0 && it >= i } ?: blocks.lastIndex
                                 val upcoming = blocks.subList(i + 1, end.coerceAtMost(blocks.lastIndex) + 1)
@@ -419,7 +423,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                                             supertonicSteps = prefs.supertonicSteps,
                                             flashSr = flashSr,
-                                            emotionClassifier = emotionClassifier,
                                             readyEmotion = pacing,
                                         ) { chunk ->
                                             val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
@@ -444,7 +447,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                         supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                                         supertonicSteps = prefs.supertonicSteps,
                                         flashSr = flashSr,
-                                        emotionClassifier = emotionClassifier,
                                         readyEmotion = pacing,
                                     ) { chunk ->
                                         speechFrames += chunk.size.toLong()
