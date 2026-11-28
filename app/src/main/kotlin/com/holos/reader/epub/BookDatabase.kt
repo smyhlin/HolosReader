@@ -9,6 +9,7 @@ import android.provider.DocumentsContract
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -435,6 +436,48 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    /**
+     * Libraries from before schema 4 have no content digests. Recover a matching identity at
+     * import time, when the candidate length and SHA-256 are already known.
+     */
+    private fun findLegacyEpubMatch(sha256: String, bytes: Long): BookRecord? {
+        val db = writableDatabase
+        val id = db.rawQuery(
+            "SELECT id, file_name FROM books WHERE content_sha256 IS NULL OR content_sha256='' " +
+                "ORDER BY last_read_at DESC, added_at ASC, id ASC",
+            null,
+        ).use { cursor ->
+            var match: String? = null
+            while (cursor.moveToNext()) {
+                checkImportCancelled()
+                val name = cursor.getString(1)
+                if (name != File(name).name) continue
+                val file = File(booksDir, name)
+                if (!file.isFile || file.length() != bytes) continue
+                val digest = try {
+                    computeFileSha256(file)
+                } catch (cancelled: InterruptedIOException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    continue
+                }
+                if (digest == sha256) {
+                    match = cursor.getString(0)
+                    break
+                }
+            }
+            match
+        } ?: return null
+        checkImportCancelled()
+        db.update(
+            "books",
+            ContentValues().apply { put("content_sha256", sha256) },
+            "id=? AND (content_sha256 IS NULL OR content_sha256='')",
+            arrayOf(id),
+        )
+        return getBook(id)
+    }
+
     private fun restoreMissingCover(book: BookRecord, epubFile: File, parsed: ParsedEpubMeta? = null): BookRecord {
         if (getCoverFile(book) != null) return book
         val meta = parsed ?: try {
@@ -494,7 +537,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         sha256: String,
     ): ImportedBook {
         val matches = findAllBySha256(sha256)
-        matches.firstOrNull { !isDetached(it) }?.let { healthy ->
+        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+        attached?.let { healthy ->
             stagedFile.delete()
             val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
             return ImportedBook(book, ImportStatus.DUPLICATE)
