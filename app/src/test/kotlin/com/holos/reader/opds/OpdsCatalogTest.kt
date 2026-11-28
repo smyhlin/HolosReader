@@ -1,0 +1,150 @@
+package com.holos.reader.opds
+
+import java.io.IOException
+import java.net.URI
+import java.security.cert.Certificate
+import javax.net.ssl.HttpsURLConnection
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.xml.sax.SAXException
+
+class OpdsCatalogTest {
+    private val source = URI("https://catalog.test/opds/feed?before=1")
+
+    @Test
+    fun navigationAndStandardMetadataResolveAgainstFeedAndXmlBase() {
+        val result = parse("""
+            <title>Catalog</title>
+            <link rel="next" href="?page=2"/>
+            <link rel="search" type="application/opensearchdescription+xml" href="search.xml"/>
+            <entry>
+                <title>By author</title>
+                <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="authors"/>
+            </entry>
+            <entry xml:base="/books/">
+                <title>Лісова пісня</title>
+                <author><name>Леся Українка</name></author>
+                <summary type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">A <b>book</b>.</div></summary>
+                <link rel="http://opds-spec.org/acquisition/sample" type="application/epub+zip" href="sample.epub"/>
+                <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="book.epub"/>
+            </entry>
+            <entry>
+                <title>Unsupported book</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/pdf" href="book.pdf"/>
+            </entry>
+        """)
+        assertEquals("Catalog", result.title)
+        assertEquals(URI("https://catalog.test/opds/feed?page=2"), result.next)
+        assertEquals(OpdsSearch.Description(URI("https://catalog.test/opds/search.xml")), result.search)
+        assertEquals(2, result.entries.size)
+        assertEquals(URI("https://catalog.test/opds/authors"), result.entries[0].catalog)
+        val book = result.entries[1]
+        assertEquals("Лісова пісня", book.title)
+        assertEquals(listOf("Леся Українка"), book.authors)
+        assertEquals("A book.", book.summary)
+        assertEquals(URI("https://catalog.test/books/book.epub"), book.epub)
+    }
+
+    @Test
+    fun openSearchEncodesTermsWithoutChangingTheUrlStructure() {
+        val input = """
+            <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+              <Url type="text/html" template="/web?q={searchTerms}"/>
+              <Url type="application/atom+xml;profile=opds-catalog" template="results?q={searchTerms}&amp;lang={language?}"/>
+            </OpenSearchDescription>
+        """.trimIndent().byteInputStream()
+        assertEquals(
+            URI("https://catalog.test/opds/results?q=%D0%BB%D1%96%D1%81%20%26%20%23&lang="),
+            OpdsCatalog.search(input, source, "ліс & #"),
+        )
+    }
+
+    @Test
+    fun calibreSearchTemplateLoadsResultsDirectly() {
+        val feed = parse("""<link rel="search" href="/opds/search/{searchTerms}?library_id=books"/>""")
+        val expected = URI("https://catalog.test/opds/search/sea%20%2F%20sky?library_id=books")
+        val client = OpdsClient(source) { url ->
+            assertEquals(expected, url)
+            Response(url, 200, body = atom("<title>Search results</title>").toByteArray())
+        }
+        assertEquals("Search results", client.search(requireNotNull(feed.search), "sea / sky").title)
+    }
+
+    @Test
+    fun malformedFeedsAndUnsafeLinksFailClosed() {
+        assertThrows(SAXException::class.java) {
+            OpdsCatalog.feed("""<!DOCTYPE feed [<!ENTITY external SYSTEM "file:///secret">]>
+                <feed xmlns="http://www.w3.org/2005/Atom"><title>&external;</title></feed>
+            """.trimIndent().byteInputStream(), source)
+        }
+        assertThrows(SAXException::class.java) {
+            OpdsCatalog.feed("<feed>".byteInputStream(), source)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            OpdsCatalog.feed("<html/>".byteInputStream(), source)
+        }
+        assertTrue(parse("""
+            <entry>
+                <title>Unsafe</title>
+                <link type="application/atom+xml" href="https://user:password@catalog.test/feed"/>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="http://catalog.test/file"/>
+            </entry>
+        """).entries.isEmpty())
+    }
+
+    @Test
+    fun tlsCredentialsStayOnTheConfiguredOriginAcrossRedirects() {
+        val first = Response(source, 302, "/opds/login")
+        val second = Response(URI("https://catalog.test/opds/login"), 307, "https://downloads.test/feed")
+        val third = Response(URI("https://downloads.test/feed"), 200, body = atom("<title>Books</title>").toByteArray())
+        val replies = ArrayDeque(listOf(first, second, third))
+        val client = OpdsClient(source, "reader", "secret") { url ->
+            replies.removeFirst().also { assertEquals(it.url.toURI(), url) }
+        }
+        assertEquals("Books", client.feed(source).title)
+        assertEquals("Basic cmVhZGVyOnNlY3JldA==", first.getRequestProperty("Authorization"))
+        assertEquals(first.getRequestProperty("Authorization"), second.getRequestProperty("Authorization"))
+        assertNull(third.getRequestProperty("Authorization"))
+        assertTrue(listOf(first, second, third).all { it.disconnected && !it.instanceFollowRedirects })
+    }
+
+    @Test
+    fun rejectsDowngradesAndOversizedFeedsAndStreamsEpubBytesToImporter() {
+        val insecure = Response(source, 302, "http://catalog.test/opds")
+        assertThrows(IOException::class.java) { OpdsClient(source) { insecure }.feed(source) }
+
+        val oversized = Response(source, 200, body = ByteArray(2 * 1024 * 1024 + 1) { ' '.code.toByte() })
+        assertThrows(IOException::class.java) { OpdsClient(source) { oversized }.feed(source) }
+        assertTrue(oversized.disconnected)
+
+        val bytes = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+        val epub = Response(source, 200, body = bytes)
+        assertArrayEquals(bytes, OpdsClient(source) { epub }.acquire(source) { it.readBytes() })
+        assertTrue(epub.disconnected)
+    }
+
+    private fun atom(body: String) = """<feed xmlns="http://www.w3.org/2005/Atom">$body</feed>"""
+    private fun parse(body: String) = OpdsCatalog.feed(atom(body).byteInputStream(), source)
+
+    private class Response(
+        uri: URI,
+        private val code: Int,
+        private val target: String? = null,
+        private val body: ByteArray = byteArrayOf(),
+    ) : HttpsURLConnection(uri.toURL()) {
+        var disconnected = false
+        override fun getResponseCode() = code
+        override fun getHeaderField(name: String) = target.takeIf { name == "Location" }
+        override fun getInputStream() = body.inputStream()
+        override fun disconnect() { disconnected = true }
+        override fun connect() = Unit
+        override fun usingProxy() = false
+        override fun getCipherSuite() = ""
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate>? = null
+    }
+}

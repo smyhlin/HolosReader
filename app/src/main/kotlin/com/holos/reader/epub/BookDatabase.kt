@@ -228,25 +228,27 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private fun copyUriBoundedWithSha256(uri: Uri, target: File): String {
+    private fun copyUriBoundedWithSha256(uri: Uri, target: File): String =
+        appCtx.contentResolver.openInputStream(uri)?.use { copyEpubBoundedWithSha256(it, target) }
+            ?: throw IllegalArgumentException("Не вдалося відкрити файл EPUB")
+
+    private fun copyEpubBoundedWithSha256(input: java.io.InputStream, target: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         var totalBytes = 0L
         val buf = ByteArray(1 shl 16)
-        appCtx.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(target).use { output ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    totalBytes += n
-                    if (totalBytes > MAX_IMPORT_BYTES) {
-                        throw IllegalArgumentException("Файл EPUB перевищує ліміт 512 МБ")
-                    }
-                    md.update(buf, 0, n)
-                    output.write(buf, 0, n)
+        FileOutputStream(target).use { output ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                totalBytes += n
+                if (totalBytes > MAX_IMPORT_BYTES) {
+                    throw IllegalArgumentException("Файл EPUB перевищує ліміт 512 МБ")
                 }
-                output.fd.sync()
+                md.update(buf, 0, n)
+                output.write(buf, 0, n)
             }
-        } ?: throw IllegalArgumentException("Не вдалося відкрити файл EPUB")
+            output.fd.sync()
+        }
         require(totalBytes > 0L) { "Порожній файл EPUB" }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
@@ -307,12 +309,22 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private fun importUri(uri: Uri, displayName: String?): ImportedBook {
+    private fun importUri(uri: Uri, displayName: String?): ImportedBook =
+        stageImport(displayName) { copyUriBoundedWithSha256(uri, it) }
+
+    internal fun importAcquiredEpub(input: java.io.InputStream, displayName: String?): BookRecord =
+        stageImport(displayName) {
+            val sha256 = copyEpubBoundedWithSha256(input, it)
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("EPUB acquisition cancelled")
+            sha256
+        }.book
+
+    private fun stageImport(displayName: String?, copy: (File) -> String): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)
         val safeName = "$id.epub"
         val stagedFile = File(booksDir, "$safeName.part")
         val sha256 = try {
-            copyUriBoundedWithSha256(uri, stagedFile)
+            copy(stagedFile)
         } catch (t: Throwable) {
             stagedFile.delete()
             throw t

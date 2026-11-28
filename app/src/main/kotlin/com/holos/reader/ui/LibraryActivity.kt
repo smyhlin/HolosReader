@@ -902,6 +902,9 @@ class LibraryActivity : Activity() {
                 IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з EPUB", "Import EPUB folder"), tr("Пакетне додавання всієї бібліотеки", "Batch import an entire folder")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
+                IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
+                    OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).show()
+                },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
                 },
