@@ -1,5 +1,9 @@
 package com.holos.reader.opds
 
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.util.Locale
 import java.io.InputStream
 import java.net.URI
 import java.net.URLEncoder
@@ -19,6 +23,7 @@ internal data class OpdsEntry(
     val summary: String?,
     val catalog: URI?,
     val epub: URI?,
+    val section: String? = null,
 )
 
 internal data class OpdsFeed(
@@ -26,18 +31,29 @@ internal data class OpdsFeed(
     val entries: List<OpdsEntry>,
     val next: URI?,
     val search: OpdsSearch?,
+    val previous: URI? = null,
+    val total: Long? = null,
 )
 
 internal sealed interface OpdsSearch {
     data class Description(val url: URI) : OpdsSearch
     data class Template(val base: URI, val href: String) : OpdsSearch
+    data class UriTemplate(val base: URI, val href: String) : OpdsSearch
 }
 
 internal object OpdsCatalog {
     fun feed(input: InputStream, url: URI): OpdsFeed {
-        val root = xml(input, url)
-        require(root.namespace == ATOM && root.name == "feed") { "Expected an OPDS Atom feed" }
-        val entries = root.children.filter { it.namespace == ATOM && it.name == "entry" }.mapNotNull { entry ->
+        val bytes = boundedDocument(input)
+        val prefix = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (prefix.startsWith('{')) {
+            val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
+            return OpdsJsonCatalog.feed(text, url)
+        }
+        val root = xml(bytes.inputStream(), url)
+        require(root.namespace == ATOM && root.name in listOf("feed", "entry")) { "Expected an OPDS Atom feed or entry" }
+        val publications = if (root.name == "entry") listOf(root) else root.children.filter { it.namespace == ATOM && it.name == "entry" }
+        val entries = publications.mapNotNull { entry ->
             val links = entry.links()
             val epub = links.firstNotNullOfOrNull { link ->
                 link.href().takeIf {
@@ -46,7 +62,9 @@ internal object OpdsCatalog {
                 }
             }
             val catalog = links.firstNotNullOfOrNull { link ->
-                link.href().takeIf { mime(link["type"]) == "application/atom+xml" }
+                link.href().takeIf {
+                    mime(link["type"]) in listOf("application/atom+xml", "application/opds+json") && !link.rel("self")
+                }
             }
             if (catalog == null && epub == null) return@mapNotNull null
             OpdsEntry(
@@ -66,7 +84,7 @@ internal object OpdsCatalog {
                 if (!link.rel("search")) return@firstNotNullOfOrNull null
                 when (mime(link["type"])) {
                     "application/opensearchdescription+xml" -> link.href()?.let(OpdsSearch::Description)
-                    null, "application/atom+xml" -> {
+                    null, "application/atom+xml", "application/opds+json" -> {
                         val base = link.base ?: return@firstNotNullOfOrNull null
                         val href = link["href"] ?: return@firstNotNullOfOrNull null
                         if (searchUrl(base, href, "test") == null) null else OpdsSearch.Template(base, href)
@@ -74,6 +92,7 @@ internal object OpdsCatalog {
                     else -> null
                 }
             },
+            previous = root.links().firstNotNullOfOrNull { if (it.rel("previous") || it.rel("prev")) it.href() else null },
         )
     }
 
@@ -81,7 +100,7 @@ internal object OpdsCatalog {
         val root = xml(input, url)
         require(root.name == "OpenSearchDescription" && root.namespace == OPENSEARCH) { "Expected an OpenSearch description" }
         for (child in root.children) {
-            if (child.namespace != OPENSEARCH || child.name != "Url" || mime(child["type"]) != "application/atom+xml") continue
+            if (child.namespace != OPENSEARCH || child.name != "Url" || mime(child["type"]) !in listOf("application/atom+xml", "application/opds+json")) continue
             val template = child["template"] ?: continue
             searchUrl(child.base, template, query)?.let { return it }
         }
@@ -97,7 +116,19 @@ internal object OpdsCatalog {
         return resolveHttps(base, searchTerms.replace(template, encoded).replace(optionalParameters, ""))
     }
 
-    private fun mime(type: String?): String? = type?.substringBefore(';')?.trim()?.lowercase()
+    private fun boundedDocument(input: InputStream): ByteArray {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("OPDS request cancelled")
+            val count = input.read(buffer)
+            if (count < 0) return output.toByteArray()
+            if (output.size() + count > 2 * 1024 * 1024) throw OpdsLimitException()
+            output.write(buffer, 0, count)
+        }
+    }
+
+    private fun mime(type: String?): String? = type?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
 
     private class Node(val namespace: String, val name: String, val base: URI?, val attributes: Map<String, String>) {
         val pieces = mutableListOf<Any>()
@@ -106,7 +137,7 @@ internal object OpdsCatalog {
         fun atom(name: String): Node? = children.firstOrNull { it.namespace == ATOM && it.name == name }
         fun links() = children.filter { it.namespace == ATOM && it.name == "link" }
         fun href(): URI? = this["href"]?.let { resolveHttps(base, it) }
-        fun rel(value: String) = this["rel"]?.split(' ')?.contains(value) == true
+        fun rel(value: String) = this["rel"]?.split(Regex("\\s+"))?.contains(value) == true
         fun value(): String = buildString {
             for (piece in pieces) append(if (piece is Node) piece.value() else piece)
         }.trim()
