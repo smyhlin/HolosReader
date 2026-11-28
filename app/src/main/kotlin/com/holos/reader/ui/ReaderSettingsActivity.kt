@@ -1362,24 +1362,32 @@ class ReaderSettingsActivity : Activity() {
 
     private fun showContextualStressDownloadPicker() {
         val recFp16 = OnnxAddonManager.recommendFp16Stress(this)
-        val fp16Tag = if (recFp16) tr(" ★ Рекомендовано", " ★ Recommended") else ""
-        val int8Tag = if (!recFp16) tr(" ★ Рекомендовано", " ★ Recommended") else ""
-        val items = arrayOf(
-            tr("FP16 (~221 МБ · GPU / NNAPI)$fp16Tag", "FP16 (~221 MB · GPU / NNAPI)$fp16Tag"),
-            tr("INT8 (~111 МБ · CPU / XNNPACK)$int8Tag", "INT8 (~111 MB · CPU / XNNPACK)$int8Tag"),
-            tr("Імпортувати власний .onnx…", "Import local .onnx…"),
+        val recommended = tr("Рекомендовано", "Recommended")
+        fun details(text: String, advise: Boolean): String = if (advise) "$text · $recommended" else text
+
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"),
+            items = listOf(
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити FP16", "Download FP16"),
+                    details(tr("~221 МБ · GPU / NNAPI", "~221 MB · GPU / NNAPI"), recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = true) },
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити INT8", "Download INT8"),
+                    details(tr("~111 МБ · CPU / XNNPACK", "~111 MB · CPU / XNNPACK"), !recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = false) },
+                IconMenuItem(
+                    R.drawable.ic_file_import,
+                    tr("Імпортувати .onnx", "Import .onnx"),
+                    tr("Вибрати локальний файл", "Choose a local file"),
+                ) { launchAddonFilePicker(REQ_IMPORT_STRESS_ONNX, "*/*") },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
         )
-        val builder = UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"))
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = true)
-                    1 -> downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = false)
-                    2 -> launchAddonFilePicker(REQ_IMPORT_STRESS_ONNX, "*/*")
-                }
-            }
-            .setNegativeButton(tr("Скасувати", "Cancel"), null)
-        UiTheme.showThemedDialog(builder, prefs.theme)
     }
 
     private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {

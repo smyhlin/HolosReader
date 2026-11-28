@@ -273,6 +273,7 @@ object UiTheme {
         theme: ReaderTheme,
         title: String,
         items: List<IconMenuItem>,
+        cancelLabel: String? = null,
     ): AlertDialog {
         val p = palette(theme)
         val dp = activity.resources.displayMetrics.density
@@ -302,6 +303,8 @@ object UiTheme {
                 if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
                     setBackgroundResource(out.resourceId)
                 }
+                isFocusable = true
+                contentDescription = listOfNotNull(item.title, item.subtitle).joinToString(", ")
                 setOnClickListener {
                     dialog.dismiss()
                     item.onClick()
@@ -310,6 +313,7 @@ object UiTheme {
 
             val iconBox = ImageView(activity).apply {
                 setImageResource(item.iconRes)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(d(7), d(7), d(7), d(7))
                 background = rounded(p.cardBg, d(10).toFloat())
@@ -319,6 +323,7 @@ object UiTheme {
 
             val textCol = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(TextView(activity).apply {
                     text = item.title
                     textSize = 15f
@@ -356,6 +361,7 @@ object UiTheme {
 
         val scroll = ScrollView(activity).apply { addView(col) }
         val builder = dialogBuilder(activity, theme).setView(scroll)
+        if (cancelLabel != null) builder.setNegativeButton(cancelLabel, null)
         dialog = showThemedDialog(builder, theme)
         return dialog
     }
