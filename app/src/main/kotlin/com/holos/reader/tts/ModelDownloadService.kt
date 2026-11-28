@@ -21,7 +21,6 @@ import com.holos.reader.R
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.ReaderSettingsActivity
 import java.io.InterruptedIOException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
@@ -57,7 +56,8 @@ class ModelDownloadService : Service() {
             requestKey,
             if (addon == OnnxAddonId.CONTEXTUAL_STRESS) "$title · ${if (preferFp16) "FP16" else "INT8"}" else title,
         )
-        val cancelled = AtomicBoolean(false)
+        val cancellation = DownloadCancellation()
+        val cancelled get() = cancellation.token
         var cancelledByUser = false
     }
 
@@ -129,12 +129,18 @@ class ModelDownloadService : Service() {
                 val prefs = ReaderPreferences(applicationContext)
                 val model = task.model
                 if (model != null) {
-                    HolosModelManager.downloadBundle(applicationContext, model, task.cancelled, progress)
-                    if (!task.cancelled.get() && prefs.selectedTtsModelId == model) HolosEngineHolder.resetEngine()
+                    HolosModelManager.downloadBundle(
+                        applicationContext, model, task.cancelled, task.cancellation, progress,
+                    )
+                    task.cancellation.complete {
+                        if (prefs.selectedTtsModelId == model) HolosEngineHolder.resetEngine()
+                    }
                 } else {
                     val addon = checkNotNull(task.addon)
-                    OnnxAddonManager.downloadAddon(applicationContext, addon, task.preferFp16, task.cancelled, progress)
-                    if (!task.cancelled.get()) {
+                    OnnxAddonManager.downloadAddon(
+                        applicationContext, addon, task.preferFp16, task.cancelled, task.cancellation, progress,
+                    )
+                    task.cancellation.complete {
                         when (addon) {
                             OnnxAddonId.FLASH_SR -> prefs.flashSrEnabled = true
                             OnnxAddonId.UK_EMOTION -> prefs.emotionPacingEnabled = true
@@ -148,23 +154,25 @@ class ModelDownloadService : Service() {
         } catch (error: Exception) {
             failure = error.localizedMessage ?: error.javaClass.simpleName
         } finally {
+            task.cancellation.finish()
             main.post { finishTask(task, failure) }
         }
     }
 
     private fun finishTask(task: Task, failure: String?) {
         if (activeTask !== task) return
-        val wasCancelled = task.cancelledByUser
+        val completed = task.cancellation.completed
+        val wasCancelled = task.cancelledByUser && !completed
         val error = when {
             wasCancelled -> null
-            task.cancelled.get() -> text("Завантаження перервано. Спробуйте ще раз.", "Download interrupted. Try again.")
+            task.cancelled.get() && !completed -> text("Завантаження перервано. Спробуйте ще раз.", "Download interrupted. Try again.")
             else -> failure
         }
         val result = Status(
             task.title,
             if (wasCancelled) text(
-                "Завантаження скасовано. Завантажені частини збережено для повторної спроби.",
-                "Download cancelled. Partial files are kept for retry.",
+                "Завантаження скасовано. Готові файли та завантажені частини збережено для повторної спроби.",
+                "Download cancelled. Completed files and partial downloads are kept for retry.",
             ) else error ?: text("Завантаження завершено", "Download complete"),
             null,
             running = false,
@@ -316,9 +324,10 @@ class ModelDownloadService : Service() {
         /** Snapshot the key in the UI so a stale dialog cannot cancel the next transfer. */
         internal fun cancelActive(expectedKey: String): Boolean {
             val task = activeTask?.takeIf { it.requestKey == expectedKey } ?: return false
-            if (!task.cancelled.compareAndSet(false, true)) return false
+            if (!task.cancellation.cancel()) return false
             task.cancelledByUser = true
             VerifiedHttpDownloader.cancel(task.cancelled)
+            service?.takeIf { it.ownedTask === task }?.downloadThread?.interrupt()
             val context = application ?: return true
             val cancelling = Status(
                 task.title, AppStrings.t(context, "Скасування…", "Cancelling…"), null,

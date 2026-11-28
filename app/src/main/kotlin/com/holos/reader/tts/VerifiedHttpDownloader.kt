@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -58,7 +59,7 @@ object VerifiedHttpDownloader {
         }, "HolosDownloadCancel").apply { isDaemon = true; start() }
     }
 
-    private fun ensureActive(cancelled: AtomicBoolean?) {
+    internal fun ensureActive(cancelled: AtomicBoolean?) {
         if (cancelled?.get() == true || Thread.currentThread().isInterrupted) {
             throw InterruptedIOException("Download cancelled")
         }
@@ -130,17 +131,19 @@ object VerifiedHttpDownloader {
         return t.isNotEmpty() && !t.startsWith("W/", ignoreCase = true)
     }
 
-    fun sha256Hex(file: File, cancelled: AtomicBoolean? = null): String {
+    fun sha256Hex(file: File, cancelled: AtomicBoolean? = null): String =
+        FileInputStream(file).use { sha256Hex(it, cancelled) }
+
+    internal fun sha256Hex(input: InputStream, cancelled: AtomicBoolean?): String {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(64 * 1024)
-        FileInputStream(file).use { input ->
-            while (true) {
-                ensureActive(cancelled)
-                val n = input.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
-            }
+        while (true) {
+            ensureActive(cancelled)
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
         }
+        ensureActive(cancelled)
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
@@ -174,11 +177,13 @@ object VerifiedHttpDownloader {
         authHeader: String? = null,
         cancelled: AtomicBoolean? = null,
         minParallelBytes: Long = PARALLEL_MIN_BYTES,
+        publication: DownloadCancellation? = null,
         onProgress: ((DownloadProgress) -> Unit)? = null,
         onBytes: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ) {
         val lockKey = try { target.canonicalPath } catch (_: Exception) { target.absolutePath }
-        val token = cancelled ?: AtomicBoolean(false)
+        require(publication == null || cancelled == null || publication.token === cancelled) { "Mismatched download cancellation token" }
+        val token = publication?.token ?: cancelled ?: AtomicBoolean(false)
         inFlightLocks.withLock(lockKey) {
             ensureActive(token)
             val effConcurrency = concurrency.coerceIn(1, 16)
@@ -207,6 +212,7 @@ object VerifiedHttpDownloader {
                         concurrency = effConcurrency,
                         authHeader = authHeader,
                         cancelled = token,
+                        publication = publication,
                         onProgress = onProgress,
                         onBytes = onBytes,
                     )
@@ -222,6 +228,7 @@ object VerifiedHttpDownloader {
                 expectedSha256 = expectedSha256,
                 authHeader = authHeader,
                 cancelled = token,
+                publication = publication,
                 onProgress = onProgress,
                 onBytes = onBytes,
                 allowRetry = true,
@@ -325,6 +332,7 @@ object VerifiedHttpDownloader {
         concurrency: Int,
         authHeader: String?,
         cancelled: AtomicBoolean?,
+        publication: DownloadCancellation?,
         onProgress: ((DownloadProgress) -> Unit)?,
         onBytes: (downloaded: Long, total: Long) -> Unit,
     ) {
@@ -521,8 +529,7 @@ object VerifiedHttpDownloader {
             }
         }
 
-        ensureActive(cancelled)
-        promoteAtomically(partial, target)
+        publishFile(partial, target, cancelled, publication)
         segFile.delete()
     }
 
@@ -649,6 +656,7 @@ object VerifiedHttpDownloader {
         expectedSha256: String?,
         authHeader: String?,
         cancelled: AtomicBoolean?,
+        publication: DownloadCancellation?,
         onProgress: ((DownloadProgress) -> Unit)?,
         onBytes: (downloaded: Long, total: Long) -> Unit,
         allowRetry: Boolean,
@@ -688,7 +696,7 @@ object VerifiedHttpDownloader {
                 partial.delete()
                 metaFile.delete()
                 disconnect(conn, cancelled)
-                downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, onProgress, onBytes, allowRetry = false)
+                downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, publication, onProgress, onBytes, allowRetry = false)
                 return
             }
 
@@ -739,7 +747,7 @@ object VerifiedHttpDownloader {
                             metaFile.delete()
                             if (allowRetry) {
                                 disconnect(conn, cancelled)
-                                downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, onProgress, onBytes, allowRetry = false)
+                                downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, publication, onProgress, onBytes, allowRetry = false)
                                 return
                             }
                             throw IllegalStateException("Missing or mismatched strong validator during resume for ${target.name}")
@@ -809,11 +817,18 @@ object VerifiedHttpDownloader {
                 }
             }
 
-            ensureActive(cancelled)
-            promoteAtomically(partial, target)
+            publishFile(partial, target, cancelled, publication)
             metaFile.delete()
         } finally {
             disconnect(conn, cancelled)
+        }
+    }
+
+    private fun publishFile(src: File, dst: File, cancelled: AtomicBoolean?, publication: DownloadCancellation?) {
+        if (publication != null) publication.publish { promoteAtomically(src, dst) }
+        else {
+            ensureActive(cancelled)
+            promoteAtomically(src, dst)
         }
     }
 

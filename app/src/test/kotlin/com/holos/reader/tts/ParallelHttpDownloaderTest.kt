@@ -264,6 +264,55 @@ class ParallelHttpDownloaderTest {
     }
 
     @Test
+    fun `publication boundary reports completion won instead of accepting a false cancellation`() {
+        val payload = ByteArray(32 * 1024) { (it * 23).toByte() }
+        val cancellation = DownloadCancellation()
+        var cancellationAccepted: Boolean? = null
+        val target = object : File(tmp.root, "publication-race.onnx") {
+            override fun toPath(): java.nio.file.Path {
+                // Deterministically interleave the UI cancellation at the destination rename.
+                cancellationAccepted = cancellation.cancel()
+                return super.toPath()
+            }
+        }.apply { writeText("previous model") }
+        val server = startServer { _, headers -> rangeResponse(payload, headers["range"], "\"publication-v1\"") }
+        try {
+            VerifiedHttpDownloader.download(
+                "http://127.0.0.1:${server.localPort}/model", target,
+                concurrency = 1, expectedSha256 = sha256(payload), publication = cancellation,
+            )
+            assertEquals(false, cancellationAccepted)
+            assertFalse(cancellation.token.get())
+            assertArrayEquals(payload, target.readBytes())
+            cancellation.complete { }
+            assertFalse(cancellation.cancel())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `accepted cancellation at final byte prevents gated publication`() {
+        val payload = ByteArray(32 * 1024) { (it * 29).toByte() }
+        val cancellation = DownloadCancellation()
+        val target = File(tmp.root, "final-byte-cancel.onnx").apply { writeText("previous model") }
+        val server = startServer { _, headers -> rangeResponse(payload, headers["range"], "\"publication-v2\"") }
+        try {
+            assertTrue(runCatching {
+                VerifiedHttpDownloader.download(
+                    "http://127.0.0.1:${server.localPort}/model", target,
+                    concurrency = 1, expectedSha256 = sha256(payload), publication = cancellation,
+                    onBytes = { read, total -> if (read > 0 && read == total && cancellation.cancel()) VerifiedHttpDownloader.cancel(cancellation.token) },
+                )
+            }.isFailure)
+            assertTrue(cancellation.token.get())
+            assertEquals("previous model", target.readText())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun `cancellation closes a stalled connection and leaves the installed model intact`() {
         val server = ServerSocket(0)
         val accepted = java.util.concurrent.CountDownLatch(1)
