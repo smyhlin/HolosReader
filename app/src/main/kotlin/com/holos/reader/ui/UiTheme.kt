@@ -12,6 +12,7 @@ import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
@@ -48,6 +49,7 @@ data class IconMenuItem(
     val title: String,
     val subtitle: String? = null,
     val checked: Boolean? = null,
+    val subtitleTypeface: Typeface? = null,
     val onClick: () -> Unit,
 )
 
@@ -309,6 +311,15 @@ object UiTheme {
                     dialog.dismiss()
                     item.onClick()
                 }
+                item.checked?.let { checked ->
+                    accessibilityDelegate = object : View.AccessibilityDelegate() {
+                        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                            super.onInitializeAccessibilityNodeInfo(host, info)
+                            info.isCheckable = true
+                            info.isChecked = checked
+                        }
+                    }
+                }
             }
 
             val iconBox = ImageView(activity).apply {
@@ -332,7 +343,8 @@ object UiTheme {
                 if (!item.subtitle.isNullOrBlank()) {
                     addView(TextView(activity).apply {
                         text = item.subtitle
-                        textSize = 12f
+                        textSize = if (item.subtitleTypeface != null) 14f else 12f
+                        item.subtitleTypeface?.let { typeface = it }
                         setTextColor(p.secondaryText)
                         setPadding(0, d(2), 0, 0)
                     })
@@ -343,6 +355,7 @@ object UiTheme {
             if (item.checked != null) {
                 val checkIv = ImageView(activity).apply {
                     setImageResource(R.drawable.ic_check)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setColorFilter(if (item.checked) p.accentBlue else p.mutedText)
                     alpha = if (item.checked) 1f else 0.25f

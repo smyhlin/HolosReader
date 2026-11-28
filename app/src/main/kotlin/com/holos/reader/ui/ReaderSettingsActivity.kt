@@ -14,7 +14,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -420,21 +419,18 @@ class ReaderSettingsActivity : Activity() {
         )
         val availableBundled = candidateBundled.filter { it.second in packagedFonts }.map { it.first to it.third }
         val fontOptions = availableBundled + platformOptions
-        val familyLabels = fontOptions.toMap() + mapOf(
-            "NOTO_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "NOTO_SERIF_DISPLAY" to tr("Системний із засічками (Serif)", "System Serif"),
-            "DEJAVU_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "LIBERATION_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "CARLITO" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "NOTO_SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "DEJAVU_SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "NOTO_MONO" to tr("Системний моноширинний (Mono)", "System Monospace"),
-        ) + availableBundled.toMap()
+        val familyLabels = fontOptions.toMap()
+        fun currentFontKey(): String = prefs.fontFamily.let {
+            if (it in familyLabels) it else platformFontKey(it)
+        }
         host.addView(groupedCard(listOf(
             pickerRow(
                 label = tr("Основний шрифт", "Preferred Font"),
-                currentLabel = { familyLabels[prefs.fontFamily] ?: tr("Системний без засічок (Sans)", "System Sans-Serif") },
+                currentLabel = { familyLabels.getValue(currentFontKey()) },
                 options = fontOptions,
+                selectedKey = ::currentFontKey,
+                itemIcon = { R.drawable.ic_font },
+                itemSample = tr("Плавне читання щодня", "Clear reading every day"),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
                 currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
@@ -1606,6 +1602,9 @@ class ReaderSettingsActivity : Activity() {
         subtitle: String? = null,
         currentLabel: () -> String,
         options: List<Pair<String, String>>,
+        selectedKey: (() -> String)? = null,
+        itemIcon: ((String) -> Int)? = null,
+        itemSample: String? = null,
         itemTypeface: ((String) -> Typeface)? = null,
         currentTypeface: (() -> Typeface)? = null,
         onPicked: (String) -> Unit,
@@ -1659,31 +1658,29 @@ class ReaderSettingsActivity : Activity() {
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
             addView(chip)
             setOnClickListener {
-                val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
-                    .setTitle(label)
-                if (itemTypeface != null) {
-                    val adapter = object : BaseAdapter() {
-                        override fun getCount(): Int = options.size
-                        override fun getItem(position: Int): Pair<String, String> = options[position]
-                        override fun getItemId(position: Int): Long = position.toLong()
-                        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                            val tv = (convertView as? TextView) ?: TextView(this@ReaderSettingsActivity).apply {
-                                textSize = 16f
-                                setTextColor(p.primaryText)
-                                setPadding(d(24), d(14), d(24), d(14))
-                            }
-                            val (key, textLabel) = options[position]
-                            tv.text = textLabel
-                            tv.typeface = itemTypeface(key)
-                            return tv
-                        }
-                    }
-                    builder.setAdapter(adapter) { _, which -> pick(options[which].first) }
+                if (itemIcon != null) {
+                    val selected = selectedKey?.invoke()
+                    UiTheme.showIconMenuDialog(
+                        this@ReaderSettingsActivity,
+                        prefs.theme,
+                        label,
+                        options.map { (key, title) ->
+                            IconMenuItem(
+                                iconRes = itemIcon(key),
+                                title = title,
+                                subtitle = itemSample,
+                                checked = selected?.let { it == key },
+                                subtitleTypeface = itemTypeface?.invoke(key),
+                            ) { pick(key) }
+                        },
+                    )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    builder.setItems(labels) { _, which -> pick(options[which].first) }
+                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
+                        .setTitle(label)
+                        .setItems(labels) { _, which -> pick(options[which].first) }
+                    UiTheme.showThemedDialog(builder, prefs.theme)
                 }
-                UiTheme.showThemedDialog(builder, prefs.theme)
             }
         }
     }
@@ -1786,6 +1783,12 @@ class ReaderSettingsActivity : Activity() {
 
         private val fontCache = ConcurrentHashMap<String, Typeface>()
 
+        private fun platformFontKey(familyKey: String): String = when {
+            familyKey.contains("SERIF") -> "SERIF"
+            familyKey.contains("MONO") -> "MONO"
+            else -> "SANS"
+        }
+
         fun resolveFontAsset(
             context: Context,
             familyKey: String,
@@ -1805,9 +1808,9 @@ class ReaderSettingsActivity : Activity() {
                 try {
                     Typeface.createFromAsset(context.applicationContext.assets, assetName)
                 } catch (_: Throwable) {
-                    val fb = when {
-                        familyKey.contains("SERIF") -> Typeface.SERIF
-                        familyKey.contains("MONO") -> Typeface.MONOSPACE
+                    val fb = when (platformFontKey(familyKey)) {
+                        "SERIF" -> Typeface.SERIF
+                        "MONO" -> Typeface.MONOSPACE
                         else -> Typeface.SANS_SERIF
                     }
                     if (bold) Typeface.create(fb, Typeface.BOLD) else fb
