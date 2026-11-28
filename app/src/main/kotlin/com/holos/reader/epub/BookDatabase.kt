@@ -202,38 +202,61 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
-    fun relinkBookFile(bookId: String, uri: Uri, forceLegacy: Boolean = false): BookRecord {
-        val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
-        val staged = File(booksDir, "relink_${bookId}_${System.nanoTime()}.part")
+    fun relinkBookFile(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): BookRecord {
+        val staged = File.createTempFile("relink-", ".part", booksDir)
         try {
             val sha256 = copyUriBoundedWithSha256(uri, staged)
-            if (existing.contentSha256 != null) {
-                require(existing.contentSha256.equals(sha256, ignoreCase = true)) {
-                    "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
-                }
-            } else {
-                require(forceLegacy) {
-                    "Неможливо автоматично підтвердити стару книгу без SHA-256; потрібне підтвердження"
-                }
-            }
-            val meta = EpubStreamingParser.parsePackage(staged)
-            require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
             return synchronized(importIndexLock) {
-                check(getBook(bookId) != null) { "Книгу вже видалено" }
+                val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
+                check(isDetached(existing)) { "Файл книги вже доступний" }
+                val originalHash = existing.contentSha256
+                if (!originalHash.isNullOrBlank()) {
+                    require(originalHash.equals(sha256, ignoreCase = true)) {
+                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    }
+                }
+                val meta = EpubStreamingParser.parsePackage(staged)
+                require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
+                if (originalHash.isNullOrBlank()) {
+                    require(meta.spine.map { it.href } == getAllSpineHrefs(bookId)) {
+                        "Шляхи та порядок розділів EPUB не збігаються зі збереженою книгою (spine mismatch)"
+                    }
+                    require(confirmedLegacy) {
+                        "Для книги без SHA-256 підтвердьте, що вибрали оригінальний EPUB (confirmation required)"
+                    }
+                }
                 checkImportCancelled()
                 val dest = getBookFile(existing)
-                check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
-                writableDatabase.update(
-                    "books",
-                    ContentValues().apply { put("content_sha256", sha256) },
-                    "id=?",
-                    arrayOf(bookId),
-                )
+                val db = writableDatabase
+                db.beginTransaction()
+                var installed = false
+                var successful = false
+                var committed = false
+                try {
+                    check(db.update(
+                        "books",
+                        ContentValues().apply { put("content_sha256", sha256) },
+                        "id=?",
+                        arrayOf(bookId),
+                    ) == 1) { "Не вдалося оновити запис книги" }
+                    checkImportCancelled()
+                    check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
+                    installed = true
+                    checkImportCancelled()
+                    db.setTransactionSuccessful()
+                    successful = true
+                } finally {
+                    try {
+                        db.endTransaction()
+                        committed = successful
+                    } finally {
+                        if (installed && !committed) dest.delete()
+                    }
+                }
                 restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
             }
-        } catch (t: Throwable) {
+        } finally {
             staged.delete()
-            throw t
         }
     }
 

@@ -6,6 +6,7 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import com.holos.reader.tts.ProgressEvent
+import com.holos.reader.ui.LibraryImportSession
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -38,6 +39,7 @@ object BookDatabaseInstrumentedTests {
             case("freshAndUpgradedLibrariesKeepTheContentHashIndex", ::freshAndUpgradedLibrariesKeepTheContentHashIndex),
             case("version3ReimportRetainsBookPositionAndBookmark", ::version3ReimportRetainsBookPositionAndBookmark),
             case("sameLengthDifferentEpubDoesNotClaimLegacyIdentity", ::sameLengthDifferentEpubDoesNotClaimLegacyIdentity),
+            case("detachedVersion3RelinkRequiresMatchingSpineAndConfirmation", ::detachedVersion3RelinkRequiresMatchingSpineAndConfirmation),
         )
     }
 
@@ -166,7 +168,7 @@ object BookDatabaseInstrumentedTests {
         val saved = f.db.getBook(original.id)
         val bookmarks = f.db.listBookmarks(original.id)
         ensure(f.db.getBookFile(original).delete(), "Could not detach the synthetic book")
-        ensure(runCatching { f.db.relinkBookFile(original.id, Uri.fromFile(different)) }.isFailure, "Relink accepted a different EPUB")
+        ensure(runCatching { f.db.relinkBookFile(original.id, Uri.fromFile(different), confirmedLegacy = true) }.isFailure, "Relink accepted a different EPUB")
         equal(saved, f.db.getBook(original.id), "Rejected relink changed progress")
         ensure(f.db.isDetached(original), "Rejected relink published the wrong file")
         f.assertLibraryFiles(0)
@@ -289,6 +291,69 @@ object BookDatabaseInstrumentedTests {
         f.assertLibraryFiles(2)
     }
 
+    private fun detachedVersion3RelinkRequiresMatchingSpineAndConfirmation(f: Fixture) {
+        f.seedVersion3Library(source = null)
+        val saved = checkNotNull(f.db.getBook("old-book"))
+        val bookmarks = f.db.listBookmarks(saved.id)
+        val spine = f.db.getAllSpineHrefs(saved.id)
+        equal(listOf("OEBPS/one.xhtml", "OEBPS/two.xhtml"), spine, "Legacy indexed spine order")
+        equal(1, saved.lastChapterIndex, "Legacy chapter")
+        equal(4, saved.lastBlockIndex, "Legacy block")
+        equal(1, bookmarks.size, "The legacy test must have a bookmark")
+        equal(null, saved.contentSha256, "The legacy test must start without a checksum")
+        ensure(f.db.isDetached(saved), "The legacy test must start without a local EPUB")
+
+        val original = f.epub("original.epub")
+        val reversed = File(f.sources, "reversed.epub").apply { writeBytes(epubBytes(reversedSpine = true)) }
+        val samePaths = File(f.sources, "different-text.epub").apply { writeBytes(epubBytes(changedText = true)) }
+        equal(spine.reversed(), EpubStreamingParser.parsePackage(reversed).spine.map { it.href }, "Wrong EPUB must have a valid reversed spine")
+        equal(spine, EpubStreamingParser.parsePackage(samePaths).spine.map { it.href }, "Control EPUB must share the original spine")
+        ensure(!samePaths.readBytes().contentEquals(original.readBytes()), "Control EPUB must contain different bytes")
+
+        fun assertRejected(outcome: LibraryImportSession.Outcome, reason: String) {
+            ensure(outcome.error?.contains(reason) == true && outcome.book == null, "Expected $reason, got ${outcome.error}")
+            equal(saved, f.db.getBook(saved.id), "Rejected relink changed saved metadata, digest or position")
+            equal(bookmarks, f.db.listBookmarks(saved.id), "Rejected relink changed bookmarks")
+            equal(spine, f.db.getAllSpineHrefs(saved.id), "Rejected relink changed indexed chapter paths")
+            f.assertLibraryFiles(0)
+        }
+
+        val session = f.newImportSession()
+        try {
+            assertRejected(awaitRelink(session, saved.id, reversed, confirmedLegacy = true), "spine mismatch")
+            assertRejected(awaitRelink(session, saved.id, samePaths, confirmedLegacy = false), "confirmation required")
+            val restored = awaitRelink(session, saved.id, original, confirmedLegacy = true)
+            equal(null, restored.error, "Original relink failed")
+            val verifiedRecord = saved.copy(contentSha256 = sha256(original.readBytes()))
+            equal(verifiedRecord, restored.book, "Relink must return the same identity with its new digest")
+            equal(verifiedRecord, f.db.getBook(saved.id), "Relink must preserve the original record")
+            equal(bookmarks, f.db.listBookmarks(saved.id), "Relink must preserve the original bookmark")
+            equal(spine, f.db.getAllSpineHrefs(saved.id), "Relink must keep the existing spine")
+            equal(1L, f.count("books"), "Relink must not create a second book")
+            ensure(original.readBytes().contentEquals(f.db.getBookFile(saved).readBytes()), "Relink must restore the original bytes")
+            f.assertLibraryFiles(1)
+        } finally {
+            session.close()
+        }
+    }
+
+    private fun awaitRelink(
+        session: LibraryImportSession,
+        bookId: String,
+        source: File,
+        confirmedLegacy: Boolean,
+    ): LibraryImportSession.Outcome {
+        val completed = CountDownLatch(1)
+        session.attach { if (it.outcome != null) completed.countDown() }
+        try {
+            ensure(session.relink(bookId, Uri.fromFile(source), confirmedLegacy), "Relink attempt was not admitted")
+            ensure(completed.await(10, TimeUnit.SECONDS), "Relink attempt did not finish")
+            return checkNotNull(session.consumeOutcome())
+        } finally {
+            session.detach()
+        }
+    }
+
     private class Fixture(base: Context) : Closeable {
         val root = File(base.cacheDir, "import-regression-${UUID.randomUUID()}").apply { mkdirs() }
         private val isolated = object : ContextWrapper(base) {
@@ -310,10 +375,12 @@ object BookDatabaseInstrumentedTests {
         fun epub(name: String, title: String = "Regression Novel"): File =
             File(sources, name).apply { writeBytes(epubBytes(title)) }
 
-        fun seedVersion3Library(source: File) {
+        fun newImportSession() = LibraryImportSession(isolated)
+
+        fun seedVersion3Library(source: File?) {
             db.close()
             books.mkdirs()
-            source.copyTo(File(books, "old-book.epub"))
+            source?.copyTo(File(books, "old-book.epub"))
             SQLiteDatabase.openOrCreateDatabase(isolated.getDatabasePath("holos_reader.db"), null).use { legacy ->
                 // Columns and defaults from v5.1.3. In particular, books has no content_sha256.
                 legacy.execSQL("""
@@ -442,7 +509,13 @@ object BookDatabaseInstrumentedTests {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /** Independent EPUB fixture, deliberately not produced by the app's EPUB builder. */
-    private fun epubBytes(title: String = "Regression Novel", emptySpine: Boolean = false, zipComment: String = ""): ByteArray {
+    private fun epubBytes(
+        title: String = "Regression Novel",
+        emptySpine: Boolean = false,
+        zipComment: String = "",
+        reversedSpine: Boolean = false,
+        changedText: Boolean = false,
+    ): ByteArray {
         val result = ByteArrayOutputStream()
         ZipOutputStream(result).use { zip ->
             zip.setComment(zipComment)
@@ -467,7 +540,8 @@ object BookDatabaseInstrumentedTests {
                   <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
                 </container>
             """.trimIndent())
-            val spine = if (emptySpine) "" else "<itemref idref=\"one\"/><itemref idref=\"two\"/>"
+            val ids = listOf("one", "two").let { if (reversedSpine) it.reversed() else it }
+            val spine = if (emptySpine) "" else ids.joinToString("") { "<itemref idref=\"$it\"/>" }
             entry("OEBPS/content.opf", """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -491,7 +565,8 @@ object BookDatabaseInstrumentedTests {
                 </html>
             """.trimIndent())
             for (chapter in listOf("one", "two")) {
-                val paragraphs = (0..7).joinToString("") { "<p>Синтетичний абзац $it для перевірки імпорту.</p>" }
+                val text = if (changedText) "Інша редакція" else "Синтетичний абзац"
+                val paragraphs = (0..7).joinToString("") { "<p>$text $it для перевірки імпорту.</p>" }
                 entry("OEBPS/$chapter.xhtml", """
                     <html xmlns="http://www.w3.org/1999/xhtml"><head><title>$chapter</title></head>
                     <body><h1>$chapter</h1>$paragraphs</body></html>

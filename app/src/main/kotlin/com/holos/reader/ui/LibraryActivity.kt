@@ -1505,7 +1505,7 @@ class LibraryActivity : Activity() {
                 pendingRelinkBookId = null
                 if (uri != null && bookId != null) {
                     autoOpenedOnce = true
-                    if (!importSession.relink(bookId, uri)) showImportBusy()
+                    confirmRelink(bookId, uri)
                 }
             }
             REQ_PICK_FILE -> {
@@ -1520,6 +1520,29 @@ class LibraryActivity : Activity() {
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
         }
+    }
+
+    private fun confirmRelink(bookId: String, uri: Uri) {
+        val book = db.getBook(bookId) ?: return
+        if (!book.contentSha256.isNullOrBlank()) {
+            if (!importSession.relink(bookId, uri)) showImportBusy()
+            return
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Підтвердьте оригінальний EPUB", "Confirm the original EPUB"))
+            .setMessage(tr(
+                "Для «${book.title}» немає контрольної суми. Читалка порівняє шляхи та порядок розділів. " +
+                    "Навіть якщо вони збігаються, текст може відрізнятися, а закладки й позиція можуть вказувати на інші уривки. " +
+                    "Продовжуйте, лише якщо впевнені, що вибрали оригінальний файл.",
+                "There is no saved checksum for “${book.title}”. The reader will compare chapter paths and their order. " +
+                    "Even if those match, the text may differ and bookmarks and reading position may point to different passages. " +
+                    "Continue only if you are sure you selected the original file.",
+            ))
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Використати цей EPUB", "Use this EPUB")) { _, _ ->
+                if (!importSession.relink(bookId, uri, confirmedLegacy = true)) showImportBusy()
+            }
+            .showThemed()
     }
 
     private fun importMultipleUris(uris: List<Uri>) {

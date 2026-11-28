@@ -85,10 +85,9 @@ internal class LibraryImportSession(context: Context) {
         Outcome(book = db.importFromPastedText(title, body))
     }
 
-    fun relink(bookId: String, uri: Uri): Boolean = start {
+    fun relink(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): Boolean = start {
         progress(Progress(0, 1, displayName(uri)))
-        val existing = db.getBook(bookId)
-        Outcome(book = db.relinkBookFile(bookId, uri, forceLegacy = existing?.contentSha256 == null))
+        Outcome(book = db.relinkBookFile(bookId, uri, confirmedLegacy))
     }
 
     fun retry(expectedAttempt: Long): Boolean {
