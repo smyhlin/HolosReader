@@ -1,6 +1,7 @@
 package com.holos.reader.tts
 
 internal enum class DownloadRequestResult { STARTED, QUEUED, DUPLICATE, FAILED }
+internal enum class DownloadActivity { IDLE, QUEUED, DOWNLOADING }
 
 /** In-memory queue owned by the download service's main thread. */
 internal class ModelDownloadQueue<T : Any>(private val keyOf: (T) -> String) {
@@ -18,6 +19,12 @@ internal class ModelDownloadQueue<T : Any>(private val keyOf: (T) -> String) {
         }
         waiting[key] = request
         return DownloadRequestResult.QUEUED
+    }
+
+    fun activityFor(matches: (T) -> Boolean): DownloadActivity = when {
+        active?.let(matches) == true -> DownloadActivity.DOWNLOADING
+        waiting.values.any(matches) -> DownloadActivity.QUEUED
+        else -> DownloadActivity.IDLE
     }
 
     fun remove(key: String): Boolean = waiting.remove(key) != null

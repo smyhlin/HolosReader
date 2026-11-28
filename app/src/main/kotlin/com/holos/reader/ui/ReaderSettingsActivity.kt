@@ -24,6 +24,7 @@ import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
+import com.holos.reader.tts.DownloadActivity
 import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.OnnxAddonCatalog
@@ -72,12 +73,19 @@ class ReaderSettingsActivity : Activity() {
 
     private lateinit var downloadStrip: TextView
     private lateinit var downloadQueue: DownloadQueueView
-    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = { downloadQueue.render(it) }
+    private val addonDownloadRows = mutableMapOf<OnnxAddonId, () -> Unit>()
+    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = {
+        downloadQueue.render(it)
+        addonDownloadRows.values.forEach { render -> render() }
+    }
     private var downloadPopup: android.app.AlertDialog? = null
     private var downloadPopupText: TextView? = null
     private var renderedDownloadRevision = -1L
     private var canShowDownloadSuccess = false
-    private val downloadObserver: (ModelDownloadService.Status?) -> Unit = ::renderDownloadStatus
+    private val downloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
+        renderDownloadStatus(status)
+        addonDownloadRows.values.forEach { render -> render() }
+    }
 
     private fun refreshSpeechDownloadUi() {
         if (activeTabIndex != 4 || renderedDownloadRevision == ModelDownloadService.installedRevision) return
@@ -171,6 +179,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun rebuildFullUi() {
+        addonDownloadRows.clear()
         if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
@@ -1000,6 +1009,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.FLASH_SR,
                     label = OnnxAddonCatalog.FLASH_SR.title(en),
                     subtitle = "${OnnxAddonCatalog.FLASH_SR.summary(en)} (${OnnxAddonCatalog.FLASH_SR.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1028,6 +1038,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.UK_EMOTION,
                     label = OnnxAddonCatalog.UK_EMOTION.title(en),
                     subtitle = "${OnnxAddonCatalog.UK_EMOTION.summary(en)} (${OnnxAddonCatalog.UK_EMOTION.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1056,6 +1067,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.CONTEXTUAL_STRESS,
                     label = OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en),
                     subtitle = "${OnnxAddonCatalog.CONTEXTUAL_STRESS.summary(en)} (${OnnxAddonCatalog.CONTEXTUAL_STRESS.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1081,6 +1093,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.VOICE_ENCODER,
                     label = OnnxAddonCatalog.VOICE_ENCODER.title(en),
                     subtitle = "${OnnxAddonCatalog.VOICE_ENCODER.summary(en)} (${OnnxAddonCatalog.VOICE_ENCODER.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1447,7 +1460,12 @@ class ReaderSettingsActivity : Activity() {
         )
     }
 
+    private fun canRequestAddonDownload(addonId: OnnxAddonId): Boolean =
+        ModelDownloadService.addonDownloadActivity(addonId) == DownloadActivity.IDLE &&
+            !OnnxAddonManager.isAddonReady(this, addonId)
+
     private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {
+        if (!canRequestAddonDownload(addonId)) return
         if (ModelDownloadService.startAddon(this, addonId, preferFp16) == DownloadRequestResult.STARTED && prefs.showModelDownloadPopup) {
             showDownloadDetails()
         }
@@ -1752,6 +1770,7 @@ class ReaderSettingsActivity : Activity() {
         label: String,
         subtitle: String? = null,
         trailing: String,
+        addon: OnnxAddonId? = null,
         onClick: () -> Unit,
     ): LinearLayout {
         val textCol = LinearLayout(this).apply {
@@ -1770,18 +1789,44 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
+        val action = TextView(this).apply {
+            text = trailing
+            textSize = 14f
+            setTextColor(p.accentBlue)
+        }
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(TextView(context).apply {
-                text = trailing
-                textSize = 14f
-                setTextColor(p.accentBlue)
-            })
-            setOnClickListener { onClick() }
+            addView(action)
+            setOnClickListener {
+                if (addon == null || canRequestAddonDownload(addon)) onClick()
+            }
         }
+        if (addon != null) {
+            row.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            row.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            action.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addonDownloadRows[addon] = {
+                val activity = ModelDownloadService.addonDownloadActivity(addon)
+                val state = when (activity) {
+                    DownloadActivity.IDLE -> trailing
+                    DownloadActivity.QUEUED -> tr("У черзі", "Queued")
+                    DownloadActivity.DOWNLOADING -> tr("Завантажується", "Downloading")
+                }
+                if (action.text.toString() != state) action.text = state
+                val actionable = activity == DownloadActivity.IDLE
+                row.isEnabled = actionable
+                row.isClickable = actionable
+                action.setTextColor(if (actionable) p.accentBlue else p.secondaryText)
+                val description = listOfNotNull(label, subtitle, state.removeSuffix(" ›")).joinToString(", ")
+                if (row.contentDescription != description) row.contentDescription = description
+            }
+            addonDownloadRows.getValue(addon).invoke()
+        }
+        return row
     }
 
     private fun quickColorRow(): LinearLayout {

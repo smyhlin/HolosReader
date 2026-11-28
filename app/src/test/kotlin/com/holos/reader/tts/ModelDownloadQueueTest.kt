@@ -55,4 +55,28 @@ class ModelDownloadQueueTest {
         assertNull(queue.active)
         assertTrue(queue.pending.isEmpty())
     }
+    @Test
+    fun addOnRowTracksQueuePromotionRemovalAndRetryWithoutStaleState() {
+        val model = Request("model/fp32")
+        val fp16 = Request("addon/stress/FP16")
+        val int8 = Request("addon/stress/INT8")
+        fun status() = queue.activityFor { it.key.startsWith("addon/stress/") }
+
+        assertEquals(DownloadActivity.IDLE, status())
+        queue.offer(model)
+        queue.offer(fp16)
+        assertEquals(DownloadActivity.QUEUED, status())
+        assertEquals(DownloadRequestResult.DUPLICATE, queue.offer(fp16.copy()))
+        assertTrue(queue.remove(fp16.key))
+        assertEquals(DownloadActivity.IDLE, status())
+        queue.offer(int8)
+        assertSame(int8, queue.finish(model, canContinue = true))
+        assertEquals(DownloadActivity.DOWNLOADING, status())
+        assertNull(queue.finish(fp16, canContinue = true))
+        assertEquals(DownloadActivity.DOWNLOADING, status())
+        queue.finish(int8, canContinue = true)
+        assertEquals(DownloadActivity.IDLE, status())
+        queue.offer(fp16)
+        assertEquals(DownloadActivity.DOWNLOADING, status())
+    }
 }
