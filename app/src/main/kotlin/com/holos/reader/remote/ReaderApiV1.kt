@@ -2,6 +2,8 @@ package com.holos.reader.remote
 
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -9,6 +11,7 @@ import java.math.BigDecimal
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
@@ -52,7 +55,7 @@ internal data class ReaderCapabilities(
     val offline: ReaderOfflineVoice?,
 )
 
-internal enum class ReaderApiProblem { AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, SERVER, NETWORK }
+internal enum class ReaderApiProblem { AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK }
 
 internal class ReaderApiException(val problem: ReaderApiProblem) : IOException(problem.name)
 
@@ -86,7 +89,7 @@ internal class ReaderApiV1(
         val voice = capabilities.live
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
-        val body = """{"text":${quote(text)},"voice":${quote(voice.voice)},"speed":$speed}""".toByteArray(Charsets.UTF_8)
+        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
         request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
             if (!connection.hasMime("audio/pcm") ||
@@ -124,12 +127,105 @@ internal class ReaderApiV1(
         }
     }
 
+    fun submit(
+        job: ReaderChapterJob, cancel: ReaderRequestCancellation, maySendText: () -> Boolean,
+    ) {
+        request(job.path, "application/json", job.body, cancel, maySendText, method = "PUT", successCode = 202) { connection, input ->
+            val data = readJobJson(connection, input)
+            validJob(data["id"] == job.id && matchesJob(data, job))
+        }
+    }
+
+    fun chapterProgress(job: ReaderChapterJob, cancel: ReaderRequestCancellation): ReaderJobProgress =
+        request(job.path, "application/json", null, cancel) { connection, input ->
+            val data = readJobJson(connection, input)
+            validJob(matchesJob(data, job))
+            val speed = data["speed"] as? BigDecimal
+            validJob(speed?.compareTo(job.speed.toString().toBigDecimal()) == 0)
+            val chapters = data["chapters"] as? List<*>
+            val chapter = chapters?.singleOrNull() as? Map<*, *>
+            validJob((chapter?.get("id") as? BigDecimal)?.compareTo(job.chapterIndex.toBigDecimal()) == 0)
+            val ready = chapter?.get("ready") as? Boolean ?: throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            val total = data["totalBlocks"] as? BigDecimal
+            val completed = runCatching { (data["completedBlocks"] as? BigDecimal)?.intValueExact() }.getOrNull()
+            validJob(total?.compareTo(job.blockIds.size.toBigDecimal()) == 0 && completed != null && completed in 0..job.blockIds.size)
+            val state = data["state"]
+            validJob(state in setOf("queued", "rendering", "ready", "failed", "cancelled"))
+            val terminal = state in setOf("ready", "failed", "cancelled")
+            validJob((state == "ready") == ready && (!ready || completed == job.blockIds.size))
+            ReaderJobProgress(checkNotNull(completed), ready, terminal)
+        }
+
+    fun downloadChapterArtifact(
+        job: ReaderChapterJob,
+        artifact: ReaderChapterArtifact,
+        target: File,
+        cancel: ReaderRequestCancellation,
+    ) {
+        request("${job.path}/chapters/${job.chapterIndex}/${artifact.nameOnServer}", "*/*", null, cancel) { connection, input ->
+            val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
+            val expectedHash = connection.getHeaderField("X-Holos-Content-SHA256")
+            validJob(length != null && length in 1..artifact.maxBytes &&
+                expectedHash != null && expectedHash.length == 64 && expectedHash.all { it in '0'..'9' || it in 'a'..'f' } &&
+                connection.getHeaderField("Content-Encoding").let { it == null || it.equals("identity", ignoreCase = true) })
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            val deadline = System.nanoTime() + 10L * 60L * 1_000_000_000L
+            var received = 0L
+            FileOutputStream(target).use { output ->
+                while (true) {
+                    cancel.check()
+                    if (System.nanoTime() - deadline >= 0) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    received += count
+                    validJob(received <= checkNotNull(length))
+                    output.write(buffer, 0, count)
+                    digest.update(buffer, 0, count)
+                }
+                if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                validJob(digest.digest().readerHex() == expectedHash)
+                cancel.check()
+                output.fd.sync()
+            }
+        }
+    }
+
+    fun release(job: ReaderChapterJob) {
+        request(
+            job.path, "application/json", null, ReaderRequestCancellation(),
+            method = "DELETE", successCode = 202, allowMissing = true,
+        ) { _, _ -> Unit }
+    }
+
+    private fun readJobJson(connection: HttpsURLConnection, input: InputStream): Map<String, Any?> {
+        validJob(connection.hasMime("application/json"))
+        try {
+            val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            return BoundedJson(utf8.decode(ByteBuffer.wrap(input.readLimited(64 * 1024))).toString()).read()
+        } catch (_: IllegalArgumentException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        }
+    }
+
+    private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
+        data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe
+
+    private fun validJob(valid: Boolean) {
+        if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+    }
+
     private fun <T> request(
         path: String,
         accept: String,
         body: ByteArray?,
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean = { false },
+        method: String = if (body == null) "GET" else "POST",
+        successCode: Int = 200,
+        allowMissing: Boolean = false,
         read: (HttpsURLConnection, InputStream) -> T,
     ): T {
         try {
@@ -140,9 +236,9 @@ internal class ReaderApiV1(
                 cancel.attach(connection)
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 8_000
-                connection.readTimeout = if (body == null) 8_000 else 130_000
+                connection.readTimeout = if (path == "/v1/synthesize") 130_000 else 12_000
                 connection.useCaches = false
-                connection.requestMethod = if (body == null) "GET" else "POST"
+                connection.requestMethod = method
                 connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
@@ -158,10 +254,13 @@ internal class ReaderApiV1(
                     }
                 }
                 when (connection.responseCode) {
-                    200 -> Unit
+                    successCode -> Unit
+                    404 -> if (allowMissing) return read(connection, java.io.ByteArrayInputStream(byteArrayOf()))
+                        else throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
                     in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT)
                     401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION)
-                    404, 405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+                    405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+                    412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                     503 -> throw ReaderApiException(ReaderApiProblem.BUSY)
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER)
                 }
@@ -229,16 +328,6 @@ internal class ReaderApiV1(
             require(it.length in 1..256 && it.all { char -> char in '!'..'~' })
         }
 
-    private fun quote(text: String): String = buildString {
-        append('"')
-        for (char in text) when (char) {
-            '"', '\\' -> append('\\').append(char)
-            in '\u0000'..'\u001f' -> append("\\u").append(char.code.toString(16).padStart(4, '0'))
-            else -> append(char)
-        }
-        append('"')
-    }
-
     private fun InputStream.readLimited(maxBytes: Int): ByteArray {
         val deadline = System.nanoTime() + 12_000_000_000L
         val buffer = ByteArray(4096)
@@ -275,4 +364,14 @@ internal class ReaderRequestCancellation(private val ended: () -> Boolean = { fa
             start()
         }
     }
+}
+
+internal fun readerJsonQuote(text: String): String = buildString {
+    append('"')
+    for (char in text) when (char) {
+        '"', '\\' -> append('\\').append(char)
+        in '\u0000'..'\u001f' -> append("\\u").append(char.code.toString(16).padStart(4, '0'))
+        else -> append(char)
+    }
+    append('"')
 }
