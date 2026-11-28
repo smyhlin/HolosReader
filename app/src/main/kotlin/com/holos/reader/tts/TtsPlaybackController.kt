@@ -78,6 +78,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     @Volatile private var pausedAtElapsedMs = 0L
     // Gain and the first-play flag are protected by trackLock.
     private var trackHasPlayed = false
+    private var trackWaitingForPcm = false
     private var edgeFrom = 1f
     private var edgeTo = 1f
     private var edgeGain = 1f
@@ -533,6 +534,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 blockSpeechFrames = blockSpeechFrames,
                 producer = prod,
                 prebufferMs = 1200,
+                recoverFromStarvation = true,
                 playingLabel = AppStrings.t(appContext, "Озвучення…", "Playing…"),
                 onProducerNotStarted = { releaseAllLeases() },
             )
@@ -665,6 +667,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         blockSpeechFrames: ConcurrentHashMap<Int, Long>,
         producer: Thread,
         prebufferMs: Int,
+        recoverFromStarvation: Boolean = false,
         playingLabel: String,
         onProducerNotStarted: (() -> Unit)? = null,
     ) {
@@ -702,6 +705,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             synchronized(trackLock) {
                 currentTrack = track
                 trackHasPlayed = false
+                trackWaitingForPcm = false
                 lastAppliedGain = -1f
                 edgeGain = 1f
                 edgeFrom = 1f
@@ -783,10 +787,29 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             syncThread = sync
             sync.start()
 
-            val prebufferTargetSamples = (sampleRate * prebufferMs) / 1000
-            val prebuffer = ArrayList<Packet.Audio>(8)
-            var prebufferSamples = 0
+            val prebuffer = PlaybackPrefill<Packet>(sampleRate, prebufferMs)
             var playbackStarted = false
+            var recovering = false
+
+            fun holdTrackForRefill(): Boolean = synchronized(trackLock) {
+                if (currentTrack !== track || pausedFlag.get() || !isCurrent(gen, sessionCancel) ||
+                    track.playState != AudioTrack.PLAYSTATE_PLAYING
+                ) return@synchronized false
+                val played = try {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                } catch (_: Exception) {
+                    return@synchronized false
+                }
+                if (!prebuffer.trackNearEmpty(totalFramesWritten, played)) return@synchronized false
+                try {
+                    // Keep unread PCM and its playback-head position.
+                    track.pause()
+                    trackWaitingForPcm = true
+                    true
+                } catch (_: IllegalStateException) {
+                    false
+                }
+            }
 
             fun ensureTrackStarted(): Boolean {
                 if (!focusGate.awaitGrant(gen, sessionCancel)) {
@@ -804,7 +827,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return synchronized(trackLock) {
                     if (currentTrack === track && isCurrent(gen, sessionCancel) &&
-                        track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get()
+                        track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get() && !trackWaitingForPcm
                     ) {
                         if (!trackHasPlayed) {
                             edgeGain = if (listeningPrefs.audioEdgeFadeEnabled) 0f else 1f
@@ -853,31 +876,40 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
 
             fun flushPrebuffer(): Boolean {
-                if (prebuffer.isEmpty()) return true
-                // Start AudioTrack before any blocking write exceeding stopped buffer capacity (H13)
+                if (prebuffer.packets.isEmpty() && !recovering) return true
+                // Start AudioTrack before any blocking write exceeding stopped buffer capacity (H13).
                 if (!awaitUnpaused(gen, sessionCancel)) return false
-                for (ap in prebuffer) {
+                synchronized(trackLock) {
+                    if (currentTrack === track) trackWaitingForPcm = false
+                }
+                for (packet in prebuffer.packets) {
                     if (!isCurrent(gen, sessionCancel)) return false
-                    if (!writeAudioPacket(ap)) {
-                        if (isCurrent(gen, sessionCancel)) {
-                            listener?.onError(AppStrings.t(appContext, "Помилка аудіовиводу", "Audio output error"))
-                            sessionCancel.set(true)
+                    when (packet) {
+                        is Packet.Audio -> if (!writeAudioPacket(packet)) {
+                            if (isCurrent(gen, sessionCancel)) {
+                                listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
+                                sessionCancel.set(true)
+                            }
+                            return false
                         }
-                        return false
+                        is Packet.BlockEnd -> lastEnqueuedBlock = -1
+                        Packet.ChapterEnd -> Unit
                     }
                 }
                 prebuffer.clear()
-                prebufferSamples = 0
                 playbackStarted = true
-                val ttfpMs = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
-                Log.i(
-                    PERF_TAG,
-                    String.format(
-                        java.util.Locale.US,
-                        "ttfp mode=%s ttfpMs=%d screenOn=%b emotion=%b flashSr=%b ep=%s",
-                        perfModeTag, ttfpMs, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
-                    ),
-                )
+                if (!recovering) {
+                    val ttfpMs = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
+                    Log.i(
+                        PERF_TAG,
+                        String.format(
+                            java.util.Locale.US,
+                            "ttfp mode=%s ttfpMs=%d screenOn=%b emotion=%b flashSr=%b ep=%s",
+                            perfModeTag, ttfpMs, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                        ),
+                    )
+                }
+                recovering = false
                 return true
             }
 
@@ -891,23 +923,31 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                     if (!isCurrent(gen, sessionCancel)) break
 
-                    val packet = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                    val packet = queue.poll(100, TimeUnit.MILLISECONDS)
+                    if (packet == null) {
+                        if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
+                            recovering = true
+                            playbackStarted = false
+                        }
+                        continue
+                    }
                     when (packet) {
                         is Packet.Audio -> {
                             if (!playbackStarted) {
-                                prebuffer.add(packet)
-                                prebufferSamples += packet.samples.size
-                                if (prebufferSamples >= prebufferTargetSamples) {
-                                    flushPrebuffer()
-                                }
+                                prebuffer.add(packet, packet.samples.size)
+                                if (prebuffer.ready && !flushPrebuffer()) break
                             } else {
                                 if (!writeAudioPacket(packet)) break
                             }
                         }
                         is Packet.BlockEnd -> {
                             blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                            lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
-                            if (!playbackStarted) flushPrebuffer()
+                            if (recovering) {
+                                prebuffer.add(packet)
+                            } else {
+                                lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
+                                if (!playbackStarted && !flushPrebuffer()) break
+                            }
                             val underruns = try { track.underrunCount } catch (_: Throwable) { lastLoggedUnderruns }
                             val underrunDelta = (underruns - lastLoggedUnderruns).coerceAtLeast(0)
                             lastLoggedUnderruns = underruns
@@ -925,7 +965,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             )
                         }
                         is Packet.ChapterEnd -> {
-                            if (!playbackStarted) flushPrebuffer()
+                            if (!playbackStarted && !flushPrebuffer()) break
                             chapterEndedNaturally = true
                             break
                         }
@@ -1129,7 +1169,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 try {
                     if (nowPaused && !fade) track.pause()
                     applyTrackVolume(track)
-                    if (!nowPaused && trackHasPlayed &&
+                    if (!nowPaused && trackHasPlayed && !trackWaitingForPcm &&
                         focusGate.currentState(sessionGen.get()) == PlaybackFocusGate.State.GRANTED
                     ) {
                         track.play()
