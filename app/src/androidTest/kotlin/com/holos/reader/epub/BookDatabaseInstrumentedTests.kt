@@ -35,6 +35,7 @@ object BookDatabaseInstrumentedTests {
             case("detachedReimportPreservesIdentityAndProgress", ::detachedReimportPreservesIdentityAndProgress),
             case("explicitRelinkRejectsMismatchAndRestoresOriginal", ::explicitRelinkRejectsMismatchAndRestoresOriginal),
             case("concurrentIdenticalImportsCreateOneBook", ::concurrentIdenticalImportsCreateOneBook),
+            case("freshAndUpgradedLibrariesKeepTheContentHashIndex", ::freshAndUpgradedLibrariesKeepTheContentHashIndex),
         )
     }
 
@@ -209,6 +210,43 @@ object BookDatabaseInstrumentedTests {
         }
     }
 
+    private fun freshAndUpgradedLibrariesKeepTheContentHashIndex(f: Fixture) {
+        fun assertHashIndex() {
+            val columns = f.db.readableDatabase.rawQuery("PRAGMA index_info(idx_books_sha256)", null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("name")))
+                }
+            }
+            equal(listOf("content_sha256"), columns, "Content identity index must exist on the correct column")
+            val plan = f.db.readableDatabase.rawQuery(
+                "EXPLAIN QUERY PLAN SELECT id FROM books WHERE content_sha256=?",
+                arrayOf("synthetic-checksum"),
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("detail")))
+                }.joinToString(" ")
+            }
+            ensure(plan.contains("idx_books_sha256"), "Dedup query must use the content hash index: $plan")
+        }
+
+        assertHashIndex()
+        val currentVersion = f.db.readableDatabase.version
+        ensure(currentVersion >= 7, "Content hash index repair requires schema version 7 or later")
+        val book = f.importBook()
+        f.recordProgress(book)
+        val saved = f.db.getBook(book.id)
+        val bookmarks = f.db.listBookmarks(book.id)
+        f.db.writableDatabase.execSQL("DROP INDEX idx_books_sha256")
+        f.db.writableDatabase.version = 6
+        f.reopenDatabase()
+        equal(currentVersion, f.db.readableDatabase.version, "Legacy version 6 did not migrate")
+        assertHashIndex()
+        equal(saved, f.db.getBook(book.id), "Index migration changed the existing book or reading progress")
+        equal(bookmarks, f.db.listBookmarks(book.id), "Index migration changed bookmarks")
+        equal(1L, f.count("books"), "Index migration changed library membership")
+        f.assertLibraryFiles(1)
+    }
+
     private class Fixture(base: Context) : Closeable {
         val root = File(base.cacheDir, "import-regression-${UUID.randomUUID()}").apply { mkdirs() }
         private val isolated = object : ContextWrapper(base) {
@@ -222,12 +260,18 @@ object BookDatabaseInstrumentedTests {
                 SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
             override fun deleteDatabase(name: String): Boolean = SQLiteDatabase.deleteDatabase(getDatabasePath(name))
         }
-        val db = BookDatabase(isolated)
+        var db = BookDatabase(isolated)
+            private set
         val books = File(isolated.filesDir, "books")
         val sources = File(root, "sources").apply { mkdirs() }
 
         fun epub(name: String, title: String = "Regression Novel"): File =
             File(sources, name).apply { writeBytes(epubBytes(title)) }
+
+        fun reopenDatabase() {
+            db.close()
+            db = BookDatabase(isolated)
+        }
 
         fun importBook(): BookRecord {
             val source = epub("existing.epub")
