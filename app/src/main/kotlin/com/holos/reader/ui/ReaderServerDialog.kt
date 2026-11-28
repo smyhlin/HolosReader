@@ -1,0 +1,119 @@
+package com.holos.reader.ui
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.text.InputType
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.tts.ReaderTheme
+
+internal class ReaderServerDialog(private val activity: Activity, private val theme: ReaderTheme) {
+    private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
+
+    fun show() {
+        val settings = ReaderServerSettings(activity)
+        val saved = settings.configured()
+        val address = EditText(activity).apply {
+            hint = tr("HTTPS-адреса сервера", "HTTPS server address")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            setText(saved?.origin?.address.orEmpty())
+        }
+        val token = EditText(activity).apply {
+            hint = tr("Токен доступу (необов’язково)", "Access token (optional)")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            setText(saved?.token.orEmpty())
+        }
+        val status = TextView(activity).apply {
+            text = tr(
+                "Перевірка запитує можливості сервера без тексту книги. Озвучення і далі працює локально.",
+                "The connection test requests server capabilities without book text. Narration still uses the local engine.",
+            )
+            setTextColor(UiTheme.palette(theme).primaryText)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (20 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, 0)
+            addView(address)
+            addView(token)
+            addView(status)
+        }
+        var worker: Thread? = null
+        val dialog = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(activity, theme)
+                .setTitle(tr("Сервер озвучення", "Narration server"))
+                .setView(form)
+                .setPositiveButton(tr("Перевірити й зберегти", "Test and save"), null)
+                .setNeutralButton(tr("Видалити", "Remove")) { _, _ -> settings.remove() }
+                .setNegativeButton(tr("Закрити", "Close"), null),
+            theme,
+        )
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = saved != null
+        dialog.setOnDismissListener { worker?.interrupt() }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val origin = try {
+                ReaderOrigin.parse(address.text.toString())
+            } catch (_: IllegalArgumentException) {
+                address.error = tr("Введіть HTTPS-адресу без шляху чи облікових даних", "Enter an HTTPS origin without a path or credentials")
+                return@setOnClickListener
+            }
+            val accessToken = token.text.toString().trim().ifEmpty { null }
+            val api = try {
+                ReaderApiV1(origin, accessToken)
+            } catch (_: IllegalArgumentException) {
+                token.error = tr("Перевірте токен доступу", "Check the access token")
+                return@setOnClickListener
+            }
+            val test = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            test.isEnabled = false
+            remove.isEnabled = false
+            address.isEnabled = false
+            token.isEnabled = false
+            status.text = tr("Перевіряю підключення…", "Testing connection…")
+            worker = Thread({
+                val result = runCatching { api.discover() }
+                activity.runOnUiThread {
+                    if (!dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                    worker = null
+                    result.fold(
+                        onSuccess = { caps ->
+                            settings.save(ReaderServerSettings.Endpoint(origin, accessToken))
+                            status.text = tr(
+                                "Сервер збережено. Голос ${caps.live.voice}, ${caps.live.sampleRate} Гц.",
+                                "Server saved. Voice ${caps.live.voice}, ${caps.live.sampleRate} Hz.",
+                            )
+                        },
+                        onFailure = { status.text = message((it as? ReaderApiException)?.problem) },
+                    )
+                    test.isEnabled = true
+                    remove.isEnabled = settings.configured() != null
+                    address.isEnabled = true
+                    token.isEnabled = true
+                }
+            }, "ReaderServerDiscovery").apply { start() }
+        }
+    }
+
+    private fun message(problem: ReaderApiProblem?): String = when (problem) {
+        ReaderApiProblem.AUTHENTICATION -> tr("Сервер відхилив токен доступу.", "The server rejected the access token.")
+        ReaderApiProblem.TLS -> tr("Не вдалося перевірити сертифікат HTTPS.", "The HTTPS certificate could not be verified.")
+        ReaderApiProblem.INCOMPATIBLE -> tr("Сервер має підтримувати Reader API v1.", "The server must support Reader API v1.")
+        ReaderApiProblem.REDIRECT -> tr("Введіть кінцеву HTTPS-адресу сервера.", "Enter the final HTTPS server address.")
+        ReaderApiProblem.BUSY -> tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
+        ReaderApiProblem.SERVER -> tr("Сервер повернув помилку.", "The server returned an error.")
+        else -> tr("Не вдалося підключитися до сервера.", "Could not connect to the server.")
+    }
+}

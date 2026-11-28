@@ -921,6 +921,15 @@ class ReaderSettingsActivity : Activity() {
         }
         host.addView(groupedCard(modelRows))
 
+        host.addView(groupedCard(listOf(
+            actionRow(
+                label = tr("Сервер озвучення", "Narration server"),
+                subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
+                trailing = tr("Налаштувати ›", "Configure ›"),
+                onClick = { ReaderServerDialog(this, prefs.theme).show() },
+            ),
+        )))
+
         host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
         val accelLabels = mapOf(
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),

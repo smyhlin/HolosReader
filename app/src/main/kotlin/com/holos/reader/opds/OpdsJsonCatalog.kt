@@ -1,5 +1,6 @@
 package com.holos.reader.opds
 
+import com.holos.reader.util.BoundedJson
 import java.math.BigDecimal
 import java.net.URI
 import java.net.URLEncoder
@@ -14,7 +15,7 @@ internal object OpdsJsonCatalog {
     )
 
     fun feed(text: String, source: URI): OpdsFeed {
-        val root = OpdsJson(text).read()
+        val root = BoundedJson(text).read()
         val metadata = root.obj("metadata") ?: throw IllegalArgumentException("Missing OPDS metadata")
         val title = localized(metadata["title"]).orEmpty()
         require(title.isNotBlank()) { "Missing OPDS title" }
