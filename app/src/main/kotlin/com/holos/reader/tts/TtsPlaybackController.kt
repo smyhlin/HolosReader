@@ -216,6 +216,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         offlineWavFile: File? = null,
         requireFocusGrant: Boolean = false,
     ): Long {
+        internalPreviewAudio.cancel()
         stop()
         if (blocks.isEmpty()) return 0L
         if (sleepTracker.consumeIfExpired()) {
@@ -1105,6 +1106,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     fun togglePause(immediate: Boolean = false): Boolean {
         if (!playingFlag.get()) return false
         val nowPaused = !pausedFlag.get()
+        if (!nowPaused) internalPreviewAudio.cancel()
         if (!nowPaused && sleepTracker.consumeIfExpired()) {
             activeCancel?.set(true)
             stop()
