@@ -730,14 +730,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun getChapterTitle(bookId: String, spineIdx: Int, totalChapters: Int): String {
+    /** Return the indexed chapter title verbatim; the reader localizes a missing title. */
+    fun getChapterTitle(bookId: String, spineIdx: Int): String? {
         readableDatabase.rawQuery(
             "SELECT title FROM toc WHERE book_id=? AND spine_idx=? ORDER BY ord ASC LIMIT 1",
             arrayOf(bookId, spineIdx.toString())
         ).use { c ->
             if (c.moveToFirst()) return c.getString(0)
         }
-        return "Розділ ${spineIdx + 1} / $totalChapters"
+        return null
     }
 
     fun queryToc(bookId: String, filter: String = ""): List<TocEntry> {

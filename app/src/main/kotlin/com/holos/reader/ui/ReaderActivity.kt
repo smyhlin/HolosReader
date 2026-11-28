@@ -911,6 +911,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun currentAnchorBlock(): Int =
         if (controller.isPlaying) activeBlockIndex.coerceAtLeast(0) else viewportBlockIndex.coerceAtLeast(0)
 
+    private fun chapterTitleLabel(title: String?, index: Int, totalChapters: Int): String =
+        title ?: tr("Розділ ${index + 1} / $totalChapters", "Chapter ${index + 1} / $totalChapters")
+
     private fun loadChapter(
         index: Int,
         scrollToBlock: Int = 0,
@@ -927,7 +930,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         val targetChapter = index.coerceIn(0, b.chapterCount - 1)
         val spineItem = db.getSpineItem(b.id, targetChapter) ?: return
-        val targetTitle = db.getChapterTitle(b.id, targetChapter, b.chapterCount)
+        val targetTitle = db.getChapterTitle(b.id, targetChapter)
 
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
@@ -947,8 +950,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 android.util.Log.w("ReaderActivity", "Failed to load chapter $targetChapter", error)
                 Triple(null, null, null)
             }
-            val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it, b.chapterCount) }
-            val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it, b.chapterCount) }
+            val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
+            val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.blocks
             val anchorMap = parsedChapter?.anchorToBlock ?: emptyMap()
             val suffixChars = LongArray((blocks?.size ?: 0) + 1)
@@ -978,7 +981,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 followAudio = true
                 updateFollowAudioChip()
                 chapterIndex = targetChapter
-                chapterTitle = targetTitle
+                chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
                 remainingChapterChars = suffixChars
                 chapterTimeline = com.holos.reader.tts.ChapterTimeline(blocks)
@@ -987,10 +990,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 previousLinearChapterIndex = previousLinear
                 if (::chapterPullLayout.isInitialized) {
                     chapterPullLayout.previousChapter = previousLinear?.let { idx ->
-                        ChapterTarget(badgeLabel = "${idx + 1}", title = prevTitle ?: "${tr("Розд.", "Ch.")} ${idx + 1}")
+                        ChapterTarget(badgeLabel = "${idx + 1}", title = chapterTitleLabel(prevTitle, idx, b.chapterCount))
                     }
                     chapterPullLayout.nextChapter = nextLinear?.let { idx ->
-                        ChapterTarget(badgeLabel = "${idx + 1}", title = nextTitle ?: "${tr("Розд.", "Ch.")} ${idx + 1}")
+                        ChapterTarget(badgeLabel = "${idx + 1}", title = chapterTitleLabel(nextTitle, idx, b.chapterCount))
                     }
                     pendingPullEntrance?.let { dir ->
                         pendingPullEntrance = null
