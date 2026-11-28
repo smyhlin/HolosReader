@@ -25,6 +25,10 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.ScrollView
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.EditText
@@ -71,6 +75,23 @@ class LibraryActivity : Activity() {
     private val debouncedSearchRunnable = Runnable { refreshBooks() }
     private lateinit var db: BookDatabase
     private lateinit var prefs: ReaderPreferences
+    private lateinit var importSession: LibraryImportSession
+    private var opdsDialog: OpdsLibraryDialog? = null
+    private var importErrorDialog: AlertDialog? = null
+    private var restoredSelection: Set<String>? = null
+    private var restoredScroll: Parcelable? = null
+    private var loadingBooks = true
+    private var loadError = false
+    private var miniPlayerDismissed = false
+    private lateinit var clearSearch: ImageView
+    private lateinit var libraryStatus: TextView
+    private lateinit var emptyState: LinearLayout
+    private lateinit var emptyTitle: TextView
+    private lateinit var emptyMessage: TextView
+    private lateinit var emptyAction: Button
+    private lateinit var importBar: LinearLayout
+    private lateinit var importStatus: TextView
+    private lateinit var cancelImport: Button
 
     private var searchQuery: String = ""
     private var displayedSearchQuery: String? = null
@@ -162,12 +183,52 @@ class LibraryActivity : Activity() {
         super.onCreate(savedInstanceState)
         db = BookDatabase(this)
         prefs = ReaderPreferences(this)
+        importSession = lastNonConfigurationInstance as? LibraryImportSession ?: LibraryImportSession(applicationContext)
+        searchQuery = savedInstanceState?.getString("library.search").orEmpty()
+        autoOpenedOnce = (savedInstanceState?.getBoolean("library.autoOpened") ?: false) || importSession.state.running
+        pendingRelinkBookId = savedInstanceState?.getString("library.relink")
+        miniPlayerDismissed = savedInstanceState?.getBoolean("library.miniDismissed") ?: false
+        restoredSelection = savedInstanceState?.getStringArrayList("library.selection")?.toSet()
+        @Suppress("DEPRECATION")
+        restoredScroll = savedInstanceState?.getParcelable("library.scroll")
 
         buildUi()
         applyTheme()
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
+                if (!consumeLibraryBack()) finish()
+            }
+        }
 
         // Open EPUB directly if launched via "Open with" or "Share / Send a copy" (e.g. from Google Drive)
         handleIncomingIntent(intent)
+        if (savedInstanceState?.getBoolean("library.importing") == true && !importSession.state.running && lastNonConfigurationInstance == null) {
+            Toast.makeText(this, tr("Імпорт перервано. Уже додані книги збережено; оберіть файли знову, щоб продовжити.", "Import was interrupted. Added books are safe; select the files again to continue."), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any = importSession
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("library.search", searchQuery)
+        outState.putBoolean("library.autoOpened", autoOpenedOnce)
+        outState.putString("library.relink", pendingRelinkBookId)
+        outState.putBoolean("library.miniDismissed", miniPlayerDismissed)
+        outState.putStringArrayList("library.selection", ArrayList(selectedIds))
+        outState.putParcelable("library.scroll", if (prefs.isGridView) booksGridView.onSaveInstanceState() else booksListView.onSaveInstanceState())
+        outState.putBoolean("library.importing", importSession.state.running)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun consumeLibraryBack(): Boolean = when {
+        selectionMode -> { exitSelectionMode(); true }
+        searchQuery.isNotEmpty() -> { searchInput.setText(""); true }
+        else -> false
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (!consumeLibraryBack()) super.onBackPressed()
     }
 
     override fun onNewIntent(newIntent: Intent?) {
@@ -211,6 +272,7 @@ class LibraryActivity : Activity() {
         canShowDownloadSuccess = true
         applyTheme()
         refreshBooks()
+        importSession.attach(::renderImportState)
         if (!autoOpenedOnce && !externalOpenPending && prefs.openLastBookOnStart && intent?.data == null && intent?.action != Intent.ACTION_SEND) {
             autoOpenedOnce = true
             prefs.lastBookId?.let { id ->
@@ -222,11 +284,13 @@ class LibraryActivity : Activity() {
     private var canShowDownloadSuccess = false
 
     override fun onPause() {
+        importSession.detach()
         canShowDownloadSuccess = false
         super.onPause()
     }
 
     private val modelDownloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
+        downloadQueue.render(ModelDownloadService.queuedDownloads)
         if (status == null) {
             modelProgress.visibility = View.GONE
             downloadModelBtn.isEnabled = true
@@ -266,10 +330,20 @@ class LibraryActivity : Activity() {
     }
 
     override fun onDestroy() {
+        opdsDialog?.close()
+        importErrorDialog?.dismiss()
+        importSession.detach()
+        if (!isChangingConfigurations) importSession.close()
+        queryGen.incrementAndGet()
         coverCache.evictAll()
         searchHandler.removeCallbacks(debouncedSearchRunnable)
-        queryExecutor.shutdownNow()
-        worker.shutdownNow()
+        queryExecutor.shutdown()
+        worker.shutdown()
+        Thread({
+            queryExecutor.awaitTermination(Long.MAX_VALUE, java.util.concurrent.TimeUnit.NANOSECONDS)
+            worker.awaitTermination(Long.MAX_VALUE, java.util.concurrent.TimeUnit.NANOSECONDS)
+            db.close()
+        }, "HolosLibraryCleanup").apply { isDaemon = true }.start()
         super.onDestroy()
     }
 
@@ -285,6 +359,8 @@ class LibraryActivity : Activity() {
             background = null
             textSize = 14f
             isSingleLine = true
+            contentDescription = tr("Пошук книг за назвою, автором або тегом", "Search books by title, author, or tag")
+            setText(searchQuery)
             setPadding(d(6), d(8), d(6), d(8))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -292,6 +368,7 @@ class LibraryActivity : Activity() {
                     val nextQuery = s?.toString().orEmpty()
                     if (nextQuery == searchQuery) return
                     searchQuery = nextQuery
+                    clearSearch.visibility = if (nextQuery.isEmpty()) View.GONE else View.VISIBLE
                     queryGen.incrementAndGet()
                     if (selectionMode) exitSelectionMode()
                     searchHandler.removeCallbacks(debouncedSearchRunnable)
@@ -300,8 +377,16 @@ class LibraryActivity : Activity() {
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        val searchIcon = UiTheme.iconView(this, R.drawable.ic_search, padDp = 6, tagName = "secondary_icon")
-        val plusInPill = UiTheme.iconView(this, R.drawable.ic_add, padDp = 8, tagName = "secondary_icon") { showImportMenu() }
+        val searchIcon = UiTheme.iconView(this, R.drawable.ic_search, padDp = 6, tagName = "secondary_icon").apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        clearSearch = UiTheme.iconView(this, R.drawable.ic_close, padDp = 12, tagName = "secondary_icon") {
+            searchInput.setText("")
+        }.apply {
+            contentDescription = tr("Очистити пошук", "Clear search")
+            visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
+        }
+        val plusInPill = UiTheme.iconView(this, R.drawable.ic_add, padDp = 12, tagName = "secondary_icon") { showImportMenu() }.apply { contentDescription = tr("Додати книгу", "Add book") }
         val searchPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -309,20 +394,24 @@ class LibraryActivity : Activity() {
             setPadding(d(8), d(2), d(4), d(2))
             addView(searchIcon, LinearLayout.LayoutParams(d(32), d(32)))
             addView(searchInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(clearSearch, LinearLayout.LayoutParams(d(48), d(48)))
             addView(View(context).apply { tag = "divider_line" }, LinearLayout.LayoutParams(1, d(18)))
-            addView(plusInPill, LinearLayout.LayoutParams(d(38), d(38)))
+            addView(plusInPill, LinearLayout.LayoutParams(d(48), d(48)))
         }
 
-        val viewMenuBtn = UiTheme.iconView(this, R.drawable.ic_more_horiz, padDp = 8, tagName = "primary_icon") { showViewOptionsMenu() }
-        val appMenuBtn = UiTheme.iconView(this, R.drawable.ic_menu, padDp = 8, tagName = "primary_icon") { showAppMenu() }
+        val viewMenuBtn = UiTheme.iconView(this, R.drawable.ic_more_horiz, padDp = 12, tagName = "primary_icon") { showViewOptionsMenu() }.apply { contentDescription = tr("Вигляд, сортування та фільтр", "View, sort, and filter") }
+        val appMenuBtn = UiTheme.iconView(this, R.drawable.ic_menu, padDp = 12, tagName = "primary_icon") { showAppMenu() }.apply { contentDescription = tr("Меню застосунку", "App menu") }
         topRightNormal = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(viewMenuBtn, LinearLayout.LayoutParams(d(40), d(40)).apply { leftMargin = d(4) })
-            addView(appMenuBtn, LinearLayout.LayoutParams(d(40), d(40)))
+            addView(viewMenuBtn, LinearLayout.LayoutParams(d(48), d(48)).apply { leftMargin = d(4) })
+            addView(appMenuBtn, LinearLayout.LayoutParams(d(48), d(48)))
         }
         selectAllBtn = TextView(this).apply {
             text = tr("Усі", "All")
+            minHeight = d(48)
+            gravity = Gravity.CENTER
+            contentDescription = tr("Вибрати всі видимі книги", "Select all visible books")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             tag = "primary_icon"
@@ -359,6 +448,7 @@ class LibraryActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setPadding(d(12), d(9), d(12), d(9))
+            minHeight = d(48)
             setOnClickListener { openModelSelector(isFirstLaunch = false) }
         }
         modelBanner = LinearLayout(this).apply {
@@ -388,15 +478,71 @@ class LibraryActivity : Activity() {
             setPadding(0, d(10), 0, d(110))
             adapter = listAdapter
         }
+        emptyTitle = TextView(this).apply {
+            textSize = 23f; gravity = Gravity.CENTER; setTypeface(typeface, Typeface.BOLD); tag = "primary_text"
+        }
+        emptyMessage = TextView(this).apply {
+            textSize = 15f; gravity = Gravity.CENTER; tag = "secondary_icon"
+            setPadding(0, d(12), 0, d(16))
+        }
+        emptyAction = Button(this).apply {
+            minHeight = d(48)
+            isAllCaps = false
+            textSize = 15f
+            setPadding(d(20), d(12), d(20), d(12))
+            setOnClickListener {
+                when {
+                    loadError -> refreshBooks()
+                    searchQuery.isNotBlank() || prefs.statusFilter != "ALL" -> {
+                        prefs.statusFilter = "ALL"
+                        searchInput.setText("")
+                        refreshBooks()
+                    }
+                    else -> showImportMenu()
+                }
+            }
+        }
+        emptyState = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setPadding(d(24), d(24), d(24), d(100))
+            addView(emptyTitle); addView(emptyMessage)
+            addView(emptyAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
         booksHost = FrameLayout(this).apply {
             addView(booksGridView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(booksListView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(ScrollView(context).apply {
+                isFillViewport = true
+                addView(emptyState, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                tag = "empty_host"
+            }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
 
         mainCol.addView(topRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         mainCol.addView(modelBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(10) })
         downloadQueue = DownloadQueueView(this) { prefs.theme }
         mainCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(10) })
+        importStatus = TextView(this).apply {
+            textSize = 13f; tag = "primary_text"
+            maxLines = 3; ellipsize = TextUtils.TruncateAt.END
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        cancelImport = Button(this).apply {
+            text = tr("Скасувати", "Cancel"); minHeight = d(48); isAllCaps = false
+            setOnClickListener { importSession.cancel() }
+        }
+        importBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_bg"; setPadding(d(12), d(4), d(4), d(4)); visibility = View.GONE
+            addView(importStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(cancelImport, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        mainCol.addView(importBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(8) })
+        libraryStatus = TextView(this).apply {
+            textSize = 12f; tag = "secondary_icon"; setPadding(d(4), d(12), d(4), d(2))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        mainCol.addView(libraryStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         mainCol.addView(booksHost, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         // Persistent Floating Mini-Player Pill (bottom)
@@ -412,7 +558,10 @@ class LibraryActivity : Activity() {
         frameRoot.addView(multiSelectBar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
             leftMargin = d(14); rightMargin = d(14); bottomMargin = d(14)
         })
+        multiSelectBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBooksBottomPadding() }
+        miniPlayerPill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBooksBottomPadding() }
         setContentView(frameRoot)
+        renderBooks()
     }
 
     private fun buildMiniPlayerPill(): LinearLayout {
@@ -435,8 +584,9 @@ class LibraryActivity : Activity() {
             tag = "play_circle"
         }
         val closeBtn = UiTheme.iconView(this, R.drawable.ic_close, padDp = 8, tagName = "secondary_icon") {
+            miniPlayerDismissed = true
             miniPlayerPill.visibility = View.GONE
-        }
+        }.apply { contentDescription = tr("Сховати продовження читання", "Dismiss continue reading") }
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -447,7 +597,7 @@ class LibraryActivity : Activity() {
             addView(miniCover, LinearLayout.LayoutParams(d(38), d(38)))
             addView(miniTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(12); rightMargin = d(8) })
             addView(playBtn, LinearLayout.LayoutParams(d(38), d(38)))
-            addView(closeBtn, LinearLayout.LayoutParams(d(34), d(34)).apply { leftMargin = d(4) })
+            addView(closeBtn, LinearLayout.LayoutParams(d(48), d(48)).apply { leftMargin = d(4) })
             setOnClickListener {
                 prefs.lastBookId?.let { id -> db.getBook(id)?.let { openBook(it) } }
             }
@@ -509,7 +659,11 @@ class LibraryActivity : Activity() {
         mainCol.setBackgroundColor(p.canvasBg)
         searchInput.setTextColor(p.primaryText)
         searchInput.setHintTextColor(p.mutedText)
-        downloadModelBtn.background = UiTheme.rounded(p.accentBlue, d(12).toFloat())
+        downloadModelBtn.background = UiTheme.rounded(p.cardBg, d(12).toFloat(), p.accentBlue, d(1))
+        downloadModelBtn.setTextColor(p.primaryText)
+        emptyAction.backgroundTintList = null
+        emptyAction.background = UiTheme.rounded(p.primaryText, d(14).toFloat())
+        emptyAction.setTextColor(p.canvasBg)
         modelProgress.progressTintList = ColorStateList.valueOf(p.accentBlue)
         modelProgress.progressBackgroundTintList = ColorStateList.valueOf(p.divider)
         downloadQueue.render(ModelDownloadService.queuedDownloads)
@@ -549,18 +703,34 @@ class LibraryActivity : Activity() {
         val sort = prefs.sortBy
         val filter = prefs.statusFilter
         queryExecutor.execute {
-            val loaded = db.listBooks(q, sort, filter)
+            val result = runCatching { db.listBooks(q, sort, filter) }
+            val loaded = result.getOrNull()
             if (queryGen.get() != gen || isFinishing || isDestroyed) return@execute
             runOnUiThread {
                 if (queryGen.get() != gen || isFinishing || isDestroyed) return@runOnUiThread
+                loadingBooks = false
+                loadError = loaded == null
+                if (loaded == null) { renderBooks(); return@runOnUiThread }
                 currentBooks = loaded
                 displayedSearchQuery = q
+                restoredSelection?.let { ids ->
+                    selectedIds.addAll(loaded.map { it.id }.filter { it in ids })
+                    selectionMode = selectedIds.isNotEmpty()
+                    topRightNormal.visibility = if (selectionMode) View.GONE else View.VISIBLE
+                    selectAllBtn.visibility = if (selectionMode) View.VISIBLE else View.GONE
+                    multiSelectBar.visibility = if (selectionMode) View.VISIBLE else View.GONE
+                    restoredSelection = null
+                }
                 if (selectionMode) {
                     selectedIds.retainAll(loaded.mapTo(HashSet()) { it.id })
                     if (selectedIds.isEmpty()) exitSelectionMode()
                 }
-                searchInput.hint = AppStrings.t(this, "Пошук серед ${currentBooks.size} книг…", "Search ${currentBooks.size} books…")
+                searchInput.hint = tr("Пошук книг…", "Search books…")
                 renderBooks()
+                restoredScroll?.let {
+                    if (prefs.isGridView) booksGridView.onRestoreInstanceState(it) else booksListView.onRestoreInstanceState(it)
+                    restoredScroll = null
+                }
                 updateMiniPlayer()
             }
         }
@@ -568,30 +738,82 @@ class LibraryActivity : Activity() {
 
     private fun updateMiniPlayer() {
         val last = prefs.lastBookId?.let { db.getBook(it) } ?: currentBooks.firstOrNull { it.lastReadAtMs > 0L }
-        if (last != null && !selectionMode) {
+        if (last != null && !selectionMode && !miniPlayerDismissed) {
             miniTitle.text = last.title
+            miniPlayerPill.contentDescription = tr("Продовжити читання: ${last.title}", "Continue reading: ${last.title}")
             bindCoverAsync(miniCover, db.getCoverFile(last)?.absolutePath, d(64), d(96))
             miniPlayerPill.visibility = View.VISIBLE
         } else {
             miniPlayerPill.visibility = View.GONE
         }
+        updateBooksBottomPadding()
+    }
+
+    private fun updateBooksBottomPadding() {
+        if (!::multiSelectBar.isInitialized) return
+        val overlayHeight = when {
+            selectionMode -> multiSelectBar.height
+            ::miniPlayerPill.isInitialized && miniPlayerPill.visibility == View.VISIBLE -> miniPlayerPill.height
+            else -> 0
+        }
+        val bottom = overlayHeight + d(28)
+        booksGridView.setPadding(0, d(10), 0, bottom)
+        booksListView.setPadding(0, d(10), 0, bottom)
     }
 
     private fun renderBooks() {
+        updateBooksBottomPadding()
+        val empty = currentBooks.isEmpty()
+        booksHost.findViewWithTag<View>("empty_host").visibility = if (empty) View.VISIBLE else View.GONE
+        libraryStatus.text = when {
+            selectionMode -> tr("Обрано: ${selectedIds.size} із ${currentBooks.size}", "${selectedIds.size} of ${currentBooks.size} selected")
+            loadingBooks -> tr("Завантаження бібліотеки…", "Loading library…")
+            loadError -> tr("Не вдалося оновити бібліотеку", "Could not refresh the library")
+            else -> {
+                val filter = when (prefs.statusFilter) {
+                    "READING" -> tr("Читаю", "Reading")
+                    "UNREAD" -> tr("Непрочитані", "Unread")
+                    "FINISHED" -> tr("Прочитані", "Finished")
+                    else -> tr("Усі книги", "All books")
+                }
+                "$filter · ${currentBooks.size}" + if (searchQuery.isNotBlank()) tr(" · Результати пошуку", " · Search results") else ""
+            }
+        }
+        if (empty) {
+            val filtered = searchQuery.isNotBlank() || prefs.statusFilter != "ALL"
+            emptyTitle.text = when {
+                loadingBooks -> tr("Відкриваємо бібліотеку", "Opening your library")
+                loadError -> tr("Бібліотека недоступна", "Library unavailable")
+                filtered -> tr("Книг не знайдено", "No matching books")
+                else -> tr("Ваша наступна історія", "Your next story")
+            }
+            emptyMessage.text = when {
+                loadingBooks -> tr("Ще мить…", "Just a moment…")
+                loadError -> tr("Не вдалося прочитати бібліотеку. Спробуйте ще раз.", "Your library could not be read. Try again.")
+                filtered -> tr("Спробуйте іншу назву, автора або скиньте фільтри.", "Try another title or author, or clear your filters.")
+                else -> tr("Додайте EPUB із пристрою, каталогу OPDS або власний текст. Читайте офлайн у зручному темпі.", "Add an EPUB from your device, browse an OPDS catalog, or bring your own text. Read offline at your own pace.")
+            }
+            emptyAction.text = when {
+                loadError -> tr("Спробувати ще раз", "Try again")
+                filtered -> tr("Очистити пошук і фільтри", "Clear search and filters")
+                else -> tr("Додати першу книгу", "Add your first book")
+            }
+            emptyAction.visibility = if (loadingBooks) View.GONE else View.VISIBLE
+        }
         if (prefs.isGridView) {
             booksGridView.numColumns = prefs.gridColumns
-            booksGridView.visibility = View.VISIBLE
+            booksGridView.visibility = if (empty) View.GONE else View.VISIBLE
             booksListView.visibility = View.GONE
             gridAdapter.notifyDataSetChanged()
         } else {
             booksGridView.visibility = View.GONE
-            booksListView.visibility = View.VISIBLE
+            booksListView.visibility = if (empty) View.GONE else View.VISIBLE
             listAdapter.notifyDataSetChanged()
         }
     }
 
     private inner class LibraryGridAdapter : BaseAdapter() {
-        override fun hasStableIds(): Boolean = true
+        override fun hasStableIds(): Boolean = false
         override fun getCount(): Int = currentBooks.size + 1
         override fun getItem(position: Int): Any? = currentBooks.getOrNull(position)
         override fun getItemId(position: Int): Long =
@@ -610,6 +832,7 @@ class LibraryActivity : Activity() {
             if (position >= currentBooks.size) {
                 val addView = (convertView as? TextView) ?: TextView(this@LibraryActivity).apply {
                     text = "+"
+                    contentDescription = tr("Додати книгу", "Add book")
                     textSize = 36f
                     gravity = Gravity.CENTER
                     setOnClickListener { showImportMenu() }
@@ -690,6 +913,7 @@ class LibraryActivity : Activity() {
             titleTv.setTextColor(p.primaryText)
             metaTv.text = "${book.progressPercent}%  ·  ${book.chapterCount} ${tr("розд.", "ch.")}"
             metaTv.setTextColor(p.secondaryText)
+            describeBook(card, book)
             card.setOnClickListener {
                 if (selectionMode) toggleSelection(book.id) else openBook(book)
             }
@@ -702,7 +926,7 @@ class LibraryActivity : Activity() {
     }
 
     private inner class LibraryListAdapter : BaseAdapter() {
-        override fun hasStableIds(): Boolean = true
+        override fun hasStableIds(): Boolean = false
         override fun getCount(): Int = currentBooks.size + 1
         override fun getItem(position: Int): Any? = currentBooks.getOrNull(position)
         override fun getItemId(position: Int): Long =
@@ -830,6 +1054,7 @@ class LibraryActivity : Activity() {
                 checkTv.visibility = View.GONE
             }
             dividerView.setBackgroundColor(p.divider)
+            describeBook(container, book)
             container.setOnClickListener {
                 if (selectionMode) toggleSelection(book.id) else openBook(book)
             }
@@ -838,6 +1063,32 @@ class LibraryActivity : Activity() {
                 true
             }
             return container
+        }
+    }
+
+    private fun describeBook(view: View, book: BookRecord) {
+        view.isFocusable = true
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                view.getChildAt(index).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+        }
+        view.contentDescription = listOfNotNull(
+            book.title, book.author.takeIf { it.isNotBlank() },
+            tr("Прочитано ${book.progressPercent}%", "${book.progressPercent}% read"),
+        ).joinToString(". ")
+        view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = if (selectionMode) "android.widget.CheckBox" else "android.widget.Button"
+                info.isCheckable = selectionMode
+                info.isChecked = selectionMode && book.id in selectedIds
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+                    AccessibilityNodeInfo.ACTION_LONG_CLICK,
+                    tr("Вибрати книгу", "Select book"),
+                ))
+            }
         }
     }
 
@@ -875,6 +1126,10 @@ class LibraryActivity : Activity() {
     private fun AlertDialog.Builder.showThemed(): AlertDialog = UiTheme.showThemedDialog(this, prefs.theme)
 
     private fun showImportMenu() {
+        if (importSession.state.running) {
+            Toast.makeText(this, tr("Дочекайтеся поточного імпорту або скасуйте його.", "Wait for the current import or cancel it first."), Toast.LENGTH_SHORT).show()
+            return
+        }
         UiTheme.showIconMenuDialog(
             this,
             prefs.theme,
@@ -903,7 +1158,8 @@ class LibraryActivity : Activity() {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
-                    OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).show()
+                    opdsDialog?.close()
+                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
@@ -928,23 +1184,24 @@ class LibraryActivity : Activity() {
             addView(titleEt)
             addView(bodyEt)
         }
-        UiTheme.dialogBuilder(this, prefs.theme)
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Створити книгу з тексту", "Create Book from Text"))
-            .setView(box)
-            .setPositiveButton(tr("Створити", "Create")) { _, _ ->
-                val text = bodyEt.text.toString().trim()
-                if (text.isNotEmpty()) {
-                    worker.execute {
-                        val book = db.importFromPastedText(titleEt.text.toString(), text)
-                        runOnUiThread {
-                            refreshBooks()
-                            openBook(book)
-                        }
-                    }
-                }
-            }
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton(tr("Створити", "Create"), null)
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val text = bodyEt.text.toString().trim()
+            if (text.isEmpty()) {
+                bodyEt.error = tr("Додайте текст книги", "Add some book text")
+                bodyEt.requestFocus()
+            } else if (text.length > 2_000_000) {
+                bodyEt.error = tr("Текст завеликий. Імпортуйте EPUB або розділіть текст.", "Text is too large. Import an EPUB or split the text.")
+            } else if (importSession.createText(titleEt.text.toString().ifBlank { tr("Вставлений текст", "Pasted text") }, text)) {
+                autoOpenedOnce = true
+                dialog.dismiss()
+            }
+        }
     }
 
     private fun showViewOptionsMenu() {
@@ -1090,10 +1347,17 @@ class LibraryActivity : Activity() {
         if (booksToDelete.isEmpty()) return
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Видалити ${booksToDelete.size} книг(и)?", "Delete ${booksToDelete.size} book(s)?"))
+            .setMessage(tr("Книги, закладки та збережене аудіо буде видалено з HolosReader. Оригінальні файли, які ви обрали для імпорту, залишаться на місці.", "This removes the books, bookmarks, and saved audio from HolosReader. The original files you selected for import stay in their original location."))
             .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
-                db.deleteBooks(booksToDelete)
                 exitSelectionMode()
-                refreshBooks()
+                worker.execute {
+                    val result = runCatching { db.deleteBooks(booksToDelete) }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (result.isFailure) Toast.makeText(this, tr("Не вдалося видалити книги", "Could not delete the books"), Toast.LENGTH_LONG).show()
+                        refreshBooks()
+                    }
+                }
             }
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
@@ -1133,8 +1397,8 @@ class LibraryActivity : Activity() {
                     } else {
                         modelStatusTv.text = AppStrings.t(
                             this,
-                            tr("Словник (2,88 млн) і ONNX-акцентор готові. Оберіть модель озвучення:", "Dictionary (2.88M forms) & ONNX accentor ready. Choose a TTS model:"),
-                            "Dictionary (2.88M) & ONNX accentor ready. Choose a TTS voice model:",
+                            tr("Читайте офлайн. Додайте голос, щоб слухати книги.", "Read offline. Add a voice to listen to your books."),
+                            "Read offline. Add a voice to listen to your books.",
                         )
                         downloadModelBtn.text = AppStrings.t(this, "Обрати та завантажити модель TTS", "Choose & Download TTS Model")
                         modelBanner.visibility = View.VISIBLE
@@ -1224,27 +1488,18 @@ class LibraryActivity : Activity() {
     @Deprecated("Zero-AndroidX compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data == null) return
+        if (resultCode != RESULT_OK || data == null) {
+            if (requestCode == REQ_RELINK_EPUB) pendingRelinkBookId = null
+            return
+        }
         when (requestCode) {
             REQ_RELINK_EPUB -> {
                 val uri = data.data
                 val bookId = pendingRelinkBookId
                 pendingRelinkBookId = null
                 if (uri != null && bookId != null) {
-                    worker.execute {
-                        try {
-                            val existing = db.getBook(bookId)
-                            val relinked = db.relinkBookFile(bookId, uri, forceLegacy = (existing?.contentSha256 == null))
-                            runOnUiThread {
-                                refreshBooks()
-                                openBook(relinked)
-                            }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                Toast.makeText(this, e.message ?: tr("Помилка прив’язки EPUB", "Failed to relink EPUB"), Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
+                    autoOpenedOnce = true
+                    if (!importSession.relink(bookId, uri)) showImportBusy()
                 }
             }
             REQ_PICK_FILE -> {
@@ -1263,46 +1518,56 @@ class LibraryActivity : Activity() {
 
     private fun importMultipleUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        Toast.makeText(
-            this,
-            AppStrings.t(this, "Імпорт книг (${uris.size})…", "Importing ${uris.size} books…"),
-            Toast.LENGTH_SHORT,
-        ).show()
-        worker.execute {
-            val result = BookDatabase.BatchImportResult()
-            for (uri in uris) db.importBatchFile(uri, queryDisplayName(uri), result)
-            runOnUiThread { showBatchImportResult(result) }
-        }
+        autoOpenedOnce = true
+        if (!importSession.importUris(uris)) showImportBusy()
     }
 
-    private fun importSingleUri(uri: Uri) {
-        Toast.makeText(this, tr("Індексація EPUB…", "Indexing EPUB…"), Toast.LENGTH_SHORT).show()
-        worker.execute {
-            try {
-                val name = queryDisplayName(uri)
-                val book = db.importFromUri(uri, name)
-                runOnUiThread {
-                    refreshBooks()
-                    openBook(book)
-                }
-            } catch (e: Exception) {
-                runOnUiThread { Toast.makeText(this, tr("Помилка EPUB: ${e.message}", "EPUB error: ${e.message}"), Toast.LENGTH_LONG).show() }
-            }
-        }
-    }
+    private fun importSingleUri(uri: Uri) = importMultipleUris(listOf(uri))
 
     private fun importDirectoryUri(treeUri: Uri) {
-        Toast.makeText(this, tr("Пакетний імпорт EPUB із папки…", "Batch importing EPUBs from folder…"), Toast.LENGTH_SHORT).show()
-        worker.execute {
-            val result = db.importFromDirectoryTree(treeUri)
-            runOnUiThread { showBatchImportResult(result) }
+        autoOpenedOnce = true
+        if (!importSession.importDirectory(treeUri)) showImportBusy()
+    }
+
+    private fun showImportBusy() {
+        Toast.makeText(this, tr("Імпорт уже триває. Дочекайтеся завершення або скасуйте його.", "An import is already running. Wait for it to finish or cancel it."), Toast.LENGTH_LONG).show()
+    }
+
+    private fun renderImportState(state: LibraryImportSession.State) {
+        if (isFinishing || isDestroyed) return
+        if (state.running) { importErrorDialog?.dismiss(); importErrorDialog = null }
+        importBar.visibility = if (state.running) View.VISIBLE else View.GONE
+        cancelImport.isEnabled = !state.cancelling
+        val progress = state.progress
+        importStatus.text = if (state.cancelling) {
+            tr("Скасування… Уже додані книги збережено.", "Cancelling… Books already added are safe.")
+        } else {
+            val count = progress.total?.let { "${progress.completed} / $it" } ?: "${progress.completed}"
+            tr("Імпорт: $count", "Importing: $count") + progress.name?.take(180)?.let { "\n$it" }.orEmpty()
+        }
+        importStatus.contentDescription = if (state.cancelling) importStatus.text else
+            tr("Імпортовано: ${progress.completed}", "Imported: ${progress.completed}") + progress.name?.let { ". $it" }.orEmpty()
+        val outcome = importSession.consumeOutcome() ?: return
+        externalOpenPending = false
+        refreshBooks()
+        when {
+            outcome.batch != null -> showBatchImportResult(outcome.batch)
+            outcome.book != null && !outcome.cancelled -> openBook(outcome.book)
+            outcome.book != null -> Toast.makeText(this, tr("Книгу вже додано до бібліотеки", "The book was already added to your library"), Toast.LENGTH_LONG).show()
+            outcome.cancelled -> Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            outcome.error != null -> { importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(tr("Не вдалося імпортувати книгу", "Could not import the book"))
+                .setMessage(tr("Перевірте файл і доступ до нього.\n\n", "Check the file and access to it.\n\n") + outcome.error)
+                .setPositiveButton(tr("Спробувати ще раз", "Try again")) { _, _ -> if (!importSession.retry(outcome.attemptId)) showImportBusy() }
+                .setNegativeButton(tr("Закрити", "Close"), null)
+                .showThemed() }
         }
     }
 
     private fun showBatchImportResult(result: BookDatabase.BatchImportResult) {
         if (isFinishing || isDestroyed) return
         refreshBooks()
-        val summary = AppStrings.t(
+        val summary = (if (result.cancelled) tr("Імпорт скасовано. ", "Import cancelled. ") else "") + AppStrings.t(
             this,
             tr("Додано: ${result.added}. Відновлено: ${result.reattached}. Вже в бібліотеці: ${result.duplicates}. Помилок: ${result.failed}", "Added: ${result.added}. Relinked: ${result.reattached}. Already in library: ${result.duplicates}. Failed: ${result.failed}"),
             "Added: ${result.added}. Restored: ${result.reattached}. Already in library: ${result.duplicates}. Failed: ${result.failed}",
