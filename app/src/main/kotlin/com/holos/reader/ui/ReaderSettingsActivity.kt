@@ -527,6 +527,14 @@ class ReaderSettingsActivity : Activity() {
                     "PORTRAIT" to tr("Книжкова (Portrait)", "Portrait"),
                     "LANDSCAPE" to tr("Альбомна (Landscape)", "Landscape"),
                 ),
+                selectedKey = { prefs.screenOrientation.takeIf { it in orientLabels } ?: "AUTO" },
+                itemIcon = { key ->
+                    when (key) {
+                        "PORTRAIT" -> R.drawable.ic_orientation_portrait
+                        "LANDSCAPE" -> R.drawable.ic_orientation_landscape
+                        else -> R.drawable.ic_orientation_auto
+                    }
+                },
                 onPicked = { prefs.screenOrientation = it },
             )
         )))
