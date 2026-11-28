@@ -24,7 +24,7 @@ import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
-import com.holos.reader.tts.DownloadActivity
+import com.holos.reader.tts.AddonDownloadState
 import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.OnnxAddonCatalog
@@ -1461,8 +1461,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun canRequestAddonDownload(addonId: OnnxAddonId): Boolean =
-        ModelDownloadService.addonDownloadActivity(addonId) == DownloadActivity.IDLE &&
-            !OnnxAddonManager.isAddonReady(this, addonId)
+        ModelDownloadService.addonDownloadState(this, addonId) == AddonDownloadState.AVAILABLE
 
     private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {
         if (!canRequestAddonDownload(addonId)) return
@@ -1809,15 +1808,26 @@ class ReaderSettingsActivity : Activity() {
             row.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             action.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val horizontalText = textCol.layoutParams
+            val horizontalAction = action.layoutParams
+            val stackedText = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            val stackedAction = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) }
             addonDownloadRows[addon] = {
-                val activity = ModelDownloadService.addonDownloadActivity(addon)
-                val state = when (activity) {
-                    DownloadActivity.IDLE -> trailing
-                    DownloadActivity.QUEUED -> tr("У черзі", "Queued")
-                    DownloadActivity.DOWNLOADING -> tr("Завантажується", "Downloading")
+                val downloadState = ModelDownloadService.addonDownloadState(this, addon)
+                val state = when (downloadState) {
+                    AddonDownloadState.AVAILABLE -> trailing
+                    AddonDownloadState.QUEUED -> tr("У черзі", "Queued")
+                    AddonDownloadState.DOWNLOADING -> tr("Завантажується", "Downloading")
+                    AddonDownloadState.INSTALLED -> tr("Встановлено", "Installed")
+                }
+                val actionable = downloadState == AddonDownloadState.AVAILABLE
+                val orientation = if (actionable) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (row.orientation != orientation) {
+                    row.orientation = orientation
+                    textCol.layoutParams = if (actionable) horizontalText else stackedText
+                    action.layoutParams = if (actionable) horizontalAction else stackedAction
                 }
                 if (action.text.toString() != state) action.text = state
-                val actionable = activity == DownloadActivity.IDLE
                 row.isEnabled = actionable
                 row.isClickable = actionable
                 action.setTextColor(if (actionable) p.accentBlue else p.secondaryText)

@@ -1,7 +1,7 @@
 package com.holos.reader.tts
 
 internal enum class DownloadRequestResult { STARTED, QUEUED, DUPLICATE, FAILED }
-internal enum class DownloadActivity { IDLE, QUEUED, DOWNLOADING }
+internal enum class AddonDownloadState { AVAILABLE, QUEUED, DOWNLOADING, INSTALLED }
 
 /** In-memory queue owned by the download service's main thread. */
 internal class ModelDownloadQueue<T : Any>(private val keyOf: (T) -> String) {
@@ -21,10 +21,11 @@ internal class ModelDownloadQueue<T : Any>(private val keyOf: (T) -> String) {
         return DownloadRequestResult.QUEUED
     }
 
-    fun activityFor(matches: (T) -> Boolean): DownloadActivity = when {
-        active?.let(matches) == true -> DownloadActivity.DOWNLOADING
-        waiting.values.any(matches) -> DownloadActivity.QUEUED
-        else -> DownloadActivity.IDLE
+    fun addonDownloadState(matches: (T) -> Boolean, isInstalled: () -> Boolean): AddonDownloadState = when {
+        active?.let(matches) == true -> AddonDownloadState.DOWNLOADING
+        waiting.values.any(matches) -> AddonDownloadState.QUEUED
+        isInstalled() -> AddonDownloadState.INSTALLED
+        else -> AddonDownloadState.AVAILABLE
     }
 
     fun remove(key: String): Boolean = waiting.remove(key) != null

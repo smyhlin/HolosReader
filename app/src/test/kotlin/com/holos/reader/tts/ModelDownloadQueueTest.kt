@@ -55,28 +55,46 @@ class ModelDownloadQueueTest {
         assertNull(queue.active)
         assertTrue(queue.pending.isEmpty())
     }
+
     @Test
-    fun addOnRowTracksQueuePromotionRemovalAndRetryWithoutStaleState() {
+    fun addOnRowReflectsAdmissionBeforeTheForegroundServiceStarts() {
+        val addon = Request("addon/stress/FP16")
+        fun state() = queue.addonDownloadState({ it.key.startsWith("addon/stress/") }) { false }
+
+        assertEquals(AddonDownloadState.AVAILABLE, state())
+        assertEquals(DownloadRequestResult.STARTED, queue.offer(addon))
+        assertEquals(AddonDownloadState.DOWNLOADING, state())
+        assertEquals(DownloadRequestResult.DUPLICATE, queue.offer(addon.copy()))
+        queue.finish(addon, canContinue = false)
+        assertEquals(AddonDownloadState.AVAILABLE, state())
+    }
+
+    @Test
+    fun addOnRowTracksQueuedCancelPromotionFailureRetryAndInstallation() {
         val model = Request("model/fp32")
         val fp16 = Request("addon/stress/FP16")
         val int8 = Request("addon/stress/INT8")
-        fun status() = queue.activityFor { it.key.startsWith("addon/stress/") }
+        var installed = false
+        fun state() = queue.addonDownloadState({ it.key.startsWith("addon/stress/") }) { installed }
 
-        assertEquals(DownloadActivity.IDLE, status())
         queue.offer(model)
         queue.offer(fp16)
-        assertEquals(DownloadActivity.QUEUED, status())
-        assertEquals(DownloadRequestResult.DUPLICATE, queue.offer(fp16.copy()))
+        assertEquals(AddonDownloadState.QUEUED, state())
         assertTrue(queue.remove(fp16.key))
-        assertEquals(DownloadActivity.IDLE, status())
+        assertEquals(AddonDownloadState.AVAILABLE, state())
+
         queue.offer(int8)
         assertSame(int8, queue.finish(model, canContinue = true))
-        assertEquals(DownloadActivity.DOWNLOADING, status())
+        assertEquals(AddonDownloadState.DOWNLOADING, state())
         assertNull(queue.finish(fp16, canContinue = true))
-        assertEquals(DownloadActivity.DOWNLOADING, status())
+        assertEquals(AddonDownloadState.DOWNLOADING, state())
         queue.finish(int8, canContinue = true)
-        assertEquals(DownloadActivity.IDLE, status())
+        assertEquals(AddonDownloadState.AVAILABLE, state())
+
         queue.offer(fp16)
-        assertEquals(DownloadActivity.DOWNLOADING, status())
+        installed = true
+        assertEquals(AddonDownloadState.DOWNLOADING, state())
+        queue.finish(fp16, canContinue = true)
+        assertEquals(AddonDownloadState.INSTALLED, state())
     }
 }

@@ -223,8 +223,8 @@ class ModelDownloadService : Service() {
         private val activeTask: Task? get() = requests.active
         internal val queuedDownloads: List<QueuedDownload> get() = requests.pending.map { it.queueEntry }
 
-        internal fun addonDownloadActivity(addon: OnnxAddonId): DownloadActivity =
-            requests.activityFor { it.addon == addon }
+        internal fun addonDownloadState(context: Context, addon: OnnxAddonId): AddonDownloadState =
+            requests.addonDownloadState({ it.addon == addon }) { OnnxAddonManager.isAddonReady(context, addon) }
 
         internal val status: Status? get() = events.status
         internal val installedRevision: Long get() = events.installedRevision
