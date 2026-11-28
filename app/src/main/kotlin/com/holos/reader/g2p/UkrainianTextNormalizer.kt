@@ -63,7 +63,14 @@ object UkrainianTextNormalizer {
         """(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії])I(?=[\s]*[«»"„“”:.,;!?\)\]]|\s+[А-ЩЬЮЯҐЄІЇа-щьюяґєії])"""
     )
 
-    private val LETTER_RANKS = mapOf("F" to "еф", "FF" to "еф еф", "S" to "ес", "SS" to "ес ес")
+    private val LETTER_RANKS = mapOf(
+        "A" to "ей",
+        "B" to "бі",
+        "F" to "еф",
+        "FF" to "еф еф",
+        "S" to "ес",
+        "SS" to "ес ес",
+    )
     private val RE_NAMED_LETTER_RANK =
         Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг[уаі]?)[ \t]+)([A-Z]+)(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
     private val RE_SKILL_RANK_CONTEXT =
