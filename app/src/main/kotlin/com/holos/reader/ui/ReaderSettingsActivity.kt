@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -1601,13 +1602,31 @@ class ReaderSettingsActivity : Activity() {
         currentTypeface: (() -> Typeface)? = null,
         onPicked: (String) -> Unit,
     ): LinearLayout {
-        val chipTv = TextView(this).apply {
-            text = "${currentLabel()} ⌄"
+        val value = TextView(this).apply {
+            text = currentLabel()
             textSize = 13f
             setTextColor(p.primaryText)
+            maxWidth = d(resources.configuration.screenWidthDp / 2).coerceAtLeast(d(72))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            currentTypeface?.invoke()?.let { typeface = it }
+        }
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = UiTheme.rounded(p.inlineHighlightBg, d(10).toFloat())
             setPadding(d(12), d(7), d(12), d(7))
-            currentTypeface?.invoke()?.let { typeface = it }
+            addView(value)
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_chevron_down)
+                setColorFilter(p.primaryText)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(d(16), d(16)).apply { marginStart = d(6) })
+        }
+        fun pick(key: String) {
+            onPicked(key)
+            value.text = currentLabel()
+            currentTypeface?.invoke()?.let { value.typeface = it }
         }
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1630,7 +1649,7 @@ class ReaderSettingsActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(12), d(14), d(12))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(chipTv)
+            addView(chip)
             setOnClickListener {
                 val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
                     .setTitle(label)
@@ -1651,17 +1670,10 @@ class ReaderSettingsActivity : Activity() {
                             return tv
                         }
                     }
-                    builder.setAdapter(adapter) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                        currentTypeface?.invoke()?.let { chipTv.typeface = it }
-                    }
+                    builder.setAdapter(adapter) { _, which -> pick(options[which].first) }
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    builder.setItems(labels) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                    }
+                    builder.setItems(labels) { _, which -> pick(options[which].first) }
                 }
                 UiTheme.showThemedDialog(builder, prefs.theme)
             }
