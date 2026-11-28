@@ -107,8 +107,9 @@ internal object OpdsCatalog {
         throw IllegalArgumentException("No supported OPDS search template")
     }
 
-    private val searchTerms = Regex("""\{searchTerms\??}""")
-    private val optionalParameters = Regex("""\{[\w:]+\?}""")
+    // Android uses ICU regexes, which require literal closing braces to be escaped.
+    private val searchTerms = Regex("""\{searchTerms\??\}""")
+    private val optionalParameters = Regex("""\{[\w:]+\?\}""")
 
     fun searchUrl(base: URI?, template: String, query: String): URI? {
         if (!searchTerms.containsMatchIn(template)) return null

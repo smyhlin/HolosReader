@@ -107,7 +107,7 @@ internal object OpdsJsonCatalog {
         var hasQuery = false
         var valid = true
         val encoded = URLEncoder.encode(query, Charsets.UTF_8.name()).replace("+", "%20")
-        val expanded = Regex("\\{([^{}]+)}").replace(template) { match ->
+        val expanded = Regex("""\{([^{}]+)\}""").replace(template) { match ->
             val expression = match.groupValues[1]
             when {
                 expression.startsWith('?') || expression.startsWith('&') -> {

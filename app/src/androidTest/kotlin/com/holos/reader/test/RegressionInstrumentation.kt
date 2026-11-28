@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
+import com.holos.reader.opds.OpdsInstrumentedTests
 import java.io.PrintWriter
 import java.io.StringWriter
 
@@ -15,20 +16,25 @@ class RegressionInstrumentation : Instrumentation() {
     }
 
     override fun onStart() {
-        val suiteName = BookDatabaseInstrumentedTests::class.java.name
+        data class Case(val suiteName: String, val name: String, val run: () -> Unit)
         if (!targetContext.packageName.endsWith(".diagnostic")) {
             finish(Activity.RESULT_CANCELED, Bundle().apply {
-                putString("shortMsg", "Import regressions require the Diagnostic application")
+                putString("shortMsg", "Regression tests require the Diagnostic application")
             })
             return
         }
-        val cases = BookDatabaseInstrumentedTests.cases(targetContext)
+        // Run catalog cases first so parser static initialization is exercised on a cold process.
+        val cases = OpdsInstrumentedTests.cases().map {
+            Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
+        } + BookDatabaseInstrumentedTests.cases(targetContext).map {
+            Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
+        }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {
             fun status() = Bundle().apply {
                 putString("id", "InstrumentationTestRunner")
-                putString("class", suiteName)
+                putString("class", case.suiteName)
                 putString("test", case.name)
                 putInt("numtests", cases.size)
                 putInt("current", index + 1)

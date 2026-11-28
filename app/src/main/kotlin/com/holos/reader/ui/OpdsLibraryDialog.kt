@@ -17,6 +17,7 @@ import com.holos.reader.R
 import com.holos.reader.opds.OpdsHttpException
 import com.holos.reader.opds.OpdsLimitException
 import com.holos.reader.opds.OpdsRequest
+import com.holos.reader.opds.OpdsTask
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.Future
@@ -350,44 +351,39 @@ internal class OpdsLibraryDialog(
             })
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
-        val job = try {
-            worker.submit {
-                val result = try {
-                    Result.success(action(request))
-                } catch (error: Exception) {
-                    Result.failure(error)
+        val job = OpdsTask(
+            action = { action(request) },
+            settled = {
+                // An import can commit before cancellation or network cleanup fails. Refresh
+                // after the worker unwinds, independently of the Future's cancelled state.
+                if (changesLibrary) activity.runOnUiThread {
+                    if (!activity.isDestroyed && !activity.isFinishing) refreshLibrary()
                 }
-                activity.runOnUiThread {
-                    // A completed atomic import can win the last instant before Cancel. Keep the
-                    // library truthful even when the catalog dialog has already moved on.
-                    if (changesLibrary && result.isSuccess && !activity.isDestroyed && !activity.isFinishing) refreshLibrary()
-                    if (!available() || !pending.isShowing || activeRequest !== request) return@runOnUiThread
-                    activeRequest = null
-                    activeJob = null
-                    pending.dismiss()
-                    result.fold(done) { error ->
-                        builder(tr("Не вдалося завантажити", "Couldn’t load this item"))
-                            .setMessage(errorMessage(error))
-                            .setPositiveButton(tr("Повторити", "Retry")) { _, _ -> load(action, back, changesLibrary, title, done) }
-                            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
-                            .setOnCancelListener { back() }
-                            .showThemed()
-                    }
+            },
+        ) { result ->
+            activity.runOnUiThread {
+                if (!available() || !pending.isShowing || activeRequest !== request) return@runOnUiThread
+                activeRequest = null
+                activeJob = null
+                pending.dismiss()
+                result.fold(done) { error ->
+                    builder(tr("Не вдалося завантажити", "Couldn’t load this item"))
+                        .setMessage(errorMessage(error))
+                        .setPositiveButton(tr("Повторити", "Retry")) { _, _ -> load(action, back, changesLibrary, title, done) }
+                        .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
+                        .setOnCancelListener { back() }
+                        .showThemed()
                 }
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            activeRequest = null
-            pending.dismiss()
-            return
         }
         activeJob = job
         fun cancel() {
-            request.cancel()
-            job.cancel(true)
             if (activeRequest === request) {
                 activeRequest = null
                 activeJob = null
             }
+            request.cancel()
+            job.cancel(true)
             if (available()) back()
         }
         pending.setOnCancelListener { cancel() }
@@ -395,9 +391,18 @@ internal class OpdsLibraryDialog(
             pending.dismiss()
             cancel()
         }
+        try {
+            worker.execute(job)
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            job.reject(error)
+        }
     }
 
     private fun errorMessage(error: Throwable): String = when (error) {
+        is LinkageError -> tr(
+            "Не вдалося запустити читання каталогу. Закрийте й відкрийте застосунок; якщо проблема повториться, перевірте оновлення.",
+            "The catalog reader could not start. Close and reopen the app; if this continues, check for updates.",
+        )
         is OpdsHttpException -> when (error.status) {
             401, 403 -> tr(
                 "Каталог не надав доступ. Поверніться до підключення й перевірте ім’я користувача та пароль. Підтримується вхід HTTPS Basic.",
