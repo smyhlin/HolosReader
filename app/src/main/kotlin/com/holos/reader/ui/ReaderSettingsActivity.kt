@@ -80,6 +80,7 @@ class ReaderSettingsActivity : Activity() {
     }
     private var downloadPopup: android.app.AlertDialog? = null
     private var downloadPopupText: TextView? = null
+    private var downloadPopupRequestKey: String? = null
     private var renderedDownloadRevision = -1L
     private var canShowDownloadSuccess = false
     private val downloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
@@ -923,7 +924,7 @@ class ReaderSettingsActivity : Activity() {
         host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
         val accelLabels = mapOf(
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
-            HolosEngineHolder.EP_NNAPI to "NNAPI (GPU / NPU)",
+            HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
             HolosEngineHolder.EP_CPU to "CPU",
         )
@@ -947,9 +948,10 @@ class ReaderSettingsActivity : Activity() {
                     "Active runtime: ${HolosEngineHolder.activeAccelerator}",
                 ),
                 currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
+                selectedKey = { prefs.onnxAccelerator },
                 options = listOf(
                     HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI → XNNPACK → CPU)", "Auto (NNAPI → XNNPACK → CPU)"),
-                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (Adreno GPU / NPU)", "NNAPI (Adreno GPU / NPU)"),
+                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
                     HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
                     HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
                 ),
@@ -1382,9 +1384,19 @@ class ReaderSettingsActivity : Activity() {
     private fun renderDownloadStatus(status: ModelDownloadService.Status?) {
         downloadStrip.visibility = if (status == null) View.GONE else View.VISIBLE
         if (status == null) return
-        val detail = status.percent?.let { "${status.message} · $it%" } ?: status.message
+        val detail = if (status.cancelling) status.message
+            else status.percent?.let { "${status.message} · $it%" } ?: status.message
         downloadStrip.text = "${status.title}\n$detail"
-        downloadPopupText?.text = detail
+        val cancel = downloadPopup?.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)
+        if (status.requestKey == downloadPopupRequestKey) {
+            downloadPopupText?.text = detail
+            cancel?.visibility = if (status.running) View.VISIBLE else View.GONE
+            cancel?.text = if (status.cancelling) tr("Скасування…", "Cancelling…") else tr("Скасувати завантаження", "Cancel download")
+            cancel?.isEnabled = status.running && !status.cancelling && ModelDownloadService.activeDownload?.key == downloadPopupRequestKey
+        } else {
+            // A queued transfer may start while this dialog still shows the previous one.
+            cancel?.visibility = View.GONE
+        }
     }
 
     private fun showDownloadDetails() {
@@ -1393,18 +1405,28 @@ class ReaderSettingsActivity : Activity() {
         val details = TextView(this).apply {
             setTextColor(p.primaryText)
             setPadding(d(20), d(14), d(20), d(10))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        val requestKey = status.requestKey
+        downloadPopupRequestKey = requestKey
         downloadPopupText = details
         downloadPopup = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(this, prefs.theme)
                 .setTitle(status.title)
                 .setView(details)
+                .setNeutralButton(tr("Скасувати завантаження", "Cancel download"), null)
                 .setNegativeButton(tr("Приховати", "Hide"), null),
             prefs.theme,
         ).apply {
+            getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (requestKey != null && ModelDownloadService.cancelActive(requestKey)) {
+                    renderDownloadStatus(ModelDownloadService.status)
+                }
+            }
             setOnDismissListener {
                 downloadPopup = null
                 downloadPopupText = null
+                downloadPopupRequestKey = null
             }
         }
         renderDownloadStatus(status)
@@ -1601,6 +1623,7 @@ class ReaderSettingsActivity : Activity() {
             thumb.layoutParams = thumbLp
         }
 
+        track.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         track.addView(thumb, thumbLp)
         renderSwitch()
 
@@ -1625,6 +1648,19 @@ class ReaderSettingsActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = listOfNotNull(label, subtitle).joinToString(", ")
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Switch::class.java.name
+                    info.isCheckable = true
+                    info.isChecked = checked
+                }
+            }
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(12) })
             addView(track, LinearLayout.LayoutParams(d(46), d(26)))
             setOnClickListener {
@@ -1643,35 +1679,50 @@ class ReaderSettingsActivity : Activity() {
     ): LinearLayout {
         val valTv = TextView(this).apply {
             text = valueText()
+            contentDescription = "$label, ${valueText()}"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(p.primaryText)
             gravity = Gravity.CENTER
             minWidth = d(40)
         }
-        fun roundBtn(sym: String, action: () -> Unit): TextView = TextView(this).apply {
+        fun roundBtn(sym: String, description: String, action: () -> Unit): TextView = android.widget.Button(this).apply {
             text = sym
             textSize = 18f
             gravity = Gravity.CENTER
+            contentDescription = description
+            setPadding(0, 0, 0, 0)
+            minWidth = d(48)
+            minHeight = d(48)
             setTextColor(p.primaryText)
             background = UiTheme.circle(p.inlineHighlightBg)
             setOnClickListener {
                 action()
                 valTv.text = valueText()
+                valTv.contentDescription = "$label, ${valueText()}"
             }
         }
-        return LinearLayout(this).apply {
+        val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
+            addView(roundBtn("−", tr("Зменшити: $label", "Decrease $label"), onMinus), LinearLayout.LayoutParams(d(48), d(48)).apply { rightMargin = d(8) })
+            addView(roundBtn("+", tr("Збільшити: $label", "Increase $label"), onPlus), LinearLayout.LayoutParams(d(48), d(48)))
+        }
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        return LinearLayout(this).apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(11), d(14), d(11))
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
                 setTextColor(p.primaryText)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
-            addView(roundBtn("−", onMinus), LinearLayout.LayoutParams(d(32), d(32)).apply { rightMargin = d(8) })
-            addView(roundBtn("+", onPlus), LinearLayout.LayoutParams(d(32), d(32)))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+               else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(controls, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
         }
     }
 
@@ -1688,34 +1739,45 @@ class ReaderSettingsActivity : Activity() {
         currentTypeface: (() -> Typeface)? = null,
         onPicked: (String) -> Unit,
     ): LinearLayout {
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        val row = LinearLayout(this)
         val value = TextView(this).apply {
             text = currentLabel()
             textSize = 13f
             setTextColor(p.primaryText)
-            maxWidth = d(resources.configuration.screenWidthDp / 2).coerceAtLeast(d(72))
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
+            if (!stacked) {
+                maxWidth = d(resources.configuration.screenWidthDp / 2).coerceAtLeast(d(72))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
             currentTypeface?.invoke()?.let { typeface = it }
         }
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             background = UiTheme.rounded(p.inlineHighlightBg, d(10).toFloat())
             setPadding(d(12), d(7), d(12), d(7))
-            addView(value)
+            addView(value, if (stacked) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                else LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(ImageView(context).apply {
                 setImageResource(R.drawable.ic_chevron_down)
                 setColorFilter(p.primaryText)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(d(16), d(16)).apply { marginStart = d(6) })
         }
+        fun updateDescription() {
+            row.contentDescription = listOfNotNull(label, currentLabel(), subtitle).joinToString(", ")
+        }
         fun pick(key: String) {
             onPicked(key)
             value.text = currentLabel()
             currentTypeface?.invoke()?.let { value.typeface = it }
+            updateDescription()
         }
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
@@ -1730,15 +1792,26 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        return row.apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                }
+            }
             setPadding(d(16), d(12), d(14), d(12))
-            addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(chip)
+            addView(textCol, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+                else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(chip, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
+            updateDescription()
             setOnClickListener {
+                val selected = selectedKey?.invoke() ?: options.firstOrNull { it.second == currentLabel() }?.first
                 if (itemIcon != null) {
-                    val selected = selectedKey?.invoke()
                     UiTheme.showIconMenuDialog(
                         this@ReaderSettingsActivity,
                         prefs.theme,
@@ -1753,12 +1826,17 @@ class ReaderSettingsActivity : Activity() {
                                 subtitleTypeface = itemTypeface?.invoke(key),
                             ) { pick(key) }
                         },
+                        cancelLabel = tr("Скасувати", "Cancel"),
                     )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
                     val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
                         .setTitle(label)
-                        .setItems(labels) { _, which -> pick(options[which].first) }
+                        .setSingleChoiceItems(labels, options.indexOfFirst { it.first == selected }) { dialog, which ->
+                            dialog.dismiss()
+                            pick(options[which].first)
+                        }
+                        .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     UiTheme.showThemedDialog(builder, prefs.theme)
                 }
             }
@@ -1793,14 +1871,18 @@ class ReaderSettingsActivity : Activity() {
             textSize = 14f
             setTextColor(p.accentBlue)
         }
+        var hasActiveDownload = false
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
             addView(action)
+            minimumHeight = d(48)
+            isFocusable = true
             setOnClickListener {
-                if (addon == null || canRequestAddonDownload(addon)) onClick()
+                if (hasActiveDownload) showDownloadDetails()
+                else if (addon == null || canRequestAddonDownload(addon)) onClick()
             }
         }
         if (addon != null) {
@@ -1814,24 +1896,28 @@ class ReaderSettingsActivity : Activity() {
             val stackedAction = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) }
             addonDownloadRows[addon] = {
                 val downloadState = ModelDownloadService.addonDownloadState(this, addon)
+                hasActiveDownload = downloadState == AddonDownloadState.DOWNLOADING
+                val cancelling = hasActiveDownload && ModelDownloadService.status?.cancelling == true
                 val state = when (downloadState) {
                     AddonDownloadState.AVAILABLE -> trailing
                     AddonDownloadState.QUEUED -> tr("У черзі", "Queued")
-                    AddonDownloadState.DOWNLOADING -> tr("Завантажується", "Downloading")
+                    AddonDownloadState.DOWNLOADING -> if (cancelling) tr("Скасування…", "Cancelling…") else tr("Завантажується", "Downloading")
                     AddonDownloadState.INSTALLED -> tr("Встановлено", "Installed")
                 }
                 val actionable = downloadState == AddonDownloadState.AVAILABLE
-                val orientation = if (actionable) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                val compact = actionable && resources.configuration.fontScale < 1.3f && resources.configuration.screenWidthDp >= 360
+                val orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
                 if (row.orientation != orientation) {
                     row.orientation = orientation
-                    textCol.layoutParams = if (actionable) horizontalText else stackedText
-                    action.layoutParams = if (actionable) horizontalAction else stackedAction
+                    textCol.layoutParams = if (compact) horizontalText else stackedText
+                    action.layoutParams = if (compact) horizontalAction else stackedAction
                 }
                 if (action.text.toString() != state) action.text = state
-                row.isEnabled = actionable
-                row.isClickable = actionable
+                row.isEnabled = actionable || hasActiveDownload
+                row.isClickable = actionable || hasActiveDownload
                 action.setTextColor(if (actionable) p.accentBlue else p.secondaryText)
-                val description = listOfNotNull(label, subtitle, state.removeSuffix(" ›")).joinToString(", ")
+                val description = listOfNotNull(label, subtitle, state.removeSuffix(" ›"),
+                    if (hasActiveDownload) tr("Деталі завантаження", "Download details") else null).joinToString(", ")
                 if (row.contentDescription != description) row.contentDescription = description
             }
             addonDownloadRows.getValue(addon).invoke()

@@ -291,6 +291,7 @@ object UiTheme {
 
         col.addView(TextView(activity).apply {
             text = title
+            isAccessibilityHeading = true
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(p.primaryText)
@@ -312,10 +313,12 @@ object UiTheme {
                     dialog.dismiss()
                     item.onClick()
                 }
-                item.checked?.let { checked ->
-                    accessibilityDelegate = object : View.AccessibilityDelegate() {
-                        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                            super.onInitializeAccessibilityNodeInfo(host, info)
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.className = if (item.checked != null) android.widget.RadioButton::class.java.name
+                            else android.widget.Button::class.java.name
+                        item.checked?.let { checked ->
                             info.isCheckable = true
                             info.isChecked = checked
                         }
@@ -359,7 +362,7 @@ object UiTheme {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setColorFilter(if (item.checked) p.accentBlue else p.mutedText)
-                    alpha = if (item.checked) 1f else 0.25f
+                    alpha = if (item.checked) 1f else 0f
                 }
                 row.addView(checkIv, LinearLayout.LayoutParams(d(20), d(20)).apply { leftMargin = d(8) })
             }
@@ -481,6 +484,7 @@ object UiTheme {
         drawableRes: Int,
         padDp: Int = 8,
         tagName: String = "tb_icon",
+        description: String? = null,
         onClick: (() -> Unit)? = null,
     ): ImageView {
         val dp = context.resources.displayMetrics.density
@@ -490,7 +494,12 @@ object UiTheme {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(pad, pad, pad, pad)
             tag = tagName
+            contentDescription = description
+            tooltipText = description
             if (onClick != null) {
+                isFocusable = true
+                minimumWidth = (48 * dp).toInt()
+                minimumHeight = (48 * dp).toInt()
                 val out = TypedValue()
                 if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, out, true)) {
                     setBackgroundResource(out.resourceId)

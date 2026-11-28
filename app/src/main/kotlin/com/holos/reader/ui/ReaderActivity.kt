@@ -220,6 +220,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var blocksListView: ListView
     private lateinit var blocksAdapter: BlocksAdapter
     private lateinit var scrubberPreviewList: ListView
+    private lateinit var scrubberPreviewStatus: TextView
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
     private val scrubberPreview = BookScrubberPreview()
     private var scrubberChapter: Pair<Int, List<ReaderBlock>>? = null
@@ -244,8 +245,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var bookScrubberView: BookScrubberView
     private lateinit var scrubUndoBtn: ImageView
     private lateinit var scrubRedoBtn: ImageView
-    private val navBackStack = ArrayDeque<Pair<Int, Int>>()
-    private val navForwardStack = ArrayDeque<Pair<Int, Int>>()
+    private val navigationHistory = ReaderNavigationHistory()
 
     private val dp get() = resources.displayMetrics.density
     private fun d(v: Int): Int = (v * dp).toInt()
@@ -446,10 +446,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(12), d(6), d(12), d(6))
             topBookmarkBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_bookmark, padDp = 8, tagName = "bm_icon") { toggleCurrentBookmark() }
-            addView(topBookmarkBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(toolbarIcon("А́") { startActivity(Intent(this@ReaderActivity, StressEditorActivity::class.java)) }, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8) { showReaderMenu() }, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_close, padDp = 8) { finish() }, LinearLayout.LayoutParams(0, d(40), 1f))
+            addView(topBookmarkBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(toolbarIcon("А́") { startActivity(Intent(this@ReaderActivity, StressEditorActivity::class.java)) }.apply { contentDescription = tr("Редактор наголосів", "Stress editor") }, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8, description = tr("Меню читання", "Reader menu")) { showReaderMenu() }, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_close, padDp = 8, description = tr("Закрити книгу", "Close book")) { finish() }, LinearLayout.LayoutParams(0, d(48), 1f))
         }
 
         subtleHeaderTv = TextView(this).apply {
@@ -552,12 +552,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             visibility = View.GONE
             adapter = scrubberPreviewAdapter
         }
+        scrubberPreviewStatus = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 16f
+            setPadding(d(24), d(24), d(24), d(24))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+        }
         val chapterPullArea = FrameLayout(this).apply {
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = d(8)
             })
             addView(scrubberPreviewList, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(scrubberPreviewStatus, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         readerCanvas.addView(chapterPullArea, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         readerCanvas.addView(footerCounterTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -573,14 +581,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(12), d(6), d(12), d(8))
-            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8) { closeAllBottomPanels(); openTocSheet(0) }, LinearLayout.LayoutParams(0, d(40), 1f))
-            bottomSunBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_palette, padDp = 8, tagName = "sun_icon") { toggleLightThemeBar() }
-            addView(bottomSunBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            bottomScrubberBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_scrubber, padDp = 8, tagName = "scrubber_icon") { toggleBookScrubberBar() }
-            addView(bottomScrubberBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            bottomFontBtn = toolbarIcon("A") { toggleQuickFontBar() }.apply { tag = "font_icon" }
-            addView(bottomFontBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_headphones, padDp = 8) { closeAllBottomPanels(); openAudioSheet() }, LinearLayout.LayoutParams(0, d(40), 1f))
+            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8, description = tr("Зміст і закладки", "Contents and bookmarks")) { closeAllBottomPanels(); openTocSheet(0) }, LinearLayout.LayoutParams(0, d(48), 1f))
+            bottomSunBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_palette, padDp = 8, tagName = "sun_icon", description = tr("Яскравість і тема", "Brightness and theme")) { toggleLightThemeBar() }
+            addView(bottomSunBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            bottomScrubberBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_scrubber, padDp = 8, tagName = "scrubber_icon", description = tr("Позиція в книзі", "Book position")) { toggleBookScrubberBar() }
+            addView(bottomScrubberBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            bottomFontBtn = toolbarIcon("A") { toggleQuickFontBar() }.apply { tag = "font_icon"; contentDescription = tr("Шрифт і відступи", "Font and spacing") }
+            addView(bottomFontBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_headphones, padDp = 8, description = tr("Керування озвученням", "Narration controls")) { closeAllBottomPanels(); openAudioSheet() }, LinearLayout.LayoutParams(0, d(48), 1f))
         }
 
         lightThemeBar = buildLightThemeBar().apply { visibility = View.GONE }
@@ -705,15 +713,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(miniChapterTv)
         }
 
-        val prevBtn = UiTheme.iconView(this, R.drawable.ic_skip_prev, padDp = 6, tagName = "tb_icon") { jumpBlock(-1) }
+        val prevBtn = UiTheme.iconView(this, R.drawable.ic_skip_prev, padDp = 6, tagName = "tb_icon", description = tr("Попередній абзац", "Previous paragraph")) { jumpBlock(-1) }
         miniPlayBtn = ImageView(this).apply {
             setImageResource(R.drawable.ic_play)
+            contentDescription = tr("Відтворити", "Play")
+            isFocusable = true
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(d(10), d(10), d(10), d(10))
             setOnClickListener { togglePlayPause() }
         }
-        val nextBtn = UiTheme.iconView(this, R.drawable.ic_skip_next, padDp = 6, tagName = "tb_icon") { jumpBlock(+1) }
-        val closeBtn = UiTheme.iconView(this, R.drawable.ic_close, padDp = 6, tagName = "tb_icon") {
+        val nextBtn = UiTheme.iconView(this, R.drawable.ic_skip_next, padDp = 6, tagName = "tb_icon", description = tr("Наступний абзац", "Next paragraph")) { jumpBlock(+1) }
+        val closeBtn = UiTheme.iconView(this, R.drawable.ic_close, padDp = 6, tagName = "tb_icon", description = tr("Зупинити озвучення", "Stop narration")) {
             controller.stop()
             ReaderAudioService.stop(this)
             miniPlayerPill.visibility = View.GONE
@@ -726,18 +736,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             elevation = d(6).toFloat()
             addView(miniCoverImg, LinearLayout.LayoutParams(d(38), d(38)))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(prevBtn, LinearLayout.LayoutParams(d(34), d(34)))
-            addView(miniPlayBtn, LinearLayout.LayoutParams(d(40), d(40)).apply {
-                leftMargin = d(4); rightMargin = d(4)
-            })
-            addView(nextBtn, LinearLayout.LayoutParams(d(34), d(34)))
-            addView(closeBtn, LinearLayout.LayoutParams(d(32), d(32)))
+            addView(prevBtn, LinearLayout.LayoutParams(d(48), d(48)))
+            addView(miniPlayBtn, LinearLayout.LayoutParams(d(48), d(48)))
+            addView(nextBtn, LinearLayout.LayoutParams(d(48), d(48)))
+            addView(closeBtn, LinearLayout.LayoutParams(d(48), d(48)))
             setOnClickListener { openAudioSheet() }
         }
     }
 
     private fun toolbarIcon(symbol: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = symbol
+        isFocusable = true
+        minimumWidth = d(48)
+        minimumHeight = d(48)
         textSize = 18f
         gravity = Gravity.CENTER
         tag = "tb_icon"
@@ -908,6 +919,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         targetFragment: String? = null,
         targetExcerpt: String? = null,
         playbackNotBeforeMs: Long = 0,
+        onCommitted: (() -> Unit)? = null,
     ) {
         val b = book ?: return
         val session = epubSession ?: return
@@ -921,6 +933,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         cancelDelayedChapterPlayback()
         controller.stop()
         chapterLoadPending = true
+        refreshBookScrubberUi()
         val loadGen = chapterLoadGen.incrementAndGet()
         bgExecutor.execute {
             val (parsedChapter, nextLinear, previousLinear) = try {
@@ -949,6 +962,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (chapterLoadGen.get() != loadGen || isFinishing || isDestroyed) return@runOnUiThread
                 chapterLoadPending = false
                 if (blocks == null) {
+                    refreshBookScrubberUi()
                     Toast.makeText(
                         this,
                         AppStrings.t(this, "Не вдалося прочитати розділ", "Failed to read chapter"),
@@ -1039,6 +1053,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 updateBookmarkIcon()
+                onCommitted?.invoke()
                 refreshBookScrubberUi()
                 if (audioSheet.isVisible()) {
                     audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
@@ -1188,6 +1203,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (!isPlaying) followAudio = true
             updateFollowAudioChip()
             miniPlayBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
+            miniPlayBtn.contentDescription = if (isPlaying && !isPaused) tr("Пауза", "Pause") else tr("Відтворити", "Play")
             if (audioSheet.isVisible()) {
                 audioSheet.updateState(activeBlockIndex, isPlaying, isPaused)
             }
@@ -1481,6 +1497,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book ?: return
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val isBookmarked = db.findBookmarkId(b.id, chapterIndex, idx) != null
+        topBookmarkBtn.contentDescription = if (isBookmarked) tr("Видалити закладку", "Remove bookmark") else tr("Додати закладку", "Add bookmark")
         val p = UiTheme.palette(prefs.theme)
         if (isBookmarked) {
             topBookmarkBtn.setImageResource(R.drawable.ic_bookmark_filled)
@@ -1825,6 +1842,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun buildLightThemeBar(): LinearLayout {
         val initBri = if (prefs.readerBrightness < 0f) 50f else (prefs.readerBrightness * 100f).coerceIn(1f, 100f)
         brightnessSlider = PillSliderView(this).apply {
+            contentDescription = tr("Яскравість", "Brightness")
+            accessibilityValueFormatter = { "${it.roundToInt()}%" }
             minValue = 1f
             maxValue = 100f
             step = 1f
@@ -1839,6 +1858,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             onValueCommitted = { v ->
                 prefs.readerBrightness = (v / 100f).coerceIn(0.01f, 1.0f)
+            }
+            onValueCancelled = {
+                // Preserve system-controlled brightness when an uncommitted drag is cancelled.
+                window.attributes = window.attributes.apply { screenBrightness = prefs.readerBrightness }
             }
         }
 
@@ -1883,7 +1906,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isClickable = true
             elevation = d(8).toFloat()
             setPadding(d(16), d(16), d(16), d(12))
-            addView(brightnessSlider, LinearLayout.LayoutParams(MATCH_PARENT, d(46)))
+            addView(brightnessSlider, LinearLayout.LayoutParams(MATCH_PARENT, d(48)))
             addView(lightColorLabelTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(themeScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -1891,6 +1914,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun buildQuickFontBar(): LinearLayout {
         quickFontSlider = PillSliderView(this).apply {
+            contentDescription = tr("Розмір шрифту", "Font size")
             minValue = 14f
             maxValue = 28f
             step = 1f
@@ -1910,6 +1934,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         quickMarginSlider = PillSliderView(this).apply {
+            contentDescription = tr("Бічні відступи", "Side margins")
+            accessibilityValueFormatter = { it.roundToInt().toString() }
             minValue = 8f
             maxValue = 40f
             step = 2f
@@ -1932,6 +1958,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         quickLineSlider = PillSliderView(this).apply {
+            contentDescription = tr("Міжрядковий інтервал", "Line spacing")
+            accessibilityValueFormatter = { String.format(java.util.Locale.getDefault(), "%.1f", it) }
             minValue = 1.1f
             maxValue = 2.0f
             step = 0.1f
@@ -1953,9 +1981,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         val dualRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(quickMarginSlider, LinearLayout.LayoutParams(0, d(46), 1f).apply { rightMargin = d(10) })
-            addView(quickLineSlider, LinearLayout.LayoutParams(0, d(46), 1f))
+            val stacked = resources.configuration.fontScale >= 1.3f
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            addView(quickMarginSlider, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, d(48)).apply { bottomMargin = d(8) }
+                else LinearLayout.LayoutParams(0, d(48), 1f).apply { rightMargin = d(10) })
+            addView(quickLineSlider, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, d(48))
+                else LinearLayout.LayoutParams(0, d(48), 1f))
         }
 
         moreSettingsIcon = ImageView(this).apply {
@@ -1984,7 +2015,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isClickable = true
             elevation = d(8).toFloat()
             setPadding(d(16), d(16), d(16), d(8))
-            addView(quickFontSlider, LinearLayout.LayoutParams(MATCH_PARENT, d(46)).apply { bottomMargin = d(14) })
+            addView(quickFontSlider, LinearLayout.LayoutParams(MATCH_PARENT, d(48)).apply { bottomMargin = d(14) })
             addView(dualRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(moreSettingsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -2243,20 +2274,30 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ) {
         val total = book?.chapterCount ?: return
         val clamped = targetChapter.coerceIn(0, (total - 1).coerceAtLeast(0))
-        navBackStack.addLast(origin ?: (chapterIndex to currentAnchorBlock()))
-        if (navBackStack.size > 30) navBackStack.removeFirst()
-        navForwardStack.clear()
-        loadChapter(clamped, scrollToBlock = targetBlock, autoPlay = controller.isPlaying && !controller.isPaused, targetFraction = targetFraction)
+        val previous = origin ?: (chapterIndex to viewportBlockIndex)
+        loadChapter(
+            clamped,
+            scrollToBlock = targetBlock,
+            autoPlay = controller.isPlaying && !controller.isPaused,
+            targetFraction = targetFraction,
+            onCommitted = {
+                if (previous != (chapterIndex to viewportBlockIndex)) navigationHistory.record(previous)
+            },
+        )
     }
 
     private fun jumpToGlobalPage(targetZeroBasedPage: Int, origin: Pair<Int, Int>? = null) {
+        if (!contentCommitted || chapterLoadPending) return
         val target = bookScrubberTarget(targetZeroBasedPage, totalBookPages, chapterStartPages) ?: return
         val targetCh = target.chapter
         if (targetCh == chapterIndex && currentBlocks.isNotEmpty()) {
-            navBackStack.addLast(origin ?: (chapterIndex to viewportBlockIndex.coerceIn(0, currentBlocks.lastIndex)))
-            if (navBackStack.size > 30) navBackStack.removeFirst()
-            navForwardStack.clear()
+            val previous = origin ?: (chapterIndex to viewportBlockIndex.coerceIn(0, currentBlocks.lastIndex))
             val blk = target.blockIndex(currentBlocks.size)
+            if (previous == (chapterIndex to blk)) {
+                refreshBookScrubberUi()
+                return
+            }
+            navigationHistory.record(previous)
             viewportBlockIndex = blk
             blocksListView.setSelection(blk)
             saveProgress(blk, com.holos.reader.tts.ProgressEvent.NAVIGATION)
@@ -2296,6 +2337,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             showScrubberPreview(blocks, target)
             return
         }
+        showScrubberPreviewStatus(tr("Завантаження сторінки…", "Loading page…"))
         if (scrubberPreviewLoading) return
         val session = epubSession ?: return
         val bookId = book?.id ?: return
@@ -2317,12 +2359,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     showScrubberPreview(parsed, latest)
                 } else if (latest == null) {
                     scheduleScrubberPreview()
+                } else {
+                    showScrubberPreviewStatus(tr(
+                        "Не вдалося переглянути сторінку. Поверніться назад або виберіть іншу.",
+                        "Could not preview this page. Go back or choose another page.",
+                    ))
                 }
             }
         }
     }
 
+    private fun showScrubberPreviewStatus(message: String) {
+        val palette = UiTheme.palette(prefs.theme)
+        scrubberPreviewList.visibility = View.GONE
+        scrubberPreviewStatus.apply {
+            text = message
+            setTextColor(palette.secondaryText)
+            setBackgroundColor(palette.canvasBg)
+            visibility = View.VISIBLE
+        }
+    }
+
     private fun showScrubberPreview(blocks: List<ReaderBlock>, target: BookScrubberTarget) {
+        scrubberPreviewStatus.visibility = View.GONE
         if (scrubberPreviewAdapter.previewBlocks !== blocks) {
             scrubberPreviewAdapter.previewBlocks = blocks
             scrubberPreviewAdapter.notifyDataSetChanged()
@@ -2340,6 +2399,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         readerUiHandler.removeCallbacks(drawScrubberPreview)
         scrubberChapter = null
         scrubberPreviewList.visibility = View.GONE
+        scrubberPreviewStatus.visibility = View.GONE
         scrubberPreviewAdapter.previewBlocks = emptyList()
         scrubberPreviewAdapter.notifyDataSetChanged()
         if (::bookScrubberView.isInitialized) bookScrubberView.abortDrag()
@@ -2365,6 +2425,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         bookScrubberView = BookScrubberView(this).apply {
+            contentDescription = tr("Позиція в книзі", "Book position")
             onDragStarted = {
                 val allowed = contentCommitted && !chapterLoadPending
                 if (allowed) {
@@ -2390,7 +2451,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             jumpToGlobalPage((currentGlobalPageIndex() - 1 - 10).coerceAtLeast(0))
         }
         val prevBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 8, tagName = "scrub_nav") {
-            if (blocksListView.firstVisiblePosition > 0) {
+            if (blocksListView.canScrollVertically(-1)) {
                 blocksListView.smoothScrollBy(-(blocksListView.height * 0.85f).toInt(), 180)
             } else {
                 book?.let { db.findNextLinearChapter(it.id, chapterIndex, -1) }?.let {
@@ -2398,23 +2459,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
             }
         }
-        scrubUndoBtn = UiTheme.iconView(this, R.drawable.ic_undo, padDp = 8, tagName = "scrub_undo") {
-            if (navBackStack.isNotEmpty()) {
-                val (prevCh, prevBlk) = navBackStack.removeLast()
-                navForwardStack.addLast(chapterIndex to currentAnchorBlock())
-                loadChapter(prevCh, scrollToBlock = prevBlk, autoPlay = controller.isPlaying && !controller.isPaused)
+        fun moveThroughHistory(undo: Boolean) {
+            if (!contentCommitted || chapterLoadPending) return
+            val origin = chapterIndex to viewportBlockIndex
+            val move = if (undo) navigationHistory.undo(origin) else navigationHistory.redo(origin)
+            if (move != null) {
+                loadChapter(
+                    move.destination.first,
+                    scrollToBlock = move.destination.second,
+                    autoPlay = controller.isPlaying && !controller.isPaused,
+                    onCommitted = { navigationHistory.commit(move) },
+                )
             }
+        }
+        scrubUndoBtn = UiTheme.iconView(this, R.drawable.ic_undo, padDp = 8, tagName = "scrub_undo") {
+            moveThroughHistory(undo = true)
         }
         scrubRedoBtn = UiTheme.iconView(this, R.drawable.ic_redo, padDp = 8, tagName = "scrub_redo") {
-            if (navForwardStack.isNotEmpty()) {
-                val (nextCh, nextBlk) = navForwardStack.removeLast()
-                navBackStack.addLast(chapterIndex to currentAnchorBlock())
-                loadChapter(nextCh, scrollToBlock = nextBlk, autoPlay = controller.isPlaying && !controller.isPaused)
-            }
+            moveThroughHistory(undo = false)
         }
         val nextBtn = UiTheme.iconView(this, R.drawable.ic_chevron_right, padDp = 8, tagName = "scrub_nav") {
-            val maxPos = currentBlocks.size
-            if (blocksListView.lastVisiblePosition < maxPos) {
+            if (blocksListView.canScrollVertically(1)) {
                 blocksListView.smoothScrollBy((blocksListView.height * 0.85f).toInt(), 180)
             } else {
                 nextLinearChapterIndex?.let { navigateWithHistory(it, 0) }
@@ -2424,15 +2489,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             jumpToGlobalPage((currentGlobalPageIndex() - 1 + 10).coerceAtMost((totalBookPages - 1).coerceAtLeast(0)))
         }
 
+        firstBtn.contentDescription = tr("Назад на 10 сторінок", "Back 10 pages")
+        prevBtn.contentDescription = tr("Попередня сторінка", "Previous page")
+        scrubUndoBtn.contentDescription = tr("Скасувати перехід", "Undo navigation")
+        scrubRedoBtn.contentDescription = tr("Повторити перехід", "Redo navigation")
+        nextBtn.contentDescription = tr("Наступна сторінка", "Next page")
+        lastBtn.contentDescription = tr("Вперед на 10 сторінок", "Forward 10 pages")
+
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(firstBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(prevBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(scrubUndoBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(scrubRedoBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(nextBtn, LinearLayout.LayoutParams(0, d(40), 1f))
-            addView(lastBtn, LinearLayout.LayoutParams(0, d(40), 1f))
+            addView(firstBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(prevBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(scrubUndoBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(scrubRedoBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(nextBtn, LinearLayout.LayoutParams(0, d(48), 1f))
+            addView(lastBtn, LinearLayout.LayoutParams(0, d(48), 1f))
         }
 
         return LinearLayout(this).apply {
@@ -2459,6 +2531,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         scrubberCounterTv.background = UiTheme.rounded(p.cardBg, d(18).toFloat())
         scrubberCounterTv.setTextColor(p.primaryText)
         bookScrubberView.applyPalette(p)
+        val navigationReady = contentCommitted && !chapterLoadPending
+        bookScrubberView.isEnabled = navigationReady && total > 1
         if (scrubberPreview.active == null) {
             scrubberCounterTv.text = "$curPage / $total"
             bookScrubberView.setPosition(curPage - 1, total)
@@ -2469,10 +2543,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val c = vg.getChildAt(i)
                 if (c is ImageView) {
                     when (c.tag) {
-                        "scrub_nav" -> c.setColorFilter(p.primaryText)
-                        "scrub_undo" -> c.setColorFilter(if (navBackStack.isNotEmpty()) p.primaryText else p.mutedText)
-                        "scrub_redo" -> c.setColorFilter(if (navForwardStack.isNotEmpty()) p.primaryText else p.mutedText)
+                        "scrub_nav" -> c.isEnabled = navigationReady
+                        "scrub_undo" -> c.isEnabled = navigationReady && navigationHistory.canUndo
+                        "scrub_redo" -> c.isEnabled = navigationReady && navigationHistory.canRedo
                     }
+                    c.setColorFilter(if (c.isEnabled) p.primaryText else p.mutedText)
                 } else if (c is ViewGroup) {
                     tintNav(c)
                 }
@@ -2567,20 +2642,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         override fun performClick(): Boolean = super.performClick()
 
-        private fun stepTo(target: Int) {
+        private fun stepTo(target: Int): Boolean {
+            if (!isEnabled || dragging) return false
             val clamped = target.coerceIn(0, (totalCount - 1).coerceAtLeast(0))
-            if (clamped != currentIndex) {
-                currentIndex = clamped
-                invalidate()
-                onChapterLive?.invoke(currentIndex, totalCount)
-                onChapterCommitted?.invoke(currentIndex)
-            }
+            if (clamped == currentIndex || onDragStarted?.invoke() == false) return false
+            currentIndex = clamped
+            invalidate()
+            onChapterLive?.invoke(currentIndex, totalCount)
+            onChapterCommitted?.invoke(currentIndex)
+            sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED)
+            return true
         }
 
-        override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean = when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MINUS -> { stepTo(currentIndex - 1); true }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PLUS -> { stepTo(currentIndex + 1); true }
-            else -> super.onKeyDown(keyCode, event)
+        override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+            if (!isEnabled) return super.onKeyDown(keyCode, event)
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MINUS -> stepTo(currentIndex - 1)
+                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PLUS -> stepTo(currentIndex + 1)
+                KeyEvent.KEYCODE_MOVE_HOME -> stepTo(0)
+                KeyEvent.KEYCODE_MOVE_END -> stepTo(totalCount - 1)
+                else -> super.onKeyDown(keyCode, event)
+            }
         }
 
         override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
@@ -2588,28 +2670,38 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             info.className = android.widget.SeekBar::class.java.name
             info.rangeInfo = android.view.accessibility.AccessibilityNodeInfo.RangeInfo.obtain(
                 android.view.accessibility.AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT,
-                0f,
-                (totalCount - 1).coerceAtLeast(0).toFloat(),
-                currentIndex.toFloat(),
+                1f,
+                totalCount.toFloat(),
+                (currentIndex + 1).toFloat(),
             )
-            info.isScrollable = totalCount > 1
-            if (currentIndex < totalCount - 1) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
-            if (currentIndex > 0) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
-            info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
+            val position = AppStrings.t(context, "Сторінка ${currentIndex + 1} із $totalCount", "Page ${currentIndex + 1} of $totalCount")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) info.stateDescription = position
+            else info.text = position
+            info.isScrollable = isEnabled && totalCount > 1
+            if (isEnabled) {
+                if (currentIndex < totalCount - 1) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                if (currentIndex > 0) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
+            }
         }
 
-        override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = when (action) {
-            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> { stepTo(currentIndex + 1); true }
-            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> { stepTo(currentIndex - 1); true }
-            android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id -> {
-                val target = arguments?.getFloat(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, currentIndex.toFloat()) ?: currentIndex.toFloat()
-                stepTo(target.roundToInt())
-                true
+        override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+            if (!isEnabled) return super.performAccessibilityAction(action, arguments)
+            return when (action) {
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> stepTo(currentIndex + 1)
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> stepTo(currentIndex - 1)
+                android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id -> {
+                    val key = android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE
+                    val target = arguments?.takeIf { it.containsKey(key) }?.getFloat(key)
+                    if (target == null || !target.isFinite()) false
+                    else stepTo(target.coerceIn(1f, totalCount.toFloat()).roundToInt() - 1)
+                }
+                else -> super.performAccessibilityAction(action, arguments)
             }
-            else -> super.performAccessibilityAction(action, arguments)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!isEnabled) return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (onDragStarted?.invoke() == false) return false
@@ -2642,7 +2734,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     currentIndex = indexForX(event.x)
                     invalidate()
                     performClick()
-                    onChapterCommitted?.invoke(currentIndex)
+                    if (currentIndex == indexAtDown) onDragCancelled?.invoke()
+                    else {
+                        onChapterCommitted?.invoke(currentIndex)
+                        sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED)
+                    }
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
