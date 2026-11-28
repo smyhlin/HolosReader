@@ -768,14 +768,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             var lastTrackSample = 0L
             var emptySince = 0L
 
-            fun sampleTrack(blockIndex: Int): Long {
+            fun sampleTrack(blockIndex: Int, consumerPendingFrames: Int): Long {
                 if (!TtsDiagnostics.ENABLED) return -1L
                 val now = TtsDiagnostics.now()
                 if (lastTrackSample != 0L && now - lastTrackSample < 250_000_000L) return -1L
                 lastTrackSample = now
                 val played = try { track.playbackHeadPosition } catch (_: Exception) { null }
                 val queued = played?.let { audioTrackQueuedFramesEstimate(totalFramesWritten, it) } ?: -1L
-                TtsDiagnostics.event(TtsTraceStage.TRACK_SAMPLE, blockIndex, queued, sampleRate.toLong(), queue.size.toLong())
+                val packets = queue.toTypedArray()
+                val queuedPcm = packets.sumOf { if (it is Packet.Audio) it.samples.size.toLong() else 0L }
+                TtsDiagnostics.trackSample(
+                    blockIndex, sampleRate, totalFramesWritten, played?.toLong()?.and(0xFFFF_FFFFL) ?: -1L,
+                    queued, packets.size, queuedPcm, consumerPendingFrames,
+                )
                 val count = try { track.underrunCount } catch (_: Exception) { lastLoggedUnderruns }
                 val delta = (count - lastLoggedUnderruns).coerceAtLeast(0)
                 if (delta > 0) {
@@ -908,7 +913,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
             }
 
-            fun writeAudioPacket(ap: Packet.Audio): Boolean {
+            fun writeAudioPacket(ap: Packet.Audio, laterPrefillFrames: Int = 0): Boolean {
                 if (ap.blockIndex != lastEnqueuedBlock) {
                     lastEnqueuedBlock = ap.blockIndex
                     val txt = blocks.getOrNull(ap.blockIndex)?.text.orEmpty()
@@ -943,7 +948,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 firstWrite = false
                                 TtsDiagnostics.event(TtsTraceStage.FIRST_WRITE, ap.blockIndex, totalFramesWritten, sampleRate.toLong())
                             }
-                            sampleTrack(ap.blockIndex)
+                            sampleTrack(ap.blockIndex, laterPrefillFrames + total - offset)
                         }
                     }
                 }
@@ -957,15 +962,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 synchronized(trackLock) {
                     if (currentTrack === track) trackWaitingForPcm = false
                 }
+                var laterPrefillFrames = if (TtsDiagnostics.ENABLED) prebuffer.frames else 0
                 for (packet in prebuffer.packets) {
                     if (!isCurrent(gen, sessionCancel)) return false
                     when (packet) {
-                        is Packet.Audio -> if (!writeAudioPacket(packet)) {
-                            if (isCurrent(gen, sessionCancel)) {
-                                listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
-                                sessionCancel.set(true)
+                        is Packet.Audio -> {
+                            if (TtsDiagnostics.ENABLED) laterPrefillFrames -= packet.samples.size
+                            if (!writeAudioPacket(packet, laterPrefillFrames)) {
+                                if (isCurrent(gen, sessionCancel)) {
+                                    listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
+                                    sessionCancel.set(true)
+                                }
+                                return false
                             }
-                            return false
                         }
                         is Packet.BlockEnd -> lastEnqueuedBlock = -1
                         Packet.ChapterEnd -> Unit
@@ -1008,7 +1017,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     if (TtsDiagnostics.ENABLED) {
                         if (packet == null) {
                             if (emptySince == 0L) emptySince = takeStarted
-                            val estimate = sampleTrack(lastEnqueuedBlock)
+                            val estimate = sampleTrack(lastEnqueuedBlock, prebuffer.frames)
                             TtsDiagnostics.event(
                                 TtsTraceStage.QUEUE_EMPTY, lastEnqueuedBlock,
                                 (TtsDiagnostics.now() - emptySince) / 1_000, estimate,
@@ -1060,7 +1069,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                     isScreenInteractive(), perfEmotionOn, perfFlashSrOn,
                                 ),
                             )
-                            if (TtsDiagnostics.ENABLED) sampleTrack(packet.blockIndex)
+                            if (TtsDiagnostics.ENABLED) sampleTrack(packet.blockIndex, prebuffer.frames)
                         }
                         is Packet.ChapterEnd -> {
                             if (!playbackStarted && !flushPrebuffer()) break

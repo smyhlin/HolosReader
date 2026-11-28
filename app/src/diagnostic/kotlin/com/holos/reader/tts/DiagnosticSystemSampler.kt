@@ -2,6 +2,7 @@ package com.holos.reader.tts
 
 import android.content.Context
 import android.os.Build
+import android.os.Debug
 import android.os.PowerManager
 import android.os.Process
 import java.util.concurrent.ConcurrentHashMap
@@ -54,7 +55,12 @@ internal object DiagnosticSystemSampler {
                 try { thermalHeadroomMilli(power.getThermalHeadroom(0)) } catch (_: RuntimeException) { -1L }
             } else null
             if (!active() || Thread.currentThread().isInterrupted) return
-            TtsDiagnostics.systemSample(thermal, coresMilli, headroom, if (first) 0L else windowNs / 1_000_000L)
+            val nativeHeap = try { Debug.getNativeHeapAllocatedSize() } catch (_: RuntimeException) { -1L }
+            val processPss = try { Debug.getPss() } catch (_: RuntimeException) { -1L }
+            if (!active() || Thread.currentThread().isInterrupted) return
+            TtsDiagnostics.systemSample(
+                thermal, coresMilli, headroom, if (first) 0L else windowNs / 1_000_000L, nativeHeap, processPss,
+            )
             previousElapsed = now
             previousCpu = cpu
             first = false

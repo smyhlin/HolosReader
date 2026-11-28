@@ -44,11 +44,15 @@ internal object TtsDiagnostics {
 
     fun stopSystemSampler(session: Long) = DiagnosticSystemSampler.stop(session)
 
-    fun systemSample(thermalStatus: Int, cpuMilli: Long, headroomMilli: Long?, cpuWindowMs: Long) {
+    fun systemSample(
+        thermalStatus: Int, cpuMilli: Long, headroomMilli: Long?, cpuWindowMs: Long,
+        nativeHeapAllocatedBytes: Long, processPssKiB: Long,
+    ) {
         val trace = scope.get() ?: return
         val fields = " thermal_status=$thermalStatus process_cpu_core_equiv_milli=$cpuMilli cpu_window_ms=$cpuWindowMs"
         val headroom = headroomMilli?.let { " thermal_headroom_milli=$it" } ?: ""
-        log(trace, TtsTraceStage.SYSTEM_SAMPLE, -1, now(), fields + headroom)
+        log(trace, TtsTraceStage.SYSTEM_SAMPLE, -1, now(), fields + headroom +
+            " native_heap_allocated_bytes=$nativeHeapAllocatedBytes process_pss_kib=$processPssKiB")
     }
 
     fun beginBlock(block: Int) {
@@ -92,17 +96,28 @@ internal object TtsDiagnostics {
         log(trace, stage, -1, end, " elapsed_us=${elapsed / 1_000}")
     }
 
+    fun trackSample(
+        block: Int, sampleRate: Int, writtenFrames: Long, playbackHeadU32: Long,
+        trackQueuedFramesEstimate: Long, packetDepth: Int, packetPcmFrames: Long, consumerPendingPcmFrames: Int,
+    ) {
+        val trace = scope.get() ?: return
+        log(
+            trace, TtsTraceStage.TRACK_SAMPLE, block, now(),
+            " hardware_queued_frames_est=$trackQueuedFramesEstimate sample_rate=$sampleRate packet_queue_depth=$packetDepth" +
+                " packet_pcm_frames=$packetPcmFrames consumer_pending_pcm_frames=$consumerPendingPcmFrames" +
+                " frames_written=$writtenFrames playback_head_u32=$playbackHeadU32",
+        )
+    }
+
     fun event(stage: Int, block: Int = -1, a: Long = 0L, b: Long = 0L, c: Long = 0L) {
         val trace = scope.get() ?: return
         val end = now()
         val period = when (stage) {
-            TtsTraceStage.TRACK_SAMPLE -> SAMPLE_NS
             TtsTraceStage.QUEUE_EMPTY -> WAIT_LOG_NS
             else -> 0L
         }
         if (period > 0 && !allowed(trace, stage, end, period)) return
         val fields = when (stage) {
-            TtsTraceStage.TRACK_SAMPLE -> " hardware_queued_frames_est=$a sample_rate=$b packet_queue_depth=$c"
             TtsTraceStage.TRACK_UNDERRUN -> " underrun_total=$a underrun_delta=$b hardware_queued_frames_est=$c"
             TtsTraceStage.QUEUE_EMPTY -> " consecutive_wait_us=$a hardware_queued_frames_est=$b playback_started=$c"
             TtsTraceStage.FIRST_WRITE, TtsTraceStage.FIRST_BUFFER -> " since_start_us=${(end - trace.session) / 1_000} frames_written=$a sample_rate=$b"

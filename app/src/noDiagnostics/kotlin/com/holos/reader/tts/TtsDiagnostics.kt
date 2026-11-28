@@ -14,5 +14,9 @@ internal object TtsDiagnostics {
     fun beginBlock(block: Int) = Unit
     fun endBlock(audioFrames: Long, sampleRate: Int) = Unit
     fun finish(stage: Int, started: Long, excludeNs: Long = 0L) = Unit
+    fun trackSample(
+        block: Int, sampleRate: Int, writtenFrames: Long, playbackHeadU32: Long,
+        trackQueuedFramesEstimate: Long, packetDepth: Int, packetPcmFrames: Long, consumerPendingPcmFrames: Int,
+    ) = Unit
     fun event(stage: Int, block: Int = -1, a: Long = 0L, b: Long = 0L, c: Long = 0L) = Unit
 }
