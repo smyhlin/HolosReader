@@ -627,6 +627,20 @@ class ReaderSettingsActivity : Activity() {
                     AppStrings.LANG_UK to "Українська",
                     AppStrings.LANG_EN to "English",
                 ),
+                selectedKey = {
+                    when (val saved = prefs.appLanguage) {
+                        AppStrings.LANG_UK, AppStrings.LANG_EN -> saved
+                        else -> AppStrings.LANG_SYSTEM
+                    }
+                },
+                itemIcon = { key ->
+                    when (key) {
+                        AppStrings.LANG_UK -> R.drawable.ic_flag_uk
+                        AppStrings.LANG_EN -> R.drawable.ic_flag_gb
+                        else -> R.drawable.ic_language_system
+                    }
+                },
+                tintItemIcon = { it == AppStrings.LANG_SYSTEM },
                 onPicked = {
                     prefs.appLanguage = it
                     rebuildFullUi()
@@ -1612,6 +1626,7 @@ class ReaderSettingsActivity : Activity() {
         options: List<Pair<String, String>>,
         selectedKey: (() -> String)? = null,
         itemIcon: ((String) -> Int)? = null,
+        tintItemIcon: (String) -> Boolean = { true },
         itemSample: String? = null,
         itemTypeface: ((String) -> Typeface)? = null,
         currentTypeface: (() -> Typeface)? = null,
@@ -1675,6 +1690,7 @@ class ReaderSettingsActivity : Activity() {
                         options.map { (key, title) ->
                             IconMenuItem(
                                 iconRes = itemIcon(key),
+                                tintIcon = tintItemIcon(key),
                                 title = title,
                                 subtitle = itemSample,
                                 checked = selected?.let { it == key },

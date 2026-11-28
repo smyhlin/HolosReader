@@ -50,6 +50,7 @@ data class IconMenuItem(
     val subtitle: String? = null,
     val checked: Boolean? = null,
     val subtitleTypeface: Typeface? = null,
+    val tintIcon: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -328,7 +329,7 @@ object UiTheme {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(d(7), d(7), d(7), d(7))
                 background = rounded(p.cardBg, d(10).toFloat())
-                setColorFilter(if (item.checked == true) p.accentBlue else p.primaryText)
+                if (item.tintIcon) setColorFilter(if (item.checked == true) p.accentBlue else p.primaryText)
             }
             row.addView(iconBox, LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(12) })
 
