@@ -6,6 +6,8 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 
 ## Verified evidence and remaining verification
 
+The final production-source change is `8eb8fde`; subsequent commits update evidence only. The full local build/test gates below passed again after that change.
+
 | Gate | Current evidence |
 | --- | --- |
 | JVM regression suites | **227 Debug and 230 Diagnostic tests passed** in the integrated candidate. |
@@ -15,6 +17,7 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 | Library interaction on API 30, 360 dp | Pasted-text creation/opening, search restoration after rotation, selection and checked-state restoration after rotation, and Back exiting selection were exercised successfully. |
 | Large text | At 200% system text on the 360 dp API 30 emulator, the library toolbar reflows and the filtered-empty action remains reachable without a floating-player overlap. Settings rows stack and named 48 dp steppers remain reachable. Full TalkBack listening and every menu combination remain device acceptance work. |
 | Live public OPDS 2 journey | API 30, 360 dp: the public test catalog opened, French publications and Voyage details loaded, and Add EPUB succeeded. Reacquisition retained the same two-book library and database identity/progress. Back history and the remembered root worked. |
+| Reader navigation and labels | The paused-reader jump → Undo → Redo journey returned to the expected pages. Back dismissed the overlay while retaining the committed position. The English cover fallback displayed “Chapter 1 / 50” in the header and player; authored French “Chapitre 1” stayed unchanged in the TOC, header and player. |
 | Offline imported EPUB | After force-stop/restart with Wi-Fi/mobile data disabled and Android reporting no active default network, the imported book opened and French chapter text was readable through the TOC. |
 | Physical-device acceptance | Current-candidate phone TTS listening, accelerator execution, production/private catalog coverage and remote-server journeys remain the gates below. Public test-catalog evidence is from the emulator. |
 
@@ -27,7 +30,7 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 | [#133](https://github.com/smyhlin/HolosReader/issues/133) Picker chevron | Separate drawable replaces the typeface-dependent text arrow. | Inspect long labels, large fonts, custom typefaces and concurrency values. |
 | [#134](https://github.com/smyhlin/HolosReader/issues/134) Preferred Font | Typeface samples and selected-state presentation are implemented. | Verify visible sample differences, effective selection, persistence and EPUB font override behavior. |
 | [#135](https://github.com/smyhlin/HolosReader/issues/135) Orientation | Illustrated choices and selected state are implemented. | Verify actual Auto, Portrait and Landscape behavior and persistence. |
-| [#136](https://github.com/smyhlin/HolosReader/issues/136) App Language | System/Ukrainian/English choices retain text labels and decorative visual cues. Catalog QA exposed a Ukrainian generic chapter label in the English UI; its correction and final verification remain pending. | Verify application/persistence, corrected fallback chapter labels, TalkBack announcements and both localized layouts. |
+| [#136](https://github.com/smyhlin/HolosReader/issues/136) App Language | System/Ukrainian/English choices retain text labels and decorative visual cues. Missing chapter titles now receive a localized reader fallback; the English cover header/player and unchanged authored French title were verified. | Verify language application/persistence, TalkBack announcements and both localized layouts. Parser-generated TOC titles from books without navigation are persisted without provenance; safely localize those separately without rewriting authored Ukrainian titles. |
 | [#137](https://github.com/smyhlin/HolosReader/issues/137) Chapter Pull Animation | Illustrated options retain their existing preference keys. | Select each option, exercise the actual chapter-edge gesture and reopen settings. |
 | [#138](https://github.com/smyhlin/HolosReader/issues/138) Download queue | FIFO deduplication, per-row state, active/queued cancellation, opaque attempt IDs and cancellation/publication arbitration are implemented. Network writers retain ownership until they stop; partial transfers support verified retry. | Run three transfers with active and queued cancellation, immediate retry and rapid duplicate taps. Check background service/notification behavior, large text, TalkBack and installed state. The waiting list remains in memory and is lost on force-stop. Verify intended model selection is preserved. |
 | [#139](https://github.com/smyhlin/HolosReader/issues/139) Scrubber preview | Preview and commit paths are separated. **Back cancels an unfinished preview and dismisses the overlay; Undo reverses committed navigation.** This is the acceptance decision. | Drag across chapters, reverse quickly, cancel and release during playing/paused states. Verify no stale paints or preview progress writes, one commit on release, correct Back behavior and separate Undo restoration. |
@@ -45,7 +48,7 @@ The eight SQLite tests and targeted 200% library/settings layout checks passed. 
 
 ### OPDS 1.x and OPDS 2
 
-**Both formats are implemented**, with **23 focused parser/transport JVM cases** plus two Android OPDS instrumentation cases. Library → Add Book → OPDS catalogs supports user-supplied HTTPS catalogs, navigation, metadata, pagination, supported search templates and direct EPUB acquisition into the existing importer. OPDS 2 adds JSON navigation/publications/groups and acquisition handling while retaining OPDS 1.x regression coverage. Private catalog credentials remain scoped to the browse session and origin.
+**Both formats are implemented**, with **23 focused parser/transport/task-completion JVM cases** plus two Android OPDS instrumentation cases. Library → Add Book → OPDS catalogs supports user-supplied HTTPS catalogs, navigation, metadata, pagination, supported search templates and direct EPUB acquisition into the existing importer. OPDS 2 adds JSON navigation/publications/groups and acquisition handling while retaining OPDS 1.x regression coverage. Private catalog credentials remain scoped to the browse session and origin.
 
 Live API 30/360 dp testing of [the public OPDS 2 test catalog](https://test.opds.io/2.0/home.json) verified root navigation → French publications → Voyage details → Add EPUB. Reacquiring the same book left the library at two books. Copied pre/post SQLite snapshots confirmed the exact book IDs, content hashes, index row counts, reading positions and added timestamps were preserved. Back returned through catalog history, and the saved root was remembered.
 
