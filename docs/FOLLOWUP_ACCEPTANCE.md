@@ -1,6 +1,6 @@
 # HolosReader follow-up and issue acceptance
 
-This document tracks the Android polish candidate and the evidence still needed for its issue-specific acceptance. The 2026-11-28 inventory started with issues #131–#142. The polish pass added #143–#149 for catalog/import acceptance, remaining playback qualification, and planned content intake. Keep issues open until their actual acceptance gates pass; a successful build or a smaller issue count does not establish completion.
+This document tracks [PR #150](https://github.com/smyhlin/HolosReader/pull/150), on `codex/holosreader-polish-20261128`, and the evidence still needed for its issue-specific acceptance. The 2026-11-28 inventory started with issues #131–#142. The polish pass added #143–#149 for catalog/import acceptance, remaining playback qualification, and planned content intake. Keep issues open until their actual acceptance gates pass; a successful build or a smaller issue count does not establish completion.
 
 The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2fa1`. Its installation on a phone does not verify the current candidate or complete the individual device checks below.
 
@@ -8,13 +8,15 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 
 | Gate | Current evidence |
 | --- | --- |
-| JVM regression suites | **223 Debug and 226 Diagnostic tests passed** in the integrated candidate. |
-| Android builds | Debug/Diagnostic lint and APK assembly passed. The R8 release build passed; this is build evidence, not a published release. |
+| JVM regression suites | **227 Debug and 230 Diagnostic tests passed** in the integrated candidate. |
+| Android builds | Debug/Diagnostic lint and Debug, Diagnostic and Diagnostic AndroidTest APK assembly passed. Release assembly with R8 passed; this is build evidence, not a published release. |
 | Diagnostic isolation | The APK checker found the diagnostic logger in Diagnostic and confirmed its absence from Debug and Release. |
-| Real Android SQLite/import instrumentation | **Eight tests passed on the API 30 emulator**, including the fresh-install and version-6-to-7 content-hash index migration, query-plan use, and preservation of existing books/progress/bookmarks. The runner uses isolated synthetic books and databases. |
+| Android instrumentation | **All 10 cases passed on the API 30 emulator:** eight SQLite/import cases, including fresh/schema-6-to-7 hash-index query-plan and data-preservation checks; and two OPDS cases covering cold parser initialization/search templates and delivery of background failures to the main-thread callback. Test files/databases are isolated. |
 | Library interaction on API 30, 360 dp | Pasted-text creation/opening, search restoration after rotation, selection and checked-state restoration after rotation, and Back exiting selection were exercised successfully. |
 | Large text | At 200% system text on the 360 dp API 30 emulator, the library toolbar reflows and the filtered-empty action remains reachable without a floating-player overlap. Settings rows stack and named 48 dp steppers remain reachable. Full TalkBack listening and every menu combination remain device acceptance work. |
-| Physical-device acceptance | Current-candidate TTS listening, accelerator execution and real catalog/server journeys remain the gates stated below. Emulator and JVM results do not establish those outcomes. |
+| Live public OPDS 2 journey | API 30, 360 dp: the public test catalog opened, French publications and Voyage details loaded, and Add EPUB succeeded. Reacquisition retained the same two-book library and database identity/progress. Back history and the remembered root worked. |
+| Offline imported EPUB | After force-stop/restart with Wi-Fi/mobile data disabled and Android reporting no active default network, the imported book opened and French chapter text was readable through the TOC. |
+| Physical-device acceptance | Current-candidate phone TTS listening, accelerator execution, production/private catalog coverage and remote-server journeys remain the gates below. Public test-catalog evidence is from the emulator. |
 
 ## Existing issues
 
@@ -25,7 +27,7 @@ The earlier published audit baseline was `ed079b1229baa59027718345aa6ca5f2377b2f
 | [#133](https://github.com/smyhlin/HolosReader/issues/133) Picker chevron | Separate drawable replaces the typeface-dependent text arrow. | Inspect long labels, large fonts, custom typefaces and concurrency values. |
 | [#134](https://github.com/smyhlin/HolosReader/issues/134) Preferred Font | Typeface samples and selected-state presentation are implemented. | Verify visible sample differences, effective selection, persistence and EPUB font override behavior. |
 | [#135](https://github.com/smyhlin/HolosReader/issues/135) Orientation | Illustrated choices and selected state are implemented. | Verify actual Auto, Portrait and Landscape behavior and persistence. |
-| [#136](https://github.com/smyhlin/HolosReader/issues/136) App Language | System/Ukrainian/English choices retain text labels and decorative visual cues. | Verify application/persistence, TalkBack announcements and both localized layouts. |
+| [#136](https://github.com/smyhlin/HolosReader/issues/136) App Language | System/Ukrainian/English choices retain text labels and decorative visual cues. Catalog QA exposed a Ukrainian generic chapter label in the English UI; its correction and final verification remain pending. | Verify application/persistence, corrected fallback chapter labels, TalkBack announcements and both localized layouts. |
 | [#137](https://github.com/smyhlin/HolosReader/issues/137) Chapter Pull Animation | Illustrated options retain their existing preference keys. | Select each option, exercise the actual chapter-edge gesture and reopen settings. |
 | [#138](https://github.com/smyhlin/HolosReader/issues/138) Download queue | FIFO deduplication, per-row state, active/queued cancellation, opaque attempt IDs and cancellation/publication arbitration are implemented. Network writers retain ownership until they stop; partial transfers support verified retry. | Run three transfers with active and queued cancellation, immediate retry and rapid duplicate taps. Check background service/notification behavior, large text, TalkBack and installed state. The waiting list remains in memory and is lost on force-stop. Verify intended model selection is preserved. |
 | [#139](https://github.com/smyhlin/HolosReader/issues/139) Scrubber preview | Preview and commit paths are separated. **Back cancels an unfinished preview and dismisses the overlay; Undo reverses committed navigation.** This is the acceptance decision. | Drag across chapters, reverse quickly, cancel and release during playing/paused states. Verify no stale paints or preview progress writes, one commit on release, correct Back behavior and separate Undo restoration. |
@@ -43,9 +45,15 @@ The eight SQLite tests and targeted 200% library/settings layout checks passed. 
 
 ### OPDS 1.x and OPDS 2
 
-**Both formats are implemented**, with **19 parser/transport tests**. Library → Add Book → OPDS catalogs supports user-supplied HTTPS catalogs, navigation, metadata, pagination, supported search templates and direct EPUB acquisition into the existing importer. OPDS 2 adds JSON navigation/publications/groups and acquisition handling while retaining OPDS 1.x regression coverage. Private catalog credentials remain scoped to the browse session and origin.
+**Both formats are implemented**, with **23 focused parser/transport JVM cases** plus two Android OPDS instrumentation cases. Library → Add Book → OPDS catalogs supports user-supplied HTTPS catalogs, navigation, metadata, pagination, supported search templates and direct EPUB acquisition into the existing importer. OPDS 2 adds JSON navigation/publications/groups and acquisition handling while retaining OPDS 1.x regression coverage. Private catalog credentials remain scoped to the browse session and origin.
 
-The remaining device gate is a real public HTTPS catalog and a private HTTPS catalog, including Calibre-style search/authentication where supported. Check discovery/negotiation, pagination, cancellation, retry, malformed feeds, invalid TLS, credential isolation and byte-identical reacquisition. Saved roots remain query-free. Do not imply support for DRM, purchases, every authentication system or every catalog dialect. [OPDS 1.2](https://specs.opds.io/opds-1.2) · [OPDS 2.0](https://specs.opds.io/opds-2.0) · [Calibre authentication configuration](https://manual.calibre-ebook.com/generated/en/calibre-server.html)
+Live API 30/360 dp testing of [the public OPDS 2 test catalog](https://test.opds.io/2.0/home.json) verified root navigation → French publications → Voyage details → Add EPUB. Reacquiring the same book left the library at two books. Copied pre/post SQLite snapshots confirmed the exact book IDs, content hashes, index row counts, reading positions and added timestamps were preserved. Back returned through catalog history, and the saved root was remembered.
+
+After a force-stop/restart with Wi-Fi and mobile data disabled, Android reported **no active default network**. The imported EPUB still opened, and TOC navigation to French “Chapitre 1” exposed readable chapter text. This verifies local EPUB availability; it does not establish offline remote-TTS audio support.
+
+Live QA initially exposed a spinner caused by Android ICU rejecting unescaped closing braces during parser regex initialization. The correction in `3c3dfb9` fixes the regexes, delivers task failure through `FutureTask.done` to the main-thread callback, and refreshes the library after a settled import. The cold-initialization and failure-delivery Android tests now pass. The official Gutenberg endpoint returned HTTP 503 and produced a recoverable error; browsing that endpoint was not verified.
+
+Remaining gates include private HTTPS authentication and credential isolation, production-catalog search/pagination and format negotiation, cancellation/retry, malformed feeds, invalid TLS, interactive TalkBack and physical-handset behavior. Saved roots remain query-free. Do not imply support for DRM, purchases, every authentication system or every catalog dialect. [OPDS 1.2](https://specs.opds.io/opds-1.2) · [OPDS 2.0](https://specs.opds.io/opds-2.0) · [Calibre authentication configuration](https://manual.calibre-ebook.com/generated/en/calibre-server.html)
 
 ### Playback continuity
 
@@ -73,7 +81,7 @@ Live playback must reject stale/out-of-order chunks and preserve position on sto
 
 | Issue | State after this implementation pass |
 | --- | --- |
-| [#143 OPDS catalogs](https://github.com/smyhlin/HolosReader/issues/143) | OPDS 1/2 implementation and parser/transport regression coverage present; public/private live catalog acceptance remains. |
+| [#143 OPDS catalogs](https://github.com/smyhlin/HolosReader/issues/143) | OPDS 1/2 implementation, 23 focused JVM cases and two Android regressions pass. Public test-catalog navigation/acquisition/deduplication and offline EPUB reading passed on API 30. Private/production search, pagination, authentication, TalkBack and handset gates remain. |
 | [#145 Library import lifecycle/storage](https://github.com/smyhlin/HolosReader/issues/145) | Retained session, cancellation, atomic cleanup, schema-7 index, and eight Android storage regressions implemented; document-provider lifecycle cases remain. |
 | [#144 FlashSR-on stalls](https://github.com/smyhlin/HolosReader/issues/144) | Prior reported handset symptom; requires a fresh matched device investigation and actual listening acceptance. |
 | [#146 FlashSR-off starvation](https://github.com/smyhlin/HolosReader/issues/146) | Prior reported handset symptom; cause remains unproven. |
