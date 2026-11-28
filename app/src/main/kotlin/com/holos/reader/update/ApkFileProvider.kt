@@ -2,6 +2,7 @@ package com.holos.reader.update
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -59,10 +60,9 @@ class ApkFileProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 
     companion object {
-        const val AUTHORITY = "com.holos.reader.apkprovider"
         const val UPDATES_DIR = "updates"
         const val APK_FILE_NAME = "HolosReader-update.apk"
 
-        fun contentUri(): Uri = Uri.parse("content://$AUTHORITY/$APK_FILE_NAME")
+        fun contentUri(context: Context): Uri = Uri.parse("content://${context.packageName}.apkprovider/$APK_FILE_NAME")
     }
 }

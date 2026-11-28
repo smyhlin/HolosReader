@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class LiveEmotionPacing(
     private val executor: Executor,
     private val cancelled: () -> Boolean,
+    private val diagnosticSession: Long = 0L,
     private val classify: (String) -> UkrainianEmotion?,
 ) : AutoCloseable {
     private val cache = LinkedHashMap<String, UkrainianEmotion>(16, 0.75f, true)
@@ -42,8 +43,10 @@ internal class LiveEmotionPacing(
             inFlight.set(false)
             return
         }
+        val submitted = if (TtsDiagnostics.ENABLED && diagnosticSession != 0L) TtsDiagnostics.now() else 0L
         try {
             executor.execute {
+                if (TtsDiagnostics.ENABLED && submitted != 0L) TtsDiagnostics.enter(diagnosticSession, submitted)
                 try {
                     if (shouldStop() || !stillRelevant()) return@execute
                     val emotion = classify(text)
@@ -63,6 +66,10 @@ internal class LiveEmotionPacing(
                     }
                 } finally {
                     inFlight.set(false)
+                    if (TtsDiagnostics.ENABLED && submitted != 0L) {
+                        TtsDiagnostics.finish(TtsTraceStage.EMOTION_ASYNC, submitted)
+                        TtsDiagnostics.leave()
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {

@@ -35,6 +35,12 @@ android {
     }
 
     buildTypes {
+        create("diagnostic") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".diagnostic"
+            versionNameSuffix = "-diagnostic"
+            matchingFallbacks += "debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -48,6 +54,11 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+    }
+
+    sourceSets {
+        getByName("debug").java.srcDir("src/noDiagnostics/kotlin")
+        getByName("release").java.srcDir("src/noDiagnostics/kotlin")
     }
 
     splits {
