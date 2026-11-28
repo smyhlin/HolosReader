@@ -12,7 +12,7 @@ class PreviewAudioRequestsTest {
         val previews = PreviewAudioRequests { events += "book paused" }
         val preview = previews.begin { events += "preview cancelled" }
         assertTrue(preview.startAudio({ events += "sample played" }, { events += "track stopped" }))
-        previews.cancel()
+        previews.cancel(preview)
         previews.finish(preview)
         assertEquals(listOf("book paused", "sample played", "track stopped", "preview cancelled"), events)
     }
@@ -27,8 +27,9 @@ class PreviewAudioRequestsTest {
 
         previews.finish(first)
         assertTrue(second.startAudio({}, {}))
-        previews.cancel()
+        previews.bookPlaybackRequested()
         assertTrue(second.cancelled.get())
+        assertTrue(previews.automaticPlaybackAllowed)
     }
 
     @Test
@@ -40,7 +41,9 @@ class PreviewAudioRequestsTest {
         preview.startAudio({}, { stopped++ })
         preview.releaseAudio {}
         previews.finish(preview)
-        previews.cancel()
+        assertFalse(previews.automaticPlaybackAllowed)
+        previews.bookPlaybackRequested()
+        assertTrue(previews.automaticPlaybackAllowed)
         assertEquals(1, paused)
         assertEquals(0, stopped)
     }

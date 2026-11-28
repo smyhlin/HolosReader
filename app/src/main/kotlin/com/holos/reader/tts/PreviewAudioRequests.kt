@@ -31,9 +31,16 @@ internal class PreviewAudioRequests(private val pauseBook: () -> Unit) {
 
     private var active: Request? = null
 
+    @Volatile
+    var automaticPlaybackAllowed: Boolean = true
+        private set
+
     fun begin(onCancelled: (Request) -> Unit = {}): Request {
         val request = Request(onCancelled)
-        val previous = synchronized(this) { active.also { active = request } }
+        val previous = synchronized(this) {
+            automaticPlaybackAllowed = false
+            active.also { active = request }
+        }
         previous?.cancel()
         pauseBook()
         return request
@@ -48,8 +55,11 @@ internal class PreviewAudioRequests(private val pauseBook: () -> Unit) {
         request.cancel()
     }
 
-    fun cancel() {
-        val request = synchronized(this) { active.also { active = null } }
+    fun bookPlaybackRequested() {
+        val request = synchronized(this) {
+            automaticPlaybackAllowed = true
+            active.also { active = null }
+        }
         request?.cancel()
     }
 }

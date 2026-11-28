@@ -82,6 +82,7 @@ import com.holos.reader.util.BitmapDecode
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
 import com.holos.reader.tts.TtsPlaybackController
+import com.holos.reader.tts.internalPreviewAudio
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -1042,13 +1043,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (audioSheet.isVisible()) {
                     audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
                 }
-                if (autoPlay && blocks.isNotEmpty()) {
+                if (autoPlay && blocks.isNotEmpty() && internalPreviewAudio.automaticPlaybackAllowed) {
                     val speakStart = (resolvedBlock until blocks.size).firstOrNull { blocks[it].isSpeakable } ?: resolvedBlock
                     val delay = (playbackNotBeforeMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                     if (delay > 0L) {
                         val resume = Runnable {
                             delayedChapterPlayback = null
-                            if (chapterLoadGen.get() == loadGen && !isFinishing && !isDestroyed && !controller.isPlaying) {
+                            if (chapterLoadGen.get() == loadGen && !isFinishing && !isDestroyed &&
+                                !controller.isPlaying && internalPreviewAudio.automaticPlaybackAllowed
+                            ) {
                                 startPlaybackAt(speakStart)
                             }
                         }
@@ -1339,7 +1342,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             if (isFinishing || isDestroyed || controller.currentSessionGeneration != generation) return@runOnUiThread
             saveProgress(activeBlockIndex.coerceAtLeast(0), com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE)
-            val nextLinear = nextLinearChapterIndex.takeIf { !stopForSleepTimer && prefs.autoAdvanceChapter }
+            val nextLinear = nextLinearChapterIndex.takeIf {
+                !stopForSleepTimer && prefs.autoAdvanceChapter && internalPreviewAudio.automaticPlaybackAllowed
+            }
             if (nextLinear != null) {
                 if (prefs.chapterToneEnabled) playChapterTone()
                 loadChapter(
