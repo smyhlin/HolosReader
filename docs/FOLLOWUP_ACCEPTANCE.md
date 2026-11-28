@@ -76,7 +76,7 @@ These are planned follow-ups, not implemented features of this candidate. URL im
 
 ### #142 Android remote client
 
-Use the separate server project's versioned capabilities, authentication, stream framing, render-job and cancellation contract. The Android client needs a user-entered domain/IP endpoint, explicit disclosure of where book text goes, a connection test, trusted HTTPS and origin-safe redirects. Keep app-wide cleartext blocking.
+Use the separate server project's versioned capabilities, authentication, stream framing, render-job and cancellation contract. The Android client needs a user-entered reachable HTTPS domain/IP endpoint over LAN, VPN or the public network, explicit disclosure of where book text goes and a connection test. Keep app-wide cleartext blocking. The isolated HomePC HTTP engine smoke qualifies only the engine path. Android acceptance must cover an invalid certificate and redirects that would send the token or book text to a different origin. Handle API 37 LAN permissions with the later SDK upgrade.
 
 Live playback must reject stale/out-of-order chunks and preserve position on stop, seek and disconnect. Save Audio must submit a job, expose progress/cancel/retry, validate the downloaded audio/index/manifest and atomically publish it into the existing leased cache with original block IDs and offsets. Valid downloaded chapters must seek and highlight offline without contacting the server or bootstrapping local synthesis. Real-phone acceptance follows API availability; server containers, hosting and Linux/Windows deployment belong to the server project.
 
@@ -85,7 +85,7 @@ Live playback must reject stale/out-of-order chunks and preserve position on sto
 | Issue | State after this implementation pass |
 | --- | --- |
 | [#143 OPDS catalogs](https://github.com/smyhlin/HolosReader/issues/143) | OPDS 1/2 implementation, 23 focused JVM cases and two Android regressions pass. Public test-catalog navigation/acquisition/deduplication and offline EPUB reading passed on API 30. Private/production search, pagination, authentication, TalkBack and handset gates remain. |
-| [#145 Library import lifecycle/storage](https://github.com/smyhlin/HolosReader/issues/145) | Retained session, cancellation, atomic cleanup, schema-7 index, and eight Android storage regressions implemented; document-provider lifecycle cases remain. |
+| [#145 Library import lifecycle/storage](https://github.com/smyhlin/HolosReader/issues/145) | Retained session, cancellation, atomic cleanup, schema-7 index, and eight Android storage regressions verified on the PR #150 base. The follow-up repairs hashless identities on exact reimport. Two new instrumentation cases cover a schema-3 upgrade followed by immediate reimport, and equal-length but different bytes. Execute these cases on Android and complete the document-provider lifecycle checks. |
 | [#144 FlashSR-on stalls](https://github.com/smyhlin/HolosReader/issues/144) | Prior reported handset symptom; requires a fresh matched device investigation and actual listening acceptance. |
 | [#146 FlashSR-off starvation](https://github.com/smyhlin/HolosReader/issues/146) | Prior reported handset symptom; cause remains unproven. |
 | [#147 Supertonic Pacing](https://github.com/smyhlin/HolosReader/issues/147) | Existing lookahead needs matched paragraph-boundary qualification; not a newly proven regression. |
