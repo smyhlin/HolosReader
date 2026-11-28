@@ -165,7 +165,6 @@ class LibraryActivity : Activity() {
 
         // Open EPUB directly if launched via "Open with" or "Share / Send a copy" (e.g. from Google Drive)
         handleIncomingIntent(intent)
-        checkModelStatus()
     }
 
     override fun onNewIntent(newIntent: Intent?) {
@@ -206,6 +205,7 @@ class LibraryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        canShowDownloadSuccess = true
         applyTheme()
         refreshBooks()
         if (!autoOpenedOnce && !externalOpenPending && prefs.openLastBookOnStart && intent?.data == null && intent?.action != Intent.ACTION_SEND) {
@@ -216,8 +216,19 @@ class LibraryActivity : Activity() {
         }
     }
 
+    private var canShowDownloadSuccess = false
+
+    override fun onPause() {
+        canShowDownloadSuccess = false
+        super.onPause()
+    }
+
     private val modelDownloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
-        if (status?.isModel == true) {
+        if (status == null) {
+            modelProgress.visibility = View.GONE
+            downloadModelBtn.isEnabled = true
+            downloadModelBtn.alpha = 1f
+        } else if (status.isModel) {
             modelProgress.visibility = if (status.running) View.VISIBLE else View.GONE
             modelProgress.isIndeterminate = status.running && status.percent == null
             modelProgress.progress = status.percent ?: 0
@@ -231,7 +242,17 @@ class LibraryActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        ModelDownloadService.observe(modelDownloadObserver)
+        ModelDownloadService.observe(
+            modelDownloadObserver,
+            refreshInstalled = { if (it.isModel) checkModelStatus() },
+            showSuccess = { result ->
+                if (canShowDownloadSuccess && !isFinishing) {
+                    Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+                    true
+                } else false
+            },
+        )
+        if (ModelDownloadService.status?.isModel != true) checkModelStatus()
     }
 
     override fun onStop() {

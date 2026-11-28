@@ -130,8 +130,7 @@ class ModelDownloadService : Service() {
         downloadThread = null
         activeTask = null
         stopForeground(STOP_FOREGROUND_REMOVE)
-        publish(result)
-        postNotification(RESULT_NOTIFICATION_ID, result)
+        if (!events.finish(result)) postNotification(RESULT_NOTIFICATION_ID, result)
         stopSelf()
     }
 
@@ -190,11 +189,11 @@ class ModelDownloadService : Service() {
         private const val RESULT_NOTIFICATION_ID = 4202
         private val main = Handler(Looper.getMainLooper())
         private val fileLock = ReentrantLock()
-        private val listeners = LinkedHashSet<(Status?) -> Unit>()
+        private val events = ModelDownloadEvents()
         private var activeTask: Task? = null
 
-        internal var status: Status? = null
-            private set
+        internal val status: Status? get() = events.status
+        internal val installedRevision: Long get() = events.installedRevision
 
         internal fun <T> withFileAccess(block: () -> T): T {
             fileLock.lockInterruptibly()
@@ -205,19 +204,15 @@ class ModelDownloadService : Service() {
             }
         }
 
-        internal fun observe(listener: (Status?) -> Unit) {
-            listeners.add(listener)
-            listener(status)
-        }
+        internal fun observe(
+            listener: (Status?) -> Unit,
+            refreshInstalled: (Status) -> Unit,
+            showSuccess: (Status) -> Boolean,
+        ) = events.observe(listener, refreshInstalled, showSuccess)
 
-        internal fun removeObserver(listener: (Status?) -> Unit) {
-            listeners.remove(listener)
-        }
+        internal fun removeObserver(listener: (Status?) -> Unit) = events.remove(listener)
 
-        private fun publish(value: Status) {
-            status = value
-            listeners.toList().forEach { it(value) }
-        }
+        private fun publish(value: Status) = events.publish(value)
 
         internal fun startModel(activity: Activity, model: TtsModelId): Boolean =
             start(activity, Task(TtsModelCatalog.byId(model).displayName(AppStrings.isEnglish(activity)), model, null, false))

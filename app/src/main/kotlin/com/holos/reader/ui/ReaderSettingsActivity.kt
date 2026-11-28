@@ -72,16 +72,15 @@ class ReaderSettingsActivity : Activity() {
     private lateinit var downloadStrip: TextView
     private var downloadPopup: android.app.AlertDialog? = null
     private var downloadPopupText: TextView? = null
-    private var lastDownloadStatus: ModelDownloadService.Status? = null
-    private val downloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
-        val previous = lastDownloadStatus
-        lastDownloadStatus = status
-        if (status != null && !status.running && !status.failed && status != previous && activeTabIndex == 4) {
-            val offset = rootScroll.scrollY
-            rebuildFullUi()
-            rootScroll.post { rootScroll.scrollTo(0, offset) }
-        }
-        renderDownloadStatus(status)
+    private var renderedDownloadRevision = -1L
+    private var canShowDownloadSuccess = false
+    private val downloadObserver: (ModelDownloadService.Status?) -> Unit = ::renderDownloadStatus
+
+    private fun refreshSpeechDownloadUi() {
+        if (activeTabIndex != 4 || renderedDownloadRevision == ModelDownloadService.installedRevision) return
+        val offset = rootScroll.scrollY
+        rebuildFullUi()
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
     }
 
     private val dp get() = resources.displayMetrics.density
@@ -115,7 +114,31 @@ class ReaderSettingsActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        if (::downloadStrip.isInitialized) ModelDownloadService.observe(downloadObserver)
+        if (!::downloadStrip.isInitialized) return
+        ModelDownloadService.observe(
+            downloadObserver,
+            refreshInstalled = {
+                downloadPopup?.dismiss()
+                refreshSpeechDownloadUi()
+            },
+            showSuccess = { result ->
+                if (canShowDownloadSuccess && !isFinishing) {
+                    Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+                    true
+                } else false
+            },
+        )
+        refreshSpeechDownloadUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        canShowDownloadSuccess = true
+    }
+
+    override fun onPause() {
+        canShowDownloadSuccess = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -301,7 +324,10 @@ class ReaderSettingsActivity : Activity() {
             1 -> renderLayoutTab(contentHost)
             2 -> renderThemeTab(contentHost)
             3 -> renderBehaviorTab(contentHost)
-            4 -> renderTtsTab(contentHost)
+            4 -> {
+                renderTtsTab(contentHost)
+                renderedDownloadRevision = ModelDownloadService.installedRevision
+            }
         }
 
         rootScroll = ScrollView(this).apply {
