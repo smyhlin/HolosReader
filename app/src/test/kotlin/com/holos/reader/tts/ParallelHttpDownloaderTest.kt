@@ -207,4 +207,106 @@ class ParallelHttpDownloaderTest {
         assertTrue(summary.contains("~5s"))
         assertEquals(6, VerifiedHttpDownloader.normalizeConcurrency(7))
     }
+    @Test
+    fun `cancelling an active sequential transfer preserves the installed file and resumes on retry`() {
+        val payload = ByteArray(768 * 1024) { (it * 17).toByte() }
+        val token = AtomicBoolean(false)
+        val server = startServer { _, headers -> rangeResponse(payload, headers["range"], "\"resume-v1\"") }
+        val target = File(tmp.root, "sequential-cancel.onnx").apply { writeText("previous verified model") }
+        try {
+            val cancelled = runCatching {
+                VerifiedHttpDownloader.download(
+                    "http://127.0.0.1:${server.localPort}/model", target,
+                    concurrency = 1, cancelled = token,
+                    onBytes = { read, _ -> if (read > 0L) VerifiedHttpDownloader.cancel(token) },
+                )
+            }
+            assertTrue(cancelled.isFailure)
+            assertEquals("previous verified model", target.readText())
+            assertTrue(File(target.path + ".part").length() > 0L)
+            VerifiedHttpDownloader.download(
+                "http://127.0.0.1:${server.localPort}/model", target,
+                concurrency = 1, expectedSha256 = sha256(payload),
+            )
+            assertArrayEquals(payload, target.readBytes())
+            assertFalse(File(target.path + ".part").exists())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `cancelling parallel workers retains resumable segments and never publishes a cancelled model`() {
+        val payload = ByteArray(768 * 1024) { (it * 19).toByte() }
+        val token = AtomicBoolean(false)
+        val server = startServer { _, headers -> rangeResponse(payload, headers["range"], "\"parallel-cancel-v1\"") }
+        val target = File(tmp.root, "parallel-cancel.onnx").apply { writeText("previous verified model") }
+        try {
+            val cancelled = runCatching {
+                VerifiedHttpDownloader.download(
+                    "http://127.0.0.1:${server.localPort}/model", target,
+                    concurrency = 4, minParallelBytes = 64 * 1024L, cancelled = token,
+                    onBytes = { read, _ -> if (read > 0L) VerifiedHttpDownloader.cancel(token) },
+                )
+            }
+            assertTrue(cancelled.isFailure)
+            assertEquals("previous verified model", target.readText())
+            assertTrue(File(target.path + ".part.segs").exists())
+            VerifiedHttpDownloader.download(
+                "http://127.0.0.1:${server.localPort}/model", target,
+                concurrency = 2, minParallelBytes = 64 * 1024L, expectedSha256 = sha256(payload),
+            )
+            assertArrayEquals(payload, target.readBytes())
+            assertFalse(File(target.path + ".part.segs").exists())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `cancellation closes a stalled connection and leaves the installed model intact`() {
+        val server = ServerSocket(0)
+        val accepted = java.util.concurrent.CountDownLatch(1)
+        val releaseServer = java.util.concurrent.CountDownLatch(1)
+        val finished = java.util.concurrent.CountDownLatch(1)
+        val connection = java.util.concurrent.atomic.AtomicReference<java.net.Socket>()
+        val token = AtomicBoolean(false)
+        val target = File(tmp.root, "stalled.onnx").apply { writeText("installed") }
+        val serverThread = Thread {
+            runCatching {
+                server.accept().use { socket ->
+                    connection.set(socket)
+                    val reader = socket.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) Unit
+                    accepted.countDown()
+                    releaseServer.await()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val downloadThread = Thread {
+            try {
+                runCatching {
+                    VerifiedHttpDownloader.download(
+                        "http://127.0.0.1:${server.localPort}/stalled", target,
+                        concurrency = 1, cancelled = token,
+                    )
+                }
+            } finally {
+                finished.countDown()
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            assertTrue(accepted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            VerifiedHttpDownloader.cancel(token)
+            assertTrue("Cancellation must unblock the stalled request", finished.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("installed", target.readText())
+        } finally {
+            connection.get()?.close()
+            releaseServer.countDown()
+            server.close()
+            downloadThread.join(3_000)
+            serverThread.join(3_000)
+        }
+    }
+
 }

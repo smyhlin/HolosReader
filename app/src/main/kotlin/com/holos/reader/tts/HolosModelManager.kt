@@ -9,6 +9,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Downloads, verifies, and manages all 3 optional offline ONNX TTS model bundles:
@@ -86,6 +87,7 @@ object HolosModelManager {
     fun downloadBundle(
         context: Context,
         modelId: TtsModelId = ReaderPreferences(context).selectedTtsModelId,
+        cancelled: AtomicBoolean? = null,
         onProgress: (message: String, percent: Int) -> Unit,
     ): File {
         val en = AppStrings.isEnglish(context)
@@ -95,9 +97,9 @@ object HolosModelManager {
         dir.mkdirs()
 
         return when (modelId) {
-            TtsModelId.HOLOS_INT8 -> downloadHolosBundle(dir, HOLOS_INT8_BASE_URL, spec.displayName(en), en, concurrency, onProgress)
-            TtsModelId.HOLOS_FP32 -> downloadHolosBundle(dir, HOLOS_FP32_BASE_URL, spec.displayName(en), en, concurrency, onProgress)
-            TtsModelId.SUPERTONIC_3 -> downloadSupertonicBundle(dir, spec.displayName(en), en, concurrency, onProgress)
+            TtsModelId.HOLOS_INT8 -> downloadHolosBundle(dir, HOLOS_INT8_BASE_URL, spec.displayName(en), en, concurrency, cancelled, onProgress)
+            TtsModelId.HOLOS_FP32 -> downloadHolosBundle(dir, HOLOS_FP32_BASE_URL, spec.displayName(en), en, concurrency, cancelled, onProgress)
+            TtsModelId.SUPERTONIC_3 -> downloadSupertonicBundle(dir, spec.displayName(en), en, concurrency, cancelled, onProgress)
         }
     }
 
@@ -107,12 +109,13 @@ object HolosModelManager {
         modelName: String,
         en: Boolean,
         concurrency: Int,
+        cancelled: AtomicBoolean? = null,
         onProgress: (message: String, percent: Int) -> Unit,
     ): File {
         val manifestFile = File(dir, HOLOS_MANIFEST_NAME)
         if (!manifestFile.exists() || manifestFile.length() == 0L) {
             onProgress(if (en) "Downloading $modelName manifest…" else "Завантаження маніфесту $modelName…", 0)
-            downloadFile(baseUrl + HOLOS_MANIFEST_NAME, manifestFile, concurrency = 1) { _ -> }
+            downloadFile(baseUrl + HOLOS_MANIFEST_NAME, manifestFile, concurrency = 1, cancelled = cancelled) { _ -> }
             ModelIntegrityChecker.recordVerifiedFile(dir, HOLOS_MANIFEST_NAME, manifestFile, baseUrl + HOLOS_MANIFEST_NAME)
         }
         val files = requiredHolosFiles(dir, manifestFile)
@@ -120,7 +123,7 @@ object HolosModelManager {
             val rel = f.relativeTo(dir.canonicalFile).invariantSeparatorsPath
             (baseUrl + rel) to f
         }
-        downloadFileList(dir, items, modelName, en, concurrency, onProgress)
+        downloadFileList(dir, items, modelName, en, concurrency, cancelled, onProgress)
         return dir
     }
 
@@ -129,6 +132,7 @@ object HolosModelManager {
         modelName: String,
         en: Boolean,
         concurrency: Int,
+        cancelled: AtomicBoolean? = null,
         onProgress: (message: String, percent: Int) -> Unit,
     ): File {
         val canonicalDir = dir.canonicalFile
@@ -138,7 +142,7 @@ object HolosModelManager {
             require(target.path.startsWith(prefix)) { "Unsafe path in Supertonic bundle: $rel" }
             (SUPERTONIC_3_BASE_URL + rel) to target
         }
-        downloadFileList(dir, items, modelName, en, concurrency, onProgress)
+        downloadFileList(dir, items, modelName, en, concurrency, cancelled, onProgress)
         return dir
     }
 
@@ -148,6 +152,7 @@ object HolosModelManager {
         modelName: String,
         en: Boolean,
         concurrency: Int,
+        cancelled: AtomicBoolean? = null,
         onProgress: (message: String, percent: Int) -> Unit,
     ) {
         val totalCount = items.size
@@ -172,7 +177,7 @@ object HolosModelManager {
                 if (en) "Downloading $name (${index + 1}/$totalCount)…" else "Завантаження $name (${index + 1}/$totalCount)…",
                 (index * 100) / totalCount,
             )
-            downloadFile(url, target, concurrency = concurrency) { prog ->
+            downloadFile(url, target, concurrency = concurrency, cancelled = cancelled) { prog ->
                 val frac = if (prog.totalBytes > 0L) prog.downloadedBytes.toDouble() / prog.totalBytes else 0.0
                 val pct = (((index + frac) / totalCount) * 100).toInt().coerceIn(0, 99)
                 val label = VerifiedHttpDownloader.formatProgressSummary(name, prog, en)
@@ -206,6 +211,7 @@ object HolosModelManager {
         urlStr: String,
         target: File,
         concurrency: Int = VerifiedHttpDownloader.DEFAULT_CONCURRENCY,
+        cancelled: AtomicBoolean? = null,
         onProgress: (VerifiedHttpDownloader.DownloadProgress) -> Unit = { _ -> },
     ) {
         VerifiedHttpDownloader.download(
@@ -213,6 +219,7 @@ object HolosModelManager {
             target = target,
             userAgent = USER_AGENT,
             concurrency = concurrency,
+            cancelled = cancelled,
             onProgress = onProgress,
         )
     }

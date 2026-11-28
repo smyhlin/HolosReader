@@ -381,7 +381,7 @@ object HolosEngineHolder {
                         loadedRequestedModel = wantModel
                     }
                     activeAccelerator = when {
-                        ep == EP_NNAPI -> "NNAPI (GPU/NPU)"
+                        ep == EP_NNAPI -> "NNAPI"
                         ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
                         ep == EP_XNNPACK -> "XNNPACK (SIMD)"
                         wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"

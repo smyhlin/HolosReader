@@ -11,7 +11,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,7 +45,42 @@ object VerifiedHttpDownloader {
     private const val MAX_SEGMENT_RETRIES = 4
 
     private val CONTENT_RANGE_RE = Regex("""^bytes\s+(\d+)-(\d+)/(\d+)$""", RegexOption.IGNORE_CASE)
-    private val inFlightLocks = ConcurrentHashMap<String, Any>()
+    private val inFlightLocks = DownloadTargetLocks()
+    private val connectionsLock = Any()
+    private val connections = HashMap<AtomicBoolean, MutableSet<HttpURLConnection>>()
+
+    /** Cancellation never waits for a network read on the caller (usually Android's UI thread). */
+    fun cancel(token: AtomicBoolean) {
+        token.set(true)
+        val active = synchronized(connectionsLock) { connections[token]?.toList().orEmpty() }
+        if (active.isNotEmpty()) Thread({
+            active.forEach { runCatching { it.disconnect() } }
+        }, "HolosDownloadCancel").apply { isDaemon = true; start() }
+    }
+
+    private fun ensureActive(cancelled: AtomicBoolean?) {
+        if (cancelled?.get() == true || Thread.currentThread().isInterrupted) {
+            throw InterruptedIOException("Download cancelled")
+        }
+    }
+
+    private fun registerConnection(conn: HttpURLConnection, token: AtomicBoolean?) {
+        if (token == null) return
+        synchronized(connectionsLock) {
+            ensureActive(token)
+            connections.getOrPut(token) { LinkedHashSet() }.add(conn)
+        }
+    }
+
+    private fun disconnect(conn: HttpURLConnection, token: AtomicBoolean?) {
+        synchronized(connectionsLock) {
+            connections[token]?.let { active ->
+                active.remove(conn)
+                if (active.isEmpty()) connections.remove(token)
+            }
+        }
+        conn.disconnect()
+    }
 
     data class ParsedRange(val start: Long, val end: Long, val total: Long) {
         val expectedChunkBytes: Long get() = end - start + 1L
@@ -95,11 +130,12 @@ object VerifiedHttpDownloader {
         return t.isNotEmpty() && !t.startsWith("W/", ignoreCase = true)
     }
 
-    fun sha256Hex(file: File): String {
+    fun sha256Hex(file: File, cancelled: AtomicBoolean? = null): String {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(64 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
+                ensureActive(cancelled)
                 val n = input.read(buf)
                 if (n <= 0) break
                 md.update(buf, 0, n)
@@ -142,58 +178,54 @@ object VerifiedHttpDownloader {
         onBytes: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ) {
         val lockKey = try { target.canonicalPath } catch (_: Exception) { target.absolutePath }
-        val targetLock = inFlightLocks.computeIfAbsent(lockKey) { Any() }
-        synchronized(targetLock) {
-            try {
-                if (cancelled?.get() == true) throw InterruptedIOException("Download cancelled")
-                val effConcurrency = concurrency.coerceIn(1, 16)
-                val segFile = File(target.path + ".part.segs")
-                val metaFile = File(target.path + ".part.meta")
-                val hasLegacySeqPartial = File(target.path + ".part").exists() && metaFile.exists() && !segFile.exists()
-                val knownTooSmall = expectedBytes in 1L until minParallelBytes
-                if (effConcurrency > 1 && !knownTooSmall && !hasLegacySeqPartial) {
-                    val probe = try {
-                        probeRangeSupport(urlStr, userAgent, authHeader, cancelled)
-                    } catch (e: InterruptedIOException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (probe != null && probe.supportsRange && probe.totalBytes >= minParallelBytes) {
-                        if (expectedBytes > 0L && probe.totalBytes != expectedBytes) {
-                            throw IllegalStateException("Content-Range total ${probe.totalBytes} != expected $expectedBytes for ${target.name}")
-                        }
-                        downloadParallel(
-                            originUrl = urlStr,
-                            initialProbe = probe,
-                            target = target,
-                            userAgent = userAgent,
-                            expectedSha256 = expectedSha256,
-                            concurrency = effConcurrency,
-                            authHeader = authHeader,
-                            cancelled = cancelled,
-                            onProgress = onProgress,
-                            onBytes = onBytes,
-                        )
-                        return
-                    }
+        val token = cancelled ?: AtomicBoolean(false)
+        inFlightLocks.withLock(lockKey) {
+            ensureActive(token)
+            val effConcurrency = concurrency.coerceIn(1, 16)
+            val segFile = File(target.path + ".part.segs")
+            val metaFile = File(target.path + ".part.meta")
+            val hasLegacySeqPartial = File(target.path + ".part").exists() && metaFile.exists() && !segFile.exists()
+            val knownTooSmall = expectedBytes in 1L until minParallelBytes
+            if (effConcurrency > 1 && !knownTooSmall && !hasLegacySeqPartial) {
+                val probe = try {
+                    probeRangeSupport(urlStr, userAgent, authHeader, token)
+                } catch (e: InterruptedIOException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
                 }
-                if (segFile.exists()) segFile.delete()
-                downloadSequential(
-                    urlStr = urlStr,
-                    target = target,
-                    userAgent = userAgent,
-                    expectedBytes = expectedBytes,
-                    expectedSha256 = expectedSha256,
-                    authHeader = authHeader,
-                    cancelled = cancelled,
-                    onProgress = onProgress,
-                    onBytes = onBytes,
-                    allowRetry = true,
-                )
-            } finally {
-                inFlightLocks.remove(lockKey, targetLock)
+                if (probe != null && probe.supportsRange && probe.totalBytes >= minParallelBytes) {
+                    if (expectedBytes > 0L && probe.totalBytes != expectedBytes) {
+                        throw IllegalStateException("Content-Range total ${probe.totalBytes} != expected $expectedBytes for ${target.name}")
+                    }
+                    downloadParallel(
+                        originUrl = urlStr,
+                        initialProbe = probe,
+                        target = target,
+                        userAgent = userAgent,
+                        expectedSha256 = expectedSha256,
+                        concurrency = effConcurrency,
+                        authHeader = authHeader,
+                        cancelled = token,
+                        onProgress = onProgress,
+                        onBytes = onBytes,
+                    )
+                    return@withLock
+                }
             }
+            if (segFile.exists()) segFile.delete()
+            downloadSequential(
+                urlStr = urlStr,
+                target = target,
+                userAgent = userAgent,
+                expectedBytes = expectedBytes,
+                expectedSha256 = expectedSha256,
+                authHeader = authHeader,
+                cancelled = token,
+                onProgress = onProgress,
+                onBytes = onBytes,
+                allowRetry = true,
+            )
         }
     }
 
@@ -209,7 +241,7 @@ object VerifiedHttpDownloader {
         var currentUrl = startUrl
         var redirects = 0
         while (redirects <= MAX_REDIRECTS) {
-            if (cancelled?.get() == true) throw InterruptedIOException("Download cancelled")
+            ensureActive(cancelled)
             val parsedUrl = URL(currentUrl)
             val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
@@ -227,10 +259,16 @@ object VerifiedHttpDownloader {
                     setRequestProperty("If-Range", ifRangeHeader)
                 }
             }
-            val code = conn.responseCode
+            val code = try {
+                registerConnection(conn, cancelled)
+                conn.responseCode.also { ensureActive(cancelled) }
+            } catch (error: Throwable) {
+                disconnect(conn, cancelled)
+                throw error
+            }
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")
-                conn.disconnect()
+                disconnect(conn, cancelled)
                 if (loc.isNullOrBlank()) throw IllegalStateException("Redirect HTTP $code without Location header")
                 currentUrl = URL(parsedUrl, loc).toString()
                 redirects++
@@ -274,7 +312,7 @@ object VerifiedHttpDownloader {
             }
             return ProbeResult(finalUrl, false, conn.contentLengthLong, validator)
         } finally {
-            conn.disconnect()
+            disconnect(conn, cancelled)
         }
     }
 
@@ -387,6 +425,7 @@ object VerifiedHttpDownloader {
         if (pending.isNotEmpty()) {
             val pool = Executors.newFixedThreadPool(pending.size.coerceAtMost(concurrency))
             val futures = ArrayList<Future<*>>(pending.size)
+            var interrupted = false
             try {
                 for (seg in pending) {
                     futures.add(pool.submit {
@@ -423,15 +462,23 @@ object VerifiedHttpDownloader {
                 }
                 var firstError: Throwable? = null
                 for (f in futures) {
-                    try {
-                        f.get()
-                    } catch (e: java.util.concurrent.ExecutionException) {
-                        abortFlag.set(true)
-                        if (firstError == null) firstError = e.cause ?: e
-                    } catch (e: InterruptedException) {
-                        abortFlag.set(true)
-                        Thread.currentThread().interrupt()
-                        if (firstError == null) firstError = InterruptedIOException("Download interrupted")
+                    while (true) {
+                        try {
+                            f.get()
+                            break
+                        } catch (e: java.util.concurrent.ExecutionException) {
+                            abortFlag.set(true)
+                            if (firstError == null) firstError = e.cause ?: e
+                            break
+                        } catch (_: InterruptedException) {
+                            // Wait for actual worker exit before releasing the path/file lock.
+                            // A cancelled Future alone does not mean its socket/file writer stopped.
+                            interrupted = true
+                            abortFlag.set(true)
+                            cancelled?.let(::cancel)
+                            pool.shutdown()
+                            if (firstError == null) firstError = InterruptedIOException("Download interrupted")
+                        }
                     }
                 }
                 if (firstError != null) {
@@ -439,7 +486,19 @@ object VerifiedHttpDownloader {
                     throw firstError
                 }
             } finally {
+                abortFlag.set(true)
                 pool.shutdownNow()
+                while (!pool.isTerminated) {
+                    try {
+                        pool.awaitTermination(1L, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                        cancelled?.let(::cancel)
+                    }
+                }
+                // Persist only after every writer has stopped so resume metadata cannot race retry.
+                maybePersistState(true)
+                if (interrupted) Thread.currentThread().interrupt()
             }
         }
 
@@ -454,7 +513,7 @@ object VerifiedHttpDownloader {
         emitProgress(force = true)
 
         if (!expectedSha256.isNullOrBlank()) {
-            val actualSha = sha256Hex(partial)
+            val actualSha = sha256Hex(partial, cancelled)
             if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
                 partial.delete()
                 segFile.delete()
@@ -462,6 +521,7 @@ object VerifiedHttpDownloader {
             }
         }
 
+        ensureActive(cancelled)
         promoteAtomically(partial, target)
         segFile.delete()
     }
@@ -488,7 +548,7 @@ object VerifiedHttpDownloader {
         val buf = ByteArray(STREAM_BUFFER_BYTES)
 
         while (!seg.isComplete && attempt <= MAX_SEGMENT_RETRIES) {
-            if (cancelled?.get() == true || abortFlag.get()) {
+            if (cancelled?.get() == true || abortFlag.get() || Thread.currentThread().isInterrupted) {
                 throw InterruptedIOException("Download cancelled")
             }
             val currentUrl = resolvedUrlRef.get()
@@ -509,7 +569,7 @@ object VerifiedHttpDownloader {
                 conn = opened
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
-                    conn.disconnect()
+                    disconnect(conn, cancelled)
                     conn = null
                     refreshUrl(currentUrl)
                     attempt++
@@ -537,12 +597,14 @@ object VerifiedHttpDownloader {
                     raf.seek(reqStart)
                     conn.inputStream.use { input ->
                         while (segRead < expectedLen) {
-                            if (cancelled?.get() == true || abortFlag.get()) {
+                            if (cancelled?.get() == true || abortFlag.get() || Thread.currentThread().isInterrupted) {
                                 throw InterruptedIOException("Download cancelled")
                             }
                             val toRead = minOf(buf.size.toLong(), expectedLen - segRead).toInt()
                             val n = input.read(buf, 0, toRead)
                             if (n <= 0) break
+                            ensureActive(cancelled)
+                            if (abortFlag.get()) throw InterruptedIOException("Download cancelled")
                             raf.write(buf, 0, n)
                             segRead += n
                             seg.cursor = reqStart + segRead
@@ -573,7 +635,7 @@ object VerifiedHttpDownloader {
                     }
                 }
             } finally {
-                try { conn?.disconnect() } catch (_: Exception) {}
+                try { conn?.let { disconnect(it, cancelled) } } catch (_: Exception) {}
             }
         }
         throw lastError ?: IllegalStateException("Segment ${seg.index} failed for $targetName")
@@ -625,7 +687,7 @@ object VerifiedHttpDownloader {
             if (code == 416 && existingBytes > 0L && allowRetry) {
                 partial.delete()
                 metaFile.delete()
-                conn.disconnect()
+                disconnect(conn, cancelled)
                 downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, onProgress, onBytes, allowRetry = false)
                 return
             }
@@ -676,7 +738,7 @@ object VerifiedHttpDownloader {
                             partial.delete()
                             metaFile.delete()
                             if (allowRetry) {
-                                conn.disconnect()
+                                disconnect(conn, cancelled)
                                 downloadSequential(urlStr, target, userAgent, expectedBytes, expectedSha256, authHeader, cancelled, onProgress, onBytes, allowRetry = false)
                                 return
                             }
@@ -703,9 +765,10 @@ object VerifiedHttpDownloader {
             conn.inputStream.use { input ->
                 FileOutputStream(partial, resuming).use { output ->
                     while (true) {
-                        if (cancelled?.get() == true) throw InterruptedIOException("Download cancelled")
+                        ensureActive(cancelled)
                         val read = input.read(buf)
                         if (read <= 0) break
+                        ensureActive(cancelled)
                         output.write(buf, 0, read)
                         chunkRead += read
                         downloaded += read
@@ -738,7 +801,7 @@ object VerifiedHttpDownloader {
                 throw IllegalStateException("Empty or size-mismatched file ${target.name}")
             }
             if (!expectedSha256.isNullOrBlank()) {
-                val actualSha = sha256Hex(partial)
+                val actualSha = sha256Hex(partial, cancelled)
                 if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
                     partial.delete()
                     metaFile.delete()
@@ -746,10 +809,11 @@ object VerifiedHttpDownloader {
                 }
             }
 
+            ensureActive(cancelled)
             promoteAtomically(partial, target)
             metaFile.delete()
         } finally {
-            conn.disconnect()
+            disconnect(conn, cancelled)
         }
     }
 

@@ -3,6 +3,7 @@ package com.holos.reader.tts
 import android.content.Context
 import android.net.Uri
 import com.holos.reader.ui.AppStrings
+import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -107,6 +108,7 @@ object OnnxAddonManager {
         context: Context,
         addonId: OnnxAddonId,
         preferFp16: Boolean = false,
+        cancelled: AtomicBoolean? = null,
         onProgress: (message: String, percent: Int) -> Unit,
     ): File {
         val en = AppStrings.isEnglish(context)
@@ -157,7 +159,7 @@ object OnnxAddonManager {
                 if (en) "Downloading ${target.name}…" else "Завантаження ${target.name}…",
                 (index * 100) / totalCount,
             )
-            downloadFile(url, target, concurrency = concurrency) { prog ->
+            downloadFile(url, target, concurrency = concurrency, cancelled = cancelled) { prog ->
                 val frac = if (prog.totalBytes > 0L) prog.downloadedBytes.toDouble() / prog.totalBytes else 0.0
                 val pct = (((index + frac) / totalCount) * 100).toInt().coerceIn(0, 99)
                 val label = VerifiedHttpDownloader.formatProgressSummary(target.name, prog, en)
@@ -173,6 +175,7 @@ object OnnxAddonManager {
         urlStr: String,
         target: File,
         concurrency: Int = VerifiedHttpDownloader.DEFAULT_CONCURRENCY,
+        cancelled: AtomicBoolean? = null,
         onProgress: (VerifiedHttpDownloader.DownloadProgress) -> Unit = { _ -> },
     ) {
         val known = KNOWN_VERIFICATIONS[urlStr]
@@ -183,6 +186,7 @@ object OnnxAddonManager {
             expectedBytes = known?.first ?: -1L,
             expectedSha256 = known?.second,
             concurrency = concurrency,
+            cancelled = cancelled,
             onProgress = onProgress,
         )
     }

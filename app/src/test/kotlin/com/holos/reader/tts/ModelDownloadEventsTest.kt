@@ -52,4 +52,16 @@ class ModelDownloadEventsTest {
         assertTrue(events.finish(complete))
         assertEquals(next, events.status)
     }
+    @Test
+    fun cancelledTransferDoesNotAnnounceSuccessOrAdvanceInstalledRevision() {
+        val events = ModelDownloadEvents()
+        val cancelled = complete.copy(message = "Cancelled", cancelled = true)
+        var visible: Status? = null
+        events.observe({ visible = it }, { error("Cancellation is not an installation") }, { error("Cancellation is not success") })
+        events.publish(running.copy(cancelling = true))
+        assertFalse(events.finish(cancelled))
+        assertEquals(cancelled, visible)
+        assertEquals(0L, events.installedRevision)
+    }
+
 }

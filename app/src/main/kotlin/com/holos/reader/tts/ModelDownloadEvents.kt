@@ -28,7 +28,7 @@ internal class ModelDownloadEvents {
 
     /** True if a foreground observer presented this completion. */
     fun finish(result: Status): Boolean {
-        if (result.failed) {
+        if (result.failed || result.cancelled) {
             publish(result)
             return false
         }
