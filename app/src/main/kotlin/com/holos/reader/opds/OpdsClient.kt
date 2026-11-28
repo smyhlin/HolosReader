@@ -20,7 +20,13 @@ internal class OpdsRequest {
 
     fun cancel() {
         cancelled.set(true)
-        active.getAndSet(null)?.disconnect()
+        val connection = active.getAndSet(null) ?: return
+        // Some HTTPS implementations wait for an in-flight read during disconnect. The
+        // cancellation flag is immediate; socket teardown must never block Android's UI.
+        Thread({ runCatching { connection.disconnect() } }, "HolosOpdsCancel").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     fun check(deadline: Long) {

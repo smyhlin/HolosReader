@@ -58,6 +58,55 @@ class OpdsClientSafetyTest {
         assertEquals(0, connects)
     }
 
+    @Test(timeout = 6000)
+    fun cancellationReturnsWhileSlowSocketTeardownRunsOffTheCallingThread() {
+        val requestEntered = CountDownLatch(1)
+        val disconnectEntered = CountDownLatch(1)
+        val allowDisconnect = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
+        val cancelReturned = CountDownLatch(1)
+        val requestFinished = CountDownLatch(1)
+        val request = OpdsRequest()
+        val failure = AtomicReference<Throwable?>()
+        val response = object : Response(source) {
+            override fun getResponseCode(): Int {
+                requestEntered.countDown()
+                check(disconnected.await(4, TimeUnit.SECONDS))
+                return 200
+            }
+            override fun disconnect() {
+                disconnectEntered.countDown()
+                check(allowDisconnect.await(4, TimeUnit.SECONDS))
+                super.disconnect()
+                disconnected.countDown()
+            }
+        }
+        val worker = Thread {
+            try { OpdsClient(source) { response }.feed(source, request) }
+            catch (error: Throwable) { failure.set(error) }
+            finally { requestFinished.countDown() }
+        }
+        val caller = Thread { request.cancel(); cancelReturned.countDown() }
+        worker.start()
+        try {
+            assertTrue(requestEntered.await(1, TimeUnit.SECONDS))
+            caller.start()
+            assertTrue("Cancel must return without waiting for socket teardown", cancelReturned.await(1, TimeUnit.SECONDS))
+            assertTrue(disconnectEntered.await(1, TimeUnit.SECONDS))
+            assertEquals("The deliberately blocked socket is not yet closed", 1L, disconnected.count)
+            allowDisconnect.countDown()
+            assertTrue("The socket must actually close", disconnected.await(1, TimeUnit.SECONDS))
+            assertTrue(requestFinished.await(1, TimeUnit.SECONDS))
+            assertTrue(failure.get() is InterruptedIOException)
+        } finally {
+            allowDisconnect.countDown()
+            request.cancel()
+            worker.interrupt()
+            worker.join(1000)
+            caller.join(1000)
+        }
+    }
+
     @Test
     fun negotiatesBothCatalogFormatsAndKeepsCredentialsOffDifferentPorts() {
         val first = Response(source, 302, "https://catalog.test:8443/catalog")
