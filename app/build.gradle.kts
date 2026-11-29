@@ -5,9 +5,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val enableLiteRt = providers.gradleProperty("enableLiteRt").orNull == "true"
+
 android {
     namespace = "com.holos.reader"
-    compileSdk = 35
+    compileSdk = if (enableLiteRt) 36 else 35
 
     defaultConfig {
         applicationId = "com.holos.reader"
@@ -38,7 +40,7 @@ android {
     buildTypes {
         create("diagnostic") {
             initWith(getByName("debug"))
-            applicationIdSuffix = ".diagnostic"
+            applicationIdSuffix = if (enableLiteRt) ".litertlab.diagnostic" else ".diagnostic"
             versionNameSuffix = "-diagnostic"
             matchingFallbacks += "debug"
         }
@@ -60,6 +62,7 @@ android {
     testBuildType = "diagnostic"
 
     sourceSets {
+        getByName("main").java.srcDir(if (enableLiteRt) "src/liteRt/kotlin" else "src/noLiteRt/kotlin")
         getByName("debug").java.srcDir("src/noDiagnostics/kotlin")
         getByName("release").java.srcDir("src/noDiagnostics/kotlin")
     }
@@ -78,13 +81,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 
     androidResources {
         noCompress += listOf("gz", "onnx")
     }
+
+    packaging { jniLibs.useLegacyPackaging = enableLiteRt }
 
     lint {
         abortOnError = true
@@ -93,6 +95,12 @@ android {
 }
 
 dependencies {
+    if (enableLiteRt) {
+        implementation("com.google.ai.edge.litert:litert:2.3.2")
+        implementation("com.google.ai.edge.litert:litert-gpu:2.3.2")
+    }
     implementation(project(":holos-onnx"))
     testImplementation("junit:junit:4.13.2")
 }
+
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }

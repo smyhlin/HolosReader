@@ -1671,6 +1671,7 @@ class AudioSheetController(
                 prefs = prefs,
                 effectiveModelOverride = engine.modelId,
                 voicePlan = voicePlan,
+                runtimeRevisionOverride = roleEngines.runtimeRevision,
                 flashSrActiveOverride = flashSr != null,
                 emotionActiveOverride = emotionClassifier != null,
                 contextualStressActiveOverride = prefs.contextualStressEnabled && com.holos.reader.tts.OnnxAddonManager.isAddonReady(activity, com.holos.reader.tts.OnnxAddonId.CONTEXTUAL_STRESS),

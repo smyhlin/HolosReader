@@ -1,6 +1,7 @@
 package com.holos.reader.ui
 
 import android.app.Activity
+import android.net.Uri
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -23,6 +24,8 @@ import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
+import com.holos.reader.tts.LiteRtBundle
+import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.ModelDownloadService
 import com.holos.reader.tts.AddonDownloadState
 import com.holos.reader.tts.DownloadRequestResult
@@ -861,7 +864,7 @@ class ReaderSettingsActivity : Activity() {
         val en = AppStrings.isEnglish(this)
         val activeModelId = prefs.selectedTtsModelId
         val activeSpec = TtsModelCatalog.byId(activeModelId)
-        val modelReady = HolosModelManager.isModelReady(this, activeModelId)
+        val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
 
         host.addView(sectionLabel(tr("Модель озвучення", "TTS Voice Model")))
         val modelRows = ArrayList<View>()
@@ -922,7 +925,10 @@ class ReaderSettingsActivity : Activity() {
         host.addView(groupedCard(modelRows))
 
         host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
+        val liteRtReady = LiteRtBundle.isInstalled(this)
+        val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
         val accelLabels = mapOf(
+            HolosEngineHolder.EP_LITERT to tr("LiteRT (GPU)", "LiteRT (GPU)"),
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
             HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
@@ -950,11 +956,16 @@ class ReaderSettingsActivity : Activity() {
                 currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
                 selectedKey = { prefs.onnxAccelerator },
                 itemIcon = { R.drawable.ic_speed },
-                unavailableItems = listOf("LiteRT", "Qualcomm QNN").map { name ->
+                unavailableItems = (listOf("Qualcomm QNN") + listOfNotNull("LiteRT".takeUnless { canChooseLiteRt })).map { name ->
                     IconMenuItem(
                         iconRes = R.drawable.ic_speed,
                         title = name,
-                        subtitle = tr("Недоступно в цій збірці", "Not available in this build"),
+                        subtitle = when {
+                            name != "LiteRT" || !LiteRtRuntime.available -> tr("Недоступно в цій збірці", "Not available in this build")
+                            !LiteRtBundle.hasSupportedAbi() -> tr("Потрібен ARM64", "Requires ARM64")
+                            !liteRtReady -> tr("Потрібно імпортувати комплект LiteRT", "Import the LiteRT bundle first")
+                            else -> tr("Потрібно вибрати HolosTTS", "Select a HolosTTS model")
+                        },
                         checked = false,
                         enabled = false,
                         disabledExplanation = tr(
@@ -968,13 +979,13 @@ class ReaderSettingsActivity : Activity() {
                     HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
                     HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
                     HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
-                ),
+                ) + listOfNotNull((HolosEngineHolder.EP_LITERT to tr("LiteRT (GPU)", "LiteRT (GPU)")).takeIf { canChooseLiteRt }),
                 onPicked = {
                     prefs.onnxAccelerator = it
                     HolosEngineHolder.resetEngine()
                     Toast.makeText(
                         this,
-                        tr("Рушій ONNX перезапуститься при наступному відтворенні", "ONNX engine will reload on next playback"),
+                        tr("Рушій ONNX перезапуститься при наступному відтворенні", "Speech engine will reload on next playback"),
                         Toast.LENGTH_SHORT,
                     ).show()
                 },
@@ -1001,6 +1012,15 @@ class ReaderSettingsActivity : Activity() {
                 onClick = { startActivity(Intent(this, StressEditorActivity::class.java)) },
             ),
         )))
+
+        if (LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady) {
+            host.addView(groupedCard(listOf(actionRow(
+                label = tr("Імпортувати комплект LiteRT", "Import LiteRT bundle"),
+                subtitle = tr("Виберіть папку з моделлю HolosTTS LiteRT", "Choose the folder containing the HolosTTS LiteRT bundle"),
+                trailing = tr("Імпортувати ›", "Import ›"),
+                onClick = { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_IMPORT_LITERT) },
+            ))))
+        }
 
         host.addView(sectionLabel(tr("Додаткові ONNX-модулі (Опціонально)", "Optional ONNX Add-ons")))
         val addonRows = ArrayList<View>()
@@ -1463,7 +1483,24 @@ class ReaderSettingsActivity : Activity() {
             REQ_IMPORT_STRESS_ONNX -> importAddonFromUri(OnnxAddonId.CONTEXTUAL_STRESS, uri)
             REQ_IMPORT_VOICE_ENCODER_ONNX -> importAddonFromUri(OnnxAddonId.VOICE_ENCODER, uri)
             REQ_CLONE_WAV -> cloneVoiceFromWavUri(uri)
+            REQ_IMPORT_LITERT -> importLiteRt(uri)
         }
+    }
+
+    private fun importLiteRt(uri: Uri) {
+        Toast.makeText(this, tr("Перевіряємо файли LiteRT…", "Verifying LiteRT files…"), Toast.LENGTH_SHORT).show()
+        val context = applicationContext
+        Thread({
+            val result = runCatching { LiteRtBundle.importDirectory(context, uri) }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                val message = if (result.isSuccess) {
+                    HolosEngineHolder.resetEngine()
+                    tr("Комплект LiteRT встановлено. Відкрийте налаштування озвучення, щоб вибрати його.", "LiteRT bundle installed. Reopen Speech settings to select it.")
+                } else tr("Не вдалося перевірити комплект LiteRT.", "Could not verify the LiteRT bundle.")
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }, "HolosLiteRtImport").start()
     }
 
     private fun showContextualStressDownloadPicker() {
@@ -1995,6 +2032,7 @@ class ReaderSettingsActivity : Activity() {
         private const val REQ_IMPORT_STRESS_ONNX = 9401
         private const val REQ_IMPORT_VOICE_ENCODER_ONNX = 9402
         private const val REQ_CLONE_WAV = 9403
+        private const val REQ_IMPORT_LITERT = 9404
                 const val EXTRA_TAB_INDEX = "tab_index"
         const val EXTRA_AS_SHEET = "as_sheet"
         private const val STATE_TAB_SCROLL_POSITIONS = "tab_scroll_positions"

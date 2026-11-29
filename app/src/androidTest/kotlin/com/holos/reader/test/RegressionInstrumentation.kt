@@ -5,13 +5,16 @@ import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
+import com.holos.reader.tts.LiteRtRuntime
 import java.io.PrintWriter
 import java.io.StringWriter
 
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
 class RegressionInstrumentation : Instrumentation() {
+    private var verifyLiteRt = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        verifyLiteRt = arguments?.getString("verify_litert") == "true"
         start()
     }
 
@@ -29,14 +32,30 @@ class RegressionInstrumentation : Instrumentation() {
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
         }
+        val selected = if (!verifyLiteRt) cases else listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
+            check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
+            check(LiteRtRuntime.available)
+            LiteRtRuntime.open(targetContext).use { runtime ->
+                check(runtime.sampleRate == 24000)
+                var samples = 0
+                var nonzero = false
+                val utterance = runtime.encode("ˈbudʲ ˈɫaskɐ, zɐteɫefoˈnui̯te meˈnʲi ˈzau̯trɐ.", null, null, 1f)
+                utterance.stream({ false }) { chunk ->
+                    check(chunk.all(Float::isFinite))
+                    samples += chunk.size
+                    nonzero = nonzero || chunk.any { kotlin.math.abs(it) > 0.001f }
+                }
+                check(samples > 2400 && nonzero)
+            }
+        })
         var failed = 0
         val started = System.nanoTime()
-        for ((index, case) in cases.withIndex()) {
+        for ((index, case) in selected.withIndex()) {
             fun status() = Bundle().apply {
                 putString("id", "InstrumentationTestRunner")
                 putString("class", case.suiteName)
                 putString("test", case.name)
-                putInt("numtests", cases.size)
+                putInt("numtests", selected.size)
                 putInt("current", index + 1)
             }
             sendStatus(1, status())
@@ -58,12 +77,12 @@ class RegressionInstrumentation : Instrumentation() {
         }
         val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
         finish(Activity.RESULT_OK, Bundle().apply {
-            putInt("tests", cases.size)
+            putInt("tests", selected.size)
             putInt("failures", failed)
             putString("stream", if (failed == 0) {
-                "\nTime: $elapsed\n\nOK (${cases.size} tests)\n"
+                "\nTime: $elapsed\n\nOK (${selected.size} tests)\n"
             } else {
-                "\nTime: $elapsed\n\nFAILURES!!!\nTests run: ${cases.size}, Failures: $failed\n"
+                "\nTime: $elapsed\n\nFAILURES!!!\nTests run: ${selected.size}, Failures: $failed\n"
             })
         })
     }

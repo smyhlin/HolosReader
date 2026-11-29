@@ -27,7 +27,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run Unit Tests & Android Lint
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug
+        run: ./gradlew :app:testDiagnosticUnitTest :app:lintDebug
 
       - name: Upload Android Lint Report
         if: always()

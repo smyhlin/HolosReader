@@ -35,6 +35,7 @@ data class AudioCacheRecipe(
     val stressOverridesMtime: Long = 0L,
     val stressOverridesSize: Long = 0L,
     val adaptiveRoleAssignments: String = "",
+    val runtimeRevision: String = "",
 ) {
     fun canonicalString(): String {
         val speedMillis = (speechSpeed * 1000f).roundToInt()
@@ -62,6 +63,7 @@ data class AudioCacheRecipe(
             append("|sm=").append(stressOverridesMtime)
             append("|ss=").append(stressOverridesSize)
             if (adaptiveRoleAssignments.isNotEmpty()) append("|routes=").append(adaptiveRoleAssignments)
+            if (runtimeRevision.isNotEmpty()) append("|runtime=").append(runtimeRevision)
         }
     }
 
