@@ -82,6 +82,7 @@ class LibraryActivity : Activity() {
     private var opdsDialog: OpdsLibraryDialog? = null
     private var importErrorDialog: AlertDialog? = null
     private var articleDialog: AlertDialog? = null
+    private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
     private var loadingBooks = true
@@ -334,6 +335,7 @@ class LibraryActivity : Activity() {
     }
 
     override fun onDestroy() {
+        feedDialog?.close()
         opdsDialog?.close()
         importErrorDialog?.dismiss()
         articleDialog?.dismiss()
@@ -1174,6 +1176,13 @@ class LibraryActivity : Activity() {
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()
+                },
+                IconMenuItem(R.drawable.ic_bookmark, tr("Підписки на стрічки", "Feed subscriptions"), "RSS · Atom · JSON Feed") {
+                    feedDialog?.close()
+                    feedDialog = FeedLibraryDialog(this, prefs.theme, worker, ::webErrorText) { article, ref ->
+                        autoOpenedOnce = true
+                        showArticleReview(importSession.reviewArticle(article, ref))
+                    }.also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()

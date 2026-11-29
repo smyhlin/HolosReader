@@ -62,8 +62,8 @@ internal object WebArticles {
         "[role=complementary],[role=contentinfo],.advertisement,.ad,.ads,.cookie-banner"
 
     fun fetch(source: URI, request: OpdsRequest): WebArticle = webRequest {
-        OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, mime ->
-            if (mime != "text/html" && mime != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
+        OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, response ->
+            if (response.contentType != "text/html" && response.contentType != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
             val page = Jsoup.parse(input, null, effective.toASCIIString())
             val language = page.selectFirst("html")?.attr("lang").orEmpty()
             val headline = page.selectFirst("meta[property=og:title]")?.attr("content").orEmpty()
@@ -76,6 +76,18 @@ internal object WebArticles {
             if (blocks.sumOf { it.text.length } < 60 || title.isBlank()) throw WebImportException(WebProblem.UNSUPPORTED)
             article(effective, title, language, blocks)
         }
+    }
+
+    fun fromFeed(source: URI, title: String, language: String, body: String, html: Boolean): WebArticle {
+        val blocks = if (html) {
+            val root = Jsoup.parseBodyFragment(body).body()
+            root.select(NOISE).remove()
+            extract(root)
+        } else {
+            body.lineSequence().map(String::trim).filter(String::isNotEmpty)
+                .map { WebArticle.Block(WebArticle.Kind.PARAGRAPH, it) }.toList()
+        }
+        return article(source, title, language, blocks)
     }
 
     private fun article(source: URI, title: String, language: String, blocks: List<WebArticle.Block>): WebArticle {

@@ -42,6 +42,8 @@ internal class OpdsRequest {
     fun detach(connection: HttpsURLConnection) { active.compareAndSet(connection, null) }
 }
 
+internal data class WebDocument(val contentType: String?, val status: Int, val etag: String?, val lastModified: String?)
+
 internal class OpdsClient(
     private val source: URI,
     username: String = "",
@@ -81,8 +83,14 @@ internal class OpdsClient(
     fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
         get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
 
-    fun <T> document(url: URI, accept: String, request: OpdsRequest, consume: (InputStream, URI, String?) -> T): T =
-        get(url, accept, 2L * 1024 * 1024, 45, request, consume)
+    fun <T> document(
+        url: URI,
+        accept: String,
+        request: OpdsRequest,
+        etag: String? = null,
+        lastModified: String? = null,
+        consume: (InputStream, URI, WebDocument) -> T,
+    ): T = get(url, accept, 2L * 1024 * 1024, 45, request, etag, lastModified, consume)
 
     private fun <T> get(
         start: URI,
@@ -90,7 +98,9 @@ internal class OpdsClient(
         maxBytes: Long,
         maxSeconds: Long,
         request: OpdsRequest,
-        consume: (InputStream, URI, String?) -> T,
+        etag: String? = null,
+        lastModified: String? = null,
+        consume: (InputStream, URI, WebDocument) -> T,
     ): T {
         var url = requireHttps(start)
         val deadline = System.nanoTime() + maxSeconds * 1_000_000_000L
@@ -106,17 +116,28 @@ internal class OpdsClient(
                 connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 if (auth != null && sameOrigin(source, url)) connection.setRequestProperty("Authorization", auth)
+                val conditional = url == start && (etag != null || lastModified != null)
+                if (conditional) {
+                    etag?.let { connection.setRequestProperty("If-None-Match", it) }
+                    lastModified?.let { connection.setRequestProperty("If-Modified-Since", it) }
+                }
                 val status = connection.responseCode
                 request.check(deadline)
                 if (status in listOf(301, 302, 303, 307, 308)) {
                     url = connection.getHeaderField("Location")?.let { resolveHttps(url, it) }
                         ?: throw IOException("Unsafe or missing OPDS redirect")
                 } else {
+                    val response = WebDocument(
+                        connection.contentType?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT),
+                        status, connection.getHeaderField("ETag").safeValidator(),
+                        connection.getHeaderField("Last-Modified").safeValidator(),
+                    )
+                    if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
                     if (status != 200) throw OpdsHttpException(status)
                     if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
                     connection.inputStream.use {
-                        val mime = connection.contentType?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
-                        return consume(BoundedInput(it, maxBytes, deadline, request), url, mime)
+                        return consume(BoundedInput(it, maxBytes, deadline, request), url,
+                            if (url == start) response else response.copy(etag = null, lastModified = null))
                     }
                 }
             } finally {
@@ -166,3 +187,7 @@ private fun sameOrigin(a: URI, b: URI) =
     a.scheme.equals(b.scheme, ignoreCase = true) && a.host.equals(b.host, ignoreCase = true) && httpsPort(a) == httpsPort(b)
 
 private fun httpsPort(uri: URI): Int = if (uri.port == -1) 443 else uri.port
+
+private fun String?.safeValidator(): String? = this?.takeIf { value ->
+    value.length in 1..512 && value.all { it in ' '..'~' }
+}
