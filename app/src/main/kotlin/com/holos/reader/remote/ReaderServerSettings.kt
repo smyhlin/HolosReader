@@ -11,7 +11,8 @@ internal class ReaderServerSettings(context: Context) {
     class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?,
         val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?,
         val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?, val emotion: ReaderEmotionProfile?,
-        val emotionPrimary: String?, val contextualStress: ReaderContextualStressProfile?)
+        val emotionPrimary: String?, val contextualStress: ReaderContextualStressProfile?,
+        val mixedVoices: ReaderVerifiedVoiceCatalog?, val mixedFlashVoices: ReaderVerifiedVoiceCatalog?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -29,7 +30,9 @@ internal class ReaderServerSettings(context: Context) {
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive_flashsr"] as? String),
             decodeEmotionProfile(snapshot["verified_emotion"] as? String),
             snapshot["verified_emotion_primary"] as? String,
-            ReaderContextualStressProfile.decode(snapshot["verified_contextual_stress"] as? String))
+            ReaderContextualStressProfile.decode(snapshot["verified_contextual_stress"] as? String),
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_adaptive"] as? String),
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String))
     }
 
     fun endpointForTest(
@@ -90,7 +93,8 @@ internal class ReaderServerSettings(context: Context) {
         }
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
             runCatching { it.verify(capabilities) }.isSuccess
-        }, combined, emotion, emotionPrimary, capabilities.contextualStress)
+        }, combined, emotion, emotionPrimary, capabilities.contextualStress,
+            capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices())
         return true
     }
 
@@ -98,6 +102,7 @@ internal class ReaderServerSettings(context: Context) {
         endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?, flashSr: ReaderFlashSrProfile?,
         adaptiveFlashSr: ReaderVerifiedVoiceCatalog?, emotion: ReaderEmotionProfile?, emotionPrimary: String?,
         contextualStress: ReaderContextualStressProfile?,
+        mixedVoices: ReaderVerifiedVoiceCatalog? = null, mixedFlashVoices: ReaderVerifiedVoiceCatalog? = null,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
@@ -112,6 +117,8 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_emotion", emotion?.approvalIdentity())
             .putString("verified_emotion_primary", emotionPrimary)
             .putString("verified_contextual_stress", contextualStress?.encode())
+            .putString("verified_mixed_adaptive", mixedVoices?.encode())
+            .putString("verified_mixed_flash", mixedFlashVoices?.encode())
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -160,7 +167,7 @@ internal class ReaderServerSettings(context: Context) {
         isAllowed(expected) && prefs.getBoolean("adaptive_remote_requested", false)
 
     fun chooseRemoteVoicePlan(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
-        if (!isAllowed(expected) || overview()?.voiceCatalog?.plan(candidate.voiceIds) != candidate ||
+        if (!isAllowed(expected) || remotePlanFor(candidate.voiceIds) != candidate ||
             !canChooseVoiceWithFlashSr(expected, candidate) || !canChooseVoiceWithEmotion(expected, candidate)) return false
         val previous = prefs.all
         val flash = approvedFlashSr()
@@ -186,7 +193,7 @@ internal class ReaderServerSettings(context: Context) {
     fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {
         if (!adaptiveVoiceWasRequested(expected)) return null
         val approved = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
-        val current = overview()?.voiceCatalog?.plan(approved.voiceIds) ?: return null
+        val current = remotePlanFor(approved.voiceIds) ?: return null
         // An endpoint can add a model family without changing any selected voice
         // recipe. Only the aggregate catalog identity changes in that case.
         return current.takeIf { it.copy(offlineRecipe = approved.offlineRecipe) == approved }
@@ -196,6 +203,9 @@ internal class ReaderServerSettings(context: Context) {
         ReaderFlashSrProfile.decode(prefs.getString("flashsr_remote_approved", null))
 
     fun flashSrWasRequested(expected: Endpoint): Boolean = isAllowed(expected) && approvedFlashSr() != null
+
+    fun remotePlanFor(ids: List<String>): ReaderAdaptivePlan? =
+        overview()?.let { it.voiceCatalog?.plan(ids) ?: it.mixedVoices?.plan(ids) }
 
     fun canChooseVoiceWithFlashSr(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
         if (!isAllowed(expected)) return false
@@ -232,12 +242,15 @@ internal class ReaderServerSettings(context: Context) {
     private fun profileFor(current: Overview?, selected: ReaderAdaptivePlan?): ReaderFlashSrProfile? {
         current ?: return null
         current.flashSr?.takeIf { readerFlashCompatible(selected, it) }?.let { return it }
-        return selected?.let { current.flashVoiceCatalog?.plan(it.voiceIds) }?.let(ReaderFlashSrProfile::fromCombined)
+        val ids = selected?.voiceIds ?: return null
+        val combined = current.flashVoiceCatalog?.plan(ids) ?: current.mixedFlashVoices?.plan(ids)
+            ?.takeIf { ids.any { id -> current.flashVoiceCatalog?.voices?.any { it.id == id } == true } }
+        return combined?.let(ReaderFlashSrProfile::fromCombined)
     }
 
     fun availableFlashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
         if (!isAllowed(expected)) return null
-        if (emotionWasRequested(expected)) return null
+        if (emotionWasRequested(expected) && overview()?.emotion?.paragraphPacing != true) return null
         val selected = remoteVoicePlan(expected)
         if (selected == null && adaptiveVoiceWasRequested(expected)) return null
         return profileFor(overview(), selected)
@@ -258,12 +271,13 @@ internal class ReaderServerSettings(context: Context) {
         isAllowed(expected) && prefs.contains("emotion_remote_approved")
 
     fun availableEmotionFor(expected: Endpoint): ReaderEmotionProfile? {
-        if (!isAllowed(expected) || expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank() ||
-            flashSrWasRequested(expected)) return null
+        if (!isAllowed(expected) || expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank()) return null
         val current = overview() ?: return null
         val profile = current.emotion ?: return null
         val selected = remoteVoicePlan(expected)
         if (adaptiveVoiceWasRequested(expected) && selected == null) return null
+        if (profile.paragraphPacing) return profile
+        if (flashSrWasRequested(expected)) return null
         val primary = current.voice?.name.orEmpty()
         val compatible = (selected != null || current.emotionPrimary == primary) &&
             profile.acceptsSelection(selected, primary)
@@ -356,7 +370,7 @@ private fun ReaderEmotionProfile.approvalIdentity(): String = buildString {
 
 private fun decodeEmotionProfile(value: String?): ReaderEmotionProfile? = runCatching {
     val fields = requireNotNull(value).split('\t')
-    require(fields.size in 3..17 && fields.size % 2 == 1)
+    require(fields.size in 1..17 && fields.size % 2 == 1)
     val entries = fields.drop(1).chunked(2)
     val voices = entries.associate { it[0] to it[1] }
     require(voices.size == entries.size)

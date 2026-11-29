@@ -118,4 +118,35 @@ class ReaderAdaptiveVoiceTest {
             profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")))
         }.problem)
     }
+    @Test fun mixedFlashSaveBindsEachRoleAndTheParagraphPacingRecipe() {
+        val supertonic = other.copy(sampleRate = 44100)
+        val native = catalog.copy(live = catalog.live + ("b" to supertonic),
+            offline = catalog.offline + ("b" to supertonic.copy(recipe = saveOther.recipe)))
+        val roles = listOf("a", "b", "a")
+        assertNull(native.choices()?.plan(roles))
+
+        val mixedFlash = ReaderAdaptiveCatalog(
+            mapOf("a" to lead.copy(recipe = "a-flashsr", sampleRate = 48000),
+                "b" to supertonic.copy(recipe = "b-pcm48", sampleRate = 48000)),
+            mapOf("a" to saveLead.copy(recipe = "a-flashsr-save", sampleRate = 48000),
+                "b" to saveOther.copy(recipe = "b-pcm48-save", sampleRate = 48000)),
+            "mixed-flash-save",
+        )
+        val pacing = ReaderEmotionProfile(READER_PARAGRAPH_PACING_RECIPE, emptyMap())
+        val supported = caps.copy(adaptive = native, mixedFlashVoices = mixedFlash, emotion = pacing)
+        val profile = ReaderFlashSrProfile.fromCombined(checkNotNull(mixedFlash.choices()?.plan(roles)))
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Оповідач говорить."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода."))
+        val job = ReaderChapterJob(5, blocks, 1f, supported, offline, flashSr = profile, emotionPacing = pacing) { it }
+        val wire = job.body.decodeToString()
+        assertEquals(48000, job.outputSampleRate)
+        assertTrue(wire.contains(""""emotionPacingRecipe":"${pacing.recipe}""""))
+        assertTrue(wire.contains(""""voice":"a","recipe":"a-flashsr-save""""))
+        assertTrue(wire.contains(""""voice":"b","recipe":"b-pcm48-save""""))
+        assertThrows(ReaderApiException::class.java) {
+            ReaderChapterJob(5, blocks, 1f, supported.copy(emotion = null), offline,
+                flashSr = profile, emotionPacing = pacing) { it }
+        }
+    }
+
 }

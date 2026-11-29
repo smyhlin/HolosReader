@@ -349,7 +349,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                if (emotion != null) ReaderEmotionCache(
+                if (emotion != null && !emotion.paragraphPacing) ReaderEmotionCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
                     emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary),
                     contextualPronunciationRevision(pronunciations?.revision, contextualStress),
@@ -357,6 +357,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
                     adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr,
                     contextualPronunciationRevision(pronunciations?.revision, contextualStress),
+                    emotionPacing = emotion?.takeIf { it.paragraphPacing },
                 ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -775,7 +776,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val paced: ReaderEmotionClient?
         val capabilities = try {
             api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
-            paced = emotion?.let {
+            paced = emotion?.takeUnless { it.paragraphPacing }?.let {
                 check(flashSr == null && chapter != null && consentStillCurrent())
                 ReaderEmotionClient(endpoint.origin, checkNotNull(endpoint.token), it)
             }
@@ -783,7 +784,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 requirePreparedText(it.live)
                 contextualStress?.verify(it)
                 if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
-                if (emotion != null && (primary != it.live.voice || !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
+                if (emotion != null && (it.emotion != emotion || primary != it.live.voice ||
+                    !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                 }
             }
@@ -797,7 +799,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
-        val rate = if (emotion != null) EMOTION_LAB_RATE else
+        val rate = if (paced != null) EMOTION_LAB_RATE else
             if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
         perfModeTag = "REMOTE"
         perfEmotionOn = emotion != null
@@ -816,6 +818,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     val block = blocks[i]
                     if (block.isSpeakable) {
                         var speechFrames = 0L
+                        var pauseMs = 260
                         fun feed(pcm: FloatArray) {
                             request.check()
                             check(consentStillCurrent())
@@ -851,12 +854,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 adaptivePlan = adaptivePlan.takeIf { flashSr == null },
                                 flashSr = flashSr,
                                 contextualSegments = contextualSegments,
+                                emotionPacing = emotion?.takeIf { it.paragraphPacing },
+                                onPacedPause = { pauseMs = it },
                                 onPcm = ::feed,
                             )
                             if (!delivered) return@Thread
                         }
                         if (speechFrames > 0) {
-                            val pause = FloatArray(rate * 260 / 1000)
+                            val pause = FloatArray(rate * pauseMs / 1000)
                             producedSamplesAtomic.addAndGet(speechFrames + pause.size)
                             offerBlocking(queue, Packet.Audio(i, pause), gen, sessionCancel)
                             offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
