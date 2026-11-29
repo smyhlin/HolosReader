@@ -970,6 +970,7 @@ class ReaderSettingsActivity : Activity() {
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
             HolosEngineHolder.EP_CPU to "CPU",
         )
+        val savedVoicePlan = remote?.let(remoteSettings::remoteVoicePlan)
         host.addView(groupedCard(listOf(
             if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
@@ -980,20 +981,31 @@ class ReaderSettingsActivity : Activity() {
                 remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
                 label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
                 subtitle = when {
-                    remoteSettings.remoteVoicePlan(remote)?.isSingle == false -> tr(
+                    remoteSettings.adaptiveVoiceWasRequested(remote) &&
+                        (savedVoicePlan == null || !remoteSettings.canChooseVoiceWithFlashSr(remote, savedVoicePlan) ||
+                            !remoteSettings.canChooseVoiceWithEmotion(remote, savedVoicePlan)) -> tr(
+                        "Збережені голоси більше не сумісні. Перевірте сервер або оберіть голоси знову.",
+                        "Saved voices are no longer compatible. Check the server or choose voices again.",
+                    )
+                    savedVoicePlan?.isSingle == false -> tr(
                         "Активні. Використовуються голоси сервера для трьох ролей.",
                         "Active. Server voices are used for the three roles.",
                     )
-                    remoteSettings.remoteVoicePlan(remote)?.isSingle == true -> {
-                        val voice = remoteSettings.remoteVoicePlan(remote)?.voiceIds?.first().orEmpty()
+                    savedVoicePlan?.isSingle == true -> {
+                        val voice = savedVoicePlan.voiceIds.first()
                         tr("Один голос: $voice", "Single voice: $voice")
                     }
-                    remoteSettings.overview()?.voiceCatalog != null -> tr(
-                        "Можна обрати серверні голоси для трьох ролей.",
-                        "Server voices are available for the three roles.",
+                    remoteSettings.compatibleRoleGroups(remote).isNotEmpty() -> tr(
+                        "Ролі ще не збережено. Оберіть голоси для трьох ролей.",
+                        "Roles are not saved yet. Choose voices for the three roles.",
                     )
-                    else -> tr("Зараз доступний один голос. Локальний вибір збережено.",
-                        "One server voice is available. Your on-device choice is preserved.")
+                    remoteSettings.overview()?.voiceCatalog == null -> tr(
+                        "Цей сервер пропонує один голос.", "This server offers one voice.",
+                    )
+                    else -> tr(
+                        "Для ролей потрібні два голоси, сумісні з поточними параметрами.",
+                        "Roles require two voices compatible with the current options.",
+                    )
                 },
                 trailing = tr("Варіанти ›", "Options ›"),
                 onClick = { showRemoteAdaptiveNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },

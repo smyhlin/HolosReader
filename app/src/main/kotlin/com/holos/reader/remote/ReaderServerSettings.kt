@@ -157,13 +157,26 @@ internal class ReaderServerSettings(context: Context) {
 
     fun chooseRemoteVoicePlan(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
         if (!isAllowed(expected) || overview()?.voiceCatalog?.plan(candidate.voiceIds) != candidate ||
-            !canChooseVoiceWithFlashSr(expected, candidate)) return false
-        prefs.edit().remove("single_remote_voice").putBoolean("adaptive_remote_requested", true)
+            !canChooseVoiceWithFlashSr(expected, candidate) || !canChooseVoiceWithEmotion(expected, candidate)) return false
+        val previous = prefs.all
+        val flash = approvedFlashSr()
+        val selectedFlash = if (flash != null) profileFor(overview(), candidate) ?: return false else null
+        val written = prefs.edit().remove("single_remote_voice").putBoolean("adaptive_remote_requested", true)
             .putString("adaptive_remote_approved_plan", candidate.encode())
-            .apply {
-                if (approvedFlashSr() != null) putString("flashsr_remote_approved", profileFor(overview(), candidate)?.encode())
+            .putString("flashsr_remote_approved", selectedFlash?.encode())
+            .commit()
+        if (!written) {
+            // SharedPreferences updates memory even if writing to disk fails.
+            prefs.edit().apply {
+                for (key in listOf("single_remote_voice", "adaptive_remote_requested")) {
+                    val value = previous[key] as? Boolean
+                    if (value == null) remove(key) else putBoolean(key, value)
+                }
+                putString("adaptive_remote_approved_plan", previous["adaptive_remote_approved_plan"] as? String)
+                putString("flashsr_remote_approved", previous["flashsr_remote_approved"] as? String)
             }.apply()
-        return true
+        }
+        return written
     }
 
     fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {
@@ -181,6 +194,32 @@ internal class ReaderServerSettings(context: Context) {
         if (!isAllowed(expected)) return false
         if (!flashSrWasRequested(expected)) return true
         return flashSrFor(expected) != null && profileFor(overview(), candidate) != null
+    }
+
+    fun compatibleRoleGroups(expected: Endpoint): List<List<String>> {
+        if (!isAllowed(expected)) return emptyList()
+        val current = overview() ?: return emptyList()
+        val dry = current.voiceCatalog ?: return emptyList()
+        val flash = if (flashSrWasRequested(expected)) {
+            if (flashSrFor(expected) == null) return emptyList()
+            current.flashVoiceCatalog ?: return emptyList()
+        } else null
+        return dry.voices.filter { voice ->
+            val plan = dry.plan(List(3) { voice.id }) ?: return@filter false
+            canChooseVoiceWithFlashSr(expected, plan) && canChooseVoiceWithEmotion(expected, plan)
+        }.groupBy { voice -> voice.liveRate to voice.offlineRate }.values.flatMap { group ->
+            if (flash == null) listOf(group.map { it.id })
+            else group.mapNotNull { voice -> flash.voices.find { it.id == voice.id } }
+                .groupBy { voice -> voice.liveRate to voice.offlineRate }.values
+                .map { voices -> voices.map { it.id } }
+        }.filter { it.size > 1 }
+    }
+
+    fun canChooseVoiceWithEmotion(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
+        if (!emotionWasRequested(expected)) return true
+        val current = overview() ?: return false
+        return emotionFor(expected) != null &&
+            current.emotion?.acceptsSelection(candidate, current.voice?.name.orEmpty()) == true
     }
 
     private fun profileFor(current: Overview?, selected: ReaderAdaptivePlan?): ReaderFlashSrProfile? {

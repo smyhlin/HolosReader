@@ -8,8 +8,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import com.holos.reader.remote.ReaderAdaptivePlan
-import com.holos.reader.remote.ReaderVerifiedVoiceCatalog
 import com.holos.reader.tts.VoiceRole
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.ReaderTheme
@@ -27,12 +27,8 @@ internal fun showRemoteAdaptiveNotice(
         val current = settings.remoteVoicePlan(endpoint)
         val ids = catalog.voices.map { it.id }
         val flashSelected = settings.flashSrWasRequested(endpoint)
-        val roleSource = if (flashSelected) settings.overview()?.flashVoiceCatalog?.takeIf { settings.flashSrFor(endpoint) != null }
-            else catalog
-        val canAssignRoles = roleSource?.voices?.groupBy { it.liveRate to it.offlineRate }?.values?.any { group ->
-            group.mapNotNull { voice -> catalog.plan(List(3) { voice.id }) }
-                .groupBy { it.liveRate to it.offlineRate }.values.any { it.size > 1 }
-        } == true
+        val roleGroups = settings.compatibleRoleGroups(endpoint)
+        val canAssignRoles = roleGroups.isNotEmpty()
         val actions = mutableListOf<IconMenuItem>()
         val icon = com.holos.reader.R.drawable.ic_headphones
         if (settings.adaptiveVoiceWasRequested(endpoint) && current == null) actions += IconMenuItem(
@@ -49,13 +45,22 @@ internal fun showRemoteAdaptiveNotice(
                 activity, theme, tr("Оберіть голос сервера", "Choose a server voice"),
                 ids.map { id ->
                     val picked = checkNotNull(catalog.plan(List(3) { id }))
-                    val allowed = settings.canChooseVoiceWithFlashSr(endpoint, picked)
+                    val flashAllowed = settings.canChooseVoiceWithFlashSr(endpoint, picked)
+                    val allowed = flashAllowed && settings.canChooseVoiceWithEmotion(endpoint, picked)
                     IconMenuItem(icon, id, checked = current?.isSingle == true && current.voiceIds.first() == id,
                         enabled = allowed,
-                        disabledExplanation = if (allowed) null else tr(
-                            "Спершу вимкніть серверний FlashSR.", "Turn off server FlashSR first.",
-                        ),
-                    ) { if (settings.chooseRemoteVoicePlan(endpoint, picked)) onChoice() }
+                        disabledExplanation = when {
+                            allowed -> null
+                            !flashAllowed -> tr("Спершу вимкніть серверний FlashSR.", "Turn off server FlashSR first.")
+                            else -> tr("Спершу вимкніть серверний Emotion Pacing.", "Turn off server Emotion Pacing first.")
+                        },
+                    ) {
+                        if (settings.chooseRemoteVoicePlan(endpoint, picked)) onChoice()
+                        else Toast.makeText(activity, tr(
+                            "Голос не збережено. Перевірте підключення й оберіть голос ще раз.",
+                            "Voice was not saved. Check the connection and choose the voice again.",
+                        ), Toast.LENGTH_LONG).show()
+                    }
                 },
                 cancelLabel = tr("Скасувати", "Cancel"),
                 singleChoice = true,
@@ -68,16 +73,19 @@ internal fun showRemoteAdaptiveNotice(
             disabledExplanation = when {
                 canAssignRoles -> null
                 flashSelected -> tr("Цей сервер не підтримує FlashSR для адаптивних ролей.", "This server cannot use FlashSR for adaptive roles.")
+                settings.emotionWasRequested(endpoint) -> tr(
+                    "Для ролей потрібні два голоси, сумісні з Emotion Pacing.",
+                    "Roles require two voices compatible with Emotion Pacing.",
+                )
                 else -> tr("Для ролей потрібні два сумісні голоси сервера.", "Roles require two compatible server voices.")
             },
         ) {
-            roleSource?.let { source ->
-                chooseRoles(activity, theme, source, current, validate = { selected ->
-                    catalog.plan(selected)?.let { settings.canChooseVoiceWithFlashSr(endpoint, it) } == true
-                }) { plan ->
-                    val dryPlan = catalog.plan(plan.voiceIds)
-                    if (dryPlan != null && settings.chooseRemoteVoicePlan(endpoint, dryPlan)) onChoice()
-                }
+            chooseRoles(activity, theme, roleGroups, current) { selected ->
+                val plan = catalog.plan(selected)
+                if (plan != null && settings.chooseRemoteVoicePlan(endpoint, plan)) {
+                    onChoice()
+                    true
+                } else false
             }
         }
         actions += IconMenuItem(icon, tr("Озвучувати на пристрої", "Use on-device narration")) {
@@ -109,17 +117,18 @@ internal fun showRemoteAdaptiveNotice(
 private fun chooseRoles(
     activity: Activity,
     theme: ReaderTheme,
-    catalog: ReaderVerifiedVoiceCatalog,
+    compatibleGroups: List<List<String>>,
     current: ReaderAdaptivePlan?,
-    validate: (List<String>) -> Boolean,
-    onSelected: (ReaderAdaptivePlan) -> Unit,
+    save: (List<String>) -> Boolean,
 ) {
     fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
     fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
     val colors = UiTheme.palette(theme)
-    val ids = catalog.voices.map { it.id }
-    val group = catalog.voices.groupBy { it.liveRate to it.offlineRate }.values.firstOrNull { it.size > 1 } ?: return
-    val defaults = listOf(group[0].id, group[1].id, group.getOrElse(2) { group[1] }.id)
+    val group = compatibleGroups.firstOrNull() ?: return
+    val ids = compatibleGroups.flatten().distinct()
+    val defaults = listOf(group[0], group[1], group.getOrElse(2) { group[1] })
+    val initial = current?.takeUnless { it.isSingle }?.voiceIds
+        ?.takeIf { saved -> compatibleGroups.any { it.containsAll(saved) } } ?: defaults
     val context = UiTheme.dialogBuilder(activity, theme).context
     val status = TextView(context).apply {
         setTextColor(colors.primaryText)
@@ -137,7 +146,7 @@ private fun chooseRoles(
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, ids).apply {
                 setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
             }
-            setSelection(ids.indexOf(current?.voiceIds?.get(index) ?: defaults[index]).coerceAtLeast(0))
+            setSelection(ids.indexOf(initial[index]))
         }
         form.addView(TextView(context).apply {
             text = role.label(AppStrings.isEnglish(activity))
@@ -157,14 +166,21 @@ private fun chooseRoles(
     )
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         val selected = selectors.map { ids[it.selectedItemPosition] }
-        val plan = catalog.plan(selected)?.takeUnless { it.isSingle }?.takeIf { validate(selected) }
-        if (plan == null) {
-            status.text = tr("Оберіть щонайменше два голоси з однаковою частотою звуку.",
-                "Choose at least two voices with matching audio rates.")
+        val message = when {
+            selected.distinct().size < 2 || compatibleGroups.none { it.containsAll(selected) } -> tr(
+                "Оберіть щонайменше два голоси з однаковою частотою звуку.",
+                "Choose at least two voices with matching audio rates.",
+            )
+            !save(selected) -> tr(
+                "Ролі не збережено. Перевірте підключення в налаштуваннях сервера й оберіть голоси ще раз.",
+                "Roles were not saved. Check the connection in Narration server settings and choose the voices again.",
+            )
+            else -> null
+        }
+        if (message == null) dialog.dismiss()
+        else {
+            status.text = message
             status.visibility = View.VISIBLE
-        } else {
-            dialog.dismiss()
-            onSelected(plan)
         }
     }
 }
