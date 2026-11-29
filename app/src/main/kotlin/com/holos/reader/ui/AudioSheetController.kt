@@ -1825,6 +1825,14 @@ class AudioSheetController(
             val emotionLease = HolosEngineHolder.acquireEmotionLease(activity)
             val flashSr = flashSrLease?.engine
             val emotionClassifier = emotionLease?.engine
+            fun classifyForSave(text: String) = try {
+                emotionClassifier?.classify(text)
+            } catch (error: Exception) {
+                throw IllegalStateException(tr(
+                    "Не вдалося застосувати емоційний темп. Повторіть або вимкніть його перед збереженням.",
+                    "Emotion Pacing failed. Retry or turn it off before saving.",
+                ), error)
+            }
             val outputRate = roleEngines.outputRate(flashSr != null)
             val stressifier = HolosEngineHolder.getStressifier(activity)
             val snapshot = TtsPlaybackController.resolveOfflineSnapshot(
@@ -1883,7 +1891,7 @@ class AudioSheetController(
                                     supertonicEnglishPronunciation = snapshot.supertonicEnglishPronunciation,
                                     supertonicSteps = snapshot.supertonicSteps,
                                     flashSr = flashSr,
-                                    emotionClassifier = emotionClassifier,
+                                    readyEmotion = classifyForSave(seg.text),
                                 ) { chunk ->
                                     writeFloats(roleEngines.toOutput(chunk, route, flashSr != null, outputRate))
                                 }
@@ -1900,7 +1908,7 @@ class AudioSheetController(
                                 supertonicEnglishPronunciation = snapshot.supertonicEnglishPronunciation,
                                 supertonicSteps = snapshot.supertonicSteps,
                                 flashSr = flashSr,
-                                emotionClassifier = emotionClassifier,
+                                readyEmotion = classifyForSave(b.text),
                                 onChunk = writeFloats,
                             )
                         }
