@@ -23,6 +23,7 @@ internal enum class ReaderJobFailure(val wireValue: String) {
     STAGE_UNAVAILABLE("stage_unavailable"),
     SYNTHESIS_FAILED("synthesis_failed"),
     NO_SPEECH("no_speech"),
+    EMOTION_PACING_FAILED("emotion_pacing_failed"),
     OUTPUT_LIMIT("output_limit"),
     ARTIFACT_WRITE_FAILED("artifact_write_failed"),
     ARTIFACT_PUBLISH_FAILED("artifact_publish_failed"),
@@ -57,6 +58,7 @@ internal class ReaderChapterJob(
     val adaptivePlan: ReaderAdaptivePlan? = null,
     val flashSr: ReaderFlashSrProfile? = null,
     contextualBlocks: Map<Int, List<PreparedStressOutputSegment>>? = null,
+    val emotionPacing: ReaderEmotionProfile? = null,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
@@ -79,6 +81,8 @@ internal class ReaderChapterJob(
         require(adaptivePlan == null || flashSr == null)
         adaptivePlan?.verify(capabilities, offline = true)
         flashSr?.verify(capabilities)
+        if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
+            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
         val adaptiveBlocks = (flashSr?.combinedPlan ?: adaptivePlan)?.let { plan ->
             blocks.map { block ->
                 val segments = contextualBlocks?.getValue(block.index)?.map { segment ->
@@ -94,6 +98,7 @@ internal class ReaderChapterJob(
         body = buildString {
             val mode = buildString {
                 if (adaptiveBlocks != null) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
+                emotionPacing?.let { append(""","emotionPacingRecipe":${readerJsonQuote(it.recipe)}""") }
                 if (flashSr != null) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
             }
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
@@ -137,6 +142,7 @@ internal class ReaderChapterCache(
     val adaptivePlan: ReaderAdaptivePlan? = null,
     val flashSr: ReaderFlashSrProfile? = null,
     private val pronunciationRevision: String? = null,
+    val emotionPacing: ReaderEmotionProfile? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -164,6 +170,7 @@ internal class ReaderChapterCache(
                 pronunciationRevision?.let { add("pronunciation"); add(it) }
                 adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
                 flashSr?.let { add("flashsr-v1"); add(it.encode()) }
+                emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
             }
             add(origin.address)
             add(speed.toString())
@@ -186,21 +193,21 @@ internal class ReaderChapterCache(
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null) findWithPrefix(legacyPrefix) else null
+        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
-            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr)
+            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr && job.emotionPacing == emotionPacing)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
         require(validated.sampleRate == job.outputSampleRate)
-        val pause = validated.sampleRate.toLong() * job.offline.pauseMs / 1000L
-        var next = 0L
-        for (entry in validated.entries) {
-            require(entry.startSample == next)
-            next = entry.startSample + entry.speechSamples + pause
+        val pauses = if (emotionPacing != null) READER_PACING_PAUSES_MS else setOf(job.offline.pauseMs)
+        val pauseFrames = pauses.map { validated.sampleRate.toLong() * it / 1000L }.toSet()
+        require(validated.entries.first().startSample == 0L)
+        validated.entries.forEachIndexed { i, entry ->
+            val next = validated.entries.getOrNull(i + 1)?.startSample ?: validated.totalSamples
+            require(next - entry.startSample - entry.speechSamples in pauseFrames)
         }
-        require(validated.totalSamples == next)
         onValidated()
         // A fresh path leaves the previous ready generation intact through any interruption.
         val generation = sha256((job.recipe + ":" + job.requestSha256 + ":" + job.id).toByteArray(Charsets.UTF_8)).take(40)
@@ -287,7 +294,7 @@ internal class ReaderChapterRender(
                 }
             }
             val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
-                cache.adaptivePlan, cache.flashSr, contextualBlocks, stressify)
+                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)

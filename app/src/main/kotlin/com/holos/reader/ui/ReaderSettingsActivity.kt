@@ -1,5 +1,6 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
@@ -350,6 +351,7 @@ class ReaderSettingsActivity : Activity() {
             3 -> renderBehaviorTab(contentHost)
             4 -> {
                 renderTtsTab(contentHost)
+                refreshRemoteNarrationCapabilities(contentHost)
                 renderedDownloadRevision = ModelDownloadService.installedRevision
             }
         }
@@ -864,6 +866,22 @@ class ReaderSettingsActivity : Activity() {
     }
 
     // ==================== TAB 4: TTS ====================
+    private fun refreshRemoteNarrationCapabilities(host: LinearLayout) {
+        val settings = ReaderServerSettings(this)
+        val endpoint = settings.forNarration() ?: return
+        Thread({
+            val capabilities = runCatching {
+                ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan).discover()
+            }.getOrNull() ?: return@Thread
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && activeTabIndex == 4 && host.isAttachedToWindow &&
+                    settings.isAllowed(endpoint) && settings.saveTested(endpoint, capabilities, endpoint)) {
+                    refreshNarrationRows(host)
+                }
+            }
+        }, "ReaderNarrationSettingsDiscovery").start()
+    }
+
     private fun refreshNarrationRows(host: LinearLayout) {
         val offset = rootScroll.scrollY
         host.removeAllViews()
@@ -1119,8 +1137,8 @@ class ReaderSettingsActivity : Activity() {
                 )
                 flash != null && !remoteSettings.needsExplicitSingleVoice(remote) -> toggleRow(
                     label = flashLabel,
-                    subtitle = tr("48 кГц на сервері для відтворення й збереження з вибраними голосами.",
-                        "48 kHz on the server for Play and Save with the selected voices."),
+                    subtitle = tr("FlashSR для голосів Holos. У змішаних ролях Supertonic також відтворюється у 48 кГц.",
+                        "FlashSR enhances Holos voices. Supertonic also plays at 48 kHz in mixed roles."),
                     initial = remoteSettings.flashSrFor(remote) != null,
                     onChanged = { on ->
                         remoteSettings.setFlashSr(remote, flash.takeIf { on })
@@ -1129,7 +1147,7 @@ class ReaderSettingsActivity : Activity() {
                 )
                 else -> remoteOptionStatus(
                     flashLabel,
-                    if (remoteSettings.emotionWasRequested(remote)) tr(
+                    if (remoteSettings.emotionWasRequested(remote) && remoteSettings.overview()?.emotion?.paragraphPacing != true) tr(
                         "Спершу вимкніть модуляцію темпу на сервері.", "Turn off server Emotion Pacing first.",
                     ) else if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
                         "Серверний FlashSR недоступний для вибраних голосів.", "Server FlashSR is unavailable with the selected voices.",
@@ -1140,12 +1158,22 @@ class ReaderSettingsActivity : Activity() {
                     tr("Недоступно", "Unavailable"),
                 )
             }
-            val emotionLabel = tr("Модуляція темпу на сервері", "Server Emotion Pacing")
+            val emotionLabel = tr("Динамічні емоції", "Dynamic Emotions")
             val emotionRequested = remoteSettings.emotionWasRequested(remote)
             val emotionActive = remoteSettings.emotionFor(remote) != null
             val emotion = remoteSettings.availableEmotionFor(remote)
                 ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote) }
             addonRows += when {
+                emotion?.paragraphPacing == true -> toggleRow(
+                    label = emotionLabel,
+                    subtitle = tr("Змінює темп і паузи за емоцією абзацу. Модель може помилятися, особливо з гнівом, огидою й здивуванням.",
+                        "Adjusts speed and pauses for each paragraph. Anger, disgust, and surprise can be misclassified."),
+                    initial = emotionActive,
+                    onChanged = { on ->
+                        remoteSettings.setEmotion(remote, emotion.takeIf { on })
+                        refreshNarrationRows(host)
+                    },
+                )
                 emotionRequested -> actionRow(
                     label = emotionLabel,
                     subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
@@ -1166,16 +1194,16 @@ class ReaderSettingsActivity : Activity() {
                 else -> remoteOptionStatus(
                     emotionLabel,
                     when {
-                        remoteSettings.flashSrWasRequested(remote) -> tr(
+                        remoteSettings.flashSrWasRequested(remote) && remoteSettings.overview()?.emotion?.paragraphPacing == false -> tr(
                             "Спершу вимкніть FlashSR на сервері.", "Turn off server FlashSR first.",
                         )
                         remoteSettings.overview()?.emotion != null -> tr(
-                            "Виберіть сумісний серверний голос без FlashSR.",
-                            "Select a compatible server voice without FlashSR.",
+                            "Виберіть або повторно підтвердьте серверні голоси.",
+                            "Select or reconfirm your server voices.",
                         )
                         else -> tr(
-                            "Потрібен сумісний профіль на сервері HTTPS з перевіреним ключем доступу.",
-                            "Requires a compatible profile on an authenticated HTTPS server.",
+                            "Цей сервер не надав готової моделі динамічних емоцій.",
+                            "This server does not advertise a ready Dynamic Emotions model.",
                         )
                     },
                     tr("Недоступно", "Unavailable"),

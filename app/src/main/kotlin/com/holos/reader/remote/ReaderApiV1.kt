@@ -82,6 +82,8 @@ internal data class ReaderCapabilities(
     val adaptiveFlashSr: ReaderAdaptiveCatalog? = null,
     val emotion: ReaderEmotionProfile? = null,
     val contextualStress: ReaderContextualStressProfile? = null,
+    val mixedVoices: ReaderAdaptiveCatalog? = null,
+    val mixedFlashVoices: ReaderAdaptiveCatalog? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -110,10 +112,10 @@ internal class ReaderApiV1(
 
     fun discover(cancel: ReaderRequestCancellation = ReaderRequestCancellation()): ReaderCapabilities =
         request("/v1/capabilities", "application/json", null, cancel) { connection, input ->
-            if (connection.contentLengthLong > 64 * 1024 || !connection.hasMime("application/json")) {
+            if (connection.contentLengthLong > 128 * 1024 || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
-            readCapabilities(input.readLimited(64 * 1024))
+            readCapabilities(input.readLimited(128 * 1024))
         }
 
     fun streamBlock(
@@ -127,45 +129,66 @@ internal class ReaderApiV1(
         adaptivePlan: ReaderAdaptivePlan? = null,
         flashSr: ReaderFlashSrProfile? = null,
         contextualSegments: List<PreparedStressOutputSegment>? = null,
+        emotionPacing: ReaderEmotionProfile? = null,
+        onPacedPause: (Int) -> Unit = {},
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
         requirePreparedText(capabilities.live)
         require(adaptivePlan == null || flashSr == null)
         flashSr?.verify(capabilities)
-        if (contextualSegments != null) {
-            val plan = flashSr?.combinedPlan ?: adaptivePlan
-            plan?.verify(capabilities, offline = false, flash = flashSr != null)
-            val voices = if (flashSr != null) capabilities.adaptiveFlashSr?.live else capabilities.adaptive?.live
-            for (segment in contextualSegments) {
-                val voice = if (plan == null) flashSr?.liveDescriptor() ?: capabilities.live
+        val plan = flashSr?.combinedPlan ?: adaptivePlan
+        plan?.verify(capabilities, offline = false, flash = flashSr != null)
+        val voices = plan?.catalog(capabilities, flashSr != null)?.live
+        val defaultVoice = flashSr?.liveDescriptor() ?: capabilities.live
+        val segments = when {
+            contextualSegments != null -> contextualSegments.map { segment ->
+                val voice = if (plan == null) defaultVoice
                     else checkNotNull(voices).getValue(plan.voiceIds[segment.role.ordinal])
-                if (!awaitPlayback()) return false
-                stream(capabilities, segment.text, speed, cancel, maySendText, onPcm,
-                    voice, adaptive = plan != null, flash = flashSr != null)
+                segment.text to voice
             }
-            return true
+            plan != null -> plan.segments(text, capabilities.maxTextCodePoints, offline = false, stressify).map { segment ->
+                segment.text to checkNotNull(voices).getValue(segment.voice)
+            }
+            else -> readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify).map { it to defaultVoice }
         }
-        if (flashSr != null && flashSr.combinedPlan == null) {
-            for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
-                if (!awaitPlayback()) return false
-                stream(capabilities, segment, speed, cancel, maySendText, onPcm, flashSr.liveDescriptor(), adaptive = false, flash = true)
-            }
-            return true
-        }
-        val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
-        if (effectivePlan != null) {
-            effectivePlan.verify(capabilities, offline = false, flash = flashSr != null)
-            val voices = checkNotNull(if (flashSr != null) capabilities.adaptiveFlashSr else capabilities.adaptive).live
-            for (segment in effectivePlan.segments(text, capabilities.maxTextCodePoints, offline = false, stressify)) {
-                if (!awaitPlayback()) return false
-                stream(capabilities, segment.text, speed, cancel, maySendText, onPcm, voices.getValue(segment.voice), adaptive = true, flash = flashSr != null)
-            }
-        } else for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
+        val effectiveSpeed = if (emotionPacing == null || segments.isEmpty()) speed else {
             if (!awaitPlayback()) return false
-            stream(capabilities, segment, speed, cancel, maySendText, onPcm, capabilities.live, adaptive = false)
+            if (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing)
+                throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            val (speedMilli, pauseMs) = resolvePacing(segments.map { it.first }, speed, emotionPacing, cancel, maySendText)
+            onPacedPause(pauseMs)
+            speedMilli / 1000f
+        }
+        for ((segment, voice) in segments) {
+            if (!awaitPlayback()) return false
+            stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
+                voice, adaptive = plan != null, flash = flashSr != null)
         }
         return true
+    }
+
+    private fun resolvePacing(
+        segments: List<String>,
+        speed: Float,
+        profile: ReaderEmotionProfile,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): Pair<Int, Int> {
+        val text = segments.joinToString(",", "[", "]", transform = ::readerJsonQuote)
+        val body = """{"recipe":${readerJsonQuote(profile.recipe)},"textMode":"$READER_PREPARED_TEXT_MODE","speed":$speed,"segments":$text}"""
+            .encodeToByteArray()
+        return request("/v1/emotion-pacing-prepared", "application/json", body, cancel, maySendText) { connection, input ->
+            val response = readJobJson(connection, input)
+            try {
+                require(response["recipe"] == profile.recipe)
+                val pause = response.int("pauseMs", 120..250)
+                require(pause in READER_PACING_PAUSES_MS)
+                response.int("speedMilli", 500..2500) to pause
+            } catch (_: IllegalArgumentException) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+        }
     }
 
     fun resolveStress(
@@ -338,6 +361,7 @@ internal class ReaderApiV1(
 
     private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
         data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe &&
+            data["emotionPacingRecipe"] == job.emotionPacing?.recipe &&
             (job.voicePlanSha256 == null || data["voicePlanSha256"] == job.voicePlanSha256 &&
                 (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0) &&
             (job.flashSr == null || data["audioAddons"] == listOf(READER_FLASH_SR) &&
@@ -385,6 +409,7 @@ internal class ReaderApiV1(
                 connection.requestMethod = method
                 connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
+                if (path == "/v1/capabilities") connection.setRequestProperty("X-Holos-Voice-Catalog", "mixed-pcm-v1")
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
                 cancel.check()
                 if (body != null) {
@@ -465,7 +490,15 @@ internal class ReaderApiV1(
                     }
                 }.getOrNull()
             } else null
-            val emotion = if (!origin.isPrivateLanHttp && token != null && offline != null &&
+            val paragraph = if (!origin.isPrivateLanHttp && token != null &&
+                offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText) runCatching {
+                val descriptor = data.obj("emotionPacing")
+                require(descriptor.int("version", 1..1) == 1 && descriptor["scope"] == "paragraph" &&
+                    descriptor["textMode"] == READER_PREPARED_TEXT_MODE && descriptor["precision"] == "int8" &&
+                    descriptor["recipe"] == READER_PARAGRAPH_PACING_RECIPE)
+                ReaderEmotionProfile(READER_PARAGRAPH_PACING_RECIPE, emptyMap())
+            }.getOrNull() else null
+            val legacyEmotion = if (!origin.isPrivateLanHttp && token != null && offline != null &&
                 live.acceptsPreparedText && offline.voice.acceptsPreparedText &&
                 live.sampleRate == EMOTION_LAB_RATE && offline.voice.sampleRate == EMOTION_LAB_RATE &&
                 live.voice == offline.voice.voice && live.backend == "ort-cpu" && offline.voice.backend == "ort-cpu"
@@ -483,7 +516,15 @@ internal class ReaderApiV1(
                 require(fields.int("version", 1..1) == 1 && fields["textMode"] == READER_PREPARED_TEXT_MODE)
                 ReaderContextualStressProfile(fields.text("profile"), fields.text("recipe"))
             }.getOrNull() else null
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash, combined, emotion, stress)
+            fun mixed(key: String): ReaderAdaptiveCatalog? = runCatching {
+                val native = requireNotNull(adaptive)
+                readAdaptiveCatalog(data.obj(key)).takeIf { catalog ->
+                    catalog.live.keys == native.live.keys && catalog.offline.keys == native.offline.keys &&
+                        (catalog.live.values + catalog.offline.values).all { it.sampleRate == READER_FLASH_SR_RATE }
+                }
+            }.getOrNull()
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash,
+                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"))
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {

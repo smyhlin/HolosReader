@@ -470,14 +470,15 @@ class AudioSheetController(
                     val hasRemote = remote != null && runCatching {
                         val revision = HolosEngineHolder.getRemotePronunciations(activity).revision
                         val directory = TtsPlaybackController.offlineDir(activity)
-                        if (emotion != null) {
+                        if (emotion != null && !emotion.paragraphPacing) {
                             ReaderEmotionCache(directory, bookId, chapter, remote.origin, emotionSpeedMilli(renderSpeed), blocks,
                                 emotion, adaptivePlan, requireNotNull(primary),
                                 contextualPronunciationRevision(revision, contextualStress)).find() != null
                         } else {
                             ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
-                                contextualPronunciationRevision(revision, contextualStress)).find() != null
+                                contextualPronunciationRevision(revision, contextualStress),
+                                emotionPacing = emotion?.takeIf { it.paragraphPacing }).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1449,7 +1450,7 @@ class AudioSheetController(
     }
 
     private fun saveServerVoices(server: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint, ids: List<String>) {
-        val plan = server.overview()?.voiceCatalog?.plan(ids)
+        val plan = server.remotePlanFor(ids)
         if (plan != null && !server.canChooseVoiceWithFlashSr(endpoint, plan)) {
             voiceChoiceError(tr("Вимкніть FlashSR у налаштуваннях озвучки, щоб вибрати цей голос.",
                 "Turn off FlashSR in narration settings to select this voice."))
@@ -1575,22 +1576,7 @@ class AudioSheetController(
                         if (server.chooseSingleVoice(remote)) refreshServerControls()
                     } else {
                         val ids = if (!adaptiveEnabled || remotePlan == null) List(3) { voice }
-                            else if (serverVoiceModel(remotePlan.voiceIds[activeRole.ordinal]) == model)
-                                remotePlan.voiceIds.toMutableList().apply { this[activeRole.ordinal] = voice }
-                            else {
-                                val group = server.compatibleRoleGroups(remote).firstOrNull { voice in it }
-                                if (group == null) {
-                                    val request = if (server.flashSrWasRequested(remote))
-                                        tr("Вимкніть FlashSR у налаштуваннях озвучки, щоб вибрати цю модель.",
-                                            "Turn off FlashSR in narration settings to select this model.")
-                                    else tr("Для цієї моделі потрібні два сумісні голоси.",
-                                        "This model needs two compatible voices.")
-                                    voiceChoiceError(request)
-                                    return@setOnClickListener
-                                }
-                                val alternate = group.first { it != voice }
-                                List(3) { if (it == activeRole.ordinal) voice else alternate }
-                            }
+                            else remotePlan.voiceIds.toMutableList().apply { this[activeRole.ordinal] = voice }
                         if (adaptiveEnabled && ids.distinct().size < 2) {
                             voiceChoiceError(tr("Для адаптивної озвучки виберіть щонайменше два голоси.",
                                 "Assign at least two different voices for adaptive narration."))
@@ -1625,7 +1611,9 @@ class AudioSheetController(
                     val en = AppStrings.isEnglish(activity)
                     val rateLabel = when {
                         remote != null -> {
-                            val rate = if (model == TtsModelId.HOLOS_FP32 && server.flashSrFor(remote) != null) 48000
+                            val rate = server.flashSrFor(remote)?.combinedPlan?.liveRate?.takeIf {
+                                voice in server.remoteVoicePlan(remote)?.voiceIds.orEmpty()
+                            } ?: if (model == TtsModelId.HOLOS_FP32 && server.flashSrFor(remote) != null) 48000
                                 else remoteCatalog?.voices?.firstOrNull { it.id == voice }?.liveRate ?: overview?.voice?.sampleRate ?: 24000
                             tr("${rate / 1000.0} кГц", "${rate / 1000.0} kHz")
                         }
@@ -1818,7 +1806,8 @@ class AudioSheetController(
                     val caps = api.discover(cancel)
                     val plan = caps.adaptive?.choices()?.plan(List(3) { voice })
                     val flash = if (server.flashSrWasRequested(endpoint)) {
-                        caps.adaptiveFlashSr?.choices()?.plan(List(3) { voice })?.let(ReaderFlashSrProfile::fromCombined)
+                        (caps.adaptiveFlashSr?.choices()?.plan(List(3) { voice })
+                            ?: caps.mixedFlashVoices?.choices()?.plan(List(3) { voice }))?.let(ReaderFlashSrProfile::fromCombined)
                             ?: caps.flashSr?.takeIf { it.voice == voice }
                             ?: throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                     } else null
@@ -2158,7 +2147,7 @@ class AudioSheetController(
                 val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
                 val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
                 val revision = contextualPronunciationRevision(pronunciations.revision, contextualStress)
-                if (emotion != null) {
+                if (emotion != null && !emotion.paragraphPacing) {
                     val cache = ReaderEmotionCache(directory, bookId, chapter, endpoint.origin, emotionSpeedMilli(speed), blocks,
                         emotion, adaptivePlan, requireNotNull(primary), revision)
                     try {
@@ -2172,7 +2161,8 @@ class AudioSheetController(
                     }
                 } else {
                     val cache = ReaderChapterCache(directory, bookId, chapter, endpoint.origin, speed, blocks,
-                        adaptivePlan.takeIf { flashSr == null }, flashSr, revision)
+                        adaptivePlan.takeIf { flashSr == null }, flashSr, revision,
+                        emotionPacing = emotion?.takeIf { it.paragraphPacing })
                     ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                         stressifier.stressify(it)
                     }.render(cache, request, ::stillAllowed, progress)
@@ -2239,6 +2229,9 @@ class AudioSheetController(
         ReaderSaveProblem.TIMED_OUT ->
             tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
         ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.EMOTION_PACING_FAILED ->
+                tr("Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
+                    "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.")
             ReaderJobFailure.NO_SPEECH ->
                 tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
             ReaderJobFailure.OUTPUT_LIMIT ->

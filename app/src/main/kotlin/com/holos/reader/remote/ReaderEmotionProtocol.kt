@@ -15,11 +15,16 @@ internal const val EMOTION_LAB_RATE = 24000
 internal const val EMOTION_LAB_BLOCK_PAUSE_FRAMES = 6240
 internal const val EMOTION_LAB_RECIPE = "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733"
 
+internal val READER_PACING_PAUSES_MS = setOf(120, 130, 140, 160, 180, 200, 250)
+internal const val READER_PARAGRAPH_PACING_RECIPE = "ukr-emotions-int8-paragraph-d20b9fa7-v1"
+
 internal class ReaderEmotionProfile(val recipe: String, voices: Map<String, String>) {
     val voices: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(voices))
 
+    val paragraphPacing: Boolean get() = recipe == READER_PARAGRAPH_PACING_RECIPE
+
     init {
-        require(idValue(recipe) && this.voices.size in 1..8 && this.voices.all { idValue(it.key) && idValue(it.value) })
+        require(idValue(recipe) && (if (paragraphPacing) this.voices.isEmpty() else this.voices.size in 1..8) && this.voices.all { idValue(it.key) && idValue(it.value) })
     }
 
     fun confirm(data: Map<*, *>, ordinary: Boolean = false) {
@@ -41,7 +46,7 @@ internal class ReaderEmotionProfile(val recipe: String, voices: Map<String, Stri
     }
 
     fun acceptsSelection(selected: ReaderAdaptivePlan?, primary: String): Boolean =
-        if (selected == null) primary in voices else selected.liveRate == EMOTION_LAB_RATE &&
+        paragraphPacing || if (selected == null) primary in voices else selected.liveRate == EMOTION_LAB_RATE &&
             selected.offlineRate == EMOTION_LAB_RATE &&
             selected.voiceIds.indices.all { slot ->
                 val recipe = voices[selected.voiceIds[slot]]
