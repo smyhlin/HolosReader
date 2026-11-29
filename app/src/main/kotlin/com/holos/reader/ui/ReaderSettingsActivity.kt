@@ -988,7 +988,7 @@ class ReaderSettingsActivity : Activity() {
                 label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
                 subtitle = when {
                     remoteSettings.adaptiveVoiceWasRequested(remote) &&
-                        (savedVoicePlan == null || !remoteSettings.canChooseVoiceWithFlashSr(remote, savedVoicePlan) ||
+                        (savedVoicePlan == null || remoteSettings.needsFlashSrChoice(remote) ||
                             !remoteSettings.canChooseVoiceWithEmotion(remote, savedVoicePlan)) -> tr(
                         "Збережені голоси більше не сумісні. Перевірте сервер або оберіть голоси знову.",
                         "Saved voices are no longer compatible. Check the server or choose voices again.",
