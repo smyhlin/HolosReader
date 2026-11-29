@@ -10,7 +10,8 @@ internal class ReaderServerSettings(context: Context) {
     data class VerifiedVoice(val name: String, val sampleRate: Int)
     class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?,
         val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?,
-        val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?)
+        val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?, val emotion: ReaderEmotionProfile?,
+        val emotionPrimary: String?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -25,7 +26,9 @@ internal class ReaderServerSettings(context: Context) {
         return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice,
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive"] as? String),
             ReaderFlashSrProfile.decode(snapshot["verified_flashsr"] as? String),
-            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive_flashsr"] as? String))
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive_flashsr"] as? String),
+            decodeEmotionProfile(snapshot["verified_emotion"] as? String),
+            snapshot["verified_emotion_primary"] as? String)
     }
 
     fun endpointForTest(
@@ -53,7 +56,7 @@ internal class ReaderServerSettings(context: Context) {
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) = save(endpoint, null, null, null, null)
+    fun save(endpoint: Endpoint) = save(endpoint, null, null, null, null, null, null)
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
     fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
@@ -74,15 +77,25 @@ internal class ReaderServerSettings(context: Context) {
                 } == true
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
+        val emotion = capabilities.emotion.takeIf { !endpoint.origin.isPrivateLanHttp && !endpoint.token.isNullOrBlank() }
+        val emotionPrimary = emotion?.let { profile ->
+            voice.voice.takeIf { id ->
+                val offline = capabilities.offline?.voice
+                val recipe = profile.voices[id]
+                recipe != null && recipe == voice.recipe && voice.sampleRate == EMOTION_LAB_RATE &&
+                    offline != null && offline.voice == id && offline.recipe == recipe &&
+                    offline.sampleRate == EMOTION_LAB_RATE && offline.acceptsPreparedText
+            }
+        }
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
             runCatching { it.verify(capabilities) }.isSuccess
-        }, combined)
+        }, combined, emotion, emotionPrimary)
         return true
     }
 
     private fun save(
         endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?, flashSr: ReaderFlashSrProfile?,
-        adaptiveFlashSr: ReaderVerifiedVoiceCatalog?,
+        adaptiveFlashSr: ReaderVerifiedVoiceCatalog?, emotion: ReaderEmotionProfile?, emotionPrimary: String?,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
@@ -94,6 +107,8 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_adaptive", adaptive?.encode())
             .putString("verified_flashsr", flashSr?.encode())
             .putString("verified_adaptive_flashsr", adaptiveFlashSr?.encode())
+            .putString("verified_emotion", emotion?.approvalIdentity())
+            .putString("verified_emotion_primary", emotionPrimary)
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -102,6 +117,7 @@ internal class ReaderServerSettings(context: Context) {
                     remove("adaptive_remote_requested")
                     remove("adaptive_remote_approved_plan")
                     remove("flashsr_remote_approved")
+                    remove("emotion_remote_approved")
                 }
             }
             .apply()
@@ -116,7 +132,8 @@ internal class ReaderServerSettings(context: Context) {
 
     fun disableNarration() {
         prefs.edit().remove("narration_origin").remove("single_remote_voice")
-            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved").apply()
+            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved")
+            .remove("emotion_remote_approved").apply()
     }
 
     fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
@@ -174,6 +191,7 @@ internal class ReaderServerSettings(context: Context) {
 
     fun availableFlashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
         if (!isAllowed(expected)) return null
+        if (emotionWasRequested(expected)) return null
         val selected = remoteVoicePlan(expected)
         if (selected == null && adaptiveVoiceWasRequested(expected)) return null
         return profileFor(overview(), selected)
@@ -187,6 +205,46 @@ internal class ReaderServerSettings(context: Context) {
     fun setFlashSr(expected: Endpoint, profile: ReaderFlashSrProfile?): Boolean {
         if (!isAllowed(expected) || profile != null && availableFlashSrFor(expected) != profile) return false
         prefs.edit().putString("flashsr_remote_approved", profile?.encode()).apply()
+        return true
+    }
+
+    fun emotionWasRequested(expected: Endpoint): Boolean =
+        isAllowed(expected) && prefs.contains("emotion_remote_approved")
+
+    fun availableEmotionFor(expected: Endpoint): ReaderEmotionProfile? {
+        if (!isAllowed(expected) || expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank() ||
+            flashSrWasRequested(expected)) return null
+        val current = overview() ?: return null
+        val profile = current.emotion ?: return null
+        val selected = remoteVoicePlan(expected)
+        if (adaptiveVoiceWasRequested(expected) && selected == null) return null
+        val primary = current.voice?.name.orEmpty()
+        val compatible = (selected != null || current.emotionPrimary == primary) &&
+            profile.acceptsSelection(selected, primary)
+        return profile.takeIf { compatible }
+    }
+
+    fun emotionFor(expected: Endpoint): ReaderEmotionProfile? {
+        val approved = prefs.getString("emotion_remote_approved", null) ?: return null
+        return availableEmotionFor(expected)?.takeIf { it.approvalIdentity() == approved }
+    }
+
+    fun needsEmotionChoice(expected: Endpoint?): Boolean =
+        expected != null && emotionWasRequested(expected) && emotionFor(expected) == null
+
+    /** A successful fresh capability check invalidated the saved profile; retain explicit intent. */
+    fun markEmotionChanged(expected: Endpoint, profile: ReaderEmotionProfile) {
+        if (!emotionWasRequested(expected) ||
+            prefs.getString("verified_emotion", null) != profile.approvalIdentity()) return
+        prefs.edit().remove("verified_emotion").remove("verified_emotion_primary").apply()
+    }
+
+    /** A tested server may advertise this option, but advertisement never grants permission. */
+    fun setEmotion(expected: Endpoint, profile: ReaderEmotionProfile?): Boolean {
+        if (!isAllowed(expected)) return false
+        val identity = profile?.approvalIdentity()
+        if (identity != null && availableEmotionFor(expected)?.approvalIdentity() != identity) return false
+        prefs.edit().putString("emotion_remote_approved", identity).apply()
         return true
     }
 
@@ -218,3 +276,17 @@ internal class ReaderServerSettings(context: Context) {
         return Endpoint(origin, snapshot["token"] as? String, confirmedPlainLan)
     }
 }
+
+private fun ReaderEmotionProfile.approvalIdentity(): String = buildString {
+    append(recipe)
+    for ((voice, voiceRecipe) in voices.toSortedMap()) append('\t').append(voice).append('\t').append(voiceRecipe)
+}
+
+private fun decodeEmotionProfile(value: String?): ReaderEmotionProfile? = runCatching {
+    val fields = requireNotNull(value).split('\t')
+    require(fields.size in 3..17 && fields.size % 2 == 1)
+    val entries = fields.drop(1).chunked(2)
+    val voices = entries.associate { it[0] to it[1] }
+    require(voices.size == entries.size)
+    ReaderEmotionProfile(fields.first(), voices)
+}.getOrNull()

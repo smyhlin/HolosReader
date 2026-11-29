@@ -75,6 +75,10 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
+        val ordinaryCases = localCases + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
+        ) { ReaderServerInstrumentedTests.emotionOptInIsExplicitAndScopedToVerifiedDryProfile(targetContext) }
         val cases = if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
             ReaderExternalEmotionLab.verify(targetContext, checkNotNull(emotionLab))
         }) else if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
@@ -87,7 +91,7 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
-        } ?: localCases
+        } ?: ordinaryCases
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {

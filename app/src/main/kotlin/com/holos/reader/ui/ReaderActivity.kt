@@ -1103,6 +1103,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (currentBlocks.isEmpty()) return
         val server = ReaderServerSettings(this)
         val remote = server.forNarration()
+        if (remote != null && server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
+            showRemoteEmotionNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
         if (remote != null && server.needsFlashSrChoice(remote)) {
             showRemoteFlashSrNotice(this, prefs.theme, server, remote) {
                 if (::audioSheet.isInitialized) audioSheet.refreshServerControls()

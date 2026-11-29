@@ -80,6 +80,7 @@ internal data class ReaderCapabilities(
     val adaptive: ReaderAdaptiveCatalog? = null,
     val flashSr: ReaderFlashSrProfile? = null,
     val adaptiveFlashSr: ReaderAdaptiveCatalog? = null,
+    val emotion: ReaderEmotionProfile? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -428,7 +429,17 @@ internal class ReaderApiV1(
                     }
                 }.getOrNull()
             } else null
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash, combined)
+            val emotion = if (!origin.isPrivateLanHttp && token != null && offline != null &&
+                live.acceptsPreparedText && offline.voice.acceptsPreparedText &&
+                live.sampleRate == EMOTION_LAB_RATE && offline.voice.sampleRate == EMOTION_LAB_RATE &&
+                live.voice == offline.voice.voice && live.backend == "ort-cpu" && offline.voice.backend == "ort-cpu"
+            ) runCatching {
+                ReaderEmotionProfile.research.takeIf {
+                    it.confirm(data.obj("emotionPreparedBlock"), ordinary = true)
+                    it.voices[live.voice] == live.recipe && it.voices[offline.voice.voice] == offline.voice.recipe
+                }
+            }.getOrNull() else null
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash, combined, emotion)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {

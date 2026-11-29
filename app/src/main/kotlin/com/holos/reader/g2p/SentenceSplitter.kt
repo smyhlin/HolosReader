@@ -48,6 +48,8 @@ object SentenceSplitter {
         return merged
     }
 
+    internal fun splitSemanticSentences(raw: String): List<String> = splitSentencesSafe(raw.trim())
+
     private fun splitSentencesSafe(text: String): List<String> {
         val out = ArrayList<String>()
         val n = text.length

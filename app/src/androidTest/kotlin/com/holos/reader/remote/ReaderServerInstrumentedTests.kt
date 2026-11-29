@@ -12,6 +12,66 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 object ReaderServerInstrumentedTests {
+    fun emotionOptInIsExplicitAndScopedToVerifiedDryProfile(context: Context) {
+        withIsolatedSettings(context) { open ->
+            val settings = open()
+            val origin = ReaderOrigin.parse("https://emotion-fixture.invalid")
+            val endpoint = ReaderServerSettings.Endpoint(origin, "emotion-fixture-token")
+            val profile = ReaderEmotionProfile.research
+            val primary = ReaderVoice("holos-uk", profile.voices.getValue("holos-uk"), "ort-cpu", 24_000, true)
+            val alternate = ReaderVoice("holos-uk-speaker43", profile.voices.getValue("holos-uk-speaker43"), "ort-cpu", 24_000, true)
+            val dryVoices = listOf(primary, alternate).associateBy(ReaderVoice::voice)
+            val flash = ReaderFlashSrProfile(primary.voice, "flash-live", "flash-save")
+            val caps = ReaderCapabilities(2000, primary,
+                ReaderOfflineVoice(primary, 2, 260, 2 * 1024 * 1024, 256, 1024, 16),
+                ReaderAdaptiveCatalog(dryVoices, dryVoices, "dry-aggregate"), flashSr = flash, emotion = profile)
+
+            settings.save(endpoint)
+            check(settings.enableNarration(endpoint) && !settings.setEmotion(endpoint, profile))
+            check(settings.saveTested(endpoint, caps, endpoint))
+            check(open().availableEmotionFor(endpoint)?.matches(profile) == true)
+            check(!open().emotionWasRequested(endpoint) && open().emotionFor(endpoint) == null) { "Verified is not enabled" }
+
+            check(settings.setFlashSr(endpoint, flash))
+            check(!settings.setEmotion(endpoint, profile) && settings.availableEmotionFor(endpoint) == null)
+            check(settings.setFlashSr(endpoint, null) && settings.setEmotion(endpoint, profile))
+            check(open().emotionWasRequested(endpoint) && open().emotionFor(endpoint)?.matches(profile) == true)
+            settings.markEmotionChanged(endpoint, profile)
+            check(open().needsEmotionChoice(endpoint) && open().emotionWasRequested(endpoint))
+            check(settings.saveTested(endpoint, caps, endpoint) && open().emotionFor(endpoint) == profile)
+            check(!settings.setFlashSr(endpoint, flash) && settings.availableFlashSrFor(endpoint) == null)
+
+            val roles = checkNotNull(settings.overview()?.voiceCatalog?.plan(listOf(primary.voice, alternate.voice, alternate.voice)))
+            check(settings.chooseRemoteVoicePlan(endpoint, roles) && open().emotionFor(endpoint)?.matches(profile) == true)
+            val stale = ReaderEmotionProfile("changed-emotion-recipe", profile.voices)
+            check(settings.saveTested(endpoint, caps.copy(emotion = stale), endpoint))
+            check(open().needsEmotionChoice(endpoint) && open().emotionFor(endpoint) == null)
+            check(!settings.setEmotion(endpoint, profile)) { "Stale disclosure must not approve another profile" }
+            check(settings.saveTested(endpoint, caps.copy(emotion = null), endpoint))
+            check(open().emotionWasRequested(endpoint) && open().emotionFor(endpoint) == null)
+            check(settings.saveTested(endpoint, caps, endpoint) && open().emotionFor(endpoint)?.matches(profile) == true)
+            check(settings.setEmotion(endpoint, null))
+            check(settings.saveTested(endpoint, caps, endpoint) && open().emotionFor(endpoint) == null)
+            check(settings.setEmotion(endpoint, profile))
+
+            val changedToken = ReaderServerSettings.Endpoint(origin, "emotion-fixture-new-token")
+            check(settings.saveTested(changedToken, caps, endpoint))
+            check(!settings.setEmotion(endpoint, profile) && settings.forNarration() == null)
+            check(settings.enableNarration(changedToken) && !settings.emotionWasRequested(changedToken))
+            check(settings.setEmotion(changedToken, profile))
+            settings.disableNarration()
+            check(settings.enableNarration(changedToken) && !settings.emotionWasRequested(changedToken))
+
+            val publicWithoutBearer = ReaderServerSettings.Endpoint(origin, null)
+            check(settings.saveTested(publicWithoutBearer, caps, changedToken))
+            check(settings.enableNarration(publicWithoutBearer) && !settings.setEmotion(publicWithoutBearer, profile))
+            val lan = ReaderServerSettings.Endpoint(ReaderOrigin.parsePrivateLanAddress("192.168.20.5:8080"),
+                "emotion-fixture-lan-token", confirmedPlainLan = true)
+            check(settings.saveTested(lan, caps, publicWithoutBearer))
+            check(settings.enableNarration(lan) && !settings.setEmotion(lan, profile))
+        }
+    }
+
     fun verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(context: Context) {
         withIsolatedSettings(context) { open ->
             val settings = open()

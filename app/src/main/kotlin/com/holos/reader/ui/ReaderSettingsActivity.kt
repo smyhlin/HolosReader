@@ -1095,7 +1095,9 @@ class ReaderSettingsActivity : Activity() {
                 )
                 else -> remoteOptionStatus(
                     flashLabel,
-                    if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
+                    if (remoteSettings.emotionWasRequested(remote)) tr(
+                        "Спершу вимкніть модуляцію темпу на сервері.", "Turn off server Emotion Pacing first.",
+                    ) else if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
                         "Серверний FlashSR недоступний для вибраних голосів.", "Server FlashSR is unavailable with the selected voices.",
                     ) else tr(
                         "Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
@@ -1104,14 +1106,53 @@ class ReaderSettingsActivity : Activity() {
                     tr("Недоступно", "Unavailable"),
                 )
             }
-            for (label in listOf(OnnxAddonCatalog.UK_EMOTION.title(en), OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en))) {
-                addonRows += remoteOptionStatus(
-                    label,
-                    tr("Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
-                        "This connection does not support this add-on for both playback and Save Audio."),
+            val emotionLabel = tr("Модуляція темпу на сервері", "Server Emotion Pacing")
+            val emotionRequested = remoteSettings.emotionWasRequested(remote)
+            val emotionActive = remoteSettings.emotionFor(remote) != null
+            val emotion = remoteSettings.availableEmotionFor(remote)
+                ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) }
+            addonRows += when {
+                emotionRequested -> actionRow(
+                    label = emotionLabel,
+                    subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
+                        "FP16 speed and pauses for short passages.") else tr(
+                        "Збережений режим або голос недоступний. Reader не перемкнеться автоматично.",
+                        "The saved profile or voice is unavailable. Reader will not switch automatically."),
+                    trailing = if (emotionActive) tr("Увімкнено ›", "On ›")
+                        else tr("Недоступно · варіанти ›", "Unavailable · options ›"),
+                    onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+                emotion != null -> actionRow(
+                    label = emotionLabel,
+                    subtitle = tr("Необов’язкова обробка коротких уривків на сервері; без завантаження на пристрій.",
+                        "Optional server processing for short passages; no on-device download."),
+                    trailing = tr("Вимкнено ›", "Off ›"),
+                    onClick = { showRemoteEmotionOptIn(this, prefs.theme, remoteSettings, remote, emotion) { refreshNarrationRows(host) } },
+                )
+                else -> remoteOptionStatus(
+                    emotionLabel,
+                    when {
+                        remoteSettings.flashSrWasRequested(remote) -> tr(
+                            "Спершу вимкніть FlashSR на сервері.", "Turn off server FlashSR first.",
+                        )
+                        remoteSettings.overview()?.emotion != null -> tr(
+                            "Виберіть сумісний серверний голос без FlashSR.",
+                            "Select a compatible server voice without FlashSR.",
+                        )
+                        else -> tr(
+                            "Потрібен сумісний профіль на сервері HTTPS з перевіреним ключем доступу.",
+                            "Requires a compatible profile on an authenticated HTTPS server.",
+                        )
+                    },
                     tr("Недоступно", "Unavailable"),
                 )
             }
+            addonRows += remoteOptionStatus(
+                OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en),
+                tr("Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
+                    "This connection does not support this add-on for both playback and Save Audio."),
+                tr("Недоступно", "Unavailable"),
+            )
         } else {
 
         // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)

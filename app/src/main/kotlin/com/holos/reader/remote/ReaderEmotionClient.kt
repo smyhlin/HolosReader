@@ -33,6 +33,16 @@ internal class ReaderEmotionClient(
         confirmed = true
     }
 
+    /** Normal Reader must never probe the lab endpoint; only authenticated ordinary capabilities qualify. */
+    fun discoverOrdinary(cancel: ReaderRequestCancellation): ReaderCapabilities {
+        confirmed = false
+        val caps = api.discover(cancel)
+        if (!selected.matches(caps.emotion)) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+        cancel.check()
+        confirmed = true
+        return caps
+    }
+
     private fun verify(block: ReaderEmotionBlock) {
         emotionRequire(confirmed && selected.recipe == block.profile.recipe && selected.voices == block.profile.voices)
     }

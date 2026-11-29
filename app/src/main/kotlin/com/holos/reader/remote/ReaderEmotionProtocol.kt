@@ -1,12 +1,16 @@
 package com.holos.reader.remote
 
 import com.holos.reader.g2p.UkrainianStressifier
+import com.holos.reader.g2p.SentenceSplitter
+import com.holos.reader.tts.AdaptiveVoiceRouter
+import com.holos.reader.tts.VoiceRole
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.math.BigDecimal
 import java.security.MessageDigest
 import java.util.Collections
 
+internal const val EMOTION_READER_PREPARATION_REVISION = "uk-reader-emotion-block-v1"
 internal const val EMOTION_LAB_RATE = 24000
 internal const val EMOTION_LAB_BLOCK_PAUSE_FRAMES = 6240
 internal const val EMOTION_LAB_RECIPE = "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733"
@@ -18,8 +22,12 @@ internal class ReaderEmotionProfile(val recipe: String, voices: Map<String, Stri
         require(idValue(recipe) && this.voices.size in 1..8 && this.voices.all { idValue(it.key) && idValue(it.value) })
     }
 
-    fun confirm(data: Map<*, *>) {
-        emotionRequire(data["experimental"] == true && data["option"] == "emotion-pacing-f16-block-v1" &&
+    fun confirm(data: Map<*, *>, ordinary: Boolean = false) {
+        if (ordinary) emotionRequire(!data.containsKey("experimental") &&
+            data["profile"] == "operator-local-f16-v1" && data["scope"] == "reader-prepared-block" &&
+            data["modelPrecision"] == "float16" && data["qualityLimitations"] == listOf("anger", "disgust", "surprise"))
+        else emotionRequire(data["experimental"] == true)
+        emotionRequire(data["option"] == "emotion-pacing-f16-block-v1" &&
             data["emotionRecipe"] == recipe && data["textMode"] == READER_PREPARED_TEXT_MODE && data["format"] == "pcm_s16le")
         val expected = mapOf("emotionPreparedBlockVersion" to 1, "sampleRate" to EMOTION_LAB_RATE, "channels" to 1,
             "maxTokensIncludingSpecials" to 128, "maxSegmentsPerBlock" to 8, "maxLiveRequestBytes" to 16384,
@@ -31,6 +39,18 @@ internal class ReaderEmotionProfile(val recipe: String, voices: Map<String, Stri
         })
         emotionRequire(observed.associate { it["voice"] as String to it["recipe"] as String } == voices)
     }
+
+    fun acceptsSelection(selected: ReaderAdaptivePlan?, primary: String): Boolean =
+        if (selected == null) primary in voices else selected.liveRate == EMOTION_LAB_RATE &&
+            selected.offlineRate == EMOTION_LAB_RATE &&
+            selected.voiceIds.indices.all { slot ->
+                val recipe = voices[selected.voiceIds[slot]]
+                recipe != null && recipe == selected.liveRecipes[slot] && recipe == selected.offlineRecipes[slot]
+            }
+
+    fun matches(other: ReaderEmotionProfile?): Boolean = other != null && recipe == other.recipe && voices == other.voices
+    override fun equals(other: Any?): Boolean = other is ReaderEmotionProfile && matches(other)
+    override fun hashCode(): Int = 31 * recipe.hashCode() + voices.hashCode()
 
     companion object {
         /** Exact current paired profile. No discovery/UI paths reference it. */
@@ -86,6 +106,40 @@ internal class ReaderEmotionBlock(
     }
 
     companion object {
+        /** Whole logical chapter block. Route original text before normalization so adaptive presets retain their roles. */
+        fun prepareReaderBlock(
+            chapter: Int, blockId: Int, baseSpeed: Int, profile: ReaderEmotionProfile,
+            raw: String, selected: ReaderAdaptivePlan?, primary: String, stressifier: UkrainianStressifier,
+            capPoints: Int = 2000,
+        ): ReaderEmotionBlock {
+            try {
+                require(profile.acceptsSelection(selected, primary))
+                val routed = if (selected == null || selected.isSingle) {
+                    listOf(com.holos.reader.tts.VoiceSegment(VoiceRole.NARRATOR, raw))
+                } else AdaptiveVoiceRouter.segmentParagraph(raw)
+                val pieces = routed.flatMap { role ->
+                    val voice = selected?.voiceIds?.get(role.role.ordinal) ?: primary
+                    val sentences = mutableListOf<String>()
+                    for (candidate in SentenceSplitter.splitSemanticSentences(role.text)) {
+                        val previous = sentences.lastOrNull()
+                        // Keep uncertain text (number/date fragments, lowercase attribution)
+                        // together for normalization; never promote punctuation we add later.
+                        if (previous != null && !isEmotionSentenceBoundary(previous, candidate)) {
+                            sentences[sentences.lastIndex] = "$previous $candidate"
+                        } else sentences += candidate
+                    }
+                    sentences.map { sentence -> voice to sentence }
+                }
+                val parts = pieces.mapIndexed { i, (voice, sentence) ->
+                    val next = pieces.getOrNull(i + 1)?.second
+                    ReaderEmotionRawPart(sentence, voice, next != null && isEmotionSentenceBoundary(sentence, next))
+                }
+                return prepare(chapter, blockId, baseSpeed, profile, parts, stressifier, capPoints).also { it.liveBody() }
+            } catch (_: IllegalArgumentException) {
+                throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
+            }
+        }
+
         /** The caller supplies actual semantic cuts, not punctuation added during preparation. */
         fun prepare(
             chapter: Int, block: Int, baseSpeed: Int, profile: ReaderEmotionProfile,
@@ -101,7 +155,7 @@ internal class ReaderEmotionBlock(
                     ReaderEmotionSegment(text, part.voice, recipe, part.semanticSentenceEnd && i == prepared.lastIndex)
                 }
             }
-            return ReaderEmotionBlock(chapter, block, baseSpeed, READER_PREPARATION_REVISION, profile, segments)
+            return ReaderEmotionBlock(chapter, block, baseSpeed, EMOTION_READER_PREPARATION_REVISION, profile, segments)
         }
     }
 }
@@ -188,6 +242,14 @@ internal data class ReaderEmotionChapter(val chapter: Int, val artifacts: List<R
 internal class ReaderEmotionReady(
     val request: String, val plan: String, val sha256: String, val decisions: List<ReaderEmotionDecision>, val chapters: List<ReaderEmotionChapter>,
 )
+private fun isEmotionSentenceBoundary(before: String, after: String): Boolean {
+    val last = before.trimEnd().trimEnd('»', '”', '"', '\'', '’', ')', ']', '}')
+    val mark = last.lastOrNull()
+    val next = after.firstOrNull { it.isLetterOrDigit() }
+    return next?.isUpperCase() == true && mark in listOf('.', '?', '!', '…') &&
+        last.any { it.isLetter() } && (mark != '.' || last.dropLast(1).lastOrNull()?.isDigit() != true)
+}
+
 private val paceMultipliers = mapOf(160 to 1040, 130 to 1060, 120 to 1080, 250 to 930, 200 to 960, 140 to 1050, 180 to 1000)
 
 internal fun emotionRequire(valid: Boolean) {

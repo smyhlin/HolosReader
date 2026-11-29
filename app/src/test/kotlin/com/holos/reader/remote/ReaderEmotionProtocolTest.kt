@@ -173,6 +173,63 @@ class ReaderEmotionProtocolTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun ordinaryCapabilityDoesNotProbeLabAndRequiresExactBearerDryProfile() {
+        val origin = ReaderOrigin.parse("https://fixture.test")
+        val negotiated = (receipt["negotiated"] as Map<*, *>).filterKeys { it != "experimental" } +
+            mapOf("profile" to "operator-local-f16-v1", "scope" to "reader-prepared-block",
+                "modelPrecision" to "float16", "qualityLimitations" to listOf("anger", "disgust", "surprise"))
+        val standardVoice = mapOf("voice" to "holos-uk", "recipe" to "holos-fp32-speaker84-r2",
+            "backend" to "ort-cpu", "sampleRate" to 24000.toBigDecimal(), "channels" to 1.toBigDecimal(),
+            "format" to "pcm_s16le", "textModes" to listOf(READER_PREPARED_TEXT_MODE))
+        val offline = standardVoice + mapOf("cacheVersion" to 2.toBigDecimal(), "pauseMs" to 260.toBigDecimal(),
+            "maxRequestBytes" to 2097152.toBigDecimal(), "maxChapters" to 16.toBigDecimal(),
+            "maxBlocksPerChapter" to 1024.toBigDecimal(), "maxSegmentsPerBlock" to 8.toBigDecimal())
+        val dry = mapOf("apiVersion" to 1.toBigDecimal(), "maxTextCodePoints" to 2000.toBigDecimal(),
+            "live" to standardVoice, "offline" to offline)
+        var payload: Map<String, Any?> = dry
+        var last: Reply? = null
+        val paths = mutableListOf<String>()
+        val factory: (URI) -> HttpsURLConnection = { uri ->
+            paths += uri.path
+            assertEquals("/v1/capabilities", uri.path)
+            Reply(uri, encode(payload).encodeToByteArray(), mapOf("Content-Type" to "application/json")).also { last = it }
+        }
+        val client = ReaderEmotionClient(origin, "fixture-token", profile, factory)
+        assertThrows(ReaderApiException::class.java) { client.discoverOrdinary(ReaderRequestCancellation()) }
+        assertNull(ReaderApiV1(origin, "fixture-token", connect = factory).discover().emotion)
+        payload = dry + ("emotionPreparedBlock" to negotiated)
+        assertEquals(profile, client.discoverOrdinary(ReaderRequestCancellation()).emotion)
+        assertEquals("Bearer fixture-token", last?.authorization)
+        assertNull(ReaderApiV1(origin, null, connect = factory).discover().emotion)
+        for (wrong in listOf(negotiated + ("experimental" to true), negotiated + ("modelPrecision" to "float32"),
+            negotiated + ("qualityLimitations" to emptyList<String>()), negotiated + ("emotionRecipe" to "stale"))) {
+            payload = dry + ("emotionPreparedBlock" to wrong)
+            assertThrows(ReaderApiException::class.java) { client.discoverOrdinary(ReaderRequestCancellation()) }
+            assertNull(ReaderApiV1(origin, "fixture-token", connect = factory).discover().emotion)
+        }
+        assertTrue(paths.all { it == "/v1/capabilities" })
+    }
+
+    @Test fun normalPreparedPlannerPreservesRolesNumbersAndNoAttributionPause() {
+        val plan = ReaderAdaptivePlan(listOf("holos-uk", "holos-uk", "holos-uk-speaker43"),
+            listOf("holos-fp32-speaker84-r2", "holos-fp32-speaker84-r2", "holos-fp32-speaker43-r2"),
+            listOf("holos-fp32-speaker84-r2", "holos-fp32-speaker84-r2", "holos-fp32-speaker43-r2"),
+            "aggregate", 24000, 24000)
+        val block = ReaderEmotionBlock.prepareReaderBlock(2, 11, 1150, profile,
+            "Він сказав: «Стій!» — прошепотів він. Потому минуло 12 днів.", plan, "holos-uk", UkrainianStressifier(null))
+        val parts = block.segments
+        assertTrue(parts.any { it.voice == "holos-uk-speaker43" && !it.sentenceEnd })
+        assertTrue(parts.any { it.sentenceEnd && it.voice == "holos-uk" })
+        assertFalse(parts.last().sentenceEnd)
+        assertTrue(parts.none { it.text.any(Char::isDigit) })
+        assertTrue(parts.joinToString(" ") { it.text }.replace("́", "").contains("дванадцять"))
+        val time = ReaderEmotionBlock.prepareReaderBlock(2, 12, 1150, profile,
+            "Дата 24. 08. 2026 року. Наступний день.", null, "holos-uk", UkrainianStressifier(null))
+        assertTrue(time.segments.all { it.voice == "holos-uk" })
+        assertEquals(1, time.segments.count { it.sentenceEnd })
+        assertTrue(time.segments.none { it.text.any(Char::isDigit) })
+    }
+
     private fun encode(value: Any?): String = when (value) {
         is Map<*, *> -> value.entries.joinToString(",", "{", "}") { readerJsonQuote(it.key as String) + ":" + encode(it.value) }
         is List<*> -> value.joinToString(",", "[", "]") { encode(it) }

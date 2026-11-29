@@ -19,6 +19,12 @@ import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.READER_FLASH_SR_RATE
 import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderEmotionBlock
+import com.holos.reader.remote.ReaderEmotionCache
+import com.holos.reader.remote.ReaderEmotionClient
+import com.holos.reader.remote.ReaderEmotionProfile
+import com.holos.reader.remote.EMOTION_LAB_RATE
+import com.holos.reader.remote.emotionSpeedMilli
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.needsExplicitSingleVoice
@@ -243,6 +249,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             listener?.onError(flashRemoteNotAvailable())
             return 0L
         }
+        if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
+            startingSettings.emotionFor(startingEndpoint) == null) {
+            listener?.onError(emotionRemoteNotAvailable())
+            return 0L
+        }
         if (startingSettings.needsExplicitSingleVoice(startingEndpoint, ReaderPreferences(appContext).adaptiveVoicesEnabled)) {
             listener?.onError(adaptiveRemoteNotAvailable())
             return 0L
@@ -300,10 +311,16 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val remoteSettings = ReaderServerSettings(appContext)
             val remote = remoteSettings.forNarration()
             val flashBlocked = remoteSettings.needsFlashSrChoice(remote)
-            if (flashBlocked || remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            val emotion = remote?.let(remoteSettings::emotionFor)
+            val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
+            if (emotionBlocked || flashBlocked || remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
-                    listener?.onError(if (flashBlocked) flashRemoteNotAvailable() else adaptiveRemoteNotAvailable())
+                    listener?.onError(when {
+                        emotionBlocked -> emotionRemoteNotAvailable()
+                        flashBlocked -> flashRemoteNotAvailable()
+                        else -> adaptiveRemoteNotAvailable()
+                    })
                 }
                 return@Thread
             }
@@ -318,9 +335,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return@Thread
             }
+            val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
-                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr, pronunciations?.revision).find()
+                if (emotion != null) ReaderEmotionCache(
+                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
+                    emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary), pronunciations?.revision,
+                ).find() else ReaderChapterCache(
+                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
+                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr, pronunciations?.revision,
+                ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
@@ -342,7 +365,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
-                    checkNotNull(pronunciations),
+                    checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary,
                 )
                 return@Thread
             }
@@ -653,6 +676,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         "Серверний FlashSR змінився. Перевірте сервер або явно вимкніть FlashSR.",
         "Server FlashSR changed. Test the server again or explicitly turn off FlashSR.")
 
+    private fun emotionRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Серверний ритм емоцій недоступний. Перевірте сервер або явно вимкніть цей режим.",
+        "Server Emotion Pacing is unavailable. Test the server again or explicitly turn it off.",
+    )
+
     private fun startRemotePipeline(
         endpoint: ReaderServerSettings.Endpoint,
         settings: ReaderServerSettings,
@@ -666,10 +695,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         adaptivePlan: ReaderAdaptivePlan?,
         flashSr: ReaderFlashSrProfile?,
         pronunciations: UserStressOverrides.Snapshot,
+        emotion: ReaderEmotionProfile?,
+        chapter: Int?,
+        primary: String?,
     ) {
         fun consentStillCurrent(): Boolean =
             settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
-                settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint)
+                settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
+                settings.emotionFor(endpoint) == emotion && settings.emotionWasRequested(endpoint) == (emotion != null) &&
+                (emotion == null || settings.overview()?.voice?.name == primary)
 
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
@@ -679,7 +713,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 if (sessionGen.get() != gen) return@post
                 playingFlag.set(false)
                 pausedFlag.set(false)
-                val detail = when ((error as? ReaderApiException)?.problem) {
+                val e = error as? ReaderApiException
+                val detail = if (emotion != null && (e?.httpStatus == 422 || e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
+                    AppStrings.t(appContext,
+                        "Ритм емоцій підтримує лише короткі підготовлені блоки. Озвучення не перемкнулося автоматично.",
+                        "Emotion Pacing supports only short prepared blocks. Narration did not switch automatically.")
+                } else when (e?.problem) {
                     ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
                     ReaderApiProblem.DIRECT_LAN_REQUIRED -> AppStrings.t(
                         appContext, "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
@@ -700,13 +739,23 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         }
 
         val api: ReaderApiV1
+        val paced: ReaderEmotionClient?
         val capabilities = try {
             api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
-            api.discover(request).also {
+            paced = emotion?.let {
+                check(flashSr == null && chapter != null && consentStillCurrent())
+                ReaderEmotionClient(endpoint.origin, checkNotNull(endpoint.token), it)
+            }
+            (paced?.discoverOrdinary(request) ?: api.discover(request)).also {
                 requirePreparedText(it.live)
                 if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
+                if (emotion != null && (primary != it.live.voice || !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
             }
         } catch (error: Exception) {
+            if (emotion != null && (error as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED &&
+                isCurrent(gen, sessionCancel) && consentStillCurrent()) settings.markEmotionChanged(endpoint, emotion)
             fail(error)
             return
         }
@@ -714,9 +763,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
-        val rate = if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
+        val rate = if (emotion != null) EMOTION_LAB_RATE else
+            if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
         perfModeTag = "REMOTE"
-        perfEmotionOn = false
+        perfEmotionOn = emotion != null
         perfFlashSrOn = flashSr != null
         val producer = Thread({
             try {
@@ -731,19 +781,34 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     val block = blocks[i]
                     if (block.isSpeakable) {
                         var speechFrames = 0L
-                        val delivered = api.streamBlock(
-                            capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
-                            awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
-                            maySendText = ::consentStillCurrent,
-                            adaptivePlan = adaptivePlan.takeIf { flashSr == null },
-                            flashSr = flashSr,
-                        ) { pcm ->
+                        fun feed(pcm: FloatArray) {
                             request.check()
                             check(consentStillCurrent())
                             speechFrames += pcm.size
                             offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
                         }
-                        if (!delivered) return@Thread
+                        if (paced != null && emotion != null) {
+                            if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                            val prepared = ReaderEmotionBlock.prepareReaderBlock(
+                                checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
+                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints,
+                            )
+                            paced.play(prepared, request, ::consentStillCurrent) { bytes ->
+                                feed(FloatArray(bytes.size / 2) { frame ->
+                                    ((bytes[2 * frame + 1].toInt() shl 8) or (bytes[2 * frame].toInt() and 0xff)) / 32768f
+                                })
+                            }
+                        } else {
+                            val delivered = api.streamBlock(
+                                capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
+                                awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
+                                maySendText = ::consentStillCurrent,
+                                adaptivePlan = adaptivePlan.takeIf { flashSr == null },
+                                flashSr = flashSr,
+                                onPcm = ::feed,
+                            )
+                            if (!delivered) return@Thread
+                        }
                         if (speechFrames > 0) {
                             val pause = FloatArray(rate * 260 / 1000)
                             producedSamplesAtomic.addAndGet(speechFrames + pause.size)
