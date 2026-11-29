@@ -51,6 +51,7 @@ data class IconMenuItem(
     val title: String,
     val subtitle: String? = null,
     val checked: Boolean? = null,
+    val titleTypeface: Typeface? = null,
     val subtitleTypeface: Typeface? = null,
     val tintIcon: Boolean = true,
     val enabled: Boolean = true,
@@ -381,6 +382,7 @@ object UiTheme {
                 addView(TextView(activity).apply {
                     text = item.title
                     textSize = 15f
+                    item.titleTypeface?.let { typeface = it }
                     setTextColor(if (item.enabled) p.primaryText else p.secondaryText)
                 })
                 if (detail != null) {
