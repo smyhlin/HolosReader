@@ -79,4 +79,15 @@ class ContextualStressHookTest {
         assertTrue(invoked)
         assertTrue(out.contains("за́мок"))
     }
+
+    @Test
+    fun composedGraveDoesNotTurnTheRemainderIntoASeparateWordOrLoseUserOverride() {
+        val dictionary = StressDictionaryLookup { error("An author-marked word must bypass automatic stress: $it") }
+        val raw = "Ве\u0300ликого при\u0300годи."
+        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC)
+        assertTrue(normalized.contains('ѐ') || normalized.contains('ѝ') || normalized.contains('Ѐ'))
+        assertEquals(raw, UkrainianStressifier(dictionary).stressify(normalized))
+        val overrides = UserStressOverrides().apply { loadFromText("великого=велико́го\nпригоди=приго́ди") }
+        assertEquals("велико́го приго́ди.", UkrainianStressifier(dictionary, overrides).stressify(normalized))
+    }
 }

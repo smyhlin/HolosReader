@@ -70,7 +70,10 @@ class UkrainianStressifier(
         UkrainianStressifier(dict, overrides, neuralAccentor)
 
     fun stressify(rawText: String): String {
-        val text = overrides?.applyPhraseOverrides(rawText) ?: rawText
+        // NFKC composes some Cyrillic vowel+grave pairs. Keep the mark in the same
+        // token so neither the suffix nor the author-marked word is guessed again.
+        val decomposed = UkrainianIpa.decomposeGrave(rawText)
+        val text = overrides?.applyPhraseOverrides(decomposed) ?: decomposed
         val matches = WORD_REGEX.findAll(text).toList()
         if (matches.isEmpty()) return text
 
