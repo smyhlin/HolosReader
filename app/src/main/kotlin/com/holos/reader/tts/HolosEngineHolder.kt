@@ -143,10 +143,18 @@ object HolosEngineHolder {
         }
     }
 
+    private fun releaseDynamicCpuMemory(options: OrtSession.SessionOptions) {
+        // Sentence and classifier input lengths vary. Reuse model weights, but avoid retaining
+        // the largest temporary buffers across both native sessions on Android.
+        options.setCPUArenaAllocator(false)
+        options.setMemoryPatternOptimization(false)
+    }
+
     private fun <T> tryCreateAddon(
         prefs: ReaderPreferences,
         label: String,
         threads: Int = prefs.cpuThreads,
+        retainCpuBuffers: Boolean = true,
         factory: (OrtSession.SessionOptions) -> T,
     ): T? {
         val wantAccel = prefs.onnxAccelerator
@@ -160,6 +168,7 @@ object HolosEngineHolder {
             val opts = OrtSession.SessionOptions()
             try {
                 opts.setIntraOpNumThreads(threads)
+                if (!retainCpuBuffers) releaseDynamicCpuMemory(opts)
                 opts.addConfigEntry("session.intra_op.allow_spinning", "0")
                 when (ep) {
                     EP_NNAPI -> opts.addNnapi()
@@ -206,7 +215,7 @@ object HolosEngineHolder {
         return emotionPool.acquire(key) {
             try {
                 traceTts(TtsTraceStage.EMOTION_INIT) {
-                    tryCreateAddon(prefs, "Emotion", threads = 1) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                    tryCreateAddon(prefs, "Emotion", threads = 1, retainCpuBuffers = false) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to load UkrainianEmotionOnnx", t)
@@ -447,6 +456,7 @@ object HolosEngineHolder {
         val options = OrtSession.SessionOptions()
         return try {
             options.setIntraOpNumThreads(threads)
+            if (modelId == TtsModelId.SUPERTONIC_3) releaseDynamicCpuMemory(options)
             options.addConfigEntry("session.intra_op.allow_spinning", "0")
             when (ep) {
                 EP_NNAPI -> {
