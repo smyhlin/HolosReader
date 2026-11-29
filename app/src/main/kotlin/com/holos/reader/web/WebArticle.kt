@@ -44,7 +44,7 @@ internal fun <T> webRequest(action: () -> T): T = try {
     throw WebImportException(WebProblem.UNSUPPORTED)
 }
 
-internal data class WebArticle(val source: URI, val title: String, val language: String, val blocks: List<Block>) {
+internal data class WebArticle(val source: URI, val title: String, val language: String, val blocks: List<Block>, val sources: List<URI> = listOf(source)) {
     enum class Kind(val tag: String) {
         HEADING("h2"), SUBHEADING("h3"), PARAGRAPH("p"), QUOTE("blockquote"),
         ORDERED_ITEM("li"), UNORDERED_ITEM("li"),
@@ -61,6 +61,35 @@ internal object WebArticles {
     private const val NOISE = "header,script,style,noscript,template,iframe,object,embed,form,button,input," +
         "nav,aside,footer,svg,video,audio,[hidden],[aria-hidden=true],[role=navigation],[role=banner]," +
         "[role=complementary],[role=contentinfo],.advertisement,.ad,.ads,.cookie-banner"
+
+    fun pageUrls(input: String): List<URI> {
+        val urls = input.lineSequence().map(String::trim).filter(String::isNotEmpty).map(::webImportUrl).toList()
+        if (urls.size !in 1..5 || urls.distinct().size != urls.size) throw WebImportException(WebProblem.URL)
+        return urls
+    }
+
+    fun fetchPages(urls: List<URI>, request: OpdsRequest): WebArticle {
+        if (urls.size == 1) return fetch(urls.single(), request)
+        require(urls.size in 2..5)
+        val sources = linkedSetOf<URI>()
+        val blocks = mutableListOf<WebArticle.Block>()
+        var first: WebArticle? = null
+        var length = 0
+        for (url in urls) {
+            val page = fetch(url, request)
+            if (!sources.add(page.source)) throw WebImportException(WebProblem.URL)
+            if (first == null) first = page
+            val heading = WebArticle.Block(WebArticle.Kind.HEADING, page.title)
+            if (page.blocks.firstOrNull() != heading) {
+                blocks.add(heading)
+                length += heading.text.length
+            }
+            blocks.addAll(page.blocks)
+            length += page.blocks.sumOf { it.text.length }
+            if (blocks.size > MAX_BLOCKS || length > MAX_TEXT) throw WebImportException(WebProblem.TOO_LARGE)
+        }
+        return checkNotNull(first).copy(blocks = blocks, sources = sources.toList())
+    }
 
     fun fetch(source: URI, request: OpdsRequest): WebArticle = webRequest {
         OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, response ->
