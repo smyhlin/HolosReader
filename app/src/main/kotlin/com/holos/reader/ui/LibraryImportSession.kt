@@ -8,6 +8,8 @@ import android.provider.OpenableColumns
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.opds.OpdsRequest
+import com.holos.reader.web.FeedRef
+import com.holos.reader.web.FeedStore
 import com.holos.reader.web.WebArticle
 import com.holos.reader.web.WebArticles
 import com.holos.reader.web.WebImportException
@@ -18,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Retained work owns application state only; a rotated Activity is never captured by a job. */
 internal class LibraryImportSession(context: Context) {
-    class ArticleDraft(val article: WebArticle) {
+    class ArticleDraft(val article: WebArticle, val feed: FeedRef?) {
         var title = article.title
         val excluded = mutableSetOf<Int>()
     }
@@ -109,7 +111,8 @@ internal class LibraryImportSession(context: Context) {
         }
     }
 
-    fun reviewArticle(article: WebArticle): ArticleDraft = ArticleDraft(article).also { articleDraft = it }
+    fun reviewArticle(article: WebArticle, feed: FeedRef? = null): ArticleDraft =
+        ArticleDraft(article, feed).also { articleDraft = it }
 
     fun discardArticle(draft: ArticleDraft) {
         if (articleDraft === draft) articleDraft = null
@@ -121,7 +124,15 @@ internal class LibraryImportSession(context: Context) {
         val selected = draft.article.blocks.filterIndexed { index, _ -> index !in draft.excluded }
         val started = start {
             progress(Progress(0, 1, title))
-            val (book, duplicate) = db.importReviewedArticle(draft.article, title, selected)
+            val (book, duplicate) = try {
+                db.importReviewedArticle(draft.article, title, selected)
+            } catch (error: Exception) {
+                if (!cancelled.get()) draft.feed?.let { ref -> runCatching { FeedStore(app).use { it.failed(ref) } } }
+                throw error
+            }
+            // An EPUB commit can win cancellation. Preserve that successful result even if the
+            // separate feed cache cannot be written. A re-import will recover it by content identity.
+            draft.feed?.let { ref -> runCatching { FeedStore(app).use { it.saved(ref) } } }
             Outcome(book = book, duplicate = duplicate)
         }
         if (started) discardArticle(draft)

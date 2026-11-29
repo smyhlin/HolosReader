@@ -63,8 +63,8 @@ internal object WebArticles {
         "[role=complementary],[role=contentinfo],.advertisement,.ad,.ads,.cookie-banner"
 
     fun fetch(source: URI, request: OpdsRequest): WebArticle = webRequest {
-        OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, mime ->
-            if (mime != "text/html" && mime != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
+        OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, response ->
+            if (response.contentType != "text/html" && response.contentType != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
             parseHtml(input, effective)
         }
     }
@@ -80,6 +80,18 @@ internal object WebArticles {
         // Content is extracted as plain text from selected DOM blocks. Nothing can load a subresource.
         val blocks = extract(root)
         if (blocks.sumOf { it.text.length } < 60 || title.isBlank()) throw WebImportException(WebProblem.UNSUPPORTED)
+        return article(source, title, language, blocks)
+    }
+
+    fun fromFeed(source: URI, title: String, language: String, body: String, html: Boolean): WebArticle {
+        val blocks = if (html) {
+            val root = Jsoup.parseBodyFragment(body).body()
+            root.select(NOISE).remove()
+            extract(root)
+        } else {
+            body.lineSequence().map(String::trim).filter(String::isNotEmpty)
+                .map { WebArticle.Block(WebArticle.Kind.PARAGRAPH, it) }.toList()
+        }
         return article(source, title, language, blocks)
     }
 

@@ -6,6 +6,11 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import com.holos.reader.tts.ProgressEvent
+import com.holos.reader.web.FeedStore
+import com.holos.reader.web.WebArticles
+import com.holos.reader.web.WebFeeds
+import com.holos.reader.web.WebImportException
+import com.holos.reader.web.WebProblem
 import com.holos.reader.ui.LibraryImportSession
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -13,6 +18,7 @@ import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -30,6 +36,8 @@ object BookDatabaseInstrumentedTests {
         fun case(name: String, body: (Fixture) -> Unit) = Case(name) { Fixture(context).use(body) }
         return listOf(
             case("validUriImportDeduplicatesAndIndexes", ::validUriImportDeduplicatesAndIndexes),
+            case("reviewedWebArticleCreatesOneOfflineBookPerContent", ::reviewedWebArticleCreatesOneOfflineBookPerContent),
+            case("feedFormatsAndReadStateSurviveRefreshAndRestart", ::feedFormatsAndReadStateSurviveRefreshAndRestart),
             case("malformedInputsLeaveTheLibraryUnchanged", ::malformedInputsLeaveTheLibraryUnchanged),
             case("cancellationDuringAcquiredCopyRemovesStaging", ::cancellationDuringAcquiredCopyRemovesStaging),
             case("batchCancellationIsDistinctFromFailure", ::batchCancellationIsDistinctFromFailure),
@@ -42,6 +50,65 @@ object BookDatabaseInstrumentedTests {
             case("detachedVersion3RelinkRequiresMatchingSpineAndConfirmation", ::detachedVersion3RelinkRequiresMatchingSpineAndConfirmation),
             case("reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles", ::reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles),
         )
+    }
+
+    private fun reviewedWebArticleCreatesOneOfflineBookPerContent(f: Fixture) {
+        val source = URI("https://example.invalid/novel?chapter=1")
+        val html = """<html lang="en"><body><article><h1>Chapter</h1>
+            <p>A long example paragraph makes it through extraction and into an offline book.</p>
+            <p>Drop this paragraph from the review.</p></article></body></html>"""
+        val article = WebArticles.parseHtml(html.byteInputStream(), source)
+        val selected = article.blocks.dropLast(1)
+        val (book, duplicate) = f.db.importReviewedArticle(article, "Edited chapter", selected)
+        ensure(!duplicate, "The first article should create a book")
+        val (same, again) = f.db.importReviewedArticle(article.copy(source = URI("https://alias.invalid/novel")), "Other title", selected)
+        ensure(again && book.id == same.id, "Identical reviewed content must retain existing book identity")
+        equal("Edited chapter", same.title, "Duplicate must not overwrite title")
+        f.reopenDatabase()
+        val epub = f.db.getBookFile(checkNotNull(f.db.getBook(book.id)))
+        val spine = f.db.getSpineItem(book.id, 0) ?: error("Missing article spine")
+        EpubSession(epub).use { session ->
+            val text = checkNotNull(session.borrowZip { EpubStreamingParser.parseChapterWithAnchors(it, spine) })
+                .blocks.joinToString(" ") { it.text }
+            ensure("into an offline book" in text && "Drop this paragraph" !in text, "Offline EPUB must match the reviewed content")
+        }
+    }
+
+    private fun feedFormatsAndReadStateSurviveRefreshAndRestart(f: Fixture) {
+        val source = URI("https://example.invalid/feed")
+        val rss = """<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+            <title>Sample</title><item><title>First</title><guid>a</guid>
+            <content:encoded><![CDATA[<p>A saved feed paragraph.</p>]]></content:encoded></item>
+            <item><title>Second</title><link>https://example.invalid/two</link></item></channel></rss>"""
+        val atom = """<feed xmlns="http://www.w3.org/2005/Atom"><title>Sample Atom</title><entry><id>a</id>
+            <title>First</title><content type="text">A feed paragraph.</content></entry></feed>"""
+        val parsed = WebFeeds.parseDocument(rss.encodeToByteArray(), source, "application/rss+xml")
+        val related = WebFeeds.parseDocument(atom.encodeToByteArray(), source, "application/atom+xml")
+        equal(2, parsed.entries.size, "RSS entries")
+        equal("A feed paragraph.", related.entries.single().body, "Atom text content")
+        val declaration = """<!DOCTYPE rss [<!ENTITY x SYSTEM "https://example.invalid/entity">]>"""
+        ensure(runCatching {
+            WebFeeds.parseDocument((declaration + rss).encodeToByteArray(), source, "application/rss+xml")
+        }.exceptionOrNull() is WebImportException, "External XML entity declarations must be rejected")
+        FeedStore(f.testContext).use { store ->
+            store.add(source, parsed)
+            val feed = store.sources().single()
+            val rows = store.entries(feed)
+            equal(2, feed.unread, "New entries must stay unread after subscribe")
+            store.saved(rows.first().ref)
+            store.refreshFailed(feed, WebProblem.TIMEOUT)
+            equal(2, store.entries(feed).size, "An unsuccessful refresh must preserve cached entries")
+            store.refreshed(feed, parsed.copy(entries = parsed.entries.reversed()))
+        }
+        FeedStore(f.testContext).use { store ->
+            val feed = store.sources().single()
+            val entries = store.entries(feed)
+            equal(listOf("Second", "First"), entries.map { it.title }, "Refresh keeps feed ordering")
+            ensure(!entries.first().seen && entries.last().seen && entries.last().saved, "Restart must preserve seen and saved state")
+            equal("A saved feed paragraph.", store.article(entries.last())?.blocks?.single()?.text, "Saved feed content remains locally readable")
+            store.remove(feed)
+            ensure(store.sources().isEmpty(), "Unsubscribe removes the feed")
+        }
     }
 
     private fun reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles(f: Fixture) {
@@ -398,6 +465,8 @@ object BookDatabaseInstrumentedTests {
 
         fun epub(name: String, title: String = "Regression Novel"): File =
             File(sources, name).apply { writeBytes(epubBytes(title)) }
+
+        val testContext: Context get() = isolated
 
         fun newImportSession() = LibraryImportSession(isolated)
 
