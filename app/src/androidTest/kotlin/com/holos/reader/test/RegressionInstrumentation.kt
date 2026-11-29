@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
+import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
@@ -14,12 +15,16 @@ import java.io.StringWriter
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
 class RegressionInstrumentation : Instrumentation() {
     private var externalNsd: Pair<String, String>? = null
+    private var externalAdaptive: Pair<String, String?>? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         val name = arguments?.getString("externalNsdName")
         val origin = arguments?.getString("externalNsdOrigin")
         if (!name.isNullOrEmpty() && !origin.isNullOrEmpty()) externalNsd = name to origin
+        arguments?.getString("externalAdaptiveOrigin")?.takeIf { it.isNotBlank() }?.let {
+            externalAdaptive = it to arguments?.getString("externalAdaptiveLegacyOrigin")
+        }
         start()
     }
 
@@ -58,7 +63,11 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
-        val cases = externalNsd?.let { (name, origin) ->
+        val cases = externalAdaptive?.let { (origin, legacy) ->
+            listOf(Case(ReaderExternalAdaptiveInstrumentedTest::class.java.name, "verifiesNativeAdaptivePlayAndSave") {
+                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy)
+            })
+        } ?: externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
