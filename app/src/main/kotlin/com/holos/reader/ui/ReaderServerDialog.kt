@@ -3,6 +3,7 @@ package com.holos.reader.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
@@ -64,6 +65,10 @@ internal class ReaderServerDialog(
         fun action(textValue: String) = Button(activity).apply {
             text = textValue
             minHeight = dp(48)
+            setTextColor(ColorStateList(
+                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+                intArrayOf(colors.secondaryText, colors.accentBlue),
+            ))
         }
 
         val originSummary = label(16f).apply { setTextIsSelectable(true) }
@@ -91,6 +96,8 @@ internal class ReaderServerDialog(
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true
             isSaveEnabled = false
+            setTextColor(colors.primaryText)
+            setHintTextColor(colors.secondaryText)
         }
         val addressLabel = label().apply {
             text = tr("Адреса сервера", "Server address")
@@ -102,6 +109,8 @@ internal class ReaderServerDialog(
             isSingleLine = true
             isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            setTextColor(colors.primaryText)
+            setHintTextColor(colors.secondaryText)
         }
         val tokenLabel = label().apply {
             text = tr("Токен доступу (необов’язково)", "Access token (optional)")
