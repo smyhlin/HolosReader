@@ -39,13 +39,7 @@ internal object WebFeeds {
             val conditional = pageIndex == 0
             val page = OpdsClient(source).document(next, ACCEPT, request, etag.takeIf { conditional }, modified.takeIf { conditional }) { input, effective, response ->
                 if (response.status == 304) null else {
-                    val bytes = input.readBytes()
-                    val parsed = when {
-                        response.contentType?.contains("json") == true ||
-                            bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\n', '\r', '\t').startsWith("{") ->
-                            json(jsonText(bytes), effective)
-                        else -> xml(bytes, effective)
-                    }
+                    val parsed = parseDocument(input.readBytes(), effective, response.contentType)
                     parsed.copy(etag = response.etag, modified = response.lastModified)
                 }
             } ?: return@webRequest null
@@ -66,6 +60,14 @@ internal object WebFeeds {
         }
         error("Feed page bound exceeded")
     }
+
+    internal fun parseDocument(bytes: ByteArray, url: URI, mime: String?): FeedPage =
+        when {
+            mime?.contains("json") == true ||
+                bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\n', '\r', '\t').startsWith("{") ->
+                json(jsonText(bytes), url)
+            else -> xml(bytes, url)
+        }
 
     private fun jsonText(bytes: ByteArray): String = try {
         bytes.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
