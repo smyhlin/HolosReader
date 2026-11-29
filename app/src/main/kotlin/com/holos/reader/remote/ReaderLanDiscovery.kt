@@ -246,8 +246,10 @@ internal class ReaderLanDiscovery(
     @TargetApi(34)
     private fun resolveModern(manager: NsdManager, service: NsdServiceInfo) {
         val target = key(service)
+        lateinit var release: () -> Unit
+        fun current(): Boolean = !stopped && subscriptions[target] === release
         fun close(phase: String, errorCode: Int = 0) {
-            if (stopped || target !in subscriptions) return
+            if (!current()) return
             subscriptions.remove(target)?.invoke()
             log(phase, errorCode)
             resolveNext()
@@ -255,17 +257,18 @@ internal class ReaderLanDiscovery(
         val deadline = Runnable { close("resolve_timeout") }
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceUpdated(info: NsdServiceInfo) {
-                if (stopped || target !in subscriptions) return
+                if (!current()) return
                 if (acceptResolution(target, info, info.hostAddresses)) close("resolve_done")
             }
             override fun onServiceLost() { close("resolve_lost") }
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { close("resolve_failed", errorCode) }
             override fun onServiceInfoCallbackUnregistered() { close("resolve_unregistered") }
         }
-        subscriptions[target] = {
+        release = {
             main.removeCallbacks(deadline)
             runCatching { manager.unregisterServiceInfoCallback(callback) }
         }
+        subscriptions[target] = release
         try {
             log("resolve_started")
             manager.registerServiceInfoCallback(service, mainExecutor, callback)
