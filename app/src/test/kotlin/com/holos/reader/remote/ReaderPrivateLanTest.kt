@@ -11,6 +11,14 @@ import java.net.Socket
 import java.net.SocketAddress
 
 class ReaderPrivateLanTest {
+    @Test fun distinguishesAbsentAndUnresolvedAdvertisements() {
+        assertEquals(ReaderLanEmptyReason.START_FAILED, readerLanEmptyReason(true, 0, 0))
+        assertEquals(ReaderLanEmptyReason.NO_ANNOUNCEMENTS, readerLanEmptyReason(false, 0, 0))
+        assertEquals(ReaderLanEmptyReason.UNRESOLVED, readerLanEmptyReason(false, 1, 0))
+        assertEquals(ReaderLanEmptyReason.UNRESOLVED, readerLanEmptyReason(false, 3, 2))
+        assertEquals(ReaderLanEmptyReason.INCOMPATIBLE, readerLanEmptyReason(false, 1, 1))
+    }
+
     @Test fun plaintextOptInRequiresExactLiteralPrivateOrigin() {
         assertEquals("http://192.168.1.42:8443", ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8443").address)
         assertTrue(ReaderOrigin.parsePrivateLanAddress("[fd01::2]:8443").isPrivateLanHttp)

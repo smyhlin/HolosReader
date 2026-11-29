@@ -23,6 +23,17 @@ internal fun isReaderDnsSdType(type: String): Boolean {
 
 internal data class ReaderLanCandidate(val name: String, val origin: ReaderOrigin)
 
+internal enum class ReaderLanEmptyReason { START_FAILED, NO_ANNOUNCEMENTS, UNRESOLVED, INCOMPATIBLE }
+
+internal fun readerLanEmptyReason(failed: Boolean, discovered: Int, resolved: Int): ReaderLanEmptyReason = when {
+    failed -> ReaderLanEmptyReason.START_FAILED
+    discovered == 0 -> ReaderLanEmptyReason.NO_ANNOUNCEMENTS
+    resolved < discovered -> ReaderLanEmptyReason.UNRESOLVED
+    else -> ReaderLanEmptyReason.INCOMPATIBLE
+}
+
+internal data class ReaderLanBrowseResult(val candidates: List<ReaderLanCandidate>, val emptyReason: ReaderLanEmptyReason)
+
 private fun Map<String, ByteArray>.text(key: String): String? = this[key]?.let { bytes ->
     if (bytes.isEmpty() || bytes.size > 255) return null
     runCatching {
@@ -67,30 +78,44 @@ internal fun readerLanCandidates(
 @Suppress("DEPRECATION") // API 29+ fallback, only one resolution active per browse.
 internal class ReaderLanDiscovery(
     context: Context,
-    private val finished: (List<ReaderLanCandidate>, Boolean) -> Unit,
+    private val finished: (ReaderLanBrowseResult) -> Unit,
 ) {
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<NsdServiceInfo>()
     private val names = mutableSetOf<String>()
-    private val results = linkedMapOf<String, ReaderLanCandidate>()
+    private val results = linkedMapOf<String, List<ReaderLanCandidate>>()
+    private val resolved = mutableSetOf<String>()
     private var started = false
     private var stopped = false
-    private var resolving = false
-    private val timeout = Runnable { finish(false) }
+    private var resolving: String? = null
+    private val graceTimeout = Runnable { finish(false) }
+    private val timeout = Runnable {
+        // Legacy Android offers no public way to interrupt an in-flight NSD resolution.
+        // Give it a small bounded grace period rather than reporting a PTR hit as absent.
+        if (resolving == null || results.isNotEmpty()) finish(false) else main.postDelayed(graceTimeout, 4_000L)
+    }
 
     private val discovery = object : NsdManager.DiscoveryListener {
         override fun onDiscoveryStarted(serviceType: String) { }
         override fun onDiscoveryStopped(serviceType: String) { }
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
-        override fun onServiceLost(service: NsdServiceInfo) { }
+        override fun onServiceLost(service: NsdServiceInfo) {
+            main.post {
+                if (stopped) return@post
+                names.remove(service.serviceName)
+                resolved.remove(service.serviceName)
+                queue.removeAll { it.serviceName == service.serviceName }
+                results.remove(service.serviceName)
+            }
+        }
         override fun onServiceFound(service: NsdServiceInfo) {
             main.post {
                 if (stopped || !isReaderDnsSdType(service.serviceType) ||
                     names.size >= 32 || !names.add(service.serviceName)
                 ) return@post
-                queue.addLast(service)
+                if (resolving != service.serviceName) queue.addLast(service)
                 resolveNext()
             }
         }
@@ -112,6 +137,7 @@ internal class ReaderLanDiscovery(
         if (stopped) return
         stopped = true
         main.removeCallbacks(timeout)
+        main.removeCallbacks(graceTimeout)
         if (started) runCatching { nsd?.stopServiceDiscovery(discovery) }
         queue.clear()
     }
@@ -119,26 +145,29 @@ internal class ReaderLanDiscovery(
     private fun finish(error: Boolean) {
         if (stopped) return
         cancel()
-        finished(results.values.toList(), error)
+        val candidates = results.values.flatten().distinctBy { it.origin.address }.take(16)
+        finished(ReaderLanBrowseResult(candidates, readerLanEmptyReason(error, names.size, resolved.size)))
     }
 
     private fun resolveNext() {
-        if (stopped || resolving || queue.isEmpty() || results.size >= 16) return
+        if (stopped || resolving != null || queue.isEmpty() || results.size >= 16) return
         val service = queue.removeFirst()
         val manager = nsd ?: return finish(true)
-        resolving = true
+        resolving = service.serviceName
         val callback = object : NsdManager.ResolveListener {
             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                main.post { resolving = false; resolveNext() }
+                main.post { resolving = null; resolveNext() }
             }
             override fun onServiceResolved(info: NsdServiceInfo) {
                 main.post {
                     if (stopped) return@post
-                    resolving = false
-                    val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
-                    readerLanCandidates(info.serviceName, info.serviceType, info.port, info.attributes, addresses)
-                        .take((16 - results.size).coerceAtLeast(0))
-                        .forEach { results.putIfAbsent(it.origin.address, it) }
+                    resolving = null
+                    if (service.serviceName in names) {
+                        resolved.add(service.serviceName)
+                        val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+                        val candidates = readerLanCandidates(info.serviceName, info.serviceType, info.port, info.attributes, addresses).take(16)
+                        if (candidates.isNotEmpty()) results[service.serviceName] = candidates
+                    }
                     resolveNext()
                 }
             }
@@ -146,7 +175,7 @@ internal class ReaderLanDiscovery(
         try {
             manager.resolveService(service, callback)
         } catch (_: RuntimeException) {
-            resolving = false
+            resolving = null
             resolveNext()
         }
     }

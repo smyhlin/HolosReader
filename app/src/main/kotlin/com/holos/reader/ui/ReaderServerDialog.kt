@@ -17,6 +17,7 @@ import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderOrigin
 import com.holos.reader.remote.ReaderLanDiscovery
+import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.ReaderTheme
@@ -262,21 +263,33 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                 .setNegativeButton(tr("Скасувати", "Cancel"), null),
             theme,
         )
-        val discovery = ReaderLanDiscovery(activity.applicationContext) { candidates, failed ->
+        val discovery = ReaderLanDiscovery(activity.applicationContext) { browse ->
             search.dismiss()
             if (!parent.isShowing || activity.isFinishing || activity.isDestroyed) return@ReaderLanDiscovery
             val title = tr("Сервери Holos Reader", "Holos Reader servers")
             val result = UiTheme.dialogBuilder(activity, theme).setTitle(title)
                 .setNegativeButton(tr("Закрити", "Close"), null)
-            if (candidates.isEmpty()) result.setMessage(
-                if (failed) tr("Не вдалося запустити пошук. Введіть адресу вручну.", "Discovery could not start. Enter the address manually.")
-                else tr("Сервісів не знайдено. Введіть адресу вручну.", "No services found. Enter the address manually."),
-            ) else {
-                val choices = candidates.map { candidate ->
+            if (browse.candidates.isEmpty()) result.setMessage(when (browse.emptyReason) {
+                ReaderLanEmptyReason.START_FAILED -> tr(
+                    "Не вдалося запустити пошук. Введіть адресу вручну.", "Discovery could not start. Enter the address manually.",
+                )
+                ReaderLanEmptyReason.NO_ANNOUNCEMENTS -> tr(
+                    "Сервісів не знайдено. Введіть адресу вручну.", "No services found. Enter the address manually.",
+                )
+                ReaderLanEmptyReason.UNRESOLVED -> tr(
+                    "Сервіс виявлено, але не вдалося отримати його адресу. Введіть IP-адресу й порт вручну.",
+                    "A service was found, but its address could not be resolved. Enter the IP address and port manually.",
+                )
+                ReaderLanEmptyReason.INCOMPATIBLE -> tr(
+                    "Виявлені сервіси не надали сумісної адреси. Введіть адресу вручну.",
+                    "The discovered services did not provide a compatible address. Enter the address manually.",
+                )
+            }) else {
+                val choices = browse.candidates.map { candidate ->
                     val label = if (candidate.origin.isPrivateLanHttp) tr("Без шифрування", "Unencrypted") else tr("HTTPS", "HTTPS")
                     "${candidate.name} · $label\n${candidate.origin.address}"
                 }.toTypedArray()
-                result.setItems(choices) { _, which -> onSelected(candidates[which].origin) }
+                result.setItems(choices) { _, which -> onSelected(browse.candidates[which].origin) }
             }
             UiTheme.showThemedDialog(result, theme)
         }

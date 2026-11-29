@@ -11,8 +11,13 @@ import java.io.StringWriter
 
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
 class RegressionInstrumentation : Instrumentation() {
+    private var externalNsd: Pair<String, String>? = null
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        val name = arguments?.getString("externalNsdName")
+        val origin = arguments?.getString("externalNsdOrigin")
+        if (!name.isNullOrEmpty() && !origin.isNullOrEmpty()) externalNsd = name to origin
         start()
     }
 
@@ -25,7 +30,7 @@ class RegressionInstrumentation : Instrumentation() {
             return
         }
         // Run catalog cases first so parser static initialization is exercised on a cold process.
-        val cases = OpdsInstrumentedTests.cases().map {
+        val localCases = OpdsInstrumentedTests.cases().map {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
@@ -42,6 +47,11 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "discoversAndroidNsdAdvertisementWithoutConnecting",
         ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this) }
+        val cases = externalNsd?.let { (name, origin) ->
+            listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
+                ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
+            })
+        } ?: localCases
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {

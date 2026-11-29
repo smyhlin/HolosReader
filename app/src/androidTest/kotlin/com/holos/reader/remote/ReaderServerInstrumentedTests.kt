@@ -129,8 +129,8 @@ object ReaderServerInstrumentedTests {
             manager.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration)
             check(ready.await(10, TimeUnit.SECONDS) && registered.get() != null) { "Android did not register fixture NSD service" }
             instrumentation.runOnMainSync {
-                discovery = ReaderLanDiscovery(context) { candidates, error ->
-                    if (!error) result.set(candidates)
+                discovery = ReaderLanDiscovery(context) { browse ->
+                    result.set(browse.candidates)
                     returned.countDown()
                 }.also(ReaderLanDiscovery::start)
             }
@@ -141,6 +141,28 @@ object ReaderServerInstrumentedTests {
         } finally {
             instrumentation.runOnMainSync { discovery?.cancel() }
             runCatching { manager.unregisterService(registration) }
+        }
+    }
+
+    /** External manual lab gate: this process intentionally never registers its own service. */
+    fun discoversExternalReaderAdvertisement(instrumentation: Instrumentation, expectedName: String, expectedOrigin: String) {
+        val done = CountDownLatch(1)
+        val result = AtomicReference<ReaderLanBrowseResult>()
+        var discovery: ReaderLanDiscovery? = null
+        try {
+            instrumentation.runOnMainSync {
+                discovery = ReaderLanDiscovery(instrumentation.targetContext) {
+                    result.set(it)
+                    done.countDown()
+                }.also(ReaderLanDiscovery::start)
+            }
+            check(done.await(16, TimeUnit.SECONDS)) { "External DNS-SD browse exceeded its deadline" }
+            val snapshot = checkNotNull(result.get())
+            check(snapshot.candidates.any { it.name == expectedName && it.origin.address == expectedOrigin }) {
+                "External DNS-SD advertiser was not resolved; state=${snapshot.emptyReason}, candidates=${snapshot.candidates.size}"
+            }
+        } finally {
+            instrumentation.runOnMainSync { discovery?.cancel() }
         }
     }
 
