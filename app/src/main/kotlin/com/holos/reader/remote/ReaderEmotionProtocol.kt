@@ -111,6 +111,7 @@ internal class ReaderEmotionBlock(
             chapter: Int, blockId: Int, baseSpeed: Int, profile: ReaderEmotionProfile,
             raw: String, selected: ReaderAdaptivePlan?, primary: String, stressifier: UkrainianStressifier,
             capPoints: Int = 2000,
+            resolveStress: ((List<PreparedStressPart>) -> List<PreparedStressOutputSegment>)? = null,
         ): ReaderEmotionBlock {
             try {
                 require(profile.acceptsSelection(selected, primary))
@@ -118,7 +119,6 @@ internal class ReaderEmotionBlock(
                     listOf(com.holos.reader.tts.VoiceSegment(VoiceRole.NARRATOR, raw))
                 } else AdaptiveVoiceRouter.segmentParagraph(raw)
                 val pieces = routed.flatMap { role ->
-                    val voice = selected?.voiceIds?.get(role.role.ordinal) ?: primary
                     val sentences = mutableListOf<String>()
                     for (candidate in SentenceSplitter.splitSemanticSentences(role.text)) {
                         val previous = sentences.lastOrNull()
@@ -128,13 +128,30 @@ internal class ReaderEmotionBlock(
                             sentences[sentences.lastIndex] = "$previous $candidate"
                         } else sentences += candidate
                     }
-                    sentences.map { sentence -> voice to sentence }
+                    sentences.map { sentence -> PreparedStressPart(role.role, sentence) }
                 }
-                val parts = pieces.mapIndexed { i, (voice, sentence) ->
-                    val next = pieces.getOrNull(i + 1)?.second
-                    ReaderEmotionRawPart(sentence, voice, next != null && isEmotionSentenceBoundary(sentence, next))
+                require(pieces.size in 1..8)
+                val parts = pieces.mapIndexed { i, part ->
+                    val voice = selected?.voiceIds?.get(part.role.ordinal) ?: primary
+                    val next = pieces.getOrNull(i + 1)?.raw
+                    ReaderEmotionRawPart(part.raw, voice, next != null && isEmotionSentenceBoundary(part.raw, next))
                 }
-                return prepare(chapter, blockId, baseSpeed, profile, parts, stressifier, capPoints).also { it.liveBody() }
+                val result = if (resolveStress == null) {
+                    prepare(chapter, blockId, baseSpeed, profile, parts, stressifier, capPoints)
+                } else {
+                    val resolved = resolveStress(pieces)
+                    require(resolved.map { it.partIndex }.distinct() == pieces.indices.toList())
+                    require(resolved.zipWithNext().all { (left, right) -> left.partIndex <= right.partIndex })
+                    val segments = resolved.mapIndexed { index, segment ->
+                        require(segment.role == pieces[segment.partIndex].role)
+                        val part = parts[segment.partIndex]
+                        val endOfPart = resolved.getOrNull(index + 1)?.partIndex != segment.partIndex
+                        ReaderEmotionSegment(segment.text, part.voice, requireNotNull(profile.voices[part.voice]),
+                            part.semanticSentenceEnd && endOfPart)
+                    }
+                    ReaderEmotionBlock(chapter, blockId, baseSpeed, EMOTION_READER_PREPARATION_REVISION, profile, segments)
+                }
+                return result.also { it.liveBody() }
             } catch (_: IllegalArgumentException) {
                 throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
             }

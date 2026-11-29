@@ -256,7 +256,7 @@ internal class ReaderServerSettings(context: Context) {
 
     fun availableEmotionFor(expected: Endpoint): ReaderEmotionProfile? {
         if (!isAllowed(expected) || expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank() ||
-            flashSrWasRequested(expected) || contextualStressWasRequested(expected)) return null
+            flashSrWasRequested(expected)) return null
         val current = overview() ?: return null
         val profile = current.emotion ?: return null
         val selected = remoteVoicePlan(expected)
@@ -297,7 +297,7 @@ internal class ReaderServerSettings(context: Context) {
     fun availableContextualStressFor(expected: Endpoint): ReaderContextualStressProfile? =
         overview()?.contextualStress?.takeIf {
             isAllowed(expected) &&
-                !expected.origin.isPrivateLanHttp && !expected.token.isNullOrBlank() && !emotionWasRequested(expected)
+                !expected.origin.isPrivateLanHttp && !expected.token.isNullOrBlank()
         }
 
     fun contextualStressFor(expected: Endpoint): ReaderContextualStressProfile? =

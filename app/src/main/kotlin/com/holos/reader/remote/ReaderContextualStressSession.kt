@@ -19,13 +19,23 @@ internal class ReaderContextualStressSession(
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
     ): List<PreparedStressOutputSegment> {
+        val roles = if (plan == null || plan.isSingle) listOf(PreparedStressPart(VoiceRole.NARRATOR, raw))
+            else AdaptiveVoiceRouter.segmentParagraph(raw).map { PreparedStressPart(it.role, it.text) }
+        return resolveParts(block, roles, maxPoints, cancel, maySendText)
+    }
+
+    fun resolveParts(
+        block: Int,
+        parts: List<PreparedStressPart>,
+        maxPoints: Int,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): List<PreparedStressOutputSegment> {
         cancel.check()
         val snapshot: PreparedStressSnapshot
         val exchange: ReaderStressExchange?
         try {
-            val roles = if (plan == null || plan.isSingle) listOf(PreparedStressPart(VoiceRole.NARRATOR, raw))
-                else AdaptiveVoiceRouter.segmentParagraph(raw).map { PreparedStressPart(it.role, it.text) }
-            snapshot = PreparedStressSnapshot.prepare(block, roles, maxPoints, stressifier())
+            snapshot = PreparedStressSnapshot.prepare(block, parts, maxPoints, stressifier())
             exchange = ReaderStressExchange.create(snapshot, profile.name)
         } catch (_: Exception) {
             cancel.check()

@@ -230,6 +230,30 @@ class ReaderEmotionProtocolTest {
         assertTrue(time.segments.none { it.text.any(Char::isDigit) })
     }
 
+    @Test fun contextualPreparationUsesTheSamePacingCutsAndRejectsReorderedParts() {
+        val raw = "Ста́рий замок. Потому минуло 12 днів."
+        val accents = UkrainianStressifier(null)
+        val plain = ReaderEmotionBlock.prepareReaderBlock(2, 11, 1150, profile, raw, null, "holos-uk", accents)
+        fun resolved(parts: List<PreparedStressPart>): List<PreparedStressOutputSegment> =
+            PreparedStressSnapshot.prepare(11, parts, 2000, accents).segments.map {
+                PreparedStressOutputSegment(it.partIndex, it.role, it.text)
+            }
+
+        val combined = ReaderEmotionBlock.prepareReaderBlock(2, 11, 1150, profile, raw,
+            null, "holos-uk", accents, resolveStress = ::resolved)
+        assertEquals(plain.segments, combined.segments)
+        assertEquals(plain.inputHash, combined.inputHash)
+        assertTrue(combined.segments.first().text.contains("Ста́рий"))
+        assertTrue(combined.segments.none { it.text.any(Char::isDigit) })
+
+        val rejected = runCatching {
+            ReaderEmotionBlock.prepareReaderBlock(2, 11, 1150, profile, raw, null, "holos-uk", accents) {
+                resolved(it).reversed()
+            }
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, rejected?.problem)
+    }
+
     private fun encode(value: Any?): String = when (value) {
         is Map<*, *> -> value.entries.joinToString(",", "{", "}") { readerJsonQuote(it.key as String) + ":" + encode(it.value) }
         is List<*> -> value.joinToString(",", "[", "]") { encode(it) }

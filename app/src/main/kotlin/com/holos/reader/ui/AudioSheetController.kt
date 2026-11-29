@@ -471,7 +471,8 @@ class AudioSheetController(
                         val directory = TtsPlaybackController.offlineDir(activity)
                         if (emotion != null) {
                             ReaderEmotionCache(directory, bookId, chapter, remote.origin, emotionSpeedMilli(renderSpeed), blocks,
-                                emotion, adaptivePlan, requireNotNull(primary), revision).find() != null
+                                emotion, adaptivePlan, requireNotNull(primary),
+                                contextualPronunciationRevision(revision, contextualStress)).find() != null
                         } else {
                             ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
@@ -2021,11 +2022,14 @@ class AudioSheetController(
                         }
                     }
                 }
+                val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
+                val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
+                val revision = contextualPronunciationRevision(pronunciations.revision, contextualStress)
                 if (emotion != null) {
                     val cache = ReaderEmotionCache(directory, bookId, chapter, endpoint.origin, emotionSpeedMilli(speed), blocks,
-                        emotion, adaptivePlan, requireNotNull(primary), pronunciations.revision)
+                        emotion, adaptivePlan, requireNotNull(primary), revision)
                     try {
-                        ReaderEmotionSave(ReaderEmotionClient(endpoint.origin, requireNotNull(endpoint.token), emotion)) { stressifier }
+                        ReaderEmotionSave(ReaderEmotionClient(endpoint.origin, requireNotNull(endpoint.token), emotion), contextualSession) { stressifier }
                             .render(cache, request, ::stillAllowed, progress)
                     } catch (failure: ReaderSaveException) {
                         if (failure.stage == ReaderSaveStage.DISCOVER &&
@@ -2035,10 +2039,7 @@ class AudioSheetController(
                     }
                 } else {
                     val cache = ReaderChapterCache(directory, bookId, chapter, endpoint.origin, speed, blocks,
-                        adaptivePlan.takeIf { flashSr == null }, flashSr,
-                        contextualPronunciationRevision(pronunciations.revision, contextualStress))
-                    val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
-                    val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
+                        adaptivePlan.takeIf { flashSr == null }, flashSr, revision)
                     ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                         stressifier.stressify(it)
                     }.render(cache, request, ::stillAllowed, progress)

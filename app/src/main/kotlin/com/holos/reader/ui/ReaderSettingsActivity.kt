@@ -1164,9 +1164,6 @@ class ReaderSettingsActivity : Activity() {
                 else -> remoteOptionStatus(
                     emotionLabel,
                     when {
-                        remoteSettings.contextualStressFor(remote) != null || remoteSettings.needsContextualStressChoice(remote) -> tr(
-                            "Спершу вимкніть серверні контекстні наголоси.", "Turn off server Contextual Stress first.",
-                        )
                         remoteSettings.flashSrWasRequested(remote) -> tr(
                             "Спершу вимкніть FlashSR на сервері.", "Turn off server FlashSR first.",
                         )
@@ -1197,9 +1194,7 @@ class ReaderSettingsActivity : Activity() {
                 onClick = { showRemoteContextualStressNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
             ) else remoteOptionStatus(
                 stressTitle,
-                if (emotionRequested && remoteSettings.overview()?.contextualStress != null)
-                    tr("Спершу вимкніть серверну модуляцію темпу.", "Turn off server Emotion Pacing first.")
-                else tr("Сервер не підтримує цей модуль для озвучення й збереження аудіо.",
+                tr("Сервер не підтримує цей модуль для озвучення й збереження аудіо.",
                     "The server does not support this add-on for both playback and Save Audio."),
                 tr("Недоступно", "Unavailable"),
             )
