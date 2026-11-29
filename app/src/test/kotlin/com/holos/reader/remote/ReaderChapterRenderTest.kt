@@ -249,10 +249,17 @@ class ReaderChapterRenderTest {
         assertEquals(ReaderApiProblem.INCOMPATIBLE, failure.api?.problem)
         assertNull(fractionalCache.find())
 
-        val native = Fixture(echoSpeed = "1.100000023841858")
-        val audio = testRenderer(native.client()).render(fractionalCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
-        assertEquals(audio, fractionalCache.find())
-        assertTrue(native.puts.single().second.decodeToString().contains("\"speed\":1.1"))
+        for ((speed, wireEcho) in listOf(1.10f to "1.100000023841858", 1.15f to "1.149999976158142", 1.25f to "1.25")) {
+            val expectedCache = cache(directory, speed = speed)
+            val otherSpeed = cache(directory, speed = speed + 0.005f)
+            val native = Fixture(echoSpeed = wireEcho, busyFirstSubmit = true)
+            val audio = testRenderer(native.client()).render(expectedCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            assertEquals(audio, expectedCache.find())
+            assertNull(otherSpeed.find())
+            assertEquals(native.puts.first().first, native.puts.last().first)
+            assertArrayEquals(native.puts.first().second, native.puts.last().second)
+            assertTrue(native.puts.first().second.decodeToString().contains("\"speed\":$speed"))
+        }
     }
 
     private fun testRenderer(client: ReaderApiV1) = ReaderChapterRender(client) { it }
