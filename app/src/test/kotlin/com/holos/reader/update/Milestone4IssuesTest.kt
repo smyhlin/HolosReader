@@ -88,7 +88,7 @@ class Milestone4IssuesTest {
                 else -> "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" to ByteArray(0)
             }
         }.use { srv ->
-            val dir = createTempDir(prefix = "holos_dl_")
+            val dir = java.nio.file.Files.createTempDirectory("holos_dl_").toFile()
             try {
                 val target = File(dir, "model.onnx")
                 val partial = File(target.path + ".part")
@@ -137,7 +137,7 @@ class Milestone4IssuesTest {
             val h = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
             h to ByteArray(50)
         }.use { srv ->
-            val dir = createTempDir(prefix = "holos_apk_")
+            val dir = java.nio.file.Files.createTempDirectory("holos_apk_").toFile()
             try {
                 val dest = File(dir, "update.apk.part")
                 var threw = false

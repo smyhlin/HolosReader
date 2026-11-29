@@ -9,6 +9,7 @@ import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
+import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
@@ -21,6 +22,7 @@ import java.io.StringWriter
 
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
 class RegressionInstrumentation : Instrumentation() {
+    private var verifyLiteRt = false
     private var externalNsd: Pair<String, String>? = null
     private var externalAdaptive: Pair<String, String?>? = null
     private var emotionLab: String? = null
@@ -32,6 +34,7 @@ class RegressionInstrumentation : Instrumentation() {
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        verifyLiteRt = arguments?.getString("verify_litert") == "true"
         val name = arguments?.getString("externalNsdName")
         val origin = arguments?.getString("externalNsdOrigin")
         if (!name.isNullOrEmpty() && !origin.isNullOrEmpty()) externalNsd = name to origin
@@ -86,7 +89,24 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
         ) { ReaderServerInstrumentedTests.emotionOptInIsExplicitAndScopedToVerifiedDryProfile(targetContext) }
-        val cases = if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
+        val cases = if (verifyLiteRt) {
+            listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
+                check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
+                check(LiteRtRuntime.available)
+                LiteRtRuntime.open(targetContext).use { runtime ->
+                    check(runtime.sampleRate == 24000)
+                    var samples = 0
+                    var nonzero = false
+                    val utterance = runtime.encode("ˈbudʲ ˈɫaskɐ, zɐteɫefoˈnui̯te meˈnʲi ˈzau̯trɐ.", null, null, 1f)
+                    utterance.stream({ false }) { chunk ->
+                        check(chunk.all(Float::isFinite))
+                        samples += chunk.size
+                        nonzero = nonzero || chunk.any { kotlin.math.abs(it) > 0.001f }
+                    }
+                    check(samples > 2400 && nonzero)
+                }
+            })
+        } else if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
             ReaderExternalEmotionLab.verify(targetContext, checkNotNull(emotionLab))
         }) else if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
             ReaderExternalOfflineSeek.verify(targetContext)
