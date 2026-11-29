@@ -19,6 +19,15 @@ fun interface ContextualHomographResolver {
     ): Int?
 }
 
+internal enum class StressOrigin { AUTHOR, PHRASE_OVERRIDE, EXACT_OVERRIDE, GENERATED, AMBIGUOUS_AUTOMATIC }
+
+internal data class StressTraceSpan(
+    val start: Int,
+    val end: Int,
+    val origin: StressOrigin,
+    val allowed: List<String> = emptyList(),
+)
+
 class UkrainianStressifier(
     private val dict: StressDictionaryLookup?,
     private val overrides: UserStressOverrides? = null,
@@ -69,12 +78,21 @@ class UkrainianStressifier(
     internal fun withoutContextualResolver(preparedOverrides: UserStressOverrides.Snapshot? = overrides?.snapshot): UkrainianStressifier =
         UkrainianStressifier(dict, preparedOverrides?.let { UserStressOverrides().frozenCopy(it) }, neuralAccentor)
 
-    fun stressify(rawText: String): String {
+    fun stressify(rawText: String): String = stressify(rawText, trace = null)
+
+    internal fun stressifyWithProvenance(rawText: String): Pair<String, List<StressTraceSpan>> {
+        val spans = mutableListOf<StressTraceSpan>()
+        val text = stressify(rawText, spans::add)
+        return text to spans
+    }
+
+    private fun stressify(rawText: String, trace: ((StressTraceSpan) -> Unit)?): String {
         // NFKC composes some Cyrillic vowel+grave pairs. Keep the mark in the same
         // token so neither the suffix nor the author-marked word is guessed again.
         val decomposed = UkrainianIpa.decomposeGrave(rawText)
         val operationOverrides = overrides?.snapshot
-        val text = operationOverrides?.applyPhraseOverrides(decomposed) ?: decomposed
+        val phraseTrace = if (trace != null) operationOverrides?.tracePhraseOverrides(decomposed) else null
+        val text = phraseTrace?.first ?: operationOverrides?.applyPhraseOverrides(decomposed) ?: decomposed
         val matches = WORD_REGEX.findAll(text).toList()
         if (matches.isEmpty()) return text
 
@@ -96,7 +114,27 @@ class UkrainianStressifier(
                 if (gap.any { it == '.' || it == '!' || it == '?' || it == '…' || it == '\n' }) null
                 else APOSTROPHE_REGEX.replace(nm.value.lowercase(), "'")
             }
-            sb.append(stressWord(word, normalized, recentTokens.toList(), nextLower, text, m.range.first, m.range.last + 1, operationOverrides))
+            val result = stressWord(word, normalized, recentTokens.toList(), nextLower, text, m.range.first, m.range.last + 1, operationOverrides)
+            if (trace != null) {
+                val base = normalized.filterNot { it == ACUTE || it == GRAVE }
+                val origin = when {
+                    operationOverrides?.lookup(base) != null -> StressOrigin.EXACT_OVERRIDE
+                    phraseTrace?.second?.any { it.first <= m.range.last && it.last >= m.range.first } == true -> StressOrigin.PHRASE_OVERRIDE
+                    word.any { it == ACUTE || it == GRAVE } -> StressOrigin.AUTHOR
+                    else -> StressOrigin.GENERATED
+                }
+                val known = if (origin == StressOrigin.GENERATED) dict?.lookup(normalized) as? StressLookupResult.Ambiguous else null
+                val allowed = known?.variants.orEmpty().mapNotNull { variant ->
+                    variant.positions.firstOrNull()?.takeIf { isAfterVowel(word, it) }?.let { insertStressMarks(word, intArrayOf(it)) }
+                }.distinct()
+                val eligible = allowed.size >= 2 && result in allowed
+                trace(StressTraceSpan(
+                    sb.length, sb.length + result.length,
+                    if (eligible) StressOrigin.AMBIGUOUS_AUTOMATIC else origin,
+                    if (eligible) allowed else emptyList(),
+                ))
+            }
+            sb.append(result)
 
             if (recentTokens.size >= 3) recentTokens.removeFirst()
             recentTokens.addLast(normalized)
