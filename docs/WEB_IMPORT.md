@@ -1,0 +1,7 @@
+# Reviewed web import
+
+Library → Add Book → From web URL accepts a trusted HTTPS article or chapter URL. The preview keeps the selected textual headings, paragraphs, quotes and list items. Edit the title or uncheck sections before choosing Import. The library indexes a local EPUB and can open it offline. Identical selected content already in the library opens the existing book. Revised content can create a separate book without replacing its predecessor.
+
+This version reads one static, text-based page per preview. It supports pages with semantic article or main markup and a conservative HTML body fallback. It does not load images or third-party resources, run page scripts, sign into websites, or follow chapter links. For a novel with one page per chapter, import each chosen chapter by its own URL. HTTPS redirects are bounded, and a redirect must remain HTTPS. The response and extracted preview have independent size limits.
+
+An active fetch and the current review draft survive activity recreation. After process death, start the preview again. Previously added EPUBs remain in the library.
