@@ -39,7 +39,7 @@ jobs:
           sed -i "s/versionCode = [0-9]*/versionCode = $((10 + ${{ github.run_number }}))/" app/build.gradle.kts
 
       - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest
+        run: ./gradlew :app:testDiagnosticUnitTest
 
       - name: Build Signed Release APKs (R8 + ABI Splits)
         env:
@@ -49,7 +49,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > /tmp/holos-release.jks
-          KEYSTORE_FILE=/tmp/holos-release.jks ./gradlew :app:assembleRelease -PenableAbiSplits=true
+          KEYSTORE_FILE=/tmp/holos-release.jks ./gradlew :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
           rm -f /tmp/holos-release.jks
 
       - name: Stage APKs and SHA256SUMS
