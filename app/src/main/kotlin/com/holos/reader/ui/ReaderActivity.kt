@@ -1104,11 +1104,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val server = ReaderServerSettings(this)
         val remote = server.forNarration()
         if (remote != null && server.needsFlashSrChoice(remote)) {
-            showRemoteFlashSrNotice(this, prefs.theme, server, remote)
+            showRemoteFlashSrNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
             return
         }
         if (remote != null && server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
-            showRemoteAdaptiveNotice(this, prefs.theme, server, remote)
+            showRemoteAdaptiveNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
             return
         }
         cancelDelayedChapterPlayback()

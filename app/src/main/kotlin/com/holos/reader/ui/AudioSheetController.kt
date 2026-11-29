@@ -195,6 +195,8 @@ class AudioSheetController(
     private var cachedTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     @Volatile private var cachedOfflineKey: String = ""
     @Volatile private var cachedOfflineReady: Boolean = false
+    private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
+    private var lastPlaybackUiState: PlaybackUiState? = null
 
     fun onChapterCommitted(timeline: com.holos.reader.tts.ChapterTimeline) {
         cachedTimeline = timeline
@@ -371,6 +373,7 @@ class AudioSheetController(
     }
 
     fun updateState(activeIdx: Int, isPlaying: Boolean, isPaused: Boolean) {
+        lastPlaybackUiState = PlaybackUiState(activeIdx, isPlaying, isPaused)
         val blocks = callbacks.getCurrentBlocks()
         val idx = activeIdx.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
 
@@ -1229,13 +1232,10 @@ class AudioSheetController(
         val remote = server.forNarration()
         if (remote != null) {
             if (server.needsFlashSrChoice(remote)) {
-                showRemoteFlashSrNotice(activity, prefs.theme, server, remote)
+                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
                 return
             }
-            showRemoteAdaptiveNotice(activity, prefs.theme, server, remote) {
-                cachedOfflineKey = ""
-                cachedOfflineReady = false
-            }
+            showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
             return
         }
         playerPage.visibility = View.GONE
@@ -1246,6 +1246,12 @@ class AudioSheetController(
         pickerModel = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(editingRole) else null
         applyPalette()
         renderVoiceList()
+    }
+
+    internal fun refreshServerControls() {
+        cachedOfflineKey = ""
+        cachedOfflineReady = false
+        if (isVisible()) lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
     }
 
     private fun buildSleepPage(): LinearLayout {
@@ -1701,8 +1707,12 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         if (remote != null) {
+            if (server.needsFlashSrChoice(remote)) {
+                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
             if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
-                showRemoteAdaptiveNotice(activity, prefs.theme, server, remote)
+                showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
                 return
             }
             val bookId = callbacks.getBookId()
