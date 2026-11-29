@@ -1,5 +1,9 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
+
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -930,8 +934,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         val targetChapter = index.coerceIn(0, b.chapterCount - 1)
         val spineItem = db.getSpineItem(b.id, targetChapter) ?: return
-        val targetTitle = db.getChapterTitle(b.id, targetChapter)
-
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
         controller.stop()
@@ -939,6 +941,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshBookScrubberUi()
         val loadGen = chapterLoadGen.incrementAndGet()
         bgExecutor.execute {
+            // A malformed or missing legacy package label should not prevent reading its chapter.
+            runCatching { db.reconcileTocTitles(b) }
             val (parsedChapter, nextLinear, previousLinear) = try {
                 val parsed = session.borrowZip { z ->
                     EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
@@ -950,6 +954,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 android.util.Log.w("ReaderActivity", "Failed to load chapter $targetChapter", error)
                 Triple(null, null, null)
             }
+            val targetTitle = db.getChapterTitle(b.id, targetChapter)
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.blocks
@@ -1096,8 +1101,34 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun startPlaybackAt(blockIdx: Int) {
-        cancelDelayedChapterPlayback()
         if (currentBlocks.isEmpty()) return
+        val server = ReaderServerSettings(this)
+        val remote = server.forNarration()
+        if (remote != null && server.needsContextualStressChoice(remote)) {
+            showRemoteContextualStressNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
+            showRemoteEmotionNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.needsFlashSrChoice(remote)) {
+            showRemoteFlashSrNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            showRemoteAdaptiveNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
@@ -1108,7 +1139,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
         val offlineFile = book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
-        val gen = controller.startFrom(currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true)
+        val gen = controller.startFrom(
+            currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
+            remoteCacheBook = book?.let { it.id to chapterIndex },
+        )
         if (gen > 0L) {
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
             val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
@@ -1384,6 +1418,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             ReaderAudioService.stop(this)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
+            miniPlayBtn.contentDescription = tr("Відтворити", "Play")
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
@@ -1411,7 +1446,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun showTocDialog() {
         val b = book ?: return
-        var entries: List<TocEntry> = db.queryToc(b.id)
+        var entries: List<TocEntry> = db.queryToc(b.id, generatedPrefix = tr("Розділ ", "Chapter "))
         val searchBox = EditText(this).apply {
             hint = tr("Пошук серед ${entries.size} розділів (напр., 4250)…", "Search ${entries.size} chapters (e.g. 4250)…")
             setPadding(d(14), d(10), d(14), d(10))
@@ -1441,7 +1476,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                entries = db.queryToc(b.id, s?.toString().orEmpty())
+                entries = db.queryToc(b.id, s?.toString().orEmpty(), tr("Розділ ", "Chapter "))
                 tocAdapter.notifyDataSetChanged()
             }
             override fun afterTextChanged(s: Editable?) {}
@@ -1468,7 +1503,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(chosen.spineIndex, scrollToBlock = 0, autoPlay = controller.isPlaying, targetFragment = frag)
             }
         }
-        dialog.show()
+        UiTheme.showThemedDialog(dialog, prefs.theme)
     }
 
     private fun toggleCurrentBookmark() {

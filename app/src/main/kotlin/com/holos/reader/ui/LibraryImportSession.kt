@@ -7,12 +7,22 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.opds.OpdsRequest
+import com.holos.reader.web.WebArticle
+import com.holos.reader.web.WebArticles
+import com.holos.reader.web.WebImportException
+import java.net.URI
 import java.io.InterruptedIOException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Retained work owns application state only; a rotated Activity is never captured by a job. */
 internal class LibraryImportSession(context: Context) {
+    class ArticleDraft(val article: WebArticle) {
+        var title = article.title
+        val excluded = mutableSetOf<Int>()
+    }
+
     data class Progress(val completed: Int = 0, val total: Int? = null, val name: String? = null)
     data class Outcome(
         val attemptId: Long = 0,
@@ -20,6 +30,9 @@ internal class LibraryImportSession(context: Context) {
         val batch: BookDatabase.BatchImportResult? = null,
         val error: String? = null,
         val cancelled: Boolean = false,
+        val duplicate: Boolean = false,
+        val article: WebArticle? = null,
+        val webError: WebImportException? = null,
     )
     data class State(
         val running: Boolean = false,
@@ -36,7 +49,10 @@ internal class LibraryImportSession(context: Context) {
     private val lock = Any()
     private var thread: Thread? = null
     private var closed = false
-    private var retryWork: (() -> Outcome)? = null
+    private var retryWork: (() -> Boolean)? = null
+    private var activeRequest: OpdsRequest? = null
+    var articleDraft: ArticleDraft? = null
+        private set
     private var attemptId = 0L
     private var observer: ((State) -> Unit)? = null
     @Volatile var state = State()
@@ -85,10 +101,36 @@ internal class LibraryImportSession(context: Context) {
         Outcome(book = db.importFromPastedText(title, body))
     }
 
-    fun relink(bookId: String, uri: Uri): Boolean = start {
+    fun fetchArticle(url: URI): Boolean {
+        val request = OpdsRequest()
+        return start(request, retry = { fetchArticle(url) }) {
+            progress(Progress(0, null, url.host))
+            Outcome(article = WebArticles.fetch(url, request))
+        }
+    }
+
+    fun reviewArticle(article: WebArticle): ArticleDraft = ArticleDraft(article).also { articleDraft = it }
+
+    fun discardArticle(draft: ArticleDraft) {
+        if (articleDraft === draft) articleDraft = null
+    }
+
+    fun importArticle(draft: ArticleDraft): Boolean {
+        if (articleDraft !== draft) return false
+        val title = draft.title.trim()
+        val selected = draft.article.blocks.filterIndexed { index, _ -> index !in draft.excluded }
+        val started = start {
+            progress(Progress(0, 1, title))
+            val (book, duplicate) = db.importReviewedArticle(draft.article, title, selected)
+            Outcome(book = book, duplicate = duplicate)
+        }
+        if (started) discardArticle(draft)
+        return started
+    }
+
+    fun relink(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): Boolean = start {
         progress(Progress(0, 1, displayName(uri)))
-        val existing = db.getBook(bookId)
-        Outcome(book = db.relinkBookFile(bookId, uri, forceLegacy = existing?.contentSha256 == null))
+        Outcome(book = db.relinkBookFile(bookId, uri, confirmedLegacy))
     }
 
     fun retry(expectedAttempt: Long): Boolean {
@@ -96,13 +138,18 @@ internal class LibraryImportSession(context: Context) {
             if (state.running || expectedAttempt != attemptId) return false
             retryWork
         }
-        return work?.let { start(it) } ?: false
+        return work?.invoke() ?: false
     }
 
-    private fun start(work: () -> Outcome): Boolean {
+    private fun start(
+        request: OpdsRequest? = null,
+        retry: (() -> Boolean)? = null,
+        work: () -> Outcome,
+    ): Boolean {
         val startedAttempt = synchronized(lock) {
             if (closed || state.running) return false
-            retryWork = work
+            retryWork = retry ?: { start(work = work) }
+            activeRequest = request
             cancelled.set(false)
             state = State(running = true)
             ++attemptId
@@ -116,6 +163,8 @@ internal class LibraryImportSession(context: Context) {
                 outcome = work()
             } catch (_: InterruptedIOException) {
                 outcome = Outcome(cancelled = true)
+            } catch (error: WebImportException) {
+                outcome = if (cancelled.get()) Outcome(cancelled = true) else Outcome(webError = error)
             } catch (error: Exception) {
                 outcome = if (cancelled.get()) Outcome(cancelled = true)
                 else Outcome(error = error.localizedMessage?.take(300) ?: error.javaClass.simpleName)
@@ -128,6 +177,7 @@ internal class LibraryImportSession(context: Context) {
             }
             synchronized(lock) {
                 // A completed atomic import can win cancellation; keep its successful result visible.
+                activeRequest = null
                 state = state.copy(running = false, outcome = outcome.copy(attemptId = startedAttempt, cancelled = outcome.cancelled || cancelled.get()))
             }
             notifyState()
@@ -141,6 +191,7 @@ internal class LibraryImportSession(context: Context) {
             cancelled.set(true)
             state = state.copy(cancelling = true)
             thread?.interrupt()
+            activeRequest?.cancel()
         }
         notifyState()
     }

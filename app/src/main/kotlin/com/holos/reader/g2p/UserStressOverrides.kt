@@ -1,6 +1,8 @@
 package com.holos.reader.g2p
 
 import java.io.File
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 /**
  * User-editable pronunciation & stress overrides (`stress_user.txt`), ideal for light novel /
@@ -15,14 +17,75 @@ import java.io.File
  */
 class UserStressOverrides {
 
-    @Volatile
-    private var exactWordMap: Map<String, String> = emptyMap()
+    internal class Snapshot(
+        private val words: Map<String, String>,
+        private val phrases: List<Pair<Regex, String>>,
+        val rawText: String,
+    ) {
+        fun lookup(wordLower: String): String? = words[normalizeKey(wordLower)]
+        fun applyPhraseOverrides(text: String): String = phrases.fold(text) { current, (re, replacement) ->
+            re.replace(current, Regex.escapeReplacement(replacement))
+        }
+        /** Isolated trace of the same ordered substitutions as applyPhraseOverrides. */
+        internal fun tracePhraseOverrides(text: String): Pair<String, List<IntRange>> {
+            var current = text
+            var protected = emptyList<IntRange>()
+            for ((pattern, replacement) in phrases) {
+                val next = StringBuilder(current.length)
+                val nextProtected = mutableListOf<IntRange>()
+                fun copy(start: Int, end: Int) {
+                    val offset = next.length - start
+                    next.append(current, start, end)
+                    for (span in protected) {
+                        val left = maxOf(start, span.first)
+                        val right = minOf(end, span.last + 1)
+                        if (left < right) nextProtected += (left + offset) until (right + offset)
+                    }
+                }
+                var cursor = 0
+                for (match in pattern.findAll(current)) {
+                    copy(cursor, match.range.first)
+                    val start = next.length
+                    next.append(replacement)
+                    nextProtected += start until next.length
+                    cursor = match.range.last + 1
+                }
+                copy(cursor, current.length)
+                current = next.toString()
+                protected = nextProtected
+            }
+            return current to protected
+        }
+
+        fun size(): Int = words.size + phrases.size
+
+        /** Local only, based on effective rules, not comments, path, timestamps or secrets. */
+        val revision: String? by lazy {
+            if (size() == 0) null else {
+                val digest = MessageDigest.getInstance("SHA-256")
+                fun add(value: String) {
+                    val bytes = value.toByteArray(Charsets.UTF_8)
+                    digest.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                    digest.update(bytes)
+                }
+                add("reader-custom-pronunciation-v1")
+                add("word")
+                add(words.size.toString())
+                for ((key, replacement) in words.toSortedMap()) { add(key); add(replacement) }
+                add("phrase")
+                add(phrases.size.toString())
+                for ((pattern, replacement) in phrases) { add(pattern.pattern); add(replacement) }
+                digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            }
+        }
+    }
 
     @Volatile
-    private var phraseRules: List<Pair<Regex, String>> = emptyList()
+    internal var snapshot = Snapshot(emptyMap(), emptyList(), DEFAULT_TEMPLATE)
+        private set
 
-    @Volatile
-    private var rawLinesText: String = DEFAULT_TEMPLATE
+    internal fun frozenCopy(from: Snapshot = snapshot): UserStressOverrides =
+        UserStressOverrides().also { it.snapshot = from }
 
     fun loadFromFile(file: File) {
         if (!file.exists()) {
@@ -61,26 +124,16 @@ class UserStressOverrides {
         }
         // Longer phrases first so specific multi-word rules win over shorter substrings
         nextPhrases.sortByDescending { it.first.pattern.length }
-        rawLinesText = text
-        exactWordMap = nextWords
-        phraseRules = nextPhrases
+        snapshot = Snapshot(nextWords.toMap(), nextPhrases.toList(), text)
     }
 
-    fun getRawText(): String = rawLinesText
+    fun getRawText(): String = snapshot.rawText
 
-    fun lookup(wordLower: String): String? = exactWordMap[normalizeKey(wordLower)]
+    fun lookup(wordLower: String): String? = snapshot.lookup(wordLower)
 
-    fun applyPhraseOverrides(text: String): String {
-        val rules = phraseRules
-        if (rules.isEmpty()) return text
-        var result = text
-        for ((re, repl) in rules) {
-            result = re.replace(result, Regex.escapeReplacement(repl))
-        }
-        return result
-    }
+    fun applyPhraseOverrides(text: String): String = snapshot.applyPhraseOverrides(text)
 
-    fun size(): Int = exactWordMap.size + phraseRules.size
+    fun size(): Int = snapshot.size()
 
     companion object {
         private const val ACUTE = '\u0301'

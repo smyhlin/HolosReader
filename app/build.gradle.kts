@@ -100,6 +100,7 @@ dependencies {
         implementation("com.google.ai.edge.litert:litert-gpu:2.3.2")
     }
     implementation(project(":holos-onnx"))
+    implementation("org.jsoup:jsoup:1.21.2")
     testImplementation("junit:junit:4.13.2")
 }
 

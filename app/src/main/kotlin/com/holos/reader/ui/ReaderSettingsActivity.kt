@@ -1,5 +1,9 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
+
 import android.app.Activity
 import android.net.Uri
 import android.content.Context
@@ -195,7 +199,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(0x66000000)
+                setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)
@@ -860,8 +864,33 @@ class ReaderSettingsActivity : Activity() {
     }
 
     // ==================== TAB 4: TTS ====================
+    private fun refreshNarrationRows(host: LinearLayout) {
+        val offset = rootScroll.scrollY
+        host.removeAllViews()
+        renderTtsTab(host)
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
+    }
+
+    private fun remoteOptionStatus(title: String, detail: String, status: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(d(14), d(12), d(14), d(12))
+        isScreenReaderFocusable = true
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = "$title · $status"
+            textSize = 14f
+            setTextColor(p.primaryText)
+        })
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(p.secondaryText)
+        })
+    }
+
     private fun renderTtsTab(host: LinearLayout) {
         val en = AppStrings.isEnglish(this)
+        val remoteSettings = ReaderServerSettings(this)
+        val remote = remoteSettings.forNarration()
         val activeModelId = prefs.selectedTtsModelId
         val activeSpec = TtsModelCatalog.byId(activeModelId)
         val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
@@ -924,6 +953,19 @@ class ReaderSettingsActivity : Activity() {
         }
         host.addView(groupedCard(modelRows))
 
+        host.addView(groupedCard(listOf(
+            actionRow(
+                label = tr("Сервер озвучення", "Narration server"),
+                subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
+                trailing = tr("Налаштувати ›", "Configure ›"),
+                onClick = {
+                    ReaderServerDialog(this, prefs.theme).show {
+                        if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                    }
+                },
+            ),
+        )))
+
         host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
         val liteRtReady = LiteRtBundle.isInstalled(this)
         val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
@@ -934,12 +976,49 @@ class ReaderSettingsActivity : Activity() {
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
             HolosEngineHolder.EP_CPU to "CPU",
         )
+        val savedVoicePlan = remote?.let(remoteSettings::remoteVoicePlan)
         host.addView(groupedCard(listOf(
-            toggleRow(
+            if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
                 initial = prefs.adaptiveVoicesEnabled,
                 onChanged = { prefs.adaptiveVoicesEnabled = it },
+            ) else if (remoteSettings.overview()?.voiceCatalog != null ||
+                remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
+                label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
+                subtitle = when {
+                    remoteSettings.adaptiveVoiceWasRequested(remote) &&
+                        (savedVoicePlan == null || !remoteSettings.canChooseVoiceWithFlashSr(remote, savedVoicePlan) ||
+                            !remoteSettings.canChooseVoiceWithEmotion(remote, savedVoicePlan)) -> tr(
+                        "Збережені голоси більше не сумісні. Перевірте сервер або оберіть голоси знову.",
+                        "Saved voices are no longer compatible. Check the server or choose voices again.",
+                    )
+                    savedVoicePlan?.isSingle == false -> tr(
+                        "Активні. Використовуються голоси сервера для трьох ролей.",
+                        "Active. Server voices are used for the three roles.",
+                    )
+                    savedVoicePlan?.isSingle == true -> {
+                        val voice = savedVoicePlan.voiceIds.first()
+                        tr("Один голос: $voice", "Single voice: $voice")
+                    }
+                    remoteSettings.compatibleRoleGroups(remote).isNotEmpty() -> tr(
+                        "Ролі ще не збережено. Оберіть голоси для трьох ролей.",
+                        "Roles are not saved yet. Choose voices for the three roles.",
+                    )
+                    remoteSettings.overview()?.voiceCatalog == null -> tr(
+                        "Цей сервер пропонує один голос.", "This server offers one voice.",
+                    )
+                    else -> tr(
+                        "Для ролей потрібні два голоси, сумісні з поточними параметрами.",
+                        "Roles require two voices compatible with the current options.",
+                    )
+                },
+                trailing = tr("Варіанти ›", "Options ›"),
+                onClick = { showRemoteAdaptiveNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+            ) else remoteOptionStatus(
+                tr("Голос сервера", "Server voice"),
+                tr("Озвучення одним голосом; локальні налаштування не змінено.", "Single-voice narration; your on-device settings are unchanged."),
+                tr("Один голос", "Single voice"),
             ),
             stepperRow(
                 label = tr("Швидкість озвучення", "Speech Speed"),
@@ -1024,6 +1103,107 @@ class ReaderSettingsActivity : Activity() {
 
         host.addView(sectionLabel(tr("Додаткові ONNX-модулі (Опціонально)", "Optional ONNX Add-ons")))
         val addonRows = ArrayList<View>()
+
+        if (remote != null) {
+            val flashLabel = OnnxAddonCatalog.FLASH_SR.title(en)
+            val flash = remoteSettings.availableFlashSrFor(remote)
+            addonRows += when {
+                remoteSettings.needsFlashSrChoice(remote) -> actionRow(
+                    label = flashLabel,
+                    subtitle = tr("Збережений серверний режим змінився. Не перемикається автоматично.",
+                        "The saved server profile changed. Reader will not switch automatically."),
+                    trailing = tr("Недоступно · варіанти ›", "Unavailable · options ›"),
+                    onClick = { showRemoteFlashSrNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+                flash != null && !remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) -> toggleRow(
+                    label = flashLabel,
+                    subtitle = tr("48 кГц на сервері для відтворення й збереження з вибраними голосами.",
+                        "48 kHz on the server for Play and Save with the selected voices."),
+                    initial = remoteSettings.flashSrFor(remote) != null,
+                    onChanged = { on ->
+                        remoteSettings.setFlashSr(remote, flash.takeIf { on })
+                        refreshNarrationRows(host)
+                    },
+                )
+                else -> remoteOptionStatus(
+                    flashLabel,
+                    if (remoteSettings.emotionWasRequested(remote)) tr(
+                        "Спершу вимкніть модуляцію темпу на сервері.", "Turn off server Emotion Pacing first.",
+                    ) else if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
+                        "Серверний FlashSR недоступний для вибраних голосів.", "Server FlashSR is unavailable with the selected voices.",
+                    ) else tr(
+                        "Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
+                        "This connection does not support this add-on for both playback and Save Audio.",
+                    ),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+            val emotionLabel = tr("Модуляція темпу на сервері", "Server Emotion Pacing")
+            val emotionRequested = remoteSettings.emotionWasRequested(remote)
+            val emotionActive = remoteSettings.emotionFor(remote) != null
+            val emotion = remoteSettings.availableEmotionFor(remote)
+                ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) }
+            addonRows += when {
+                emotionRequested -> actionRow(
+                    label = emotionLabel,
+                    subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
+                        "FP16 speed and pauses for short passages.") else tr(
+                        "Збережений режим або голос недоступний. Reader не перемкнеться автоматично.",
+                        "The saved profile or voice is unavailable. Reader will not switch automatically."),
+                    trailing = if (emotionActive) tr("Увімкнено ›", "On ›")
+                        else tr("Недоступно · варіанти ›", "Unavailable · options ›"),
+                    onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+                emotion != null -> actionRow(
+                    label = emotionLabel,
+                    subtitle = tr("Необов’язкова обробка коротких уривків на сервері; без завантаження на пристрій.",
+                        "Optional server processing for short passages; no on-device download."),
+                    trailing = tr("Вимкнено ›", "Off ›"),
+                    onClick = { showRemoteEmotionOptIn(this, prefs.theme, remoteSettings, remote, emotion) { refreshNarrationRows(host) } },
+                )
+                else -> remoteOptionStatus(
+                    emotionLabel,
+                    when {
+                        remoteSettings.contextualStressFor(remote) != null || remoteSettings.needsContextualStressChoice(remote) -> tr(
+                            "Спершу вимкніть серверні контекстні наголоси.", "Turn off server Contextual Stress first.",
+                        )
+                        remoteSettings.flashSrWasRequested(remote) -> tr(
+                            "Спершу вимкніть FlashSR на сервері.", "Turn off server FlashSR first.",
+                        )
+                        remoteSettings.overview()?.emotion != null -> tr(
+                            "Виберіть сумісний серверний голос без FlashSR.",
+                            "Select a compatible server voice without FlashSR.",
+                        )
+                        else -> tr(
+                            "Потрібен сумісний профіль на сервері HTTPS з перевіреним ключем доступу.",
+                            "Requires a compatible profile on an authenticated HTTPS server.",
+                        )
+                    },
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+            val stressTitle = OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en)
+            val stress = remoteSettings.availableContextualStressFor(remote)
+            val stressActive = remoteSettings.contextualStressFor(remote) != null
+            val stressBlocked = remoteSettings.needsContextualStressChoice(remote)
+            addonRows += if (stress != null || stressBlocked) actionRow(
+                label = stressTitle,
+                subtitle = tr("Контекстні наголоси для озвучення й збереження аудіо.", "Contextual stress for Play and Save Audio."),
+                trailing = when {
+                    stressBlocked -> tr("Недоступно · варіанти ›", "Unavailable · options ›")
+                    stressActive -> tr("Увімкнено ›", "On ›")
+                    else -> tr("Вимкнено ›", "Off ›")
+                },
+                onClick = { showRemoteContextualStressNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+            ) else remoteOptionStatus(
+                stressTitle,
+                if (emotionRequested && remoteSettings.overview()?.contextualStress != null)
+                    tr("Спершу вимкніть серверну модуляцію темпу.", "Turn off server Emotion Pacing first.")
+                else tr("Сервер не підтримує цей модуль для озвучення й збереження аудіо.",
+                    "The server does not support this add-on for both playback and Save Audio."),
+                tr("Недоступно", "Unavailable"),
+            )
+        } else {
 
         // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)
         val flashSrReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.FLASH_SR)
@@ -1137,6 +1317,7 @@ class ReaderSettingsActivity : Activity() {
                 )
             )
         }
+        } // On-device add-ons are never managed from remote playback settings.
         host.addView(groupedCard(addonRows))
 
         host.addView(sectionLabel(tr("Підсвічування TTS", "TTS Highlighting")))

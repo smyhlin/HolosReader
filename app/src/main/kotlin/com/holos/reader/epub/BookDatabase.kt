@@ -6,9 +6,11 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.holos.reader.web.WebArticle
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,6 +62,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 added_at INTEGER NOT NULL,
                 last_read_at INTEGER NOT NULL DEFAULT 0,
                 content_sha256 TEXT,
+                web_content_sha256 TEXT,
                 parser_version INTEGER NOT NULL DEFAULT 1
             )
         """)
@@ -88,6 +91,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         """)
         db.execSQL("CREATE INDEX idx_toc_spine ON toc(book_id, spine_idx)")
         db.execSQL("CREATE INDEX idx_books_sha256 ON books(content_sha256)")
+        db.execSQL("CREATE INDEX idx_books_web_content ON books(web_content_sha256)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_recent ON books(MAX(last_read_at, added_at))")
         db.execSQL("""
             CREATE TABLE bookmarks (
@@ -184,6 +188,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(content_sha256)")
         }
+        if (oldVersion < 8) {
+            ensureBookColumn(db, bookCols, "web_content_sha256", "TEXT")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_web_content ON books(web_content_sha256)")
+        }
     }
 
     fun getBookFile(record: BookRecord): File = File(booksDir, record.fileName)
@@ -201,38 +209,61 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
-    fun relinkBookFile(bookId: String, uri: Uri, forceLegacy: Boolean = false): BookRecord {
-        val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
-        val staged = File(booksDir, "relink_${bookId}_${System.nanoTime()}.part")
+    fun relinkBookFile(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): BookRecord {
+        val staged = File.createTempFile("relink-", ".part", booksDir)
         try {
             val sha256 = copyUriBoundedWithSha256(uri, staged)
-            if (existing.contentSha256 != null) {
-                require(existing.contentSha256.equals(sha256, ignoreCase = true)) {
-                    "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
-                }
-            } else {
-                require(forceLegacy) {
-                    "Неможливо автоматично підтвердити стару книгу без SHA-256; потрібне підтвердження"
-                }
-            }
-            val meta = EpubStreamingParser.parsePackage(staged)
-            require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
             return synchronized(importIndexLock) {
-                check(getBook(bookId) != null) { "Книгу вже видалено" }
+                val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
+                check(isDetached(existing)) { "Файл книги вже доступний" }
+                val originalHash = existing.contentSha256
+                if (!originalHash.isNullOrBlank()) {
+                    require(originalHash.equals(sha256, ignoreCase = true)) {
+                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    }
+                }
+                val meta = EpubStreamingParser.parsePackage(staged)
+                require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
+                if (originalHash.isNullOrBlank()) {
+                    require(meta.spine.map { it.href } == getAllSpineHrefs(bookId)) {
+                        "Шляхи та порядок розділів EPUB не збігаються зі збереженою книгою (spine mismatch)"
+                    }
+                    require(confirmedLegacy) {
+                        "Для книги без SHA-256 підтвердьте, що вибрали оригінальний EPUB (confirmation required)"
+                    }
+                }
                 checkImportCancelled()
                 val dest = getBookFile(existing)
-                check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
-                writableDatabase.update(
-                    "books",
-                    ContentValues().apply { put("content_sha256", sha256) },
-                    "id=?",
-                    arrayOf(bookId),
-                )
+                val db = writableDatabase
+                db.beginTransaction()
+                var installed = false
+                var successful = false
+                var committed = false
+                try {
+                    check(db.update(
+                        "books",
+                        ContentValues().apply { put("content_sha256", sha256) },
+                        "id=?",
+                        arrayOf(bookId),
+                    ) == 1) { "Не вдалося оновити запис книги" }
+                    checkImportCancelled()
+                    check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
+                    installed = true
+                    checkImportCancelled()
+                    db.setTransactionSuccessful()
+                    successful = true
+                } finally {
+                    try {
+                        db.endTransaction()
+                        committed = successful
+                    } finally {
+                        if (installed && !committed) dest.delete()
+                    }
+                }
                 restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
             }
-        } catch (t: Throwable) {
+        } finally {
             staged.delete()
-            throw t
         }
     }
 
@@ -422,6 +453,42 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    internal fun importReviewedArticle(article: WebArticle, title: String, selected: List<WebArticle.Block>): Pair<BookRecord, Boolean> {
+        require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
+        val markup = buildString {
+            var listTag: String? = null
+            for (block in selected) {
+                checkImportCancelled()
+                val next = when (block.kind) {
+                    WebArticle.Kind.ORDERED_ITEM -> "ol"
+                    WebArticle.Kind.UNORDERED_ITEM -> "ul"
+                    else -> null
+                }
+                if (listTag != next) {
+                    listTag?.let { append("</").append(it).append('>') }
+                    next?.let { append('<').append(it).append('>') }
+                    listTag = next
+                }
+                val tag = block.kind.tag
+                append('<').append(tag).append('>').append(xmlText(block.text)).append("</").append(tag).append('>')
+            }
+            listTag?.let { append("</").append(it).append('>') }
+        }
+        val content = MessageDigest.getInstance("SHA-256").digest(markup.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        val id = UUID.randomUUID().toString().take(12)
+        val name = "$id.epub"
+        val staged = File(booksDir, "$name.part")
+        try {
+            writeSingleChapterEpub(staged, title, markup, article.source.host, article.language,
+                article.source.toASCIIString())
+            val imported = indexLocalEpubFile(id, name, staged, title, computeFileSha256(staged), content)
+            return imported.book to (imported.status == ImportStatus.DUPLICATE)
+        } finally {
+            staged.delete()
+        }
+    }
+
     private fun findAllBySha256(sha256: String): List<BookRecord> {
         val out = ArrayList<BookRecord>()
         readableDatabase.rawQuery(
@@ -433,6 +500,48 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             }
         }
         return out
+    }
+
+    /**
+     * Libraries from before schema 4 have no content digests. Recover a matching identity at
+     * import time, when the candidate length and SHA-256 are already known.
+     */
+    private fun findLegacyEpubMatch(sha256: String, bytes: Long): BookRecord? {
+        val db = writableDatabase
+        val id = db.rawQuery(
+            "SELECT id, file_name FROM books WHERE content_sha256 IS NULL OR content_sha256='' " +
+                "ORDER BY last_read_at DESC, added_at ASC, id ASC",
+            null,
+        ).use { cursor ->
+            var match: String? = null
+            while (cursor.moveToNext()) {
+                checkImportCancelled()
+                val name = cursor.getString(1)
+                if (name != File(name).name) continue
+                val file = File(booksDir, name)
+                if (!file.isFile || file.length() != bytes) continue
+                val digest = try {
+                    computeFileSha256(file)
+                } catch (cancelled: InterruptedIOException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    continue
+                }
+                if (digest == sha256) {
+                    match = cursor.getString(0)
+                    break
+                }
+            }
+            match
+        } ?: return null
+        checkImportCancelled()
+        db.update(
+            "books",
+            ContentValues().apply { put("content_sha256", sha256) },
+            "id=? AND (content_sha256 IS NULL OR content_sha256='')",
+            arrayOf(id),
+        )
+        return getBook(id)
     }
 
     private fun restoreMissingCover(book: BookRecord, epubFile: File, parsed: ParsedEpubMeta? = null): BookRecord {
@@ -477,10 +586,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         stagedFile: File,
         displayName: String?,
         sha256: String,
+        webContent: String? = null,
     ): ImportedBook = synchronized(importIndexLock) {
         try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256)
+            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent)
         } finally {
             stagedFile.delete()
         }
@@ -492,9 +602,19 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         stagedFile: File,
         displayName: String?,
         sha256: String,
+        webContent: String?,
     ): ImportedBook {
+        if (webContent != null) {
+            val ids = readableDatabase.rawQuery(
+                "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
+            ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+            ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
+                return ImportedBook(it, ImportStatus.DUPLICATE)
+            }
+        }
         val matches = findAllBySha256(sha256)
-        matches.firstOrNull { !isDetached(it) }?.let { healthy ->
+        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+        attached?.let { healthy ->
             stagedFile.delete()
             val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
             return ImportedBook(book, ImportStatus.DUPLICATE)
@@ -565,6 +685,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 put("added_at", record.addedAtMs)
                 put("last_read_at", 0L)
                 put("content_sha256", record.contentSha256)
+                put("web_content_sha256", webContent)
                 put("parser_version", record.parserVersion)
             })
 
@@ -587,7 +708,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     tocStmt.clearBindings()
                     tocStmt.bindString(1, record.id)
                     tocStmt.bindLong(2, ord.toLong())
-                    tocStmt.bindString(3, t.title)
+                    tocStmt.bindString(3, if (t.generatedTitle) "" else t.title)
                     tocStmt.bindString(4, t.href)
                     tocStmt.bindLong(5, t.spineIndex.toLong())
                     tocStmt.bindLong(6, t.depth.toLong())
@@ -730,28 +851,73 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /**
+     * Older indexes stored fallback labels as ordinary titles. Reparse the local package and
+     * require every indexed row to match its generated counterpart before changing any title.
+     * This touches the TOC label only and leaves navigation, progress and audio identities intact.
+     */
+    internal fun reconcileTocTitles(book: BookRecord) {
+        if (book.parserVersion >= CURRENT_PARSER_VERSION) return
+        synchronized(importIndexLock) {
+            val latest = getBook(book.id) ?: return
+            if (latest.parserVersion >= CURRENT_PARSER_VERSION || isDetached(latest)) return
+            val db = writableDatabase
+            val mightBeGenerated = db.rawQuery(
+                "SELECT 1 FROM toc WHERE book_id=? AND ord=0 AND title='Розділ 1' AND spine_idx=0 AND depth=0",
+                arrayOf(latest.id),
+            ).use { it.moveToFirst() }
+            val generated = if (mightBeGenerated) {
+                val toc = EpubStreamingParser.parsePackage(getBookFile(latest)).toc
+                toc.takeIf { it.isNotEmpty() && it.all(TocEntry::generatedTitle) }.orEmpty()
+            } else emptyList()
+            val matches = generated.isNotEmpty() && db.rawQuery(
+                "SELECT title, href, spine_idx, depth, fragment, ord FROM toc WHERE book_id=? ORDER BY ord",
+                arrayOf(latest.id),
+            ).use { rows ->
+                generated.all { entry ->
+                    rows.moveToNext() && rows.getString(0) == entry.title && rows.getString(1) == entry.href &&
+                        rows.getInt(2) == entry.spineIndex && rows.getInt(3) == entry.depth && rows.isNull(4) &&
+                        rows.getInt(5) == entry.spineIndex
+                } && !rows.moveToNext()
+            }
+            db.beginTransaction()
+            try {
+                if (matches) {
+                    db.update("toc", ContentValues().apply { put("title", "") }, "book_id=?", arrayOf(latest.id))
+                }
+                db.update("books", ContentValues().apply { put("parser_version", CURRENT_PARSER_VERSION) },
+                    "id=?", arrayOf(latest.id))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
     /** Return the indexed chapter title verbatim; the reader localizes a missing title. */
     fun getChapterTitle(bookId: String, spineIdx: Int): String? {
         readableDatabase.rawQuery(
             "SELECT title FROM toc WHERE book_id=? AND spine_idx=? ORDER BY ord ASC LIMIT 1",
             arrayOf(bookId, spineIdx.toString())
         ).use { c ->
-            if (c.moveToFirst()) return c.getString(0)
+            if (c.moveToFirst()) return c.getString(0).takeIf(String::isNotEmpty)
         }
         return null
     }
 
-    fun queryToc(bookId: String, filter: String = ""): List<TocEntry> {
+    fun queryToc(bookId: String, filter: String = "", generatedPrefix: String = "Розділ "): List<TocEntry> {
         val out = ArrayList<TocEntry>(256)
+        val displayTitle = "CASE WHEN t.title='' THEN ? || (t.spine_idx + 1) ELSE t.title END"
         val query = """
-            SELECT t.title, t.href, t.spine_idx, t.depth, t.fragment, s.href
+            SELECT $displayTitle, t.href, t.spine_idx, t.depth, t.fragment, s.href, t.title=''
             FROM toc t
             LEFT JOIN spine s ON s.book_id=t.book_id AND s.idx=t.spine_idx
             WHERE t.book_id=?
         """.trimIndent()
         val sql = if (filter.isBlank()) "$query ORDER BY t.ord ASC"
-            else "$query AND t.title LIKE ? ESCAPE '\\' ORDER BY t.ord ASC"
-        val args = if (filter.isBlank()) arrayOf(bookId) else arrayOf(bookId, "%${escapeLike(filter.trim())}%")
+            else "$query AND ($displayTitle) LIKE ? ESCAPE '\\' ORDER BY t.ord ASC"
+        val args = if (filter.isBlank()) arrayOf(generatedPrefix, bookId)
+            else arrayOf(generatedPrefix, bookId, generatedPrefix, "%${escapeLike(filter.trim())}%")
         readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
                 val fullHref = c.getString(1)
@@ -762,7 +928,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     val prefix = "$path#"
                     fullHref.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.takeIf { it.isNotBlank() }
                 }
-                out.add(TocEntry(c.getString(0), fullHref, c.getInt(2), c.getInt(3), fragment = fragment))
+                out.add(TocEntry(c.getString(0), fullHref, c.getInt(2), c.getInt(3), fragment = fragment, generatedTitle = c.getInt(6) != 0))
             }
         }
         return out
@@ -1013,27 +1179,49 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
-        const val CURRENT_PARSER_VERSION = 3
+        const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
 
+        private fun xmlText(value: String): String = buildString {
+            value.codePoints().forEachOrdered { code ->
+                when (code) {
+                    '&'.code -> append("&amp;")
+                    '<'.code -> append("&lt;")
+                    '>'.code -> append("&gt;")
+                    9, 10, 13, in 0x20..0xD7FF, in 0xE000..0xFFFD, in 0x10000..0x10FFFF -> appendCodePoint(code)
+                }
+            }
+        }
+
         fun buildSingleChapterEpub(outFile: File, title: String, bodyText: String) {
-            fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            val paras = bodyText.split(RE_BLANK_LINES)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n") { "<p>${esc(it)}</p>" }
+            val paragraphs = bodyText.split(RE_BLANK_LINES).map(String::trim).filter(String::isNotEmpty)
+                .joinToString("\n") { "<p>${xmlText(it)}</p>" }
+            writeSingleChapterEpub(outFile, title, paragraphs, "Локальний текст", "uk")
+        }
+
+        private fun writeSingleChapterEpub(
+            outFile: File,
+            title: String,
+            markup: String,
+            creator: String,
+            language: String,
+            source: String? = null,
+        ) {
+            val escapedTitle = xmlText(title)
+            val sourceMetadata = source?.let { "<dc:source>${xmlText(it)}</dc:source>" }.orEmpty()
             val chHtml = """<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${esc(title)}</title></head>
-<body><h1>${esc(title)}</h1>$paras</body></html>"""
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>$escapedTitle</title></head>
+<body><h1>$escapedTitle</h1>$markup</body></html>"""
             val opf = """<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">urn:uuid:${UUID.randomUUID()}</dc:identifier>
-    <dc:title>${esc(title)}</dc:title>
-    <dc:creator>Локальний текст</dc:creator>
-    <dc:language>uk</dc:language>
+    <dc:title>$escapedTitle</dc:title>
+    <dc:creator>${xmlText(creator)}</dc:creator>
+    <dc:language>${xmlText(language)}</dc:language>
+    $sourceMetadata
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -1042,7 +1230,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
   <spine><itemref idref="ch1"/></spine>
 </package>"""
             val nav = """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">${esc(title)}</a></li></ol></nav></body></html>"""
+<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">$escapedTitle</a></li></ol></nav></body></html>"""
 
             ZipOutputStream(FileOutputStream(outFile)).use { zos ->
                 fun put(name: String, content: String) {

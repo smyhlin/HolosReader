@@ -44,6 +44,7 @@ import android.widget.Toast
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.ReadingStatus
+import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
@@ -53,6 +54,9 @@ import com.holos.reader.tts.TtsModelId
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
 import com.holos.reader.update.GitHubUpdater
+import com.holos.reader.web.WebImportException
+import com.holos.reader.web.WebProblem
+import com.holos.reader.web.webImportUrl
 import java.util.concurrent.Executors
 
 /**
@@ -78,6 +82,9 @@ class LibraryActivity : Activity() {
     private lateinit var importSession: LibraryImportSession
     private var opdsDialog: OpdsLibraryDialog? = null
     private var importErrorDialog: AlertDialog? = null
+    private var narrationChoiceDialog: AlertDialog? = null
+    private var narrationSetupNeeded = false
+    private var articleDialog: AlertDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
     private var loadingBooks = true
@@ -262,9 +269,7 @@ class LibraryActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::prefs.isInitialized && !isFinishing) {
-            GitHubUpdater.checkInBackground(this, prefs)
-        }
+        if (hasFocus && ::prefs.isInitialized) checkNarrationStartup()
     }
 
     override fun onResume() {
@@ -332,6 +337,9 @@ class LibraryActivity : Activity() {
     override fun onDestroy() {
         opdsDialog?.close()
         importErrorDialog?.dismiss()
+        narrationChoiceDialog?.setOnDismissListener(null)
+        narrationChoiceDialog?.dismiss()
+        articleDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -455,11 +463,18 @@ class LibraryActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(d(12), d(9), d(12), d(9))
             minHeight = d(48)
-            setOnClickListener { openModelSelector(isFirstLaunch = false) }
+            setOnClickListener {
+                if (ModelDownloadService.status?.let { it.isModel && (it.running || it.failed) } == true) {
+                    openModelSelector(isFirstLaunch = false)
+                } else {
+                    showNarrationChoice()
+                }
+            }
         }
         modelBanner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             tag = "pill_bg"
+            visibility = View.GONE
             setPadding(d(12), d(10), d(12), d(10))
             addView(modelStatusTv)
             addView(modelProgress, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(6) })
@@ -1167,11 +1182,65 @@ class LibraryActivity : Activity() {
                     opdsDialog?.close()
                     opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
                 },
+                IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
+                    showWebUrlDialog()
+                },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
                 },
             ),
         )
+    }
+
+    private fun showWebUrlDialog() {
+        val context = UiTheme.dialogBuilder(this, prefs.theme).context
+        val colors = UiTheme.palette(prefs.theme)
+        val input = EditText(context).apply {
+            hint = "https://"
+            contentDescription = tr("URL вебсторінки", "Web page URL")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setTextColor(colors.primaryText)
+            setHintTextColor(colors.mutedText)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(4096))
+        }
+        val box = LinearLayout(context).apply {
+            setPadding(d(16), d(8), d(16), 0)
+            addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Імпорт із вебсторінки", "Import from the web"))
+            .setView(box)
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Переглянути", "Preview"), null)
+            .showThemed()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val url = try { webImportUrl(input.text.toString()) } catch (error: WebImportException) {
+                input.error = webErrorText(error)
+                return@setOnClickListener
+            }
+            if (importSession.fetchArticle(url)) {
+                autoOpenedOnce = true
+                dialog.dismiss()
+            } else showImportBusy()
+        }
+    }
+
+    private fun showArticleReview(draft: LibraryImportSession.ArticleDraft) {
+        if (articleDialog?.isShowing == true) return
+        articleDialog = showWebArticleReview(this, prefs.theme, draft,
+            onCancel = { importSession.discardArticle(draft) },
+            onImport = { importSession.importArticle(draft).also { if (!it) showImportBusy() } })
+    }
+
+    private fun webErrorText(error: WebImportException): String = when (error.problem) {
+        WebProblem.URL -> tr("Введіть адресу HTTPS без облікових даних.", "Enter an HTTPS URL without credentials.")
+        WebProblem.OFFLINE -> tr("Не вдалося знайти сайт. Перевірте мережу й адресу.", "Could not reach the site. Check the network and address.")
+        WebProblem.TLS -> tr("Не вдалося перевірити захищене підключення.", "Could not verify the secure connection.")
+        WebProblem.TIMEOUT -> tr("Час очікування сайту минув.", "The site took too long to respond.")
+        WebProblem.HTTP -> tr("Сайт повернув помилку ${error.httpStatus}.", "The site returned HTTP ${error.httpStatus}.")
+        WebProblem.TOO_LARGE -> tr("Вміст завеликий для імпорту.", "The content is too large to import.")
+        WebProblem.UNSUPPORTED -> tr("Не знайдено придатної статті.", "No readable article was found.")
+        WebProblem.NETWORK -> tr("Не вдалося завантажити вміст через HTTPS.", "Could not fetch the content over HTTPS.")
     }
 
     private fun showPasteTextDialog() {
@@ -1371,6 +1440,56 @@ class LibraryActivity : Activity() {
 
     // --- Model & Import Workers ---
 
+    private fun checkNarrationStartup() {
+        if (!hasWindowFocus() || isFinishing || isDestroyed) return
+        if (prefs.firstLaunchNarrationChoiceHandled) {
+            GitHubUpdater.checkInBackground(this, prefs)
+        } else if (narrationSetupNeeded && ModelDownloadService.status?.isModel != true) {
+            showNarrationChoice()
+        }
+    }
+
+    private fun showNarrationChoice() {
+        if (narrationChoiceDialog != null) return
+        fun rememberChoice() {
+            prefs.firstLaunchNarrationChoiceHandled = true
+        }
+        narrationChoiceDialog = UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Як озвучувати книги?", "How would you like to listen?"),
+            listOf(
+                IconMenuItem(
+                    R.drawable.ic_headphones,
+                    tr("Озвучення на пристрої", "On-device narration"),
+                    tr("Оберіть голос і завантажте модель.", "Choose a voice and download its model."),
+                ) {
+                    rememberChoice()
+                    openModelSelector(isFirstLaunch = true)
+                },
+                IconMenuItem(
+                    R.drawable.ic_link,
+                    tr("Підключитися до сервера", "Connect to a server"),
+                    tr("Введіть HTTPS-адресу свого сервера.", "Enter your server’s HTTPS address."),
+                ) {
+                    rememberChoice()
+                    ReaderServerDialog(this, prefs.theme).show {
+                        if (!isFinishing && !isDestroyed) checkModelStatus()
+                    }
+                },
+            ),
+            cancelLabel = tr("Не зараз", "Not now"),
+        ).apply {
+            setOnDismissListener {
+                narrationChoiceDialog = null
+                if (!isChangingConfigurations && !isDestroyed && !isFinishing) {
+                    rememberChoice()
+                    checkNarrationStartup()
+                }
+            }
+        }
+    }
+
     private fun openModelSelector(isFirstLaunch: Boolean) {
         ModelSelectorDialog.show(this, prefs, isFirstLaunch = isFirstLaunch) { chosenId ->
             if (HolosModelManager.isModelReady(this, chosenId)) {
@@ -1394,25 +1513,23 @@ class LibraryActivity : Activity() {
     private fun checkModelStatus() {
         worker.execute {
             try {
-                HolosEngineHolder.getStressifier(this)
                 val ready = HolosModelManager.hasAnyModelReady(this)
                 runOnUiThread {
                     if (isFinishing || isDestroyed || ModelDownloadService.status?.isModel == true) return@runOnUiThread
-                    if (ready) {
-                        modelBanner.visibility = View.GONE
-                    } else {
-                        modelStatusTv.text = AppStrings.t(
-                            this,
-                            tr("Читайте офлайн. Додайте голос, щоб слухати книги.", "Read offline. Add a voice to listen to your books."),
-                            "Read offline. Add a voice to listen to your books.",
-                        )
-                        downloadModelBtn.text = tr("Обрати голос", "Choose a voice")
-                        modelBanner.visibility = View.VISIBLE
-                        if (!prefs.firstLaunchModelPromptShown && !isFinishing) {
-                            prefs.firstLaunchModelPromptShown = true
-                            openModelSelector(isFirstLaunch = true)
-                        }
+                    val server = ReaderServerSettings(this)
+                    narrationSetupNeeded = !ready && server.forNarration() == null
+                    if (ready || server.configured() != null) {
+                        prefs.firstLaunchNarrationChoiceHandled = true
                     }
+                    modelBanner.visibility = if (narrationSetupNeeded) View.VISIBLE else View.GONE
+                    if (narrationSetupNeeded) {
+                        modelStatusTv.text = tr("Щоб слухати книги, налаштуйте озвучення.", "Set up narration to listen to your books.")
+                        downloadModelBtn.text = tr("Налаштувати озвучення", "Set up narration")
+                    }
+                    checkNarrationStartup()
+                }
+                if (ready && ReaderServerSettings(this).forNarration() == null) {
+                    HolosEngineHolder.getStressifier(this)
                 }
             } catch (e: Exception) {
                 runOnUiThread { modelStatusTv.text = tr("Помилка: ${e.message}", "Error: ${e.message}") }
@@ -1505,7 +1622,7 @@ class LibraryActivity : Activity() {
                 pendingRelinkBookId = null
                 if (uri != null && bookId != null) {
                     autoOpenedOnce = true
-                    if (!importSession.relink(bookId, uri)) showImportBusy()
+                    confirmRelink(bookId, uri)
                 }
             }
             REQ_PICK_FILE -> {
@@ -1520,6 +1637,29 @@ class LibraryActivity : Activity() {
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
         }
+    }
+
+    private fun confirmRelink(bookId: String, uri: Uri) {
+        val book = db.getBook(bookId) ?: return
+        if (!book.contentSha256.isNullOrBlank()) {
+            if (!importSession.relink(bookId, uri)) showImportBusy()
+            return
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Підтвердьте оригінальний EPUB", "Confirm the original EPUB"))
+            .setMessage(tr(
+                "Для «${book.title}» немає контрольної суми. Читалка порівняє шляхи та порядок розділів. " +
+                    "Навіть якщо вони збігаються, текст може відрізнятися, а закладки й позиція можуть вказувати на інші уривки. " +
+                    "Продовжуйте, лише якщо впевнені, що вибрали оригінальний файл.",
+                "There is no saved checksum for “${book.title}”. The reader will compare chapter paths and their order. " +
+                    "Even if those match, the text may differ and bookmarks and reading position may point to different passages. " +
+                    "Continue only if you are sure you selected the original file.",
+            ))
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Використати цей EPUB", "Use this EPUB")) { _, _ ->
+                if (!importSession.relink(bookId, uri, confirmedLegacy = true)) showImportBusy()
+            }
+            .showThemed()
     }
 
     private fun importMultipleUris(uris: List<Uri>) {
@@ -1553,11 +1693,29 @@ class LibraryActivity : Activity() {
         }
         importStatus.contentDescription = if (state.cancelling) importStatus.text else
             tr("Імпортовано: ${progress.completed}", "Imported: ${progress.completed}") + progress.name?.let { ". $it" }.orEmpty()
-        val outcome = importSession.consumeOutcome() ?: return
+        if (state.running) return
+        val outcome = importSession.consumeOutcome()
+        if (outcome == null) {
+            importSession.articleDraft?.let(::showArticleReview)
+            return
+        }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
+            outcome.webError != null -> {
+                importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Не вдалося завантажити сторінку", "Could not load the page"))
+                    .setMessage(webErrorText(outcome.webError))
+                    .setPositiveButton(tr("Спробувати ще раз", "Try again")) { _, _ -> if (!importSession.retry(outcome.attemptId)) showImportBusy() }
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+                    .showThemed()
+            }
             outcome.batch != null -> showBatchImportResult(outcome.batch)
+            outcome.book != null && outcome.duplicate && !outcome.cancelled -> {
+                Toast.makeText(this, tr("Цей текст уже є в бібліотеці.", "This text is already in your library."), Toast.LENGTH_LONG).show()
+                openBook(outcome.book)
+            }
             outcome.book != null && !outcome.cancelled -> openBook(outcome.book)
             outcome.book != null -> Toast.makeText(this, tr("Книгу вже додано до бібліотеки", "The book was already added to your library"), Toast.LENGTH_LONG).show()
             outcome.cancelled -> Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
