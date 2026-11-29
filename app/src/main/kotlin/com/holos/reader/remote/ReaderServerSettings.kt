@@ -10,6 +10,15 @@ internal class ReaderServerSettings(context: Context) {
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
+    fun endpointForTest(origin: ReaderOrigin, replacementToken: String?, removeSavedToken: Boolean): Endpoint {
+        val token = when {
+            removeSavedToken -> null
+            replacementToken != null -> replacementToken
+            else -> configured()?.takeIf { it.origin.address == origin.address }?.token
+        }
+        return Endpoint(origin, token)
+    }
+
     fun forNarration(): Endpoint? {
         val snapshot = prefs.all
         val endpoint = endpoint(snapshot) ?: return null

@@ -32,7 +32,10 @@ class RegressionInstrumentation : Instrumentation() {
         } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "narrationConsentIsBoundToTheSavedOriginAndToken",
-        ) { ReaderServerInstrumentedTests.narrationConsentIsBoundToTheSavedOriginAndToken(targetContext) }
+        ) { ReaderServerInstrumentedTests.narrationConsentIsBoundToTheSavedOriginAndToken(targetContext) } + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken",
+        ) { ReaderServerInstrumentedTests.reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken(targetContext) }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {

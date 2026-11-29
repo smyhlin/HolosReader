@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.text.InputType
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -13,8 +14,10 @@ import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.ReaderTheme
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class ReaderServerDialog(private val activity: Activity, private val theme: ReaderTheme) {
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
@@ -22,6 +25,8 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
     fun show(onDismiss: (() -> Unit)? = null) {
         val settings = ReaderServerSettings(activity)
         val saved = settings.configured()
+        val colors = UiTheme.palette(theme)
+        val savedDetails = TextView(activity).apply { setTextColor(colors.primaryText) }
         val address = EditText(activity).apply {
             hint = tr("Адреса сервера", "Server address")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -29,25 +34,40 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             setText(saved?.origin?.address.orEmpty())
         }
         val token = EditText(activity).apply {
-            hint = tr("Токен доступу (необов’язково)", "Access token (optional)")
+            hint = tr("Новий токен доступу (необов’язково)", "New access token (optional)")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             isSingleLine = true
             isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            setText(saved?.token.orEmpty())
+        }
+        val removeSavedToken = CheckBox(activity).apply {
+            text = tr("Видалити збережений токен", "Remove saved token")
+            setTextColor(colors.primaryText)
+            minHeight = (48 * resources.displayMetrics.density).toInt()
+            setOnCheckedChangeListener { _, checked -> token.isEnabled = !checked }
         }
         val status = TextView(activity).apply {
             text = tr(
-                "Перевірка запитує можливості сервера без тексту книги.",
-                "The connection test requests server capabilities without book text.",
+                "Щоб зберегти адресу, натисніть «Перевірити й зберегти». Перевірка не надсилає текст книги.",
+                "Use Test and save to store this address. The test sends no book text.",
             )
-            setTextColor(UiTheme.palette(theme).primaryText)
+            setTextColor(colors.primaryText)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         val narration = Button(activity)
-        fun updateNarrationAction() {
+        fun updateSavedConfiguration() {
             val current = settings.configured()
             val enabled = settings.forNarration() != null
+            val tokenSaved = current?.token != null
+            savedDetails.visibility = if (current == null) View.GONE else View.VISIBLE
+            savedDetails.text = current?.let {
+                val tokenStatus = if (tokenSaved) tr(
+                    "Токен збережено. Залиште поле нового токена порожнім, щоб використати його для цієї адреси.",
+                    "Access token saved. Leave the new token blank to keep it for this address.",
+                ) else tr("Токен доступу не збережено.", "No access token saved.")
+                tr("Збережена HTTPS-адреса\n${it.origin.address}", "Saved HTTPS address\n${it.origin.address}") + "\n" + tokenStatus
+            }.orEmpty()
+            removeSavedToken.visibility = if (tokenSaved) View.VISIBLE else View.GONE
             narration.visibility = if (current == null) View.GONE else View.VISIBLE
             narration.text = if (enabled) tr("Повернути локальне озвучення", "Use local narration")
                 else tr("Увімкнути віддалене озвучення", "Enable remote narration")
@@ -55,7 +75,7 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         narration.setOnClickListener {
             if (settings.forNarration() != null) {
                 settings.disableNarration()
-                updateNarrationAction()
+                updateSavedConfiguration()
                 return@setOnClickListener
             }
             val current = settings.configured() ?: return@setOnClickListener
@@ -69,34 +89,36 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     .setPositiveButton(tr("Дозволити", "Allow")) { _, _ ->
                         settings.enableNarration(current)
-                        updateNarrationAction()
+                        updateSavedConfiguration()
                     },
                 theme,
             )
         }
-        updateNarrationAction()
+        updateSavedConfiguration()
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (20 * resources.displayMetrics.density).toInt()
             setPadding(padding, 0, padding, 0)
+            addView(savedDetails)
             addView(address)
             addView(token)
+            addView(removeSavedToken)
             addView(status)
             addView(narration)
         }
-        var worker: Thread? = null
+        var cancelTest: (() -> Unit)? = null
         val dialog = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(activity, theme)
                 .setTitle(tr("Сервер озвучення", "Narration server"))
                 .setView(ScrollView(activity).apply { addView(form) })
                 .setPositiveButton(tr("Перевірити й зберегти", "Test and save"), null)
-                .setNeutralButton(tr("Видалити", "Remove")) { _, _ -> settings.remove() }
+                .setNeutralButton(tr("Видалити сервер", "Remove server")) { _, _ -> settings.remove() }
                 .setNegativeButton(tr("Закрити", "Close"), null),
             theme,
         )
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = saved != null
         dialog.setOnDismissListener {
-            worker?.interrupt()
+            cancelTest?.invoke()
             onDismiss?.invoke()
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -110,13 +132,18 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                 return@setOnClickListener
             }
             address.error = null
-            val accessToken = token.text.toString().trim().ifEmpty { null }
+            val candidate = settings.endpointForTest(
+                origin,
+                replacementToken = token.text.toString().trim().ifEmpty { null },
+                removeSavedToken = removeSavedToken.isChecked,
+            )
             val api = try {
-                ReaderApiV1(origin, accessToken)
+                ReaderApiV1(origin, candidate.token)
             } catch (_: IllegalArgumentException) {
                 token.error = tr("Перевірте токен доступу", "Check the access token")
                 return@setOnClickListener
             }
+            token.error = null
             val test = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             narration.isEnabled = false
@@ -124,16 +151,25 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             remove.isEnabled = false
             address.isEnabled = false
             token.isEnabled = false
+            removeSavedToken.isEnabled = false
             status.text = tr("Перевіряю підключення…", "Testing connection…")
-            worker = Thread({
-                val result = runCatching { api.discover() }
+            val stopped = AtomicBoolean(false)
+            val cancellation = ReaderRequestCancellation(stopped::get)
+            cancelTest = {
+                stopped.set(true)
+                cancellation.disconnect()
+            }
+            Thread({
+                val result = runCatching { api.discover(cancellation) }
                 activity.runOnUiThread {
-                    if (!dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                    worker = null
+                    if (stopped.get() || !dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                    cancelTest = null
                     result.fold(
                         onSuccess = { caps ->
-                            settings.save(ReaderServerSettings.Endpoint(origin, accessToken))
+                            settings.save(candidate)
                             address.setText(origin.address)
+                            token.text.clear()
+                            removeSavedToken.isChecked = false
                             status.text = tr(
                                 "Сервер збережено. Голос ${caps.live.voice}, ${caps.live.sampleRate} Гц.",
                                 "Server saved. Voice ${caps.live.voice}, ${caps.live.sampleRate} Hz.",
@@ -141,12 +177,13 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                         },
                         onFailure = { status.text = message((it as? ReaderApiException)?.problem) },
                     )
-                    updateNarrationAction()
+                    updateSavedConfiguration()
                     narration.isEnabled = true
                     test.isEnabled = true
                     remove.isEnabled = settings.configured() != null
                     address.isEnabled = true
-                    token.isEnabled = true
+                    token.isEnabled = !removeSavedToken.isChecked
+                    removeSavedToken.isEnabled = true
                 }
             }, "ReaderServerDiscovery").apply { start() }
         }
