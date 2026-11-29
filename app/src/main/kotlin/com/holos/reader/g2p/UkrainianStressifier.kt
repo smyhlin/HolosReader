@@ -41,14 +41,6 @@ class UkrainianStressifier(
         private val WORD_REGEX = Regex("[А-ЩЬЮЯҐЄІЇа-щьюяґєії'’ʼ\\u0301\\u0300]+")
         private val APOSTROPHE_REGEX = Regex("[’`ʼ]")
 
-        internal fun applyOverridesOnly(text: String, overrides: UserStressOverrides): String =
-            WORD_REGEX.replace(overrides.applyPhraseOverrides(text)) { word ->
-                userOverride(overrides, word.value) ?: word.value
-            }
-
-        private fun userOverride(overrides: UserStressOverrides, word: String): String? =
-            overrides.lookup(word.replace(ACUTE.toString(), "").replace(GRAVE.toString(), ""))
-
         // True monosyllabic clitics only; multi-syllable words (але́, пе́ред, че́рез, бі́ля, се́ред) carry real stress (H20)
         private val UNSTRESSED_WORDS = setOf(
             "в", "у", "з", "із", "зі", "до", "на", "по", "за", "під", "над", "при", "про",
@@ -73,6 +65,9 @@ class UkrainianStressifier(
             "і", "й", "та", "а", "але", "бо", "що", "щоб", "як", "чи", "не", "у", "в", "на", "до", "від", "з"
         )
     }
+
+    internal fun withoutContextualResolver(): UkrainianStressifier =
+        UkrainianStressifier(dict, overrides, neuralAccentor)
 
     fun stressify(rawText: String): String {
         val text = overrides?.applyPhraseOverrides(rawText) ?: rawText
@@ -117,7 +112,8 @@ class UkrainianStressifier(
         wordEnd: Int = word.length,
     ): String {
         // Tier 0: User-defined stress / pronunciation overrides ALWAYS win over author marks (H20)
-        val userOverride = overrides?.let { userOverride(it, normalized) }
+        val baseNormalized = normalized.replace(ACUTE.toString(), "").replace(GRAVE.toString(), "")
+        val userOverride = overrides?.lookup(baseNormalized)
         if (userOverride != null) return userOverride
 
         if (word.indexOf(ACUTE) >= 0 || word.indexOf(GRAVE) >= 0) return word

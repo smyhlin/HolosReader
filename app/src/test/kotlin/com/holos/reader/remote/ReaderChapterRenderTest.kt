@@ -2,6 +2,7 @@ package com.holos.reader.remote
 
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.tts.OfflineAudioCache
 import java.io.ByteArrayInputStream
@@ -20,7 +21,7 @@ import org.junit.Test
 
 class ReaderChapterRenderTest {
     private val origin = ReaderOrigin.parse("https://fixture.test:9443")
-    private val voice = ReaderVoice("fixture", "fixture-recipe", "cpu", 24000)
+    private val voice = ReaderVoice("fixture", "fixture-recipe", "cpu", 24000, true)
     private val offline = ReaderOfflineVoice(voice, 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
     private val caps = ReaderCapabilities(2000, voice, offline)
     private val blocks = listOf(
@@ -34,7 +35,7 @@ class ReaderChapterRenderTest {
         val cache = cache(directory)
         val fixture = Fixture(shortFirstWav = true, busyFirstSubmit = true)
         val progress = mutableListOf<Pair<ReaderChapterRender.Phase, Int>>()
-        val output = ReaderChapterRender(fixture.client()).render(cache, ReaderRequestCancellation(), { true }) { phase, done, _ ->
+        val output = testRenderer(fixture.client()).render(cache, ReaderRequestCancellation(), { true }) { phase, done, _ ->
             progress += phase to done
         }
         assertEquals(2, fixture.wavRequests)
@@ -60,10 +61,10 @@ class ReaderChapterRenderTest {
     @Test
     fun corruptResponseOrCancellationCannotReplacePreviousReadyGeneration() = temp { directory ->
         val cache = cache(directory)
-        val original = ReaderChapterRender(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        val original = testRenderer(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
         val corrupt = Fixture(wrongDigest = true)
         val failure = assertThrows(ReaderSaveException::class.java) {
-            ReaderChapterRender(corrupt.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            testRenderer(corrupt.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
         assertEquals(ReaderSaveStage.INDEX, failure.stage)
         assertEquals(ReaderApiProblem.INCOMPATIBLE, failure.api?.problem)
@@ -72,7 +73,7 @@ class ReaderChapterRenderTest {
         val cancelled = Fixture()
         var stopping = false
         assertThrows(InterruptedIOException::class.java) {
-            ReaderChapterRender(cancelled.client()).render(cache, ReaderRequestCancellation { stopping }, { true }) { phase, done, _ ->
+            testRenderer(cancelled.client()).render(cache, ReaderRequestCancellation { stopping }, { true }) { phase, done, _ ->
                 if (phase == ReaderChapterRender.Phase.DOWNLOADING && done == 1) stopping = true
             }
         }
@@ -84,11 +85,11 @@ class ReaderChapterRenderTest {
     @Test
     fun interruptionAfterArtifactPromotionKeepsPreviousReadyGeneration() = temp { directory ->
         val cache = cache(directory)
-        val good = ReaderChapterRender(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        val good = testRenderer(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
         val stage = cache.stage()
         try {
             for (artifact in ReaderChapterArtifact.entries) File(stage, artifact.nameOnServer).writeBytes(artifactBytes(artifact))
-            val job = ReaderChapterJob(5, cache.spoken, 1f, caps, offline)
+            val job = ReaderChapterJob(5, cache.spoken, 1f, caps, offline) { it }
             var checks = 0
             assertThrows(InterruptedIOException::class.java) {
                 cache.publish(File(stage, "chapter.wav"), job) {
@@ -106,7 +107,7 @@ class ReaderChapterRenderTest {
     fun aVerifiedDownloadWithTheWrongBlockCoverageNeverBecomesReady() = temp { directory ->
         val fixture = Fixture(wrongBlock = true)
         val failure = assertThrows(ReaderSaveException::class.java) {
-            ReaderChapterRender(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            testRenderer(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
         assertEquals(ReaderSaveStage.VALIDATE, failure.stage)
         assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, failure.problem)
@@ -120,7 +121,7 @@ class ReaderChapterRenderTest {
     fun wrongChapterOrConsentRejectionStopsBeforeDownloading() = temp { directory ->
         val wrong = Fixture(wrongChapter = true)
         val rejected = assertThrows(ReaderSaveException::class.java) {
-            ReaderChapterRender(wrong.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            testRenderer(wrong.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
         assertEquals(ReaderSaveStage.POLL, rejected.stage)
         assertEquals(ReaderApiProblem.INCOMPATIBLE, rejected.api?.problem)
@@ -129,7 +130,7 @@ class ReaderChapterRenderTest {
 
         val noConsent = Fixture()
         val blocked = assertThrows(ReaderSaveException::class.java) {
-            ReaderChapterRender(noConsent.client()).render(cache(directory), ReaderRequestCancellation(), { false }) { _, _, _ -> }
+            testRenderer(noConsent.client()).render(cache(directory), ReaderRequestCancellation(), { false }) { _, _, _ -> }
         }
         assertEquals(ReaderSaveProblem.CONSENT, blocked.problem)
         assertEquals(ReaderSaveStage.DISCOVER, blocked.stage)
@@ -141,7 +142,7 @@ class ReaderChapterRenderTest {
     @Test
     fun advertisedLimitsAndHttpFailuresIdentifyTheExactSaveStep() = temp { directory ->
         fun run(fixture: Fixture): ReaderSaveException = assertThrows(ReaderSaveException::class.java) {
-            ReaderChapterRender(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            testRenderer(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
         val unsupported = Fixture(offlineAvailable = false)
         val missing = run(unsupported)
@@ -175,14 +176,16 @@ class ReaderChapterRenderTest {
         val cache = cache(directory, source = source)
         val fixture = Fixture(voiceId = "holos-uk")
         val overrides = UserStressOverrides().apply { loadFromText("замок=Замо+к") }
-        val wav = ReaderChapterRender(fixture.client()) { overrides }.render(
+        val stressifier = UkrainianStressifier(null, overrides)
+        val wav = ReaderChapterRender(fixture.client(), stressify = stressifier::stressify).render(
             cache, ReaderRequestCancellation(), { true },
         ) { _, _, _ -> }
         val request = fixture.puts.single().second.toString(Charsets.UTF_8)
-        val first = "Ранг ей. двадцять другого серпня дві тисячі двадцять п'ятого року."
-        val second = "одинадцять відсотків: двадцять одна година. Замо́к."
+        val first = stressifier.stressify("Ранг ей. двадцять другого серпня дві тисячі двадцять п'ятого року.")
+        val second = stressifier.stressify("одинадцять відсотків: двадцять одна година. За́мок.")
+        assertTrue(second.contains("Замо́к."))
         assertEquals(
-            """{"config":{"recipe":"fixture-recipe","speed":1.0},"chapters":[{"id":5,"blocks":[""" +
+            """{"config":{"recipe":"fixture-recipe","speed":1.0,"textMode":"$READER_PREPARED_TEXT_MODE"},"chapters":[{"id":5,"blocks":[""" +
                 """{"id":0,"text":${readerJsonQuote(first)}},{"id":2,"text":${readerJsonQuote(second)}}]}]}""",
             request,
         )
@@ -192,6 +195,50 @@ class ReaderChapterRenderTest {
         assertEquals(listOf(0, 2), audio.entries.map { it.blockIndex })
         assertEquals(6242L, audio.entries.last().startSample)
     }
+
+    @Test
+    fun saveFailsClosedBeforeSubmittingWhenModeOrPreparationIsUnavailable() = temp { directory ->
+        val capabilities = Fixture(offlinePrepared = false)
+        val unsupported = assertThrows(ReaderSaveException::class.java) {
+            testRenderer(capabilities.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.PREPARE, unsupported.stage)
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, unsupported.api?.problem)
+        assertTrue(capabilities.puts.isEmpty())
+
+        val fixture = Fixture()
+        val cannotPrepare = assertThrows(ReaderSaveException::class.java) {
+            ReaderChapterRender(fixture.client()) { error("Dictionary failed") }.render(
+                cache(directory), ReaderRequestCancellation(), { true },
+            ) { _, _, _ -> }
+        }
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, cannotPrepare.api?.problem)
+        assertTrue(fixture.puts.isEmpty())
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun rejectsMissingPreparedJobEchoAndAcceptsOnlyKnownFailureCodes() = temp { directory ->
+        val invalid = Fixture(preparedEcho = false)
+        val missing = assertThrows(ReaderSaveException::class.java) {
+            testRenderer(invalid.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.SUBMIT, missing.stage)
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, missing.api?.problem)
+        assertEquals(1, invalid.puts.size)
+        assertEquals(0, invalid.wavRequests)
+
+        val stopped = Fixture(failureCode = "no_speech")
+        val report = assertThrows(ReaderSaveException::class.java) {
+            testRenderer(stopped.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveProblem.JOB_STOPPED, report.problem)
+        assertEquals(ReaderJobFailure.NO_SPEECH, report.jobFailure)
+        assertEquals(ReaderSaveStage.POLL, report.stage)
+        assertNull(cache(directory).find())
+    }
+
+    private fun testRenderer(client: ReaderApiV1) = ReaderChapterRender(client) { it }
 
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
@@ -211,6 +258,9 @@ class ReaderChapterRenderTest {
         offlineAvailable: Boolean = true,
         blockLimit: Int = 1024,
         private val submitStatus: Int = 202,
+        offlinePrepared: Boolean = true,
+        private val preparedEcho: Boolean = true,
+        private val failureCode: String? = null,
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
@@ -221,8 +271,11 @@ class ReaderChapterRenderTest {
         private val offlineDescriptor = if (offlineAvailable)
             """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16}"""
         else "null"
+        private val modeField = ""","textModes":["$READER_PREPARED_TEXT_MODE"]"""
+        private val modeEcho = if (preparedEcho) ""","textMode":"$READER_PREPARED_TEXT_MODE"""" else ""
+        private val offlineMode = if (offlinePrepared && offlineAvailable) "${offlineDescriptor.dropLast(1)}$modeField}" else offlineDescriptor
         private val capabilities =
-            """{"apiVersion":1,"maxTextCodePoints":2000,"live":$descriptor,"offline":$offlineDescriptor}"""
+            """{"apiVersion":1,"maxTextCodePoints":2000,"live":${descriptor.dropLast(1)}$modeField},"offline":$offlineMode}"""
 
         fun client() = ReaderApiV1(origin, "synthetic-token") { url ->
             object : HttpsURLConnection(url.toURL()) {
@@ -248,9 +301,10 @@ class ReaderChapterRenderTest {
                         val text = request.toString(Charsets.UTF_8)
                         assertTrue(text.contains("""{"id":5,"blocks":[{"id":0,"text":"""))
                         assertTrue(text.contains(",{\"id\":2,\"text\":"))
+                        assertTrue(text.contains(""""textMode":"$READER_PREPARED_TEXT_MODE""""))
                         puts += path to request
                         requestHash = hash(request)
-                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"fixture-recipe","requestSha256":"$requestHash"}""".toByteArray()
+                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"fixture-recipe","requestSha256":"$requestHash"$modeEcho}""".toByteArray()
                         return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus
                     }
                     if (requestMethod == "DELETE") {
@@ -259,7 +313,11 @@ class ReaderChapterRenderTest {
                         return 202
                     }
                     if (!path.contains("/chapters/")) {
-                        response = """{"state":"ready","completedBlocks":2,"totalBlocks":2,"speed":1.0,"recipe":"fixture-recipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":true}]}""".toByteArray()
+                        val ready = failureCode == null
+                        val state = if (ready) "ready" else "failed"
+                        val completed = if (ready) 2 else 0
+                        val failureField = failureCode?.let { ""","failureCode":"$it"""" }.orEmpty()
+                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":1.0,"recipe":"fixture-recipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField}""".toByteArray()
                         return 200
                     }
                     assertTrue(path.contains("/chapters/5/"))

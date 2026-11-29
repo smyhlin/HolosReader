@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -17,7 +18,7 @@ import org.junit.Test
 
 class ReaderApiV1Test {
     private val origin = ReaderOrigin.parse("https://Reader.example.test:443/")
-    private val live = """{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r1","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le"}"""
+    private val live = """{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r1","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}"""
 
     @Test
     fun onlyRootHttpsOriginsAreAcceptedAndDefaultPortIsCanonical() {
@@ -75,6 +76,7 @@ class ReaderApiV1Test {
         assertEquals("application/json", fixture.getRequestProperty("Accept"))
         assertEquals("holos-uk", result.live.voice)
         assertEquals(24_000, result.live.sampleRate)
+        assertTrue(result.live.acceptsPreparedText)
         assertNull(result.offline)
         assertTrue(fixture.closed)
     }
@@ -133,7 +135,7 @@ class ReaderApiV1Test {
     @Test
     fun postsOnlyWithConsentAndKeepsPcmOrderAcrossOddReadBoundaries() {
         val reply = pcmReply(byteArrayOf(0, -128, 0, 0, -1, 127))
-        val voice = ReaderVoice("fixture", "recipe", "cpu", 24_000)
+        val voice = ReaderVoice("fixture", "recipe", "cpu", 24_000, acceptsPreparedText = true)
         val caps = ReaderCapabilities(2000, voice, null)
         var calls = 0
         val api = ReaderApiV1(origin, "fixture-token") { url ->
@@ -143,73 +145,102 @@ class ReaderApiV1Test {
         }
         val samples = mutableListOf<Float>()
         assertThrows(IllegalStateException::class.java) {
-            api.stream(caps, "Example", 1f, ReaderRequestCancellation(), { false }) { error("Unexpected PCM") }
+            api.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { false }) { error("Unexpected PCM") }
         }
         assertEquals(0, calls)
-        api.stream(caps, "Line\n\"quote\"", 1.25f, ReaderRequestCancellation(), { true }) { samples.addAll(it.toList()) }
+        api.streamBlock(caps, "Рядок \"цитата\".", 1.25f, ReaderRequestCancellation(), { it }, { true }, { true }) { samples.addAll(it.toList()) }
         assertEquals("POST", reply.requestMethod)
         assertFalse(reply.instanceFollowRedirects)
         assertEquals(listOf(-1f, 0f, 32767 / 32768f), samples)
-        assertEquals("""{"text":"Line\u000a\"quote\"","voice":"fixture","speed":1.25}""", reply.sent.toString("UTF-8"))
+        assertEquals("""{"text":"Рядок цитата.","voice":"fixture","speed":1.25,"textMode":"$READER_PREPARED_TEXT_MODE"}""", reply.sent.toString("UTF-8"))
     }
 
     @Test
-    fun liveBlockSendsUkrainianNumbersDatesRanksAndHolosStressOverrides() {
-        val cases = listOf(
-            "holos-uk" to "Замо́к.",
-            "supertonic-3-F1" to "За́мок.",
+    fun liveBlockSendsUkrainianNumbersDatesRanksAndLocalStress() {
+        val reply = pcmReply(byteArrayOf(1, 2))
+        val caps = ReaderCapabilities(2000, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
+        val overrides = UserStressOverrides().apply { loadFromText("замок=Замо+к") }
+        val stressifier = UkrainianStressifier(null, overrides)
+        val api = ReaderApiV1(origin, null) { reply }
+        var samples = 0
+        assertTrue(api.streamBlock(
+            caps, "ранг IV, ранг FF. 11% — 21:00. 22.08.2025. За+мок.", 1f,
+            ReaderRequestCancellation(), stressifier::stressify, { true }, { true },
+        ) { samples += it.size })
+        assertEquals(1, samples)
+        val normalized = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
+            "двадцять другого серпня дві тисячі двадцять п'ятого року. За́мок."
+        val expected = stressifier.stressify(normalized)
+        assertTrue(expected.contains("Замо́к."))
+        assertEquals(
+            """{"text":${readerJsonQuote(expected)},"voice":"holos-uk","speed":1.0,"textMode":"$READER_PREPARED_TEXT_MODE"}""",
+            reply.sent.toString("UTF-8"),
         )
-        for ((voice, expectedStress) in cases) {
-            val reply = pcmReply(byteArrayOf(1, 2))
-            val caps = ReaderCapabilities(2000, ReaderVoice(voice, "recipe", "cpu", 24_000), null)
-            val overrides = UserStressOverrides().apply { loadFromText("замок=Замо+к") }
-            val api = ReaderApiV1(origin, null) { reply }
-            var samples = 0
-            assertTrue(api.streamBlock(
-                caps, "ранг IV, ранг FF. 11% — 21:00. 22.08.2025. За+мок.", 1f,
-                ReaderRequestCancellation(), overrides, { true }, { true },
-            ) { samples += it.size })
-            assertEquals(1, samples)
-            val expected = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
-                "двадцять другого серпня дві тисячі двадцять п'ятого року. $expectedStress"
-            assertEquals(
-                """{"text":${readerJsonQuote(expected)},"voice":"$voice","speed":1.0}""",
-                reply.sent.toString("UTF-8"),
-            )
-        }
     }
 
     @Test
     fun liveBlockSplitsAfterNormalizationAndStopsBeforeNextRequest() {
-        val caps = ReaderCapabilities(32, ReaderVoice("holos-uk", "recipe", "cpu", 24_000), null)
+        val caps = ReaderCapabilities(32, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
         val replies = mutableListOf<Reply>()
         val api = ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2)).also(replies::add) }
         assertFalse(api.streamBlock(
-            caps, "22.08.2025. Наступне речення.", 1f, ReaderRequestCancellation(), null,
+            caps, "22.08.2025. Наступне речення.", 1f, ReaderRequestCancellation(), { it },
             { replies.isEmpty() }, { true },
         ) {})
         assertEquals(1, replies.size)
         assertTrue(replies.single().sent.toString("UTF-8").contains("двадцять другого серпня"))
-        assertTrue(api.streamBlock(caps, "* * *", 1f, ReaderRequestCancellation(), null, { true }, { true }) {})
+        assertTrue(api.streamBlock(caps, "* * *", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {})
         assertEquals(1, replies.size)
     }
 
     @Test
+    fun neverPostsOnMissingPreparedCapabilityOrFailedPreparation() {
+        val voice = ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true)
+        val api = ReaderApiV1(origin, null) { throw AssertionError("No connection expected") }
+        fun invoke(mode: Boolean, stressify: (String) -> String) =
+            assertThrows(ReaderApiException::class.java) {
+                api.streamBlock(
+                    ReaderCapabilities(2000, voice.copy(acceptsPreparedText = mode), null),
+                    "Ранг A.", 1f, ReaderRequestCancellation(), stressify, { true }, { true },
+                ) {}
+            }
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, invoke(false) {
+            throw AssertionError("Do not prepare unsupported input")
+        }.problem)
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, invoke(true) { error("Dictionary failure") }.problem)
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, invoke(true) { "Лишилася цифра ٢." }.problem)
+    }
+
+    @Test
+    fun liveReplyWithoutPreparedEchoDeliversNoAudioAndDoesNotRetry() {
+        val caps = ReaderCapabilities(2000, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
+        var requests = 0
+        val api = ReaderApiV1(origin, null) { requests++; pcmReply(byteArrayOf(1, 2), textMode = null) }
+        val error = assertThrows(ReaderApiException::class.java) {
+            api.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {
+                throw AssertionError("No playback before verifying the mode")
+            }
+        }
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, error.problem)
+        assertEquals(1, requests)
+    }
+
+    @Test
     fun truncatedOrIncompatiblePcmCannotCompleteAndCancelledStreamsStopDelivering() {
-        val caps = ReaderCapabilities(2000, ReaderVoice("fixture", "recipe", "cpu", 24_000), null)
+        val caps = ReaderCapabilities(2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, acceptsPreparedText = true), null)
         val truncated = pcmReply(byteArrayOf(1, 2, 3))
         val incompatible = pcmReply(byteArrayOf(1, 2), recipe = "different")
         for (reply in listOf(truncated, incompatible)) {
             val error = assertThrows(ReaderApiException::class.java) {
-                ReaderApiV1(origin, null) { reply }.stream(caps, "Sample", 1f, ReaderRequestCancellation(), { true }) {}
+                ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Абзац.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {}
             }
             assertEquals(ReaderApiProblem.INCOMPATIBLE, error.problem)
         }
         var cancel = false
         var chunks = 0
         assertThrows(InterruptedIOException::class.java) {
-            ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2, 3, 4, 5, 6)) }.stream(
-                caps, "Sample", 1f, ReaderRequestCancellation { cancel }, { true },
+            ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2, 3, 4, 5, 6)) }.streamBlock(
+                caps, "Абзац.", 1f, ReaderRequestCancellation { cancel }, { it }, { true }, { true },
             ) {
                 chunks++
                 cancel = true
@@ -218,8 +249,8 @@ class ReaderApiV1Test {
         assertEquals(1, chunks)
     }
 
-    private fun pcmReply(pcm: ByteArray, recipe: String = "recipe") = Reply(
-        200, "", mime = "audio/pcm", pcm = pcm, recipe = recipe,
+    private fun pcmReply(pcm: ByteArray, recipe: String = "recipe", textMode: String? = READER_PREPARED_TEXT_MODE) = Reply(
+        200, "", mime = "audio/pcm", pcm = pcm, recipe = recipe, textMode = textMode,
     )
 
     private fun capabilities(version: Int = 1, offline: String = "null") =
@@ -232,6 +263,7 @@ class ReaderApiV1Test {
         private val location: String? = null,
         private val pcm: ByteArray? = null,
         private val recipe: String? = null,
+        private val textMode: String? = null,
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
@@ -248,6 +280,7 @@ class ReaderApiV1Test {
             "X-Holos-Sample-Rate" -> "24000"
             "X-Holos-Channels" -> "1"
             "X-Holos-Recipe" -> recipe
+            "X-Holos-Text-Mode" -> textMode
             else -> null
         }
         override fun connect() = Unit

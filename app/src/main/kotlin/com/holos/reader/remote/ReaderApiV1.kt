@@ -1,6 +1,5 @@
 package com.holos.reader.remote
 
-import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -43,6 +42,7 @@ internal data class ReaderVoice(
     val recipe: String,
     val backend: String,
     val sampleRate: Int,
+    val acceptsPreparedText: Boolean = false,
 )
 
 internal data class ReaderOfflineVoice(
@@ -61,7 +61,10 @@ internal data class ReaderCapabilities(
     val offline: ReaderOfflineVoice?,
 )
 
-internal enum class ReaderApiProblem { AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK }
+internal enum class ReaderApiProblem {
+    AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE,
+}
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
 
@@ -89,21 +92,21 @@ internal class ReaderApiV1(
         text: String,
         speed: Float,
         cancel: ReaderRequestCancellation,
-        overrides: UserStressOverrides?,
+        stressify: (String) -> String,
         awaitPlayback: () -> Boolean,
         maySendText: () -> Boolean,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
-        val stress = overrides.takeIf { capabilities.live.acceptsStressOverrides }
-        for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stress)) {
+        requirePreparedText(capabilities.live)
+        for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
             if (!awaitPlayback()) return false
             stream(capabilities, segment, speed, cancel, maySendText, onPcm)
         }
         return true
     }
 
-    fun stream(
+    private fun stream(
         capabilities: ReaderCapabilities,
         text: String,
         speed: Float,
@@ -114,9 +117,10 @@ internal class ReaderApiV1(
         val voice = capabilities.live
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
-        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed}""".toByteArray(Charsets.UTF_8)
+        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
         request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
+            verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
             if (!connection.hasMime("audio/pcm") ||
                 connection.getHeaderField("X-Holos-Audio-Format") != "pcm_s16le" ||
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
@@ -157,6 +161,7 @@ internal class ReaderApiV1(
     ) {
         request(job.path, "application/json", job.body, cancel, maySendText, method = "PUT", successCode = 202) { connection, input ->
             val data = readJobJson(connection, input)
+            verifyPreparedMode(data["textMode"])
             validJob(data["id"] == job.id && matchesJob(data, job))
         }
     }
@@ -164,6 +169,7 @@ internal class ReaderApiV1(
     fun chapterProgress(job: ReaderChapterJob, cancel: ReaderRequestCancellation): ReaderJobProgress =
         request(job.path, "application/json", null, cancel) { connection, input ->
             val data = readJobJson(connection, input)
+            verifyPreparedMode(data["textMode"])
             validJob(matchesJob(data, job))
             val speed = data["speed"] as? BigDecimal
             validJob(speed?.compareTo(job.speed.toString().toBigDecimal()) == 0)
@@ -178,7 +184,9 @@ internal class ReaderApiV1(
             validJob(state in setOf("queued", "rendering", "ready", "failed", "cancelled"))
             val terminal = state in setOf("ready", "failed", "cancelled")
             validJob((state == "ready") == ready && (!ready || completed == job.blockIds.size))
-            ReaderJobProgress(checkNotNull(completed), ready, terminal)
+            val failure = ReaderJobFailure.entries.firstOrNull { it.wireValue == data["failureCode"] }
+                .takeIf { state == "failed" }
+            ReaderJobProgress(checkNotNull(completed), ready, terminal, failure)
         }
 
     fun downloadChapterArtifact(
@@ -240,6 +248,10 @@ internal class ReaderApiV1(
 
     private fun validJob(valid: Boolean) {
         if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+    }
+
+    private fun verifyPreparedMode(mode: Any?) {
+        if (mode != READER_PREPARED_TEXT_MODE) throw ReaderApiException(ReaderApiProblem.PREPARED_UNAVAILABLE)
     }
 
     private fun <T> request(
@@ -340,7 +352,8 @@ internal class ReaderApiV1(
 
     private fun Map<*, *>.voice(): ReaderVoice {
         require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
-        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000))
+        val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
+        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode)
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =

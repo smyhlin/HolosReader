@@ -2,6 +2,7 @@ package com.holos.reader.tts
 
 import android.content.Context
 import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderSaveOutcome
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
@@ -25,6 +26,6 @@ internal object TtsDiagnostics {
     fun event(stage: Int, block: Int = -1, a: Long = 0L, b: Long = 0L, c: Long = 0L) = Unit
     fun readerSave(
         stage: ReaderSaveStage, outcome: ReaderSaveOutcome, problem: ReaderSaveProblem?,
-        api: ReaderApiProblem?, status: Int, blocks: Int, limit: Int,
+        api: ReaderApiProblem?, status: Int, blocks: Int, limit: Int, jobFailure: ReaderJobFailure?,
     ) = Unit
 }

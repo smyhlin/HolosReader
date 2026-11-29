@@ -16,7 +16,7 @@ import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
-import com.holos.reader.remote.acceptsStressOverrides
+import com.holos.reader.remote.requirePreparedText
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.BionicTextHelper
 import java.io.File
@@ -306,6 +306,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession,
+                    adaptiveRequested = prefs.adaptiveVoicesEnabled,
                 )
                 return@Thread
             }
@@ -616,6 +617,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         startIdx: Int,
         speed: Float,
         diagnosticSession: Long,
+        adaptiveRequested: Boolean,
     ) {
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
@@ -629,6 +631,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
                     ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
                     ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
+                    ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
+                    ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+                    ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
                     else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
                 }
                 listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
@@ -637,8 +642,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val api: ReaderApiV1
         val capabilities = try {
+            if (adaptiveRequested) throw ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
             api = ReaderApiV1(endpoint.origin, endpoint.token)
-            api.discover(request)
+            api.discover(request).also { requirePreparedText(it.live) }
         } catch (error: Exception) {
             fail(error)
             return
@@ -658,16 +664,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     fail(IllegalStateException("Audio focus unavailable"))
                     return@Thread
                 }
-                val overrides = if (capabilities.live.acceptsStressOverrides) {
-                    runCatching { HolosEngineHolder.getUserOverrides(appContext) }.getOrNull()
-                } else null
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext) }
                 var i = startIdx
                 while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                     val block = blocks[i]
                     if (block.isSpeakable) {
                         var speechFrames = 0L
                         val delivered = api.streamBlock(
-                            capabilities, block.text, speed, request, overrides,
+                            capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                             awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
                             maySendText = { settings.isAllowed(endpoint) },
                         ) { pcm ->

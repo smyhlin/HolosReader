@@ -170,9 +170,12 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                             address.setText(origin.address)
                             token.text.clear()
                             removeSavedToken.isChecked = false
-                            status.text = tr(
+                            status.text = if (caps.live.acceptsPreparedText) tr(
                                 "Сервер збережено. Голос ${caps.live.voice}, ${caps.live.sampleRate} Гц.",
                                 "Server saved. Voice ${caps.live.voice}, ${caps.live.sampleRate} Hz.",
+                            ) else tr(
+                                "Сервер збережено. Цей голос не підтримує підготовлений текст Reader.",
+                                "Server saved. This voice does not support prepared Reader text.",
                             )
                         },
                         onFailure = { status.text = message((it as? ReaderApiException)?.problem) },

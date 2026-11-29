@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderSaveOutcome
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
@@ -35,9 +36,9 @@ internal object TtsDiagnostics {
 
     fun readerSave(
         stage: ReaderSaveStage, outcome: ReaderSaveOutcome, problem: ReaderSaveProblem?,
-        api: ReaderApiProblem?, status: Int, blocks: Int, limit: Int,
+        api: ReaderApiProblem?, status: Int, blocks: Int, limit: Int, jobFailure: ReaderJobFailure?,
     ) {
-        Log.i(TAG, "v=1 event=reader_save stage=$stage outcome=$outcome problem=$problem api=$api http_status=$status blocks=$blocks limit=$limit")
+        Log.i(TAG, "v=1 event=reader_save stage=$stage outcome=$outcome problem=$problem api=$api http_status=$status blocks=$blocks limit=$limit job_failure=$jobFailure")
     }
 
     fun now(): Long = SystemClock.elapsedRealtimeNanos()

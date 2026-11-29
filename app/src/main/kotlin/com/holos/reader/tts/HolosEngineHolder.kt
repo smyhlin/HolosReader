@@ -285,8 +285,17 @@ object HolosEngineHolder {
         }
     }
 
-    fun getStressifier(context: Context): UkrainianStressifier {
-        stressifier?.let { syncContextualStress(context, it); return it }
+    fun getStressifier(context: Context): UkrainianStressifier =
+        getBaseStressifier(context).also { syncContextualStress(context, it) }
+
+    internal fun getRemoteStressifier(context: Context): UkrainianStressifier {
+        val base = getBaseStressifier(context)
+        check(stressDict != null && neuralAccentor != null)
+        return base.withoutContextualResolver()
+    }
+
+    private fun getBaseStressifier(context: Context): UkrainianStressifier {
+        stressifier?.let { return it }
         synchronized(stressLock) {
             stressifier?.let { return it }
             val appCtx = context.applicationContext
@@ -335,7 +344,7 @@ object HolosEngineHolder {
             }
 
             val overrides = getUserOverrides(appCtx)
-            return UkrainianStressifier(dict, overrides, accentor).also { stressifier = it; syncContextualStress(appCtx, it) }
+            return UkrainianStressifier(dict, overrides, accentor).also { stressifier = it }
         }
     }
 

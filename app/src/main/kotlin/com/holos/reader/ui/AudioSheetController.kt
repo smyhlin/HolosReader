@@ -34,9 +34,11 @@ import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderChapterRender
+import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderSaveException
 import com.holos.reader.remote.ReaderSaveProblem
@@ -1863,6 +1865,7 @@ class AudioSheetController(
         speed: Float,
     ) {
         offlineRenderCancel.set(false)
+        val adaptiveRequested = prefs.adaptiveVoicesEnabled
         val request = ReaderRequestCancellation { offlineRenderCancel.get() }
         remoteRenderRequest = request
         offlineSubTv.text = tr("Підключення до сервера…", "Connecting to the server…")
@@ -1874,11 +1877,16 @@ class AudioSheetController(
 
         remoteRenderWorker.execute {
             val result = runCatching {
+                if (adaptiveRequested) throw ReaderSaveException(
+                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
+                    api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
+                )
                 val cache = ReaderChapterCache(
                     TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
                 )
-                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token)) {
-                    runCatching { HolosEngineHolder.getUserOverrides(activity) }.getOrNull()
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity) }
+                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token), collectDiagnostics = true) {
+                    stressifier.stressify(it)
                 }.render(
                     cache, request, { settings.isAllowed(endpoint) },
                 ) { phase, done, total ->
@@ -1924,8 +1932,18 @@ class AudioSheetController(
             tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
         ReaderSaveProblem.CONSENT ->
             tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
-        ReaderSaveProblem.TIMED_OUT, ReaderSaveProblem.JOB_STOPPED ->
+        ReaderSaveProblem.TIMED_OUT ->
             tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.NO_SPEECH ->
+                tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
+            ReaderJobFailure.OUTPUT_LIMIT ->
+                tr("Аудіо перевищило ліміт сервера.", "The audio exceeded the server’s output limit.")
+            ReaderJobFailure.ARTIFACT_WRITE_FAILED, ReaderJobFailure.ARTIFACT_PUBLISH_FAILED ->
+                tr("Сервер не записав аудіо. Перевірте вільне місце на сервері.", "The server could not write the audio. Check its free storage.")
+            else ->
+                tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        }
         ReaderSaveProblem.INVALID_ARTIFACT ->
             tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
         ReaderSaveProblem.STORAGE ->
@@ -1941,6 +1959,12 @@ class AudioSheetController(
                 tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
             ReaderApiProblem.NETWORK ->
                 tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
+            ReaderApiProblem.PREPARED_UNAVAILABLE ->
+                tr("Сервер не підтримує збереження підготовленого тексту Reader. Оновіть сервер.", "The server does not support prepared Reader text for Save Audio. Update the server.")
+            ReaderApiProblem.PREPARATION_FAILED ->
+                tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+            ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
+                tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
             else -> when {
                 failure.api?.httpStatus == 413 ->
                     tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")

@@ -1,7 +1,6 @@
 package com.holos.reader.remote
 
 import com.holos.reader.epub.ReaderBlock
-import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.tts.NarrationPlan
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.OfflineStorageManager
@@ -20,7 +19,18 @@ internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes
     READY("chapter.wav.ready", 4096),
 }
 
-internal data class ReaderJobProgress(val completed: Int, val ready: Boolean, val terminal: Boolean)
+internal enum class ReaderJobFailure(val wireValue: String) {
+    STAGE_UNAVAILABLE("stage_unavailable"),
+    SYNTHESIS_FAILED("synthesis_failed"),
+    NO_SPEECH("no_speech"),
+    OUTPUT_LIMIT("output_limit"),
+    ARTIFACT_WRITE_FAILED("artifact_write_failed"),
+    ARTIFACT_PUBLISH_FAILED("artifact_publish_failed"),
+}
+
+internal data class ReaderJobProgress(
+    val completed: Int, val ready: Boolean, val terminal: Boolean, val failure: ReaderJobFailure?,
+)
 
 internal enum class ReaderSaveStage { DISCOVER, PREPARE, SUBMIT, POLL, WAV, INDEX, READY, VALIDATE, PUBLISH }
 internal enum class ReaderSaveOutcome { START, READY, CANCELLED, FAILED }
@@ -35,6 +45,7 @@ internal class ReaderSaveException(
     val problem: ReaderSaveProblem,
     val limit: Int = 0,
     val api: ReaderApiException? = null,
+    val jobFailure: ReaderJobFailure? = null,
 ) : IOException(problem.name)
 
 internal class ReaderChapterJob(
@@ -43,7 +54,7 @@ internal class ReaderChapterJob(
     val speed: Float,
     capabilities: ReaderCapabilities,
     val offline: ReaderOfflineVoice,
-    overrides: UserStressOverrides? = null,
+    stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
@@ -59,12 +70,12 @@ internal class ReaderChapterJob(
         if (blocks.isEmpty()) reject(ReaderSaveProblem.EMPTY)
         if (blocks.size > offline.maxBlocksPerChapter) reject(ReaderSaveProblem.BLOCK_LIMIT, offline.maxBlocksPerChapter)
         require(blockIds.first() >= 0 && blockIds.zipWithNext().all { it.first < it.second })
+        requirePreparedText(offline.voice)
         body = buildString {
-            append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed},"chapters":[{"id":$chapterIndex,"blocks":[""")
+            append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
                 if (i != 0) append(',')
-                val stress = overrides.takeIf { offline.voice.acceptsStressOverrides }
-                val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stress)
+                val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                 if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                 append("""{"id":${block.index},""")
@@ -95,6 +106,7 @@ internal class ReaderChapterCache(
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
+    private val legacyPrefix: String
     private val ids: List<Int>
 
     init {
@@ -102,30 +114,40 @@ internal class ReaderChapterCache(
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
         ids = spoken.map { it.index }
-        val hash = MessageDigest.getInstance("SHA-256")
-        fun add(value: String) {
-            val bytes = value.toByteArray(Charsets.UTF_8)
-            hash.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
-            hash.update(bytes)
+        fun cachePrefix(prepared: Boolean): String {
+            val hash = MessageDigest.getInstance("SHA-256")
+            fun add(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                hash.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                hash.update(bytes)
+            }
+            add("reader-api-v1")
+            if (prepared) {
+                add(READER_PREPARED_TEXT_MODE)
+                add(READER_PREPARATION_REVISION)
+            }
+            add(origin.address)
+            add(speed.toString())
+            for (block in spoken) {
+                add(block.index.toString())
+                add(block.text)
+            }
+            return "${bookId}_ch${chapterIndex}_${hash.digest().readerHex().take(40)}"
         }
-        add("reader-api-v1")
-        add(origin.address)
-        add(speed.toString())
-        for (block in spoken) {
-            add(block.index.toString())
-            add(block.text)
-        }
-        prefix = "${bookId}_ch${chapterIndex}_${hash.digest().readerHex().take(40)}"
+        prefix = cachePrefix(prepared = true)
+        legacyPrefix = cachePrefix(prepared = false)
     }
 
     fun find(): File? {
         if (ids.isEmpty()) return null
-        return directory.listFiles().orEmpty().asSequence()
-            .filter { it.name.length == prefix.length + 40 + ".wav.ready".length &&
-                it.name.startsWith(prefix) && it.name.endsWith(".wav.ready") }
+        val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
+        fun findWithPrefix(key: String): File? = markers.asSequence()
+            .filter { it.name.length == key.length + 40 + ".wav.ready".length && it.name.startsWith(key) }
             .sortedByDescending(File::lastModified)
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
+        // Previously downloaded audio remains playable on the device without a network request.
+        return findWithPrefix(prefix) ?: findWithPrefix(legacyPrefix)
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
@@ -172,7 +194,8 @@ internal class ReaderChapterCache(
 
 internal class ReaderChapterRender(
     private val api: ReaderApiV1,
-    private val loadOverrides: (() -> UserStressOverrides?)? = null,
+    private val collectDiagnostics: Boolean = false,
+    private val stressify: (String) -> String,
 ) {
     enum class Phase { RENDERING, DOWNLOADING }
 
@@ -187,9 +210,9 @@ internal class ReaderChapterRender(
         var submitted: ReaderChapterJob? = null
         val total = cache.spoken.size
         fun trace(result: ReaderSaveOutcome, failure: ReaderSaveException? = null) {
-            if (TtsDiagnostics.ENABLED) {
+            if (TtsDiagnostics.ENABLED && collectDiagnostics) {
                 TtsDiagnostics.readerSave(stage, result, failure?.problem, failure?.api?.problem,
-                    failure?.api?.httpStatus ?: 0, total, failure?.limit ?: 0)
+                    failure?.api?.httpStatus ?: 0, total, failure?.limit ?: 0, failure?.jobFailure)
             }
         }
         fun enter(next: ReaderSaveStage) {
@@ -206,8 +229,7 @@ internal class ReaderChapterRender(
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
             enter(ReaderSaveStage.PREPARE)
-            val overrides = if (offline.voice.acceptsStressOverrides) loadOverrides?.invoke() else null
-            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, overrides)
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)
@@ -225,7 +247,7 @@ internal class ReaderChapterRender(
                 completed = state.completed
                 progress(Phase.RENDERING, completed, job.blockIds.size)
                 if (state.ready) break
-                if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED)
+                if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
                 Thread.sleep(700)
             }
             for ((i, artifact) in ReaderChapterArtifact.entries.withIndex()) {
