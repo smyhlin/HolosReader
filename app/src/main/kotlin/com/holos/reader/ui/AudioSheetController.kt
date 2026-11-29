@@ -1910,10 +1910,25 @@ class AudioSheetController(
                 cachedOfflineReady = result.isSuccess
                 offlineBadgeTv.text = if (result.isSuccess) tr("Готово", "Ready") else tr("Повторити ›", "Retry ›")
                 offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
-                offlineSubTv.text = when {
+                val cancelled = offlineRenderCancel.get()
+                val status = when {
                     result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
-                    offlineRenderCancel.get() -> tr("Збереження скасовано", "Save cancelled")
+                    cancelled -> tr("Збереження скасовано", "Save cancelled")
                     else -> remoteSaveError(result.exceptionOrNull() as? ReaderSaveException)
+                }
+                offlineSubTv.text = status
+                if (result.isFailure && !cancelled) {
+                    if (isVisible() && playerPage.visibility == View.VISIBLE) {
+                        UiTheme.showThemedDialog(
+                            UiTheme.dialogBuilder(activity, prefs.theme)
+                                .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
+                                .setMessage(status)
+                                .setPositiveButton("OK", null),
+                            prefs.theme,
+                        )
+                    } else {
+                        Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }

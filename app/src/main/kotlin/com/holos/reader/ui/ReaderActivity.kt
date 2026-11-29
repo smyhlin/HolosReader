@@ -1387,6 +1387,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             ReaderAudioService.stop(this)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
+            miniPlayBtn.contentDescription = tr("Відтворити", "Play")
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
