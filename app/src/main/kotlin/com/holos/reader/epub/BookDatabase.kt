@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.holos.reader.web.WebArticle
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
@@ -60,6 +61,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 added_at INTEGER NOT NULL,
                 last_read_at INTEGER NOT NULL DEFAULT 0,
                 content_sha256 TEXT,
+                web_content_sha256 TEXT,
                 parser_version INTEGER NOT NULL DEFAULT 1
             )
         """)
@@ -88,6 +90,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         """)
         db.execSQL("CREATE INDEX idx_toc_spine ON toc(book_id, spine_idx)")
         db.execSQL("CREATE INDEX idx_books_sha256 ON books(content_sha256)")
+        db.execSQL("CREATE INDEX idx_books_web_content ON books(web_content_sha256)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_recent ON books(MAX(last_read_at, added_at))")
         db.execSQL("""
             CREATE TABLE bookmarks (
@@ -183,6 +186,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 7) {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(content_sha256)")
+        }
+        if (oldVersion < 8) {
+            ensureBookColumn(db, bookCols, "web_content_sha256", "TEXT")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_web_content ON books(web_content_sha256)")
         }
     }
 
@@ -422,6 +429,42 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    internal fun importReviewedArticle(article: WebArticle, title: String, selected: List<WebArticle.Block>): Pair<BookRecord, Boolean> {
+        require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
+        val markup = buildString {
+            var listTag: String? = null
+            for (block in selected) {
+                checkImportCancelled()
+                val next = when (block.kind) {
+                    WebArticle.Kind.ORDERED_ITEM -> "ol"
+                    WebArticle.Kind.UNORDERED_ITEM -> "ul"
+                    else -> null
+                }
+                if (listTag != next) {
+                    listTag?.let { append("</").append(it).append('>') }
+                    next?.let { append('<').append(it).append('>') }
+                    listTag = next
+                }
+                val tag = block.kind.tag
+                append('<').append(tag).append('>').append(xmlText(block.text)).append("</").append(tag).append('>')
+            }
+            listTag?.let { append("</").append(it).append('>') }
+        }
+        val content = MessageDigest.getInstance("SHA-256").digest(markup.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        val id = UUID.randomUUID().toString().take(12)
+        val name = "$id.epub"
+        val staged = File(booksDir, "$name.part")
+        try {
+            writeSingleChapterEpub(staged, title, markup, article.source.host, article.language,
+                article.source.toASCIIString())
+            val imported = indexLocalEpubFile(id, name, staged, title, computeFileSha256(staged), content)
+            return imported.book to (imported.status == ImportStatus.DUPLICATE)
+        } finally {
+            staged.delete()
+        }
+    }
+
     private fun findAllBySha256(sha256: String): List<BookRecord> {
         val out = ArrayList<BookRecord>()
         readableDatabase.rawQuery(
@@ -477,10 +520,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         stagedFile: File,
         displayName: String?,
         sha256: String,
+        webContent: String? = null,
     ): ImportedBook = synchronized(importIndexLock) {
         try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256)
+            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent)
         } finally {
             stagedFile.delete()
         }
@@ -492,7 +536,16 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         stagedFile: File,
         displayName: String?,
         sha256: String,
+        webContent: String?,
     ): ImportedBook {
+        if (webContent != null) {
+            val ids = readableDatabase.rawQuery(
+                "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
+            ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+            ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
+                return ImportedBook(it, ImportStatus.DUPLICATE)
+            }
+        }
         val matches = findAllBySha256(sha256)
         matches.firstOrNull { !isDetached(it) }?.let { healthy ->
             stagedFile.delete()
@@ -565,6 +618,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 put("added_at", record.addedAtMs)
                 put("last_read_at", 0L)
                 put("content_sha256", record.contentSha256)
+                put("web_content_sha256", webContent)
                 put("parser_version", record.parserVersion)
             })
 
@@ -1013,27 +1067,49 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 3
         private val importIndexLock = Any()
 
+        private fun xmlText(value: String): String = buildString {
+            value.codePoints().forEachOrdered { code ->
+                when (code) {
+                    '&'.code -> append("&amp;")
+                    '<'.code -> append("&lt;")
+                    '>'.code -> append("&gt;")
+                    9, 10, 13, in 0x20..0xD7FF, in 0xE000..0xFFFD, in 0x10000..0x10FFFF -> appendCodePoint(code)
+                }
+            }
+        }
+
         fun buildSingleChapterEpub(outFile: File, title: String, bodyText: String) {
-            fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            val paras = bodyText.split(RE_BLANK_LINES)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n") { "<p>${esc(it)}</p>" }
+            val paragraphs = bodyText.split(RE_BLANK_LINES).map(String::trim).filter(String::isNotEmpty)
+                .joinToString("\n") { "<p>${xmlText(it)}</p>" }
+            writeSingleChapterEpub(outFile, title, paragraphs, "Локальний текст", "uk")
+        }
+
+        private fun writeSingleChapterEpub(
+            outFile: File,
+            title: String,
+            markup: String,
+            creator: String,
+            language: String,
+            source: String? = null,
+        ) {
+            val escapedTitle = xmlText(title)
+            val sourceMetadata = source?.let { "<dc:source>${xmlText(it)}</dc:source>" }.orEmpty()
             val chHtml = """<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${esc(title)}</title></head>
-<body><h1>${esc(title)}</h1>$paras</body></html>"""
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>$escapedTitle</title></head>
+<body><h1>$escapedTitle</h1>$markup</body></html>"""
             val opf = """<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">urn:uuid:${UUID.randomUUID()}</dc:identifier>
-    <dc:title>${esc(title)}</dc:title>
-    <dc:creator>Локальний текст</dc:creator>
-    <dc:language>uk</dc:language>
+    <dc:title>$escapedTitle</dc:title>
+    <dc:creator>${xmlText(creator)}</dc:creator>
+    <dc:language>${xmlText(language)}</dc:language>
+    $sourceMetadata
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -1042,7 +1118,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
   <spine><itemref idref="ch1"/></spine>
 </package>"""
             val nav = """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">${esc(title)}</a></li></ol></nav></body></html>"""
+<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">$escapedTitle</a></li></ol></nav></body></html>"""
 
             ZipOutputStream(FileOutputStream(outFile)).use { zos ->
                 fun put(name: String, content: String) {

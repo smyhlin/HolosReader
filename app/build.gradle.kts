@@ -94,5 +94,6 @@ android {
 
 dependencies {
     implementation(project(":holos-onnx"))
+    implementation("org.jsoup:jsoup:1.21.2")
     testImplementation("junit:junit:4.13.2")
 }

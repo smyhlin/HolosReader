@@ -53,6 +53,9 @@ import com.holos.reader.tts.TtsModelId
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
 import com.holos.reader.update.GitHubUpdater
+import com.holos.reader.web.WebImportException
+import com.holos.reader.web.WebProblem
+import com.holos.reader.web.webImportUrl
 import java.util.concurrent.Executors
 
 /**
@@ -78,6 +81,7 @@ class LibraryActivity : Activity() {
     private lateinit var importSession: LibraryImportSession
     private var opdsDialog: OpdsLibraryDialog? = null
     private var importErrorDialog: AlertDialog? = null
+    private var articleDialog: AlertDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
     private var loadingBooks = true
@@ -332,6 +336,7 @@ class LibraryActivity : Activity() {
     override fun onDestroy() {
         opdsDialog?.close()
         importErrorDialog?.dismiss()
+        articleDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -1167,11 +1172,65 @@ class LibraryActivity : Activity() {
                     opdsDialog?.close()
                     opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
                 },
+                IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
+                    showWebUrlDialog()
+                },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
                 },
             ),
         )
+    }
+
+    private fun showWebUrlDialog() {
+        val context = UiTheme.dialogBuilder(this, prefs.theme).context
+        val colors = UiTheme.palette(prefs.theme)
+        val input = EditText(context).apply {
+            hint = "https://"
+            contentDescription = tr("URL вебсторінки", "Web page URL")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setTextColor(colors.primaryText)
+            setHintTextColor(colors.mutedText)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(4096))
+        }
+        val box = LinearLayout(context).apply {
+            setPadding(d(16), d(8), d(16), 0)
+            addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Імпорт із вебсторінки", "Import from the web"))
+            .setView(box)
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Переглянути", "Preview"), null)
+            .showThemed()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val url = try { webImportUrl(input.text.toString()) } catch (error: WebImportException) {
+                input.error = webErrorText(error)
+                return@setOnClickListener
+            }
+            if (importSession.fetchArticle(url)) {
+                autoOpenedOnce = true
+                dialog.dismiss()
+            } else showImportBusy()
+        }
+    }
+
+    private fun showArticleReview(draft: LibraryImportSession.ArticleDraft) {
+        if (articleDialog?.isShowing == true) return
+        articleDialog = showWebArticleReview(this, prefs.theme, draft,
+            onCancel = { importSession.discardArticle(draft) },
+            onImport = { importSession.importArticle(draft).also { if (!it) showImportBusy() } })
+    }
+
+    private fun webErrorText(error: WebImportException): String = when (error.problem) {
+        WebProblem.URL -> tr("Введіть адресу HTTPS без облікових даних.", "Enter an HTTPS URL without credentials.")
+        WebProblem.OFFLINE -> tr("Не вдалося знайти сайт. Перевірте мережу й адресу.", "Could not reach the site. Check the network and address.")
+        WebProblem.TLS -> tr("Не вдалося перевірити захищене підключення.", "Could not verify the secure connection.")
+        WebProblem.TIMEOUT -> tr("Час очікування сайту минув.", "The site took too long to respond.")
+        WebProblem.HTTP -> tr("Сайт повернув помилку ${error.httpStatus}.", "The site returned HTTP ${error.httpStatus}.")
+        WebProblem.TOO_LARGE -> tr("Вміст завеликий для імпорту.", "The content is too large to import.")
+        WebProblem.UNSUPPORTED -> tr("Не знайдено придатної статті.", "No readable article was found.")
+        WebProblem.NETWORK -> tr("Не вдалося завантажити вміст через HTTPS.", "Could not fetch the content over HTTPS.")
     }
 
     private fun showPasteTextDialog() {
@@ -1553,11 +1612,29 @@ class LibraryActivity : Activity() {
         }
         importStatus.contentDescription = if (state.cancelling) importStatus.text else
             tr("Імпортовано: ${progress.completed}", "Imported: ${progress.completed}") + progress.name?.let { ". $it" }.orEmpty()
-        val outcome = importSession.consumeOutcome() ?: return
+        if (state.running) return
+        val outcome = importSession.consumeOutcome()
+        if (outcome == null) {
+            importSession.articleDraft?.let(::showArticleReview)
+            return
+        }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
+            outcome.webError != null -> {
+                importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Не вдалося завантажити сторінку", "Could not load the page"))
+                    .setMessage(webErrorText(outcome.webError))
+                    .setPositiveButton(tr("Спробувати ще раз", "Try again")) { _, _ -> if (!importSession.retry(outcome.attemptId)) showImportBusy() }
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+                    .showThemed()
+            }
             outcome.batch != null -> showBatchImportResult(outcome.batch)
+            outcome.book != null && outcome.duplicate && !outcome.cancelled -> {
+                Toast.makeText(this, tr("Цей текст уже є в бібліотеці.", "This text is already in your library."), Toast.LENGTH_LONG).show()
+                openBook(outcome.book)
+            }
             outcome.book != null && !outcome.cancelled -> openBook(outcome.book)
             outcome.book != null -> Toast.makeText(this, tr("Книгу вже додано до бібліотеки", "The book was already added to your library"), Toast.LENGTH_LONG).show()
             outcome.cancelled -> Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
