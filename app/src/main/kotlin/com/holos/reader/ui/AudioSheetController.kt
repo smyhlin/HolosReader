@@ -1875,7 +1875,9 @@ class AudioSheetController(
                 val cache = ReaderChapterCache(
                     TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
                 )
-                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token)).render(
+                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token)) {
+                    runCatching { HolosEngineHolder.getUserOverrides(activity) }.getOrNull()
+                }.render(
                     cache, request, { settings.isAllowed(endpoint) },
                 ) { phase, done, total ->
                     activity.runOnUiThread {

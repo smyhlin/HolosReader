@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.g2p.UserStressOverrides
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InterruptedIOException
@@ -150,6 +151,47 @@ class ReaderApiV1Test {
         assertFalse(reply.instanceFollowRedirects)
         assertEquals(listOf(-1f, 0f, 32767 / 32768f), samples)
         assertEquals("""{"text":"Line\u000a\"quote\"","voice":"fixture","speed":1.25}""", reply.sent.toString("UTF-8"))
+    }
+
+    @Test
+    fun liveBlockSendsUkrainianNumbersDatesRanksAndHolosStressOverrides() {
+        val cases = listOf(
+            "holos-uk" to "Замо́к.",
+            "supertonic-3-F1" to "За́мок.",
+        )
+        for ((voice, expectedStress) in cases) {
+            val reply = pcmReply(byteArrayOf(1, 2))
+            val caps = ReaderCapabilities(2000, ReaderVoice(voice, "recipe", "cpu", 24_000), null)
+            val overrides = UserStressOverrides().apply { loadFromText("замок=Замо+к") }
+            val api = ReaderApiV1(origin, null) { reply }
+            var samples = 0
+            assertTrue(api.streamBlock(
+                caps, "ранг IV, ранг FF. 11% — 21:00. 22.08.2025. За+мок.", 1f,
+                ReaderRequestCancellation(), overrides, { true }, { true },
+            ) { samples += it.size })
+            assertEquals(1, samples)
+            val expected = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
+                "двадцять другого серпня дві тисячі двадцять п'ятого року. $expectedStress"
+            assertEquals(
+                """{"text":${readerJsonQuote(expected)},"voice":"$voice","speed":1.0}""",
+                reply.sent.toString("UTF-8"),
+            )
+        }
+    }
+
+    @Test
+    fun liveBlockSplitsAfterNormalizationAndStopsBeforeNextRequest() {
+        val caps = ReaderCapabilities(32, ReaderVoice("holos-uk", "recipe", "cpu", 24_000), null)
+        val replies = mutableListOf<Reply>()
+        val api = ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2)).also(replies::add) }
+        assertFalse(api.streamBlock(
+            caps, "22.08.2025. Наступне речення.", 1f, ReaderRequestCancellation(), null,
+            { replies.isEmpty() }, { true },
+        ) {})
+        assertEquals(1, replies.size)
+        assertTrue(replies.single().sent.toString("UTF-8").contains("двадцять другого серпня"))
+        assertTrue(api.streamBlock(caps, "* * *", 1f, ReaderRequestCancellation(), null, { true }, { true }) {})
+        assertEquals(1, replies.size)
     }
 
     @Test

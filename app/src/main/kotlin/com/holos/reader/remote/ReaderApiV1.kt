@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -82,6 +83,25 @@ internal class ReaderApiV1(
             }
             readCapabilities(input.readLimited(64 * 1024))
         }
+
+    fun streamBlock(
+        capabilities: ReaderCapabilities,
+        text: String,
+        speed: Float,
+        cancel: ReaderRequestCancellation,
+        overrides: UserStressOverrides?,
+        awaitPlayback: () -> Boolean,
+        maySendText: () -> Boolean,
+        onPcm: (FloatArray) -> Unit,
+    ): Boolean {
+        cancel.check()
+        val stress = overrides.takeIf { capabilities.live.acceptsStressOverrides }
+        for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stress)) {
+            if (!awaitPlayback()) return false
+            stream(capabilities, segment, speed, cancel, maySendText, onPcm)
+        }
+        return true
+    }
 
     fun stream(
         capabilities: ReaderCapabilities,

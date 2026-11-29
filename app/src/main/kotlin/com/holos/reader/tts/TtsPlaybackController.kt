@@ -16,6 +16,7 @@ import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.acceptsStressOverrides
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.BionicTextHelper
 import java.io.File
@@ -657,29 +658,25 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     fail(IllegalStateException("Audio focus unavailable"))
                     return@Thread
                 }
+                val overrides = if (capabilities.live.acceptsStressOverrides) {
+                    runCatching { HolosEngineHolder.getUserOverrides(appContext) }.getOrNull()
+                } else null
                 var i = startIdx
                 while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                     val block = blocks[i]
                     if (block.isSpeakable) {
                         var speechFrames = 0L
-                        val text = block.text
-                        var start = 0
-                        while (start < text.length) {
-                            if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                        val delivered = api.streamBlock(
+                            capabilities, block.text, speed, request, overrides,
+                            awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
+                            maySendText = { settings.isAllowed(endpoint) },
+                        ) { pcm ->
+                            request.check()
                             check(settings.isAllowed(endpoint))
-                            val points = text.codePointCount(start, text.length).coerceAtMost(capabilities.maxTextCodePoints)
-                            val end = text.offsetByCodePoints(start, points)
-                            val segment = text.substring(start, end)
-                            if (segment.isNotBlank()) {
-                                api.stream(capabilities, segment, speed, request, { settings.isAllowed(endpoint) }) { pcm ->
-                                    request.check()
-                                    check(settings.isAllowed(endpoint))
-                                    speechFrames += pcm.size
-                                    offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
-                                }
-                            }
-                            start = end
+                            speechFrames += pcm.size
+                            offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
                         }
+                        if (!delivered) return@Thread
                         if (speechFrames > 0) {
                             val pause = FloatArray(rate * 260 / 1000)
                             producedSamplesAtomic.addAndGet(speechFrames + pause.size)
@@ -690,7 +687,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     val loopStart = abLoopStart
                     val loopEnd = abLoopEnd
                     i = if (loopStart in blocks.indices && loopEnd >= loopStart && i >= loopEnd &&
-                        (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { blocks[it].isSpeakable }
+                        (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { NarrationPlan.isSpoken(blocks[it]) }
                     ) loopStart else i + 1
                 }
                 if (isCurrent(gen, sessionCancel)) offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)

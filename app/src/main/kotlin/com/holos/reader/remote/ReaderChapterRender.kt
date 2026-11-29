@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.tts.NarrationPlan
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.OfflineStorageManager
@@ -24,6 +25,7 @@ internal class ReaderChapterJob(
     val speed: Float,
     capabilities: ReaderCapabilities,
     val offline: ReaderOfflineVoice,
+    overrides: UserStressOverrides? = null,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
@@ -39,7 +41,9 @@ internal class ReaderChapterJob(
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
                 if (i != 0) append(',')
-                val segments = splitReaderChapterText(block.text, capabilities.maxTextCodePoints, offline.maxSegmentsPerBlock)
+                val stress = overrides.takeIf { offline.voice.acceptsStressOverrides }
+                val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stress)
+                require(segments.size in 1..offline.maxSegmentsPerBlock)
                 append("""{"id":${block.index},""")
                 if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
                 else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
@@ -52,23 +56,6 @@ internal class ReaderChapterJob(
         require(body.size <= offline.maxRequestBytes)
         requestSha256 = sha256(body)
     }
-}
-
-private fun splitReaderChapterText(text: String, maxPoints: Int, maxSegments: Int): List<String> {
-    require(text.isNotBlank())
-    val total = text.codePointCount(0, text.length)
-    require(total.toLong() <= maxPoints.toLong() * maxSegments)
-    val segments = ArrayList<String>()
-    var start = 0
-    var remaining = total
-    while (remaining > 0) {
-        val points = minOf(remaining, maxPoints)
-        val end = text.offsetByCodePoints(start, points)
-        text.substring(start, end).takeIf(String::isNotBlank)?.let(segments::add)
-        remaining -= points
-        start = end
-    }
-    return segments
 }
 
 internal fun ByteArray.readerHex(): String = joinToString("") { "%02x".format(it) }
@@ -159,7 +146,10 @@ internal class ReaderChapterCache(
     fun stage(): File = Files.createTempDirectory(directory.toPath(), ".reader-audio-").toFile()
 }
 
-internal class ReaderChapterRender(private val api: ReaderApiV1) {
+internal class ReaderChapterRender(
+    private val api: ReaderApiV1,
+    private val loadOverrides: (() -> UserStressOverrides?)? = null,
+) {
     enum class Phase { RENDERING, DOWNLOADING }
 
     fun render(
@@ -170,7 +160,8 @@ internal class ReaderChapterRender(private val api: ReaderApiV1) {
     ): File {
         val capabilities = api.discover(cancel)
         val offline = capabilities.offline ?: error("The server did not advertise Save Audio")
-        val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline)
+        val overrides = if (offline.voice.acceptsStressOverrides) loadOverrides?.invoke() else null
+        val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, overrides)
         val stage = cache.stage()
         var attempted = false
         try {
