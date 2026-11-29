@@ -12,6 +12,11 @@ import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 import java.io.StringWriter
 
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
@@ -23,6 +28,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyOffline: Boolean = false
     private var expectFlash: Boolean = false
     private var expectCombined: Boolean = false
+    private var fixtureCa: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -37,6 +43,7 @@ class RegressionInstrumentation : Instrumentation() {
         verifyOffline = arguments?.getString("verifyOfflineSeek") == "yes"
         expectFlash = arguments?.getString("expectFlashSr") == "yes"
         expectCombined = arguments?.getString("expectAdaptiveFlashSr") == "yes"
+        fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         start()
     }
 
@@ -85,7 +92,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderExternalOfflineSeek.verify(targetContext)
         }) else externalAdaptive?.let { (origin, legacy) ->
             listOf(Case(ReaderExternalAdaptiveInstrumentedTest::class.java.name, "verifiesNativeAdaptivePlayAndSave") {
-                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy, stageOffline, expectFlash, expectCombined)
+                withTemporaryFixtureTrust {
+                    ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy, stageOffline, expectFlash, expectCombined)
+                }
             })
         } ?: externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
@@ -130,4 +139,23 @@ class RegressionInstrumentation : Instrumentation() {
             })
         })
     }
+    private fun withTemporaryFixtureTrust(action: () -> Unit) {
+        val encoded = fixtureCa ?: return action()
+        require(encoded.length in 1..4096)
+        val ca = CertificateFactory.getInstance("X.509").generateCertificate(java.util.Base64.getDecoder().decode(encoded).inputStream())
+        val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("temporary-fixture", ca)
+        }
+        val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(store) }
+        val tls = SSLContext.getInstance("TLS").apply { init(null, managers.trustManagers, null) }
+        val original = HttpsURLConnection.getDefaultSSLSocketFactory()
+        try {
+            HttpsURLConnection.setDefaultSSLSocketFactory(tls.socketFactory)
+            action()
+        } finally {
+            HttpsURLConnection.setDefaultSSLSocketFactory(original)
+        }
+    }
+
 }
