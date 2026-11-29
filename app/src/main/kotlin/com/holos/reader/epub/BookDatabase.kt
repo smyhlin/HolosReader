@@ -641,7 +641,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     tocStmt.clearBindings()
                     tocStmt.bindString(1, record.id)
                     tocStmt.bindLong(2, ord.toLong())
-                    tocStmt.bindString(3, t.title)
+                    tocStmt.bindString(3, if (t.generatedTitle) "" else t.title)
                     tocStmt.bindString(4, t.href)
                     tocStmt.bindLong(5, t.spineIndex.toLong())
                     tocStmt.bindLong(6, t.depth.toLong())
@@ -784,28 +784,73 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /**
+     * Older indexes stored fallback labels as ordinary titles. Reparse the local package and
+     * require every indexed row to match its generated counterpart before changing any title.
+     * This touches the TOC label only and leaves navigation, progress and audio identities intact.
+     */
+    internal fun reconcileTocTitles(book: BookRecord) {
+        if (book.parserVersion >= CURRENT_PARSER_VERSION) return
+        synchronized(importIndexLock) {
+            val latest = getBook(book.id) ?: return
+            if (latest.parserVersion >= CURRENT_PARSER_VERSION || isDetached(latest)) return
+            val db = writableDatabase
+            val mightBeGenerated = db.rawQuery(
+                "SELECT 1 FROM toc WHERE book_id=? AND ord=0 AND title='Розділ 1' AND spine_idx=0 AND depth=0",
+                arrayOf(latest.id),
+            ).use { it.moveToFirst() }
+            val generated = if (mightBeGenerated) {
+                val toc = EpubStreamingParser.parsePackage(getBookFile(latest)).toc
+                toc.takeIf { it.isNotEmpty() && it.all(TocEntry::generatedTitle) }.orEmpty()
+            } else emptyList()
+            val matches = generated.isNotEmpty() && db.rawQuery(
+                "SELECT title, href, spine_idx, depth, fragment, ord FROM toc WHERE book_id=? ORDER BY ord",
+                arrayOf(latest.id),
+            ).use { rows ->
+                generated.all { entry ->
+                    rows.moveToNext() && rows.getString(0) == entry.title && rows.getString(1) == entry.href &&
+                        rows.getInt(2) == entry.spineIndex && rows.getInt(3) == entry.depth && rows.isNull(4) &&
+                        rows.getInt(5) == entry.spineIndex
+                } && !rows.moveToNext()
+            }
+            db.beginTransaction()
+            try {
+                if (matches) {
+                    db.update("toc", ContentValues().apply { put("title", "") }, "book_id=?", arrayOf(latest.id))
+                }
+                db.update("books", ContentValues().apply { put("parser_version", CURRENT_PARSER_VERSION) },
+                    "id=?", arrayOf(latest.id))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
     /** Return the indexed chapter title verbatim; the reader localizes a missing title. */
     fun getChapterTitle(bookId: String, spineIdx: Int): String? {
         readableDatabase.rawQuery(
             "SELECT title FROM toc WHERE book_id=? AND spine_idx=? ORDER BY ord ASC LIMIT 1",
             arrayOf(bookId, spineIdx.toString())
         ).use { c ->
-            if (c.moveToFirst()) return c.getString(0)
+            if (c.moveToFirst()) return c.getString(0).takeIf(String::isNotEmpty)
         }
         return null
     }
 
-    fun queryToc(bookId: String, filter: String = ""): List<TocEntry> {
+    fun queryToc(bookId: String, filter: String = "", generatedPrefix: String = "Розділ "): List<TocEntry> {
         val out = ArrayList<TocEntry>(256)
+        val displayTitle = "CASE WHEN t.title='' THEN ? || (t.spine_idx + 1) ELSE t.title END"
         val query = """
-            SELECT t.title, t.href, t.spine_idx, t.depth, t.fragment, s.href
+            SELECT $displayTitle, t.href, t.spine_idx, t.depth, t.fragment, s.href, t.title=''
             FROM toc t
             LEFT JOIN spine s ON s.book_id=t.book_id AND s.idx=t.spine_idx
             WHERE t.book_id=?
         """.trimIndent()
         val sql = if (filter.isBlank()) "$query ORDER BY t.ord ASC"
-            else "$query AND t.title LIKE ? ESCAPE '\\' ORDER BY t.ord ASC"
-        val args = if (filter.isBlank()) arrayOf(bookId) else arrayOf(bookId, "%${escapeLike(filter.trim())}%")
+            else "$query AND ($displayTitle) LIKE ? ESCAPE '\\' ORDER BY t.ord ASC"
+        val args = if (filter.isBlank()) arrayOf(generatedPrefix, bookId)
+            else arrayOf(generatedPrefix, bookId, generatedPrefix, "%${escapeLike(filter.trim())}%")
         readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
                 val fullHref = c.getString(1)
@@ -816,7 +861,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     val prefix = "$path#"
                     fullHref.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.takeIf { it.isNotBlank() }
                 }
-                out.add(TocEntry(c.getString(0), fullHref, c.getInt(2), c.getInt(3), fragment = fragment))
+                out.add(TocEntry(c.getString(0), fullHref, c.getInt(2), c.getInt(3), fragment = fragment, generatedTitle = c.getInt(6) != 0))
             }
         }
         return out
@@ -1069,7 +1114,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private const val DB_NAME = "holos_reader.db"
         private const val DB_VERSION = 8
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
-        const val CURRENT_PARSER_VERSION = 3
+        const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
 
         private fun xmlText(value: String): String = buildString {

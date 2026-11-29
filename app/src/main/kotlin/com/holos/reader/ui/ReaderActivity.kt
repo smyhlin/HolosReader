@@ -930,8 +930,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         val targetChapter = index.coerceIn(0, b.chapterCount - 1)
         val spineItem = db.getSpineItem(b.id, targetChapter) ?: return
-        val targetTitle = db.getChapterTitle(b.id, targetChapter)
-
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
         controller.stop()
@@ -939,6 +937,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshBookScrubberUi()
         val loadGen = chapterLoadGen.incrementAndGet()
         bgExecutor.execute {
+            // A malformed or missing legacy package label should not prevent reading its chapter.
+            runCatching { db.reconcileTocTitles(b) }
             val (parsedChapter, nextLinear, previousLinear) = try {
                 val parsed = session.borrowZip { z ->
                     EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
@@ -950,6 +950,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 android.util.Log.w("ReaderActivity", "Failed to load chapter $targetChapter", error)
                 Triple(null, null, null)
             }
+            val targetTitle = db.getChapterTitle(b.id, targetChapter)
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.blocks
@@ -1411,7 +1412,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun showTocDialog() {
         val b = book ?: return
-        var entries: List<TocEntry> = db.queryToc(b.id)
+        var entries: List<TocEntry> = db.queryToc(b.id, generatedPrefix = tr("Розділ ", "Chapter "))
         val searchBox = EditText(this).apply {
             hint = tr("Пошук серед ${entries.size} розділів (напр., 4250)…", "Search ${entries.size} chapters (e.g. 4250)…")
             setPadding(d(14), d(10), d(14), d(10))
@@ -1441,7 +1442,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                entries = db.queryToc(b.id, s?.toString().orEmpty())
+                entries = db.queryToc(b.id, s?.toString().orEmpty(), tr("Розділ ", "Chapter "))
                 tocAdapter.notifyDataSetChanged()
             }
             override fun afterTextChanged(s: Editable?) {}

@@ -44,6 +44,7 @@ object BookDatabaseInstrumentedTests {
             case("explicitRelinkRejectsMismatchAndRestoresOriginal", ::explicitRelinkRejectsMismatchAndRestoresOriginal),
             case("concurrentIdenticalImportsCreateOneBook", ::concurrentIdenticalImportsCreateOneBook),
             case("freshAndUpgradedLibrariesKeepTheContentHashIndex", ::freshAndUpgradedLibrariesKeepTheContentHashIndex),
+            case("reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles", ::reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles),
         )
     }
 
@@ -104,6 +105,29 @@ object BookDatabaseInstrumentedTests {
             store.remove(feed)
             ensure(store.sources().isEmpty(), "Unsubscribe removes the feed")
         }
+    }
+
+    private fun reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles(f: Fixture) {
+        fun import(authored: Boolean): BookRecord {
+            val bytes = epubBytes(title = if (authored) "Authored" else "Generated", authoredFallbackLabels = authored,
+                navigation = authored)
+            return ByteArrayInputStream(bytes).use { f.db.importAcquiredEpub(it, "chapter.epub") }
+        }
+        val authored = import(true)
+        val generated = import(false)
+        val sqlite = f.db.writableDatabase
+        sqlite.execSQL("UPDATE books SET parser_version=3")
+        sqlite.execSQL("UPDATE toc SET title='Розділ ' || (spine_idx+1) WHERE book_id=?", arrayOf(generated.id))
+        for (book in listOf(authored, generated)) f.db.reconcileTocTitles(checkNotNull(f.db.getBook(book.id)))
+
+        equal(listOf("Розділ 1", "Розділ 2"), f.db.queryToc(authored.id, generatedPrefix = "Chapter ").map { it.title },
+            "Authored titles that look like fallback labels must remain unchanged")
+        equal(listOf("Chapter 1", "Chapter 2"), f.db.queryToc(generated.id, generatedPrefix = "Chapter ").map { it.title },
+            "Legacy spine fallback labels should be localized")
+        equal(listOf("Chapter 2"), f.db.queryToc(generated.id, "Chapter 2", "Chapter ").map { it.title },
+            "Search should use the displayed fallback label")
+        equal(null, f.db.getChapterTitle(generated.id, 0), "Reader must generate the localized chapter heading")
+        equal("Розділ 1", f.db.getChapterTitle(authored.id, 0), "Reader must preserve the authored heading")
     }
 
     private fun validUriImportDeduplicatesAndIndexes(f: Fixture) {
@@ -406,7 +430,12 @@ object BookDatabaseInstrumentedTests {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /** Independent EPUB fixture, deliberately not produced by the app's EPUB builder. */
-    private fun epubBytes(title: String = "Regression Novel", emptySpine: Boolean = false): ByteArray {
+    private fun epubBytes(
+        title: String = "Regression Novel",
+        emptySpine: Boolean = false,
+        authoredFallbackLabels: Boolean = false,
+        navigation: Boolean = true,
+    ): ByteArray {
         val result = ByteArrayOutputStream()
         ZipOutputStream(result).use { zip ->
             fun entry(name: String, text: String, stored: Boolean = false) {
@@ -446,10 +475,12 @@ object BookDatabaseInstrumentedTests {
                   <spine>$spine</spine>
                 </package>
             """.trimIndent())
-            entry("OEBPS/nav.xhtml", """
+            val first = if (authoredFallbackLabels) "Розділ 1" else "First"
+            val second = if (authoredFallbackLabels) "Розділ 2" else "Second"
+            if (navigation) entry("OEBPS/nav.xhtml", """
                 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
                   <body><nav epub:type="toc"><ol>
-                    <li><a href="one.xhtml">First</a></li><li><a href="two.xhtml">Second</a></li>
+                    <li><a href="one.xhtml">$first</a></li><li><a href="two.xhtml">$second</a></li>
                   </ol></nav></body>
                 </html>
             """.trimIndent())

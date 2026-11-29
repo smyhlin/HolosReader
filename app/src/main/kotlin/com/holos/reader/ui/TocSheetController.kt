@@ -379,11 +379,13 @@ class TocSheetController(
         invalidateSearch()
         val generation = searchGeneration
         val chapter = currentChapter
+        val generatedPrefix = tr("Розділ ", "Chapter ")
         listView.isEnabled = false
         showListMessage(AppStrings.t(activity, "Пошук розділів…", "Finding chapters…").takeIf { tocRows.isEmpty() })
         searchTask = searchWorker.submit {
             val result = try {
-                val entries = db.queryToc(b.id, filter)
+                runCatching { db.reconcileTocTitles(b) }
+                val entries = db.queryToc(b.id, filter, generatedPrefix)
                 buildList<RowItem> {
                     var markerInserted = false
                     for (entry in entries) {
