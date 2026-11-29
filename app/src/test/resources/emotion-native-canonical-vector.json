@@ -1,0 +1,135 @@
+{
+  "syntheticLiveUtf8": "{\"emotionPreparedBlockVersion\":1,\"textMode\":\"reader-prepared-v1\",\"preparationRevision\":\"reader-prepared-test-r1\",\"emotionRecipe\":\"emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733\",\"baseSpeedMilli\":1150,\"chapter\":0,\"block\":7,\"segments\":[{\"text\":\"Мені́ було́ ду́же стра́шно.\",\"voice\":\"holos-uk\",\"recipe\":\"holos-fp32-speaker84-r2\",\"sentenceEnd\":true},{\"text\":\"Я пові́льно відчини́в две́рі.\",\"voice\":\"holos-uk-speaker43\",\"recipe\":\"holos-fp32-speaker43-r2\",\"sentenceEnd\":false},{\"text\":\"Там ніхто́ не говори́в.\",\"voice\":\"holos-uk\",\"recipe\":\"holos-fp32-speaker84-r2\",\"sentenceEnd\":false}]}",
+  "syntheticSaveUtf8": "{\"config\":{\"emotionPreparedBlockVersion\":1,\"textMode\":\"reader-prepared-v1\",\"preparationRevision\":\"reader-prepared-test-r1\",\"emotionRecipe\":\"emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733\",\"baseSpeedMilli\":1150,\"pacingInputPlanSha256\":\"6f4452d8a2d84aced386c6a37845eaf3d2bcf8f7a4343af6f2a2544bdcc5a45d\"},\"chapters\":[{\"id\":0,\"blocks\":[{\"id\":7,\"segments\":[{\"text\":\"Мені́ було́ ду́же стра́шно.\",\"voice\":\"holos-uk\",\"recipe\":\"holos-fp32-speaker84-r2\",\"sentenceEnd\":true},{\"text\":\"Я пові́льно відчини́в две́рі.\",\"voice\":\"holos-uk-speaker43\",\"recipe\":\"holos-fp32-speaker43-r2\",\"sentenceEnd\":false},{\"text\":\"Там ніхто́ не говори́в.\",\"voice\":\"holos-uk\",\"recipe\":\"holos-fp32-speaker84-r2\",\"sentenceEnd\":false}]}]},{\"id\":2,\"blocks\":[{\"id\":8,\"segments\":[{\"text\":\"Я таки́й ра́дий, що ти прийшо́в!\",\"voice\":\"holos-uk-speaker43\",\"recipe\":\"holos-fp32-speaker43-r2\",\"sentenceEnd\":true},{\"text\":\"Наре́шті поба́чили со́нце. У дру́гому ро́ці.\",\"voice\":\"holos-uk\",\"recipe\":\"holos-fp32-speaker84-r2\",\"sentenceEnd\":false}]}]}]}",
+  "recipe": "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733",
+  "receipt": {
+    "trustedLoopbackHttps": true,
+    "authRequired": true,
+    "legacyModesPcmFrames": [
+      35640,
+      35640,
+      32640,
+      71280,
+      65280
+    ],
+    "safeOverLimitAndInvalidRejections": true,
+    "actualStreamAbortAndNextPcmMs": 3019.685,
+    "busyResponsesAfterAbort": 10,
+    "noPartialFailedOfflineChapter": true,
+    "offlineCancelledUnavailable": true,
+    "exactRetry202VsChangedConflict409": true,
+    "negotiated": {
+      "channels": 1,
+      "emotionPreparedBlockVersion": 1,
+      "emotionRecipe": "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733",
+      "experimental": true,
+      "format": "pcm_s16le",
+      "maxJobBlocks": 64,
+      "maxJobChapters": 16,
+      "maxJobRequestBytes": 2097152,
+      "maxLiveRequestBytes": 16384,
+      "maxReadyReceiptBytes": 65536,
+      "maxSegmentsPerBlock": 8,
+      "maxTokensIncludingSpecials": 128,
+      "option": "emotion-pacing-f16-block-v1",
+      "sampleRate": 24000,
+      "textMode": "reader-prepared-v1",
+      "voices": [
+        {
+          "backend": "ort-cpu",
+          "recipe": "holos-fp32-speaker84-r2",
+          "voice": "holos-uk"
+        },
+        {
+          "backend": "ort-cpu",
+          "recipe": "holos-fp32-speaker43-r2",
+          "voice": "holos-uk-speaker43"
+        }
+      ]
+    },
+    "live": [
+      {
+        "chapter": 0,
+        "block": 7,
+        "blockInputSha256": "031391b946826d0a9f6a121088966ba173d2e28f74d23bcff83ebaef6d50c4c5",
+        "joinedTextSha256": "053a70d9ec23d5498b689a5d9a9c7a369618eec3b63834b55188b847cfc06320",
+        "blockDecisionSha256": "fe0e7dc13b123eb2261a769acdc363d90ab9d552fcf46fd0b161084bcefda517",
+        "effectiveSpeedMilli": 1219,
+        "sentencePauseMs": 130,
+        "firstPcmHttpMs": 704.877,
+        "livePcmSha256": "e3e1999e3db65219dbe4431102ebc6e28efff3a54925b1fb9b9f0afc837d0988",
+        "liveRequestSha256": "95751d8daa49218efe829cad927b5a83d0bb62350b17484e813fc0dcbd8029f5"
+      },
+      {
+        "chapter": 2,
+        "block": 8,
+        "blockInputSha256": "78aacc55a536bd39b169159573401cfb7e1555294f544a0f5791098853948f75",
+        "joinedTextSha256": "90e1b7265926f76618dab666139f3c7228c2390d060e9a797602454788934c14",
+        "blockDecisionSha256": "cfc336b394937279ff2f2ce7d5e42f2c635bd6ef31c8f1e450d3c0ad30a2bf23",
+        "effectiveSpeedMilli": 1196,
+        "sentencePauseMs": 160,
+        "firstPcmHttpMs": 750.556,
+        "livePcmSha256": "c22030f80e036c9dd8e9fc85573b304e2fea138986ac02f1cb447f4d3a2fe8d1",
+        "liveRequestSha256": "21e726461c9eec813d794c2bffdf4d8b0f6b6f1cd6d71ae2aafd0df9db028d49"
+      }
+    ],
+    "submit": {
+      "baseSpeedMilli": 1150,
+      "emotionPreparedBlockVersion": 1,
+      "emotionRecipe": "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733",
+      "pacingInputPlanSha256": "6f4452d8a2d84aced386c6a37845eaf3d2bcf8f7a4343af6f2a2544bdcc5a45d",
+      "recipe": "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733",
+      "requestSha256": "e21649661353cdba6f3a5f79f4da1c97fc69bda91e88eb811d79e6b8af058e5d",
+      "sampleRate": 24000,
+      "textMode": "reader-prepared-v1"
+    },
+    "chapterReceipts": [
+      {
+        "artifacts": [
+          {
+            "bytes": 235004,
+            "name": "chapter.wav",
+            "sha256": "02c171fae3cd328f078f3ac6c3ca1068916f13cc0310ad294f1a99cbf05c6f23"
+          },
+          {
+            "bytes": 11,
+            "name": "chapter.wav.idx",
+            "sha256": "8511cda054ca900acb79bf26ee814286225e2962a0f632b5d09feebbc7314a56"
+          },
+          {
+            "bytes": 57,
+            "name": "chapter.wav.ready",
+            "sha256": "521ed328f62c0fba113a99e18ddc04dbf90edd7b93b0f70fa58ff90ae9308473"
+          }
+        ],
+        "chapter": 0,
+        "receiptSha256": "a69135a7aab866b26d043d22bfcb87afd2515883ce8e1e43b664ad1b6d276e7d",
+        "sampleRate": 24000
+      },
+      {
+        "artifacts": [
+          {
+            "bytes": 234044,
+            "name": "chapter.wav",
+            "sha256": "ba74c4a590da3039d1c984f3e9ef5df8eb0341b1b56be02d08579e7bcb9d8546"
+          },
+          {
+            "bytes": 11,
+            "name": "chapter.wav.idx",
+            "sha256": "cceb7019a5b2027bd22fbf7f43bdf2dfeb534ad58f2b6e78b1060d03c7effd1d"
+          },
+          {
+            "bytes": 57,
+            "name": "chapter.wav.ready",
+            "sha256": "09834f4a0a14f92d5cabcc27620d8b4bf91c6bc979e39f2f92d0d9b95bf23fb2"
+          }
+        ],
+        "chapter": 2,
+        "receiptSha256": "180a35616bc90c8f809b2faf604ac37c810bc5c84327cdbbb778f33f932e29b4",
+        "sampleRate": 24000
+      }
+    ],
+    "pacingPlanSha256": "8be328d47b93293055a3598e72dc82f65f28039f52d4b2e11fba7c46d5b2c948",
+    "finalReceiptSha256": "19043c5940e031efea5738a5127d6805b4eac21dff2f0224309dbe1053775305"
+  }
+}

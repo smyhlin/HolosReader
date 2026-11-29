@@ -317,7 +317,7 @@ internal class ReaderApiV1(
         if (mode != READER_PREPARED_TEXT_MODE) throw ReaderApiException(ReaderApiProblem.PREPARED_UNAVAILABLE)
     }
 
-    private fun <T> request(
+    internal fun <T> request(
         path: String,
         accept: String,
         body: ByteArray?,
@@ -326,12 +326,15 @@ internal class ReaderApiV1(
         method: String = if (body == null) "GET" else "POST",
         successCode: Int = 200,
         allowMissing: Boolean = false,
+        readTimeoutMillis: Int? = null,
         read: (HttpURLConnection, InputStream) -> T,
     ): T {
         try {
             cancel.check()
             check(body == null || maySendText()) { "Remote narration consent is required" }
             val requestUrl = origin.uri.resolve(path)
+            require(path.startsWith('/') && !path.startsWith("//") &&
+                requestUrl.scheme == origin.uri.scheme && requestUrl.rawAuthority == origin.uri.rawAuthority)
             val connection = if (origin.isPrivateLanHttp) {
                 requireNotNull(context) { "LAN transport requires an Android context" }
                 LanReaderHttpConnection(requestUrl) { address -> androidDirectLanSocket(context, address) }
@@ -342,7 +345,7 @@ internal class ReaderApiV1(
                 cancel.attach(connection)
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 8_000
-                connection.readTimeout = if (path == "/v1/synthesize") 130_000 else 12_000
+                connection.readTimeout = readTimeoutMillis ?: if (path == "/v1/synthesize") 130_000 else 12_000
                 connection.useCaches = false
                 connection.requestMethod = method
                 connection.setRequestProperty("Accept", accept)

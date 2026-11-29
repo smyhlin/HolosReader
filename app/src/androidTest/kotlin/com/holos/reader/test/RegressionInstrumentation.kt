@@ -8,6 +8,7 @@ import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
+import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
@@ -17,6 +18,7 @@ import java.io.StringWriter
 class RegressionInstrumentation : Instrumentation() {
     private var externalNsd: Pair<String, String>? = null
     private var externalAdaptive: Pair<String, String?>? = null
+    private var emotionLab: String? = null
     private var stageOffline: Boolean = false
     private var verifyOffline: Boolean = false
     private var expectFlash: Boolean = false
@@ -30,6 +32,7 @@ class RegressionInstrumentation : Instrumentation() {
         arguments?.getString("externalAdaptiveOrigin")?.takeIf { it.isNotBlank() }?.let {
             externalAdaptive = it to arguments?.getString("externalAdaptiveLegacyOrigin")
         }
+        emotionLab = arguments?.getString("externalEmotionLabOrigin")
         stageOffline = arguments?.getString("stageOfflineSeek") == "yes"
         verifyOffline = arguments?.getString("verifyOfflineSeek") == "yes"
         expectFlash = arguments?.getString("expectFlashSr") == "yes"
@@ -72,7 +75,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
-        val cases = if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
+        val cases = if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
+            ReaderExternalEmotionLab.verify(targetContext, checkNotNull(emotionLab))
+        }) else if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
             ReaderExternalOfflineSeek.verify(targetContext)
         }) else externalAdaptive?.let { (origin, legacy) ->
             listOf(Case(ReaderExternalAdaptiveInstrumentedTest::class.java.name, "verifiesNativeAdaptivePlayAndSave") {
