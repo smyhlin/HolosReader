@@ -15,6 +15,7 @@ android {
         targetSdk = 35
         versionCode = 7
         versionName = "5.2.0"
+        testInstrumentationRunner = "com.holos.reader.test.RegressionInstrumentation"
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
@@ -35,6 +36,12 @@ android {
     }
 
     buildTypes {
+        create("diagnostic") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".diagnostic"
+            versionNameSuffix = "-diagnostic"
+            matchingFallbacks += "debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -48,6 +55,13 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+    }
+
+    testBuildType = "diagnostic"
+
+    sourceSets {
+        getByName("debug").java.srcDir("src/noDiagnostics/kotlin")
+        getByName("release").java.srcDir("src/noDiagnostics/kotlin")
     }
 
     splits {

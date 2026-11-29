@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InterruptedIOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +87,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             )
         """)
         db.execSQL("CREATE INDEX idx_toc_spine ON toc(book_id, spine_idx)")
+        db.execSQL("CREATE INDEX idx_books_sha256 ON books(content_sha256)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_recent ON books(MAX(last_read_at, added_at))")
         db.execSQL("""
             CREATE TABLE bookmarks (
@@ -179,6 +181,9 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 6) {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_recent ON books(MAX(last_read_at, added_at))")
         }
+        if (oldVersion < 7) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(content_sha256)")
+        }
     }
 
     fun getBookFile(record: BookRecord): File = File(booksDir, record.fileName)
@@ -212,41 +217,52 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             }
             val meta = EpubStreamingParser.parsePackage(staged)
             require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
-            val dest = getBookFile(existing)
-            if (dest.exists()) dest.delete()
-            check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
-            writableDatabase.update(
-                "books",
-                ContentValues().apply { put("content_sha256", sha256) },
-                "id=?",
-                arrayOf(bookId),
-            )
-            return restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
+            return synchronized(importIndexLock) {
+                check(getBook(bookId) != null) { "Книгу вже видалено" }
+                checkImportCancelled()
+                val dest = getBookFile(existing)
+                check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
+                writableDatabase.update(
+                    "books",
+                    ContentValues().apply { put("content_sha256", sha256) },
+                    "id=?",
+                    arrayOf(bookId),
+                )
+                restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
+            }
         } catch (t: Throwable) {
             staged.delete()
             throw t
         }
     }
 
-    private fun copyUriBoundedWithSha256(uri: Uri, target: File): String {
+    private fun copyUriBoundedWithSha256(uri: Uri, target: File): String =
+        appCtx.contentResolver.openInputStream(uri)?.use { copyEpubBoundedWithSha256(it, target) }
+            ?: throw IllegalArgumentException("Не вдалося відкрити файл EPUB")
+
+    private fun checkImportCancelled() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("Import cancelled")
+    }
+
+    private fun copyEpubBoundedWithSha256(input: java.io.InputStream, target: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         var totalBytes = 0L
         val buf = ByteArray(1 shl 16)
-        appCtx.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(target).use { output ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    totalBytes += n
-                    if (totalBytes > MAX_IMPORT_BYTES) {
-                        throw IllegalArgumentException("Файл EPUB перевищує ліміт 512 МБ")
-                    }
-                    md.update(buf, 0, n)
-                    output.write(buf, 0, n)
+        FileOutputStream(target).use { output ->
+            while (true) {
+                checkImportCancelled()
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                totalBytes += n
+                if (totalBytes > MAX_IMPORT_BYTES) {
+                    throw IllegalArgumentException("Файл EPUB перевищує ліміт 512 МБ")
                 }
-                output.fd.sync()
+                md.update(buf, 0, n)
+                output.write(buf, 0, n)
             }
-        } ?: throw IllegalArgumentException("Не вдалося відкрити файл EPUB")
+            output.fd.sync()
+        }
         require(totalBytes > 0L) { "Порожній файл EPUB" }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
@@ -256,8 +272,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         val buf = ByteArray(1 shl 16)
         file.inputStream().use { input ->
             while (true) {
+                checkImportCancelled()
                 val n = input.read(buf)
-                if (n <= 0) break
+                if (n < 0) break
+                if (n == 0) continue
                 md.update(buf, 0, n)
             }
         }
@@ -269,6 +287,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private data class ImportedBook(val book: BookRecord, val status: ImportStatus)
 
     internal class BatchImportResult {
+        var cancelled = false
+        val processed: Int get() = added + reattached + duplicates + failed
         var added = 0
             private set
         var reattached = 0
@@ -302,17 +322,29 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     internal fun importBatchFile(uri: Uri, displayName: String?, result: BatchImportResult) {
         try {
             result.record(importUri(uri, displayName).status)
+        } catch (_: InterruptedIOException) {
+            result.cancelled = true
         } catch (error: Exception) {
             result.recordFailure(displayName ?: uri.lastPathSegment ?: "EPUB", error)
         }
     }
 
-    private fun importUri(uri: Uri, displayName: String?): ImportedBook {
+    private fun importUri(uri: Uri, displayName: String?): ImportedBook =
+        stageImport(displayName) { copyUriBoundedWithSha256(uri, it) }
+
+    internal fun importAcquiredEpub(input: java.io.InputStream, displayName: String?): BookRecord =
+        stageImport(displayName) {
+            val sha256 = copyEpubBoundedWithSha256(input, it)
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("EPUB acquisition cancelled")
+            sha256
+        }.book
+
+    private fun stageImport(displayName: String?, copy: (File) -> String): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)
         val safeName = "$id.epub"
         val stagedFile = File(booksDir, "$safeName.part")
         val sha256 = try {
-            copyUriBoundedWithSha256(uri, stagedFile)
+            copy(stagedFile)
         } catch (t: Throwable) {
             stagedFile.delete()
             throw t
@@ -323,17 +355,20 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     /**
      * Batch-imports all `.epub` files from a user-selected directory (ACTION_OPEN_DOCUMENT_TREE).
      */
-    internal fun importFromDirectoryTree(treeUri: Uri): BatchImportResult {
+    internal fun importFromDirectoryTree(treeUri: Uri, onProgress: (Int, String?) -> Unit = { _, _ -> }): BatchImportResult {
         val result = BatchImportResult()
         try {
-            importDirectoryRecursive(treeUri, DocumentsContract.getTreeDocumentId(treeUri), 0, result)
+            importDirectoryRecursive(treeUri, DocumentsContract.getTreeDocumentId(treeUri), 0, result, onProgress)
+        } catch (_: InterruptedIOException) {
+            result.cancelled = true
         } catch (error: Exception) {
             result.recordFailure(treeUri.lastPathSegment ?: "EPUB", error)
         }
         return result
     }
 
-    private fun importDirectoryRecursive(treeUri: Uri, parentDocId: String, depth: Int, result: BatchImportResult) {
+    private fun importDirectoryRecursive(treeUri: Uri, parentDocId: String, depth: Int, result: BatchImportResult, onProgress: (Int, String?) -> Unit) {
+        checkImportCancelled()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val cols = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -344,19 +379,25 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             ?: throw java.io.IOException("Document provider returned no directory listing")
         cursor.use { c ->
             while (c.moveToNext()) {
+                checkImportCancelled()
                 val childId = c.getString(0)
                 val name = c.getString(1) ?: childId
                 val mime = c.getString(2) ?: ""
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     try {
                         check(depth < 6) { "Maximum folder depth reached" }
-                        importDirectoryRecursive(treeUri, childId, depth + 1, result)
+                        importDirectoryRecursive(treeUri, childId, depth + 1, result, onProgress)
+                    } catch (error: InterruptedIOException) {
+                        throw error
                     } catch (error: Exception) {
                         result.recordFailure(name, error)
                     }
                 } else if (name.endsWith(".epub", ignoreCase = true) || mime == "application/epub+zip") {
                     val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    onProgress(result.processed, name)
                     importBatchFile(fileUri, name, result)
+                    checkImportCancelled()
+                    onProgress(result.processed, name)
                 }
             }
         }
@@ -369,12 +410,16 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun importFromPastedText(title: String, bodyText: String): BookRecord {
         val id = UUID.randomUUID().toString().substring(0, 12)
         val safeName = "$id.epub"
-        val destFile = File(booksDir, safeName)
         val cleanTitle = title.trim().ifEmpty { "Вставлений текст" }
         val staged = File(booksDir, "$safeName.part")
-        buildSingleChapterEpub(staged, cleanTitle, bodyText)
-        val sha256 = computeFileSha256(staged)
-        return indexLocalEpubFile(id, safeName, staged, cleanTitle, sha256).book
+        try {
+            checkImportCancelled()
+            buildSingleChapterEpub(staged, cleanTitle, bodyText)
+            val sha256 = computeFileSha256(staged)
+            return indexLocalEpubFile(id, safeName, staged, cleanTitle, sha256).book
+        } finally {
+            staged.delete()
+        }
     }
 
     private fun findAllBySha256(sha256: String): List<BookRecord> {
@@ -434,6 +479,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         sha256: String,
     ): ImportedBook = synchronized(importIndexLock) {
         try {
+            checkImportCancelled()
             indexStagedEpub(id, safeName, stagedFile, displayName, sha256)
         } finally {
             stagedFile.delete()
@@ -454,9 +500,9 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             return ImportedBook(book, ImportStatus.DUPLICATE)
         }
         matches.firstOrNull { isDetached(it) }?.let { detached ->
+            checkImportCancelled()
             val dest = getBookFile(detached)
             dest.parentFile?.mkdirs()
-            if (dest.exists()) dest.delete()
             if (!stagedFile.renameTo(dest)) {
                 stagedFile.delete()
                 error("Не вдалося відновити файл книги")
@@ -473,37 +519,35 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             throw e
         }
 
-        val coverName = storeCover(id, stagedFile, meta.coverEntryPath)
-
-        val destFile = File(booksDir, safeName)
-        if (destFile.exists()) destFile.delete()
-        if (!stagedFile.renameTo(destFile)) {
-            stagedFile.delete()
-            coverName?.let { File(coversDir, it).delete() }
-            throw IllegalStateException("Не вдалося зберегти файл EPUB")
-        }
-
-        val fallbackTitle = displayName?.removeSuffix(".epub")?.takeIf { it.isNotBlank() }
-        val resolvedTitle = meta.title.ifBlank { fallbackTitle ?: "Без назви" }
-
-        val record = BookRecord(
-            id = id,
-            fileName = safeName,
-            title = resolvedTitle,
-            author = meta.author,
-            description = meta.description.take(280),
-            language = meta.language,
-            coverFileName = coverName,
-            chapterCount = meta.spine.size,
-            status = ReadingStatus.UNREAD,
-            addedAtMs = System.currentTimeMillis(),
-            contentSha256 = sha256,
-            parserVersion = CURRENT_PARSER_VERSION,
-        )
-
+        checkImportCancelled()
+        // Open the transaction before creating permanent artifacts. A locked/full database
+        // must never leave a half-imported book behind.
         val db = writableDatabase
         db.beginTransaction()
-        try {
+        var coverName: String? = null
+        val destFile = File(booksDir, safeName)
+        var successful = false
+        var committed = false
+        return try {
+            checkImportCancelled()
+            coverName = storeCover(id, stagedFile, meta.coverEntryPath)
+            val fallbackTitle = displayName?.removeSuffix(".epub")?.takeIf { it.isNotBlank() }
+            val resolvedTitle = meta.title.ifBlank { fallbackTitle ?: "Без назви" }
+
+            val record = BookRecord(
+                id = id,
+                fileName = safeName,
+                title = resolvedTitle,
+                author = meta.author,
+                description = meta.description.take(280),
+                language = meta.language,
+                coverFileName = coverName,
+                chapterCount = meta.spine.size,
+                status = ReadingStatus.UNREAD,
+                addedAtMs = System.currentTimeMillis(),
+                contentSha256 = sha256,
+                parserVersion = CURRENT_PARSER_VERSION,
+            )
             db.insertOrThrow("books", null, ContentValues().apply {
                 put("id", record.id)
                 put("file_name", record.fileName)
@@ -524,39 +568,50 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 put("parser_version", record.parserVersion)
             })
 
-            val spineStmt = db.compileStatement("INSERT INTO spine(book_id, idx, item_id, href, media_type, linear) VALUES(?,?,?,?,?,?)")
-            for (s in meta.spine) {
-                spineStmt.clearBindings()
-                spineStmt.bindString(1, record.id)
-                spineStmt.bindLong(2, s.index.toLong())
-                spineStmt.bindString(3, s.id)
-                spineStmt.bindString(4, s.href)
-                spineStmt.bindString(5, s.mediaType)
-                spineStmt.bindLong(6, if (s.linear) 1L else 0L)
-                spineStmt.executeInsert()
+            db.compileStatement("INSERT INTO spine(book_id, idx, item_id, href, media_type, linear) VALUES(?,?,?,?,?,?)").use { spineStmt ->
+                for (s in meta.spine) {
+                    checkImportCancelled()
+                    spineStmt.clearBindings()
+                    spineStmt.bindString(1, record.id)
+                    spineStmt.bindLong(2, s.index.toLong())
+                    spineStmt.bindString(3, s.id)
+                    spineStmt.bindString(4, s.href)
+                    spineStmt.bindString(5, s.mediaType)
+                    spineStmt.bindLong(6, if (s.linear) 1L else 0L)
+                    spineStmt.executeInsert()
+                }
             }
-
-            val tocStmt = db.compileStatement("INSERT INTO toc(book_id, ord, title, href, spine_idx, depth, fragment) VALUES(?,?,?,?,?,?,?)")
-            meta.toc.forEachIndexed { ord, t ->
-                tocStmt.clearBindings()
-                tocStmt.bindString(1, record.id)
-                tocStmt.bindLong(2, ord.toLong())
-                tocStmt.bindString(3, t.title)
-                tocStmt.bindString(4, t.href)
-                tocStmt.bindLong(5, t.spineIndex.toLong())
-                tocStmt.bindLong(6, t.depth.toLong())
-                if (t.fragment != null) tocStmt.bindString(7, t.fragment) else tocStmt.bindNull(7)
-                tocStmt.executeInsert()
+            db.compileStatement("INSERT INTO toc(book_id, ord, title, href, spine_idx, depth, fragment) VALUES(?,?,?,?,?,?,?)").use { tocStmt ->
+                meta.toc.forEachIndexed { ord, t ->
+                    checkImportCancelled()
+                    tocStmt.clearBindings()
+                    tocStmt.bindString(1, record.id)
+                    tocStmt.bindLong(2, ord.toLong())
+                    tocStmt.bindString(3, t.title)
+                    tocStmt.bindString(4, t.href)
+                    tocStmt.bindLong(5, t.spineIndex.toLong())
+                    tocStmt.bindLong(6, t.depth.toLong())
+                    if (t.fragment != null) tocStmt.bindString(7, t.fragment) else tocStmt.bindNull(7)
+                    tocStmt.executeInsert()
+                }
             }
+            checkImportCancelled()
+            check(stagedFile.renameTo(destFile)) { "Не вдалося зберегти файл EPUB" }
+            checkImportCancelled()
             db.setTransactionSuccessful()
-        } catch (t: Throwable) {
-            destFile.delete()
-            coverName?.let { File(coversDir, it).delete() }
-            throw t
+            successful = true
+            ImportedBook(record, ImportStatus.CREATED)
         } finally {
-            db.endTransaction()
+            try {
+                db.endTransaction()
+                committed = successful
+            } finally {
+                if (!committed) {
+                    destFile.delete()
+                    coverName?.let { File(coversDir, it).delete() }
+                }
+            }
         }
-        return ImportedBook(record, ImportStatus.CREATED)
     }
 
     fun listBooks(searchQuery: String = "", sortBy: String = "RECENT", statusFilter: String = "ALL"): List<BookRecord> {
@@ -675,14 +730,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun getChapterTitle(bookId: String, spineIdx: Int, totalChapters: Int): String {
+    /** Return the indexed chapter title verbatim; the reader localizes a missing title. */
+    fun getChapterTitle(bookId: String, spineIdx: Int): String? {
         readableDatabase.rawQuery(
             "SELECT title FROM toc WHERE book_id=? AND spine_idx=? ORDER BY ord ASC LIMIT 1",
             arrayOf(bookId, spineIdx.toString())
         ).use { c ->
             if (c.moveToFirst()) return c.getString(0)
         }
-        return "Розділ ${spineIdx + 1} / $totalChapters"
+        return null
     }
 
     fun queryToc(bookId: String, filter: String = ""): List<TocEntry> {
@@ -921,7 +977,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
-    fun deleteBooks(bookIds: Collection<String>) {
+    fun deleteBooks(bookIds: Collection<String>) = synchronized(importIndexLock) {
         val records = bookIds.mapNotNull { getBook(it) }
         val db = writableDatabase
         db.beginTransaction()
@@ -957,7 +1013,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 3
         private val importIndexLock = Any()

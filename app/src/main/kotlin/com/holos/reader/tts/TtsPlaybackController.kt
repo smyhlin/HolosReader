@@ -78,6 +78,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     @Volatile private var pausedAtElapsedMs = 0L
     // Gain and the first-play flag are protected by trackLock.
     private var trackHasPlayed = false
+    private var trackWaitingForPcm = false
     private var edgeFrom = 1f
     private var edgeTo = 1f
     private var edgeGain = 1f
@@ -88,6 +89,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     private val sleepAtChapterEnd = AtomicBoolean(false)
     private val activeBlock = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    @Volatile private var diagnosticSystemSession = 0L
     private val producedSamplesAtomic = AtomicLong(0L)
     @Volatile private var sessionStartMs: Long = 0L
     @Volatile private var perfModeTag: String = "LIVE"
@@ -216,6 +218,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         offlineWavFile: File? = null,
         requireFocusGrant: Boolean = false,
     ): Long {
+        internalPreviewAudio.bookPlaybackRequested()
         stop()
         if (blocks.isEmpty()) return 0L
         if (sleepTracker.consumeIfExpired()) {
@@ -233,6 +236,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         sessionStartMs = SystemClock.elapsedRealtime()
         producedSamplesAtomic.set(0L)
+        val diagnosticSession = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+        if (TtsDiagnostics.ENABLED) diagnosticSystemSession = diagnosticSession
         val startIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
         listener?.onPlaybackStateChanged(
             isPlaying = true,
@@ -241,8 +246,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         )
 
         val bootstrap = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
             if (!isCurrent(gen, sessionCancel) || handleSleepExpiry(sessionCancel)) {
                 return@Thread
+            }
+            if (TtsDiagnostics.ENABLED) {
+                TtsDiagnostics.startSystemSampler(appContext, diagnosticSession) {
+                    isCurrent(gen, sessionCancel) && playingFlag.get()
+                }
             }
             val prefs = ReaderPreferences(appContext)
             val speed = prefs.speechSpeed
@@ -262,7 +273,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     try {
                         val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds)
                         if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
-                            startOfflineWavPipeline(gen, sessionCancel, blocks, startIdx, speed, validated, readLease)
+                            startOfflineWavPipeline(gen, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession)
                             handedOff = true
                             return@Thread
                         }
@@ -274,7 +285,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
             // Live ONNX streaming pipeline
             val engineLease = try {
-                HolosEngineHolder.acquireEngineLease(appContext)
+                traceTts(TtsTraceStage.ENGINE_ACQUIRE) { HolosEngineHolder.acquireEngineLease(appContext) }
             } catch (t: Throwable) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
@@ -303,7 +314,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
 
             val stressifier = try {
-                HolosEngineHolder.getStressifier(appContext)
+                traceTts(TtsTraceStage.STRESS_INIT) { HolosEngineHolder.getStressifier(appContext) }
             } catch (t: Throwable) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
@@ -322,7 +333,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
             val voicePlan = AdaptiveVoicePlan.capture(appContext, prefs)
             val roleEngines = try {
-                AdaptiveEngineSet.acquire(appContext, engine, voicePlan)
+                traceTts(TtsTraceStage.ADAPTIVE_ACQUIRE) { AdaptiveEngineSet.acquire(appContext, engine, voicePlan) }
             } catch (t: Throwable) {
                 engineLease.close()
                 if (isCurrent(gen, sessionCancel)) {
@@ -332,12 +343,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 return@Thread
             }
             val customDir = HolosEngineHolder.getCustomVoicesDir(appContext)
-            val flashSrLease = if (roleEngines.hasHolos) HolosEngineHolder.acquireFlashSrLease(appContext) else null
-            val liveEmotion = if (roleEngines.hasHolos && prefs.emotionPacingEnabled) {
-                LiveEmotionPacing(emotionWorker, { !isCurrent(gen, sessionCancel) }) { text ->
+            val flashSrLease = if (roleEngines.hasHolos) {
+                traceTts(TtsTraceStage.FLASHSR_ACQUIRE) { HolosEngineHolder.acquireFlashSrLease(appContext) }
+            } else null
+            val liveEmotion = if (prefs.emotionPacingEnabled) {
+                LiveEmotionPacing(emotionWorker, { !isCurrent(gen, sessionCancel) }, diagnosticSession) { text ->
                     try {
-                        HolosEngineHolder.acquireEmotionLease(appContext)?.use { lease ->
-                            if (isCurrent(gen, sessionCancel)) lease.engine.classify(text) else null
+                        val lease = traceTts(TtsTraceStage.EMOTION_ACQUIRE) { HolosEngineHolder.acquireEmotionLease(appContext) }
+                        lease?.use {
+                            if (isCurrent(gen, sessionCancel)) {
+                                traceTts(TtsTraceStage.EMOTION_CLASSIFY) { it.engine.classify(text) }
+                            } else null
                         }
                     } catch (error: Exception) {
                         Log.w(TAG, "Live emotion inference failed", error)
@@ -345,12 +361,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                 }
             } else null
-            val emotionLease = if (roleEngines.hasHolos) null else HolosEngineHolder.acquireEmotionLease(appContext)
             val flashSr = flashSrLease?.engine
-            val emotionClassifier = emotionLease?.engine
             val releaseAllLeases = {
                 liveEmotion?.close()
-                emotionLease?.close()
                 flashSrLease?.close()
                 roleEngines.close()
                 engineLease.close()
@@ -380,7 +393,22 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             perfModeTag = "LIVE"
             perfEmotionOn = liveEmotion != null
             perfFlashSrOn = flashSr != null
+            if (TtsDiagnostics.ENABLED) {
+                val flags = (if (flashSr != null) 1L else 0L) or
+                    (if (liveEmotion != null) 2L else 0L) or
+                    (if (prefs.contextualStressEnabled) 4L else 0L) or
+                    (if (voicePlan.enabled) 8L else 0L)
+                TtsDiagnostics.event(TtsTraceStage.RUN_CONFIG, a = 1L, b = flags, c = outputSampleRate.toLong())
+                val provider = when {
+                    HolosEngineHolder.activeAccelerator.startsWith("NNAPI") -> 1L
+                    HolosEngineHolder.activeAccelerator.startsWith("XNNPACK") -> 2L
+                    HolosEngineHolder.activeAccelerator.startsWith("CPU") -> 3L
+                    else -> 0L
+                }
+                TtsDiagnostics.event(TtsTraceStage.ENGINE_CONFIG, a = engine.modelId.ordinal.toLong(), b = provider, c = prefs.cpuThreads.toLong())
+            }
             val prod = Thread({
+                if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
                 try {
                     var i = startIdx
                     var totalProducedFrames = 0L
@@ -389,8 +417,16 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         val block = blocks[i]
                         if (block.isSpeakable) {
                             val blockSynthStartMs = SystemClock.elapsedRealtime()
+                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(i)
                             val pacing = liveEmotion?.readyEmotion(block.text)
-                            if (liveEmotion != null && totalProducedFrames > 0L) {
+                            if (liveEmotion != null && !roleEngines.hasHolos) {
+                                val loopStart = abLoopStart
+                                val loopEnd = abLoopEnd
+                                val end = loopEnd.takeIf { loopStart >= 0 && it >= loopStart } ?: blocks.lastIndex
+                                liveEmotion.prefetchNext(blocks, i, end) {
+                                    abLoopStart == loopStart && abLoopEnd == loopEnd
+                                }
+                            } else if (liveEmotion != null && totalProducedFrames > 0L) {
                                 // Aim past the next block so slow inference has time to finish.
                                 val end = abLoopEnd.takeIf { abLoopStart >= 0 && it >= i } ?: blocks.lastIndex
                                 val upcoming = blocks.subList(i + 1, end.coerceAtMost(blocks.lastIndex) + 1)
@@ -419,8 +455,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                                             supertonicSteps = prefs.supertonicSteps,
                                             flashSr = flashSr,
-                                            emotionClassifier = emotionClassifier,
                                             readyEmotion = pacing,
+                                            streamLiveFlashSr = true,
                                         ) { chunk ->
                                             val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
                                             speechFrames += output.size.toLong()
@@ -444,8 +480,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                         supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                                         supertonicSteps = prefs.supertonicSteps,
                                         flashSr = flashSr,
-                                        emotionClassifier = emotionClassifier,
                                         readyEmotion = pacing,
+                                        streamLiveFlashSr = true,
                                     ) { chunk ->
                                         speechFrames += chunk.size.toLong()
                                         offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
@@ -478,6 +514,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 offerBlocking(queue, Packet.Audio(i, paraPause), gen, sessionCancel)
                                 offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
                             }
+                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(speechFrames, outputSampleRate)
                         }
 
                         // True A-B loop check
@@ -523,6 +560,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             launchConsumer(
                 gen = gen,
                 sessionCancel = sessionCancel,
+                diagnosticSession = diagnosticSession,
                 blocks = blocks,
                 sampleRate = outputSampleRate,
                 speed = speed,
@@ -530,6 +568,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 blockSpeechFrames = blockSpeechFrames,
                 producer = prod,
                 prebufferMs = 1200,
+                recoverFromStarvation = true,
                 playingLabel = AppStrings.t(appContext, "Озвучення…", "Playing…"),
                 onProducerNotStarted = { releaseAllLeases() },
             )
@@ -551,6 +590,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         speed: Float,
         validated: OfflineAudioCache.ValidatedChapter,
         readLease: OfflineStorageManager.Lease,
+        diagnosticSession: Long,
     ) {
         val wavFile = validated.wavFile
         val index = validated.entries
@@ -571,7 +611,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         perfModeTag = "WAV"
         perfEmotionOn = false
         perfFlashSrOn = false
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.event(TtsTraceStage.RUN_CONFIG, a = 2L, c = sampleRate.toLong())
+        }
         val prod = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
             try {
                 RandomAccessFile(wavFile, "r").use { raf ->
                     val dataBytesTotal = (raf.length() - 44L).coerceAtLeast(0L)
@@ -640,6 +684,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         launchConsumer(
             gen = gen,
             sessionCancel = sessionCancel,
+            diagnosticSession = diagnosticSession,
             blocks = blocks,
             sampleRate = sampleRate,
             speed = speed,
@@ -655,6 +700,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     private fun launchConsumer(
         gen: Long,
         sessionCancel: AtomicBoolean,
+        diagnosticSession: Long,
         blocks: List<ReaderBlock>,
         sampleRate: Int,
         speed: Float,
@@ -662,10 +708,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         blockSpeechFrames: ConcurrentHashMap<Int, Long>,
         producer: Thread,
         prebufferMs: Int,
+        recoverFromStarvation: Boolean = false,
         playingLabel: String,
         onProducerNotStarted: (() -> Unit)? = null,
     ) {
         val cons = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
+            val trackInitStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
             val track = try {
                 AudioTrack.Builder()
                     .setAudioAttributes(
@@ -695,10 +744,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     )
                 }
                 return@Thread
+            } finally {
+                if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.TRACK_INIT, trackInitStarted)
             }
             synchronized(trackLock) {
                 currentTrack = track
                 trackHasPlayed = false
+                trackWaitingForPcm = false
                 lastAppliedGain = -1f
                 edgeGain = 1f
                 edgeFrom = 1f
@@ -710,7 +762,33 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             var lastEnqueuedBlock = -1
             var totalFramesWritten = 0L
             var chapterEndedNaturally = false
+            var legacyUnderruns = 0
             var lastLoggedUnderruns = 0
+            var firstWrite = true
+            var lastTrackSample = 0L
+            var emptySince = 0L
+
+            fun sampleTrack(blockIndex: Int, consumerPendingFrames: Int): Long {
+                if (!TtsDiagnostics.ENABLED) return -1L
+                val now = TtsDiagnostics.now()
+                if (lastTrackSample != 0L && now - lastTrackSample < 250_000_000L) return -1L
+                lastTrackSample = now
+                val played = try { track.playbackHeadPosition } catch (_: Exception) { null }
+                val queued = played?.let { audioTrackQueuedFramesEstimate(totalFramesWritten, it) } ?: -1L
+                val packets = queue.toTypedArray()
+                val queuedPcm = packets.sumOf { if (it is Packet.Audio) it.samples.size.toLong() else 0L }
+                TtsDiagnostics.trackSample(
+                    blockIndex, sampleRate, totalFramesWritten, played?.toLong()?.and(0xFFFF_FFFFL) ?: -1L,
+                    queued, packets.size, queuedPcm, consumerPendingFrames,
+                )
+                val count = try { track.underrunCount } catch (_: Exception) { lastLoggedUnderruns }
+                val delta = (count - lastLoggedUnderruns).coerceAtLeast(0)
+                if (delta > 0) {
+                    TtsDiagnostics.event(TtsTraceStage.TRACK_UNDERRUN, blockIndex, count.toLong(), delta.toLong(), queued)
+                }
+                lastLoggedUnderruns = count
+                return queued
+            }
 
             val sync = Thread({
                 var currentMarker: BlockMarker? = null
@@ -780,10 +858,29 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             syncThread = sync
             sync.start()
 
-            val prebufferTargetSamples = (sampleRate * prebufferMs) / 1000
-            val prebuffer = ArrayList<Packet.Audio>(8)
-            var prebufferSamples = 0
+            val prebuffer = PlaybackPrefill<Packet>(sampleRate, prebufferMs)
             var playbackStarted = false
+            var recovering = false
+
+            fun holdTrackForRefill(): Boolean = synchronized(trackLock) {
+                if (currentTrack !== track || pausedFlag.get() || !isCurrent(gen, sessionCancel) ||
+                    track.playState != AudioTrack.PLAYSTATE_PLAYING
+                ) return@synchronized false
+                val played = try {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                } catch (_: Exception) {
+                    return@synchronized false
+                }
+                if (!prebuffer.trackNearEmpty(totalFramesWritten, played)) return@synchronized false
+                try {
+                    // Keep unread PCM and its playback-head position.
+                    track.pause()
+                    trackWaitingForPcm = true
+                    true
+                } catch (_: IllegalStateException) {
+                    false
+                }
+            }
 
             fun ensureTrackStarted(): Boolean {
                 if (!focusGate.awaitGrant(gen, sessionCancel)) {
@@ -801,7 +898,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return synchronized(trackLock) {
                     if (currentTrack === track && isCurrent(gen, sessionCancel) &&
-                        track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get()
+                        track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get() && !trackWaitingForPcm
                     ) {
                         if (!trackHasPlayed) {
                             edgeGain = if (listeningPrefs.audioEdgeFadeEnabled) 0f else 1f
@@ -816,7 +913,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
             }
 
-            fun writeAudioPacket(ap: Packet.Audio): Boolean {
+            fun writeAudioPacket(ap: Packet.Audio, laterPrefillFrames: Int = 0): Boolean {
                 if (ap.blockIndex != lastEnqueuedBlock) {
                     lastEnqueuedBlock = ap.blockIndex
                     val txt = blocks.getOrNull(ap.blockIndex)?.text.orEmpty()
@@ -830,7 +927,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     if (!isCurrent(gen, sessionCancel)) return false
                     val w = try {
                         if (!ensureTrackStarted()) continue
-                        track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
+                        traceTts(TtsTraceStage.TRACK_WRITE) {
+                            track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "AudioTrack.write failed", e)
                         return false
@@ -844,37 +943,62 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     } else {
                         offset += w
                         totalFramesWritten += w.toLong()
+                        if (TtsDiagnostics.ENABLED) {
+                            if (firstWrite) {
+                                firstWrite = false
+                                TtsDiagnostics.event(TtsTraceStage.FIRST_WRITE, ap.blockIndex, totalFramesWritten, sampleRate.toLong())
+                            }
+                            sampleTrack(ap.blockIndex, laterPrefillFrames + total - offset)
+                        }
                     }
                 }
                 return isCurrent(gen, sessionCancel)
             }
 
             fun flushPrebuffer(): Boolean {
-                if (prebuffer.isEmpty()) return true
-                // Start AudioTrack before any blocking write exceeding stopped buffer capacity (H13)
+                if (prebuffer.packets.isEmpty() && !recovering) return true
+                // Start AudioTrack before any blocking write exceeding stopped buffer capacity (H13).
                 if (!awaitUnpaused(gen, sessionCancel)) return false
-                for (ap in prebuffer) {
+                synchronized(trackLock) {
+                    if (currentTrack === track) trackWaitingForPcm = false
+                }
+                var laterPrefillFrames = if (TtsDiagnostics.ENABLED) prebuffer.frames else 0
+                for (packet in prebuffer.packets) {
                     if (!isCurrent(gen, sessionCancel)) return false
-                    if (!writeAudioPacket(ap)) {
-                        if (isCurrent(gen, sessionCancel)) {
-                            listener?.onError(AppStrings.t(appContext, "Помилка аудіовиводу", "Audio output error"))
-                            sessionCancel.set(true)
+                    when (packet) {
+                        is Packet.Audio -> {
+                            if (TtsDiagnostics.ENABLED) laterPrefillFrames -= packet.samples.size
+                            if (!writeAudioPacket(packet, laterPrefillFrames)) {
+                                if (isCurrent(gen, sessionCancel)) {
+                                    listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
+                                    sessionCancel.set(true)
+                                }
+                                return false
+                            }
                         }
-                        return false
+                        is Packet.BlockEnd -> lastEnqueuedBlock = -1
+                        Packet.ChapterEnd -> Unit
                     }
                 }
                 prebuffer.clear()
-                prebufferSamples = 0
                 playbackStarted = true
-                val ttfpMs = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
-                Log.i(
-                    PERF_TAG,
-                    String.format(
-                        java.util.Locale.US,
-                        "ttfp mode=%s ttfpMs=%d screenOn=%b emotion=%b flashSr=%b ep=%s",
-                        perfModeTag, ttfpMs, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
-                    ),
-                )
+                if (!recovering) {
+                    val ttfpMs = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
+                    Log.i(
+                        PERF_TAG,
+                        String.format(
+                            java.util.Locale.US,
+                            "ttfp mode=%s ttfpMs=%d screenOn=%b emotion=%b flashSr=%b ep=%s",
+                            perfModeTag, ttfpMs, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                        ),
+                    )
+                    if (TtsDiagnostics.ENABLED) {
+                        TtsDiagnostics.event(TtsTraceStage.FIRST_BUFFER, a = totalFramesWritten, b = sampleRate.toLong())
+                    }
+                } else if (TtsDiagnostics.ENABLED) {
+                    TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 0, b = totalFramesWritten, c = sampleRate.toLong())
+                }
+                recovering = false
                 return true
             }
 
@@ -888,26 +1012,51 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                     if (!isCurrent(gen, sessionCancel)) break
 
-                    val packet = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                    val takeStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+                    val packet = traceTts(TtsTraceStage.QUEUE_TAKE) { queue.poll(100, TimeUnit.MILLISECONDS) }
+                    if (TtsDiagnostics.ENABLED) {
+                        if (packet == null) {
+                            if (emptySince == 0L) emptySince = takeStarted
+                            val estimate = sampleTrack(lastEnqueuedBlock, prebuffer.frames)
+                            TtsDiagnostics.event(
+                                TtsTraceStage.QUEUE_EMPTY, lastEnqueuedBlock,
+                                (TtsDiagnostics.now() - emptySince) / 1_000, estimate,
+                                if (playbackStarted) 1L else 0L,
+                            )
+                        } else {
+                            emptySince = 0L
+                        }
+                    }
+                    if (packet == null) {
+                        if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
+                            recovering = true
+                            playbackStarted = false
+                            if (TtsDiagnostics.ENABLED) {
+                                TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 1, b = totalFramesWritten, c = sampleRate.toLong())
+                            }
+                        }
+                        continue
+                    }
                     when (packet) {
                         is Packet.Audio -> {
                             if (!playbackStarted) {
-                                prebuffer.add(packet)
-                                prebufferSamples += packet.samples.size
-                                if (prebufferSamples >= prebufferTargetSamples) {
-                                    flushPrebuffer()
-                                }
+                                prebuffer.add(packet, packet.samples.size)
+                                if (prebuffer.ready && !flushPrebuffer()) break
                             } else {
                                 if (!writeAudioPacket(packet)) break
                             }
                         }
                         is Packet.BlockEnd -> {
                             blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                            lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
-                            if (!playbackStarted) flushPrebuffer()
-                            val underruns = try { track.underrunCount } catch (_: Throwable) { lastLoggedUnderruns }
-                            val underrunDelta = (underruns - lastLoggedUnderruns).coerceAtLeast(0)
-                            lastLoggedUnderruns = underruns
+                            if (recovering) {
+                                prebuffer.add(packet)
+                            } else {
+                                lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
+                                if (!playbackStarted && !flushPrebuffer()) break
+                            }
+                            val underruns = try { track.underrunCount } catch (_: Throwable) { legacyUnderruns }
+                            val underrunDelta = (underruns - legacyUnderruns).coerceAtLeast(0)
+                            legacyUnderruns = underruns
                             val played = try { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Throwable) { 0L }
                             val queuedSamples = (producedSamplesAtomic.get() - played).coerceAtLeast(0L)
                             val queuedSec = queuedSamples.toDouble() / sampleRate.coerceAtLeast(1).toDouble()
@@ -920,9 +1069,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                     isScreenInteractive(), perfEmotionOn, perfFlashSrOn,
                                 ),
                             )
+                            if (TtsDiagnostics.ENABLED) sampleTrack(packet.blockIndex, prebuffer.frames)
                         }
                         is Packet.ChapterEnd -> {
-                            if (!playbackStarted) flushPrebuffer()
+                            if (!playbackStarted && !flushPrebuffer()) break
                             chapterEndedNaturally = true
                             break
                         }
@@ -1033,7 +1183,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     ) {
         while (isCurrent(gen, sessionCancel)) {
             try {
-                if (queue.offer(packet, 100, TimeUnit.MILLISECONDS)) return
+                if (traceTts(TtsTraceStage.QUEUE_PUT) { queue.offer(packet, 100, TimeUnit.MILLISECONDS) }) return
             } catch (_: InterruptedException) {
                 return
             }
@@ -1103,6 +1253,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     fun togglePause(immediate: Boolean = false): Boolean {
         if (!playingFlag.get()) return false
         val nowPaused = !pausedFlag.get()
+        if (!nowPaused) internalPreviewAudio.bookPlaybackRequested()
         if (!nowPaused && sleepTracker.consumeIfExpired()) {
             activeCancel?.set(true)
             stop()
@@ -1125,7 +1276,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 try {
                     if (nowPaused && !fade) track.pause()
                     applyTrackVolume(track)
-                    if (!nowPaused && trackHasPlayed &&
+                    if (!nowPaused && trackHasPlayed && !trackWaitingForPcm &&
                         focusGate.currentState(sessionGen.get()) == PlaybackFocusGate.State.GRANTED
                     ) {
                         track.play()
@@ -1168,6 +1319,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         cancelScheduledSleep()
         activeCancel?.set(true)
         activeCancel = null
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
+            diagnosticSystemSession = 0L
+        }
         pausedFlag.set(false)
         pausedAtElapsedMs = 0L
         signalPauseWaiters()
@@ -1211,6 +1366,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         )
 
         private const val TAG = "TtsPlaybackController"
+
         private const val PERF_TAG = "HolosPerf"
 
         fun offlineDir(context: Context): File =

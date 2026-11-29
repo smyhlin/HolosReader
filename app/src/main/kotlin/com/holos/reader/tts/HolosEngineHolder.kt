@@ -183,7 +183,9 @@ object HolosEngineHolder {
         val key = "fsr|${prefs.onnxAccelerator}|${prefs.cpuThreads}|${modelFile.length()}|${modelFile.lastModified()}"
         return flashSrPool.acquire(key) {
             try {
-                tryCreateAddon(prefs, "FlashSR") { opts -> FlashSrOnnx(modelFile, options = opts, closeOptionsOnClose = true) }
+                traceTts(TtsTraceStage.FLASHSR_INIT) {
+                    tryCreateAddon(prefs, "FlashSR") { opts -> FlashSrOnnx(modelFile, options = opts, closeOptionsOnClose = true) }
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to load FlashSR ONNX", t)
                 null
@@ -202,7 +204,9 @@ object HolosEngineHolder {
         val key = "emo|${prefs.onnxAccelerator}|1|${modelFile.length()}|${modelFile.lastModified()}"
         return emotionPool.acquire(key) {
             try {
-                tryCreateAddon(prefs, "Emotion", threads = 1) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                traceTts(TtsTraceStage.EMOTION_INIT) {
+                    tryCreateAddon(prefs, "Emotion", threads = 1) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to load UkrainianEmotionOnnx", t)
                 null
@@ -221,7 +225,9 @@ object HolosEngineHolder {
         val key = "ctx|${prefs.onnxAccelerator}|${prefs.cpuThreads}|${modelFile.length()}|${modelFile.lastModified()}"
         return contextualStressPool.acquire(key) {
             try {
-                tryCreateAddon(prefs, "ContextualStress") { opts -> ContextualStressOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                traceTts(TtsTraceStage.CONTEXTUAL_INIT) {
+                    tryCreateAddon(prefs, "ContextualStress") { opts -> ContextualStressOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to load ContextualStressOnnx", t)
                 null
@@ -237,8 +243,9 @@ object HolosEngineHolder {
             return
         }
         target.contextualResolver = ContextualHomographResolver { txt, s, e, cands ->
-            acquireContextualStressLease(appCtx)?.use { lease ->
-                lease.engine.predictVowelOrdinal(txt, s, e, cands)
+            val lease = traceTts(TtsTraceStage.CONTEXTUAL_ACQUIRE) { acquireContextualStressLease(appCtx) }
+            lease?.use {
+                traceTts(TtsTraceStage.CONTEXTUAL) { it.engine.predictVowelOrdinal(txt, s, e, cands) }
             }
         }
     }
@@ -362,7 +369,9 @@ object HolosEngineHolder {
                 else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
             }
             for (ep in candidates) {
-                val created = tryCreateEngine(effectiveModel, bundleDir, wantThreads, ep)
+                val created = traceTts(TtsTraceStage.ENGINE_INIT) {
+                    tryCreateEngine(effectiveModel, bundleDir, wantThreads, ep)
+                }
                 if (created != null) {
                     if (isAlternate) return@acquire created
                     synchronized(engineLock) {
@@ -372,7 +381,7 @@ object HolosEngineHolder {
                         loadedRequestedModel = wantModel
                     }
                     activeAccelerator = when {
-                        ep == EP_NNAPI -> "NNAPI (GPU/NPU)"
+                        ep == EP_NNAPI -> "NNAPI"
                         ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
                         ep == EP_XNNPACK -> "XNNPACK (SIMD)"
                         wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"

@@ -95,12 +95,12 @@
         </activity>
 
         <service
-            android:name=".tts.ModelDownloadService"
+            android:name="com.holos.reader.tts.ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <service
-            android:name=".tts.ReaderAudioService"
+            android:name="com.holos.reader.tts.ReaderAudioService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
@@ -119,7 +119,7 @@
 
         <provider
             android:name=".update.ApkFileProvider"
-            android:authorities="com.holos.reader.apkprovider"
+            android:authorities="${applicationId}.apkprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

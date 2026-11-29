@@ -7,13 +7,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -24,6 +24,8 @@ import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
+import com.holos.reader.tts.AddonDownloadState
+import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.OnnxAddonCatalog
 import com.holos.reader.tts.OnnxAddonId
@@ -70,18 +72,27 @@ class ReaderSettingsActivity : Activity() {
     private lateinit var contentHost: LinearLayout
 
     private lateinit var downloadStrip: TextView
+    private lateinit var downloadQueue: DownloadQueueView
+    private val addonDownloadRows = mutableMapOf<OnnxAddonId, () -> Unit>()
+    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = {
+        downloadQueue.render(it)
+        addonDownloadRows.values.forEach { render -> render() }
+    }
     private var downloadPopup: android.app.AlertDialog? = null
     private var downloadPopupText: TextView? = null
-    private var lastDownloadStatus: ModelDownloadService.Status? = null
+    private var downloadPopupRequestKey: String? = null
+    private var renderedDownloadRevision = -1L
+    private var canShowDownloadSuccess = false
     private val downloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
-        val previous = lastDownloadStatus
-        lastDownloadStatus = status
-        if (status != null && !status.running && !status.failed && status != previous && activeTabIndex == 4) {
-            val offset = rootScroll.scrollY
-            rebuildFullUi()
-            rootScroll.post { rootScroll.scrollTo(0, offset) }
-        }
         renderDownloadStatus(status)
+        addonDownloadRows.values.forEach { render -> render() }
+    }
+
+    private fun refreshSpeechDownloadUi() {
+        if (activeTabIndex != 4 || renderedDownloadRevision == ModelDownloadService.installedRevision) return
+        val offset = rootScroll.scrollY
+        rebuildFullUi()
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
     }
 
     private val dp get() = resources.displayMetrics.density
@@ -115,11 +126,37 @@ class ReaderSettingsActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        if (::downloadStrip.isInitialized) ModelDownloadService.observe(downloadObserver)
+        if (!::downloadStrip.isInitialized) return
+        ModelDownloadService.observe(
+            downloadObserver,
+            refreshInstalled = {
+                downloadPopup?.dismiss()
+                refreshSpeechDownloadUi()
+            },
+            showSuccess = { result ->
+                if (canShowDownloadSuccess && !isFinishing) {
+                    Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+                    true
+                } else false
+            },
+        )
+        ModelDownloadService.observeQueue(queueObserver)
+        refreshSpeechDownloadUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        canShowDownloadSuccess = true
+    }
+
+    override fun onPause() {
+        canShowDownloadSuccess = false
+        super.onPause()
     }
 
     override fun onStop() {
         ModelDownloadService.removeObserver(downloadObserver)
+        ModelDownloadService.removeQueueObserver(queueObserver)
         downloadPopup?.dismiss()
         super.onStop()
     }
@@ -143,6 +180,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun rebuildFullUi() {
+        addonDownloadRows.clear()
         if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
@@ -292,6 +330,8 @@ class ReaderSettingsActivity : Activity() {
         }
         rootCol.addView(downloadStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         renderDownloadStatus(ModelDownloadService.status)
+        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        rootCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         contentHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         rootCol.addView(contentHost, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -301,7 +341,10 @@ class ReaderSettingsActivity : Activity() {
             1 -> renderLayoutTab(contentHost)
             2 -> renderThemeTab(contentHost)
             3 -> renderBehaviorTab(contentHost)
-            4 -> renderTtsTab(contentHost)
+            4 -> {
+                renderTtsTab(contentHost)
+                renderedDownloadRevision = ModelDownloadService.installedRevision
+            }
         }
 
         rootScroll = ScrollView(this).apply {
@@ -419,21 +462,18 @@ class ReaderSettingsActivity : Activity() {
         )
         val availableBundled = candidateBundled.filter { it.second in packagedFonts }.map { it.first to it.third }
         val fontOptions = availableBundled + platformOptions
-        val familyLabels = fontOptions.toMap() + mapOf(
-            "NOTO_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "NOTO_SERIF_DISPLAY" to tr("Системний із засічками (Serif)", "System Serif"),
-            "DEJAVU_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "LIBERATION_SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "CARLITO" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "NOTO_SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "DEJAVU_SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "NOTO_MONO" to tr("Системний моноширинний (Mono)", "System Monospace"),
-        ) + availableBundled.toMap()
+        val familyLabels = fontOptions.toMap()
+        fun currentFontKey(): String = prefs.fontFamily.let {
+            if (it in familyLabels) it else platformFontKey(it)
+        }
         host.addView(groupedCard(listOf(
             pickerRow(
                 label = tr("Основний шрифт", "Preferred Font"),
-                currentLabel = { familyLabels[prefs.fontFamily] ?: tr("Системний без засічок (Sans)", "System Sans-Serif") },
+                currentLabel = { familyLabels.getValue(currentFontKey()) },
                 options = fontOptions,
+                selectedKey = ::currentFontKey,
+                itemIcon = { R.drawable.ic_font },
+                itemSample = tr("Плавне читання щодня", "Clear reading every day"),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
                 currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
@@ -530,6 +570,14 @@ class ReaderSettingsActivity : Activity() {
                     "PORTRAIT" to tr("Книжкова (Portrait)", "Portrait"),
                     "LANDSCAPE" to tr("Альбомна (Landscape)", "Landscape"),
                 ),
+                selectedKey = { prefs.screenOrientation.takeIf { it in orientLabels } ?: "AUTO" },
+                itemIcon = { key ->
+                    when (key) {
+                        "PORTRAIT" -> R.drawable.ic_orientation_portrait
+                        "LANDSCAPE" -> R.drawable.ic_orientation_landscape
+                        else -> R.drawable.ic_orientation_auto
+                    }
+                },
                 onPicked = { prefs.screenOrientation = it },
             )
         )))
@@ -622,6 +670,20 @@ class ReaderSettingsActivity : Activity() {
                     AppStrings.LANG_UK to "Українська",
                     AppStrings.LANG_EN to "English",
                 ),
+                selectedKey = {
+                    when (val saved = prefs.appLanguage) {
+                        AppStrings.LANG_UK, AppStrings.LANG_EN -> saved
+                        else -> AppStrings.LANG_SYSTEM
+                    }
+                },
+                itemIcon = { key ->
+                    when (key) {
+                        AppStrings.LANG_UK -> R.drawable.ic_flag_uk
+                        AppStrings.LANG_EN -> R.drawable.ic_flag_gb
+                        else -> R.drawable.ic_language_system
+                    }
+                },
+                tintItemIcon = { it == AppStrings.LANG_SYSTEM },
                 onPicked = {
                     prefs.appLanguage = it
                     rebuildFullUi()
@@ -736,6 +798,12 @@ class ReaderSettingsActivity : Activity() {
                     "ELASTIC_CAPSULE_BADGE" to tr("Еластична капсула", "Elastic Capsule & Badge"),
                     "PROGRESS_RING_POP" to tr("Кільце прогресу", "Progress Ring & Pop"),
                 ),
+                selectedKey = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") "PROGRESS_RING_POP" else "ELASTIC_CAPSULE_BADGE"
+                },
+                itemIcon = {
+                    if (it == "PROGRESS_RING_POP") R.drawable.ic_chapter_pull_ring else R.drawable.ic_chapter_pull_capsule
+                },
                 onPicked = { prefs.chapterPullStyle = it },
             ),
             toggleRow(
@@ -856,7 +924,7 @@ class ReaderSettingsActivity : Activity() {
         host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
         val accelLabels = mapOf(
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
-            HolosEngineHolder.EP_NNAPI to "NNAPI (GPU / NPU)",
+            HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
             HolosEngineHolder.EP_CPU to "CPU",
         )
@@ -874,15 +942,30 @@ class ReaderSettingsActivity : Activity() {
                 onPlus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() + 1) / 20f },
             ),
             pickerRow(
-                label = tr("Прискорення ONNX", "ONNX Accelerator"),
+                label = tr("Прискорення озвучення", "Speech acceleration"),
                 subtitle = tr(
                     "Активний рушій: ${HolosEngineHolder.activeAccelerator}",
                     "Active runtime: ${HolosEngineHolder.activeAccelerator}",
                 ),
                 currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
+                selectedKey = { prefs.onnxAccelerator },
+                itemIcon = { R.drawable.ic_speed },
+                unavailableItems = listOf("LiteRT", "Qualcomm QNN").map { name ->
+                    IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = name,
+                        subtitle = tr("Недоступно в цій збірці", "Not available in this build"),
+                        checked = false,
+                        enabled = false,
+                        disabledExplanation = tr(
+                            "Підтримку на цьому пристрої ще не перевірено. Потрібні сумісні рушій і модель та підтверджене виконання на пристрої.",
+                            "Device support is not yet verified. Requires a compatible runtime, a compatible model, and confirmed execution on this device.",
+                        ),
+                    ) {}
+                },
                 options = listOf(
                     HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI → XNNPACK → CPU)", "Auto (NNAPI → XNNPACK → CPU)"),
-                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (Adreno GPU / NPU)", "NNAPI (Adreno GPU / NPU)"),
+                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
                     HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
                     HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
                 ),
@@ -942,6 +1025,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.FLASH_SR,
                     label = OnnxAddonCatalog.FLASH_SR.title(en),
                     subtitle = "${OnnxAddonCatalog.FLASH_SR.summary(en)} (${OnnxAddonCatalog.FLASH_SR.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -970,6 +1054,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.UK_EMOTION,
                     label = OnnxAddonCatalog.UK_EMOTION.title(en),
                     subtitle = "${OnnxAddonCatalog.UK_EMOTION.summary(en)} (${OnnxAddonCatalog.UK_EMOTION.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -998,6 +1083,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.CONTEXTUAL_STRESS,
                     label = OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en),
                     subtitle = "${OnnxAddonCatalog.CONTEXTUAL_STRESS.summary(en)} (${OnnxAddonCatalog.CONTEXTUAL_STRESS.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1023,6 +1109,7 @@ class ReaderSettingsActivity : Activity() {
         } else {
             addonRows.add(
                 actionRow(
+                    addon = OnnxAddonId.VOICE_ENCODER,
                     label = OnnxAddonCatalog.VOICE_ENCODER.title(en),
                     subtitle = "${OnnxAddonCatalog.VOICE_ENCODER.summary(en)} (${OnnxAddonCatalog.VOICE_ENCODER.sizeLabel(en)})",
                     trailing = tr("Завантажити ›", "Download ›"),
@@ -1302,7 +1389,7 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun downloadModelFromSettings(modelId: TtsModelId) {
-        if (ModelDownloadService.startModel(this, modelId)) {
+        if (ModelDownloadService.startModel(this, modelId) == DownloadRequestResult.STARTED) {
             prefs.selectedTtsModelId = modelId
             if (prefs.showModelDownloadPopup) showDownloadDetails()
         }
@@ -1311,9 +1398,19 @@ class ReaderSettingsActivity : Activity() {
     private fun renderDownloadStatus(status: ModelDownloadService.Status?) {
         downloadStrip.visibility = if (status == null) View.GONE else View.VISIBLE
         if (status == null) return
-        val detail = status.percent?.let { "${status.message} · $it%" } ?: status.message
+        val detail = if (status.cancelling) status.message
+            else status.percent?.let { "${status.message} · $it%" } ?: status.message
         downloadStrip.text = "${status.title}\n$detail"
-        downloadPopupText?.text = detail
+        val cancel = downloadPopup?.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)
+        if (status.requestKey == downloadPopupRequestKey) {
+            downloadPopupText?.text = detail
+            cancel?.visibility = if (status.running) View.VISIBLE else View.GONE
+            cancel?.text = if (status.cancelling) tr("Скасування…", "Cancelling…") else tr("Скасувати завантаження", "Cancel download")
+            cancel?.isEnabled = status.running && !status.cancelling && ModelDownloadService.activeDownload?.key == downloadPopupRequestKey
+        } else {
+            // A queued transfer may start while this dialog still shows the previous one.
+            cancel?.visibility = View.GONE
+        }
     }
 
     private fun showDownloadDetails() {
@@ -1322,18 +1419,28 @@ class ReaderSettingsActivity : Activity() {
         val details = TextView(this).apply {
             setTextColor(p.primaryText)
             setPadding(d(20), d(14), d(20), d(10))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        val requestKey = status.requestKey
+        downloadPopupRequestKey = requestKey
         downloadPopupText = details
         downloadPopup = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(this, prefs.theme)
                 .setTitle(status.title)
                 .setView(details)
+                .setNeutralButton(tr("Скасувати завантаження", "Cancel download"), null)
                 .setNegativeButton(tr("Приховати", "Hide"), null),
             prefs.theme,
         ).apply {
+            getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (requestKey != null && ModelDownloadService.cancelActive(requestKey)) {
+                    renderDownloadStatus(ModelDownloadService.status)
+                }
+            }
             setOnDismissListener {
                 downloadPopup = null
                 downloadPopupText = null
+                downloadPopupRequestKey = null
             }
         }
         renderDownloadStatus(status)
@@ -1361,28 +1468,40 @@ class ReaderSettingsActivity : Activity() {
 
     private fun showContextualStressDownloadPicker() {
         val recFp16 = OnnxAddonManager.recommendFp16Stress(this)
-        val fp16Tag = if (recFp16) tr(" ★ Рекомендовано", " ★ Recommended") else ""
-        val int8Tag = if (!recFp16) tr(" ★ Рекомендовано", " ★ Recommended") else ""
-        val items = arrayOf(
-            tr("FP16 (~221 МБ · GPU / NNAPI)$fp16Tag", "FP16 (~221 MB · GPU / NNAPI)$fp16Tag"),
-            tr("INT8 (~111 МБ · CPU / XNNPACK)$int8Tag", "INT8 (~111 MB · CPU / XNNPACK)$int8Tag"),
-            tr("Імпортувати власний .onnx…", "Import local .onnx…"),
+        val recommended = tr("Рекомендовано", "Recommended")
+        fun details(text: String, advise: Boolean): String = if (advise) "$text · $recommended" else text
+
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"),
+            items = listOf(
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити FP16", "Download FP16"),
+                    details(tr("~221 МБ · GPU / NNAPI", "~221 MB · GPU / NNAPI"), recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = true) },
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити INT8", "Download INT8"),
+                    details(tr("~111 МБ · CPU / XNNPACK", "~111 MB · CPU / XNNPACK"), !recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = false) },
+                IconMenuItem(
+                    R.drawable.ic_file_import,
+                    tr("Імпортувати .onnx", "Import .onnx"),
+                    tr("Вибрати локальний файл", "Choose a local file"),
+                ) { launchAddonFilePicker(REQ_IMPORT_STRESS_ONNX, "*/*") },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
         )
-        val builder = UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"))
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = true)
-                    1 -> downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = false)
-                    2 -> launchAddonFilePicker(REQ_IMPORT_STRESS_ONNX, "*/*")
-                }
-            }
-            .setNegativeButton(tr("Скасувати", "Cancel"), null)
-        UiTheme.showThemedDialog(builder, prefs.theme)
     }
 
+    private fun canRequestAddonDownload(addonId: OnnxAddonId): Boolean =
+        ModelDownloadService.addonDownloadState(this, addonId) == AddonDownloadState.AVAILABLE
+
     private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {
-        if (ModelDownloadService.startAddon(this, addonId, preferFp16) && prefs.showModelDownloadPopup) {
+        if (!canRequestAddonDownload(addonId)) return
+        if (ModelDownloadService.startAddon(this, addonId, preferFp16) == DownloadRequestResult.STARTED && prefs.showModelDownloadPopup) {
             showDownloadDetails()
         }
     }
@@ -1518,6 +1637,7 @@ class ReaderSettingsActivity : Activity() {
             thumb.layoutParams = thumbLp
         }
 
+        track.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         track.addView(thumb, thumbLp)
         renderSwitch()
 
@@ -1542,6 +1662,19 @@ class ReaderSettingsActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = listOfNotNull(label, subtitle).joinToString(", ")
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Switch::class.java.name
+                    info.isCheckable = true
+                    info.isChecked = checked
+                }
+            }
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(12) })
             addView(track, LinearLayout.LayoutParams(d(46), d(26)))
             setOnClickListener {
@@ -1560,35 +1693,50 @@ class ReaderSettingsActivity : Activity() {
     ): LinearLayout {
         val valTv = TextView(this).apply {
             text = valueText()
+            contentDescription = "$label, ${valueText()}"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(p.primaryText)
             gravity = Gravity.CENTER
             minWidth = d(40)
         }
-        fun roundBtn(sym: String, action: () -> Unit): TextView = TextView(this).apply {
+        fun roundBtn(sym: String, description: String, action: () -> Unit): TextView = android.widget.Button(this).apply {
             text = sym
             textSize = 18f
             gravity = Gravity.CENTER
+            contentDescription = description
+            setPadding(0, 0, 0, 0)
+            minWidth = d(48)
+            minHeight = d(48)
             setTextColor(p.primaryText)
             background = UiTheme.circle(p.inlineHighlightBg)
             setOnClickListener {
                 action()
                 valTv.text = valueText()
+                valTv.contentDescription = "$label, ${valueText()}"
             }
         }
-        return LinearLayout(this).apply {
+        val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
+            addView(roundBtn("−", tr("Зменшити: $label", "Decrease $label"), onMinus), LinearLayout.LayoutParams(d(48), d(48)).apply { rightMargin = d(8) })
+            addView(roundBtn("+", tr("Збільшити: $label", "Increase $label"), onPlus), LinearLayout.LayoutParams(d(48), d(48)))
+        }
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        return LinearLayout(this).apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(11), d(14), d(11))
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
                 setTextColor(p.primaryText)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
-            addView(roundBtn("−", onMinus), LinearLayout.LayoutParams(d(32), d(32)).apply { rightMargin = d(8) })
-            addView(roundBtn("+", onPlus), LinearLayout.LayoutParams(d(32), d(32)))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+               else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(controls, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
         }
     }
 
@@ -1597,20 +1745,54 @@ class ReaderSettingsActivity : Activity() {
         subtitle: String? = null,
         currentLabel: () -> String,
         options: List<Pair<String, String>>,
+        selectedKey: (() -> String)? = null,
+        itemIcon: ((String) -> Int)? = null,
+        tintItemIcon: (String) -> Boolean = { true },
+        itemSample: String? = null,
         itemTypeface: ((String) -> Typeface)? = null,
         currentTypeface: (() -> Typeface)? = null,
+        unavailableItems: List<IconMenuItem> = emptyList(),
         onPicked: (String) -> Unit,
     ): LinearLayout {
-        val chipTv = TextView(this).apply {
-            text = "${currentLabel()} ⌄"
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        val row = LinearLayout(this)
+        val value = TextView(this).apply {
+            text = currentLabel()
             textSize = 13f
             setTextColor(p.primaryText)
+            if (!stacked) {
+                maxWidth = d(resources.configuration.screenWidthDp / 2).coerceAtLeast(d(72))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            currentTypeface?.invoke()?.let { typeface = it }
+        }
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             background = UiTheme.rounded(p.inlineHighlightBg, d(10).toFloat())
             setPadding(d(12), d(7), d(12), d(7))
-            currentTypeface?.invoke()?.let { typeface = it }
+            addView(value, if (stacked) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                else LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_chevron_down)
+                setColorFilter(p.primaryText)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(d(16), d(16)).apply { marginStart = d(6) })
+        }
+        fun updateDescription() {
+            row.contentDescription = listOfNotNull(label, currentLabel(), subtitle).joinToString(", ")
+        }
+        fun pick(key: String) {
+            onPicked(key)
+            value.text = currentLabel()
+            currentTypeface?.invoke()?.let { value.typeface = it }
+            updateDescription()
         }
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
@@ -1625,45 +1807,54 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        return row.apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                }
+            }
             setPadding(d(16), d(12), d(14), d(12))
-            addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(chipTv)
+            addView(textCol, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+                else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(chip, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
+            updateDescription()
             setOnClickListener {
-                val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
-                    .setTitle(label)
-                if (itemTypeface != null) {
-                    val adapter = object : BaseAdapter() {
-                        override fun getCount(): Int = options.size
-                        override fun getItem(position: Int): Pair<String, String> = options[position]
-                        override fun getItemId(position: Int): Long = position.toLong()
-                        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                            val tv = (convertView as? TextView) ?: TextView(this@ReaderSettingsActivity).apply {
-                                textSize = 16f
-                                setTextColor(p.primaryText)
-                                setPadding(d(24), d(14), d(24), d(14))
-                            }
-                            val (key, textLabel) = options[position]
-                            tv.text = textLabel
-                            tv.typeface = itemTypeface(key)
-                            return tv
-                        }
-                    }
-                    builder.setAdapter(adapter) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                        currentTypeface?.invoke()?.let { chipTv.typeface = it }
-                    }
+                val selected = selectedKey?.invoke() ?: options.firstOrNull { it.second == currentLabel() }?.first
+                if (itemIcon != null || unavailableItems.isNotEmpty()) {
+                    UiTheme.showIconMenuDialog(
+                        this@ReaderSettingsActivity,
+                        prefs.theme,
+                        label,
+                        options.map { (key, title) ->
+                            IconMenuItem(
+                                iconRes = itemIcon?.invoke(key) ?: R.drawable.ic_settings,
+                                tintIcon = tintItemIcon(key),
+                                title = title,
+                                subtitle = itemSample,
+                                checked = selected?.let { it == key },
+                                subtitleTypeface = itemTypeface?.invoke(key),
+                            ) { pick(key) }
+                        } + unavailableItems.map { it.copy(enabled = false) },
+                        cancelLabel = tr("Скасувати", "Cancel"),
+                        singleChoice = true,
+                    )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    builder.setItems(labels) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                    }
+                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
+                        .setTitle(label)
+                        .setSingleChoiceItems(labels, options.indexOfFirst { it.first == selected }) { dialog, which ->
+                            dialog.dismiss()
+                            pick(options[which].first)
+                        }
+                        .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    UiTheme.showThemedDialog(builder, prefs.theme)
                 }
-                UiTheme.showThemedDialog(builder, prefs.theme)
             }
         }
     }
@@ -1672,6 +1863,7 @@ class ReaderSettingsActivity : Activity() {
         label: String,
         subtitle: String? = null,
         trailing: String,
+        addon: OnnxAddonId? = null,
         onClick: () -> Unit,
     ): LinearLayout {
         val textCol = LinearLayout(this).apply {
@@ -1690,18 +1882,63 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
+        val action = TextView(this).apply {
+            text = trailing
+            textSize = 14f
+            setTextColor(p.accentBlue)
+        }
+        var hasActiveDownload = false
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(TextView(context).apply {
-                text = trailing
-                textSize = 14f
-                setTextColor(p.accentBlue)
-            })
-            setOnClickListener { onClick() }
+            addView(action)
+            minimumHeight = d(48)
+            isFocusable = true
+            setOnClickListener {
+                if (hasActiveDownload) showDownloadDetails()
+                else if (addon == null || canRequestAddonDownload(addon)) onClick()
+            }
         }
+        if (addon != null) {
+            row.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            row.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            action.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val horizontalText = textCol.layoutParams
+            val horizontalAction = action.layoutParams
+            val stackedText = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            val stackedAction = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) }
+            addonDownloadRows[addon] = {
+                val downloadState = ModelDownloadService.addonDownloadState(this, addon)
+                hasActiveDownload = downloadState == AddonDownloadState.DOWNLOADING
+                val cancelling = hasActiveDownload && ModelDownloadService.status?.cancelling == true
+                val state = when (downloadState) {
+                    AddonDownloadState.AVAILABLE -> trailing
+                    AddonDownloadState.QUEUED -> tr("У черзі", "Queued")
+                    AddonDownloadState.DOWNLOADING -> if (cancelling) tr("Скасування…", "Cancelling…") else tr("Завантажується", "Downloading")
+                    AddonDownloadState.INSTALLED -> tr("Встановлено", "Installed")
+                }
+                val actionable = downloadState == AddonDownloadState.AVAILABLE
+                val compact = actionable && resources.configuration.fontScale < 1.3f && resources.configuration.screenWidthDp >= 360
+                val orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (row.orientation != orientation) {
+                    row.orientation = orientation
+                    textCol.layoutParams = if (compact) horizontalText else stackedText
+                    action.layoutParams = if (compact) horizontalAction else stackedAction
+                }
+                if (action.text.toString() != state) action.text = state
+                row.isEnabled = actionable || hasActiveDownload
+                row.isClickable = actionable || hasActiveDownload
+                action.setTextColor(if (actionable) p.accentBlue else p.secondaryText)
+                val description = listOfNotNull(label, subtitle, state.removeSuffix(" ›"),
+                    if (hasActiveDownload) tr("Деталі завантаження", "Download details") else null).joinToString(", ")
+                if (row.contentDescription != description) row.contentDescription = description
+            }
+            addonDownloadRows.getValue(addon).invoke()
+        }
+        return row
     }
 
     private fun quickColorRow(): LinearLayout {
@@ -1766,6 +2003,12 @@ class ReaderSettingsActivity : Activity() {
 
         private val fontCache = ConcurrentHashMap<String, Typeface>()
 
+        private fun platformFontKey(familyKey: String): String = when {
+            familyKey.contains("SERIF") -> "SERIF"
+            familyKey.contains("MONO") -> "MONO"
+            else -> "SANS"
+        }
+
         fun resolveFontAsset(
             context: Context,
             familyKey: String,
@@ -1785,9 +2028,9 @@ class ReaderSettingsActivity : Activity() {
                 try {
                     Typeface.createFromAsset(context.applicationContext.assets, assetName)
                 } catch (_: Throwable) {
-                    val fb = when {
-                        familyKey.contains("SERIF") -> Typeface.SERIF
-                        familyKey.contains("MONO") -> Typeface.MONOSPACE
+                    val fb = when (platformFontKey(familyKey)) {
+                        "SERIF" -> Typeface.SERIF
+                        "MONO" -> Typeface.MONOSPACE
                         else -> Typeface.SANS_SERIF
                     }
                     if (bold) Typeface.create(fb, Typeface.BOLD) else fb

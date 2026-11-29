@@ -13,6 +13,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.TtsDiagnostics
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.UiTheme
 import org.json.JSONObject
@@ -48,11 +49,20 @@ object GitHubUpdater {
     )
 
     fun checkInBackground(activity: Activity, prefs: ReaderPreferences) {
+        if (TtsDiagnostics.ENABLED) return
         if (!backgroundCheck.compareAndSet(CheckState.IDLE, CheckState.RUNNING)) return
         check(activity, prefs, silent = true)
     }
 
     fun checkManually(activity: Activity, prefs: ReaderPreferences) {
+        if (TtsDiagnostics.ENABLED) {
+            Toast.makeText(
+                activity,
+                AppStrings.t(activity, "Діагностична збірка не оновлюється автоматично.", "Updates are disabled in the diagnostic build."),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
         Toast.makeText(
             activity,
             AppStrings.t(activity, "Перевірка оновлень…", "Checking for updates…"),
@@ -455,7 +465,7 @@ object GitHubUpdater {
 
     private fun launchInstaller(activity: Activity) {
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(ApkFileProvider.contentUri(), "application/vnd.android.package-archive")
+            setDataAndType(ApkFileProvider.contentUri(activity), "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         activity.startActivity(intent)

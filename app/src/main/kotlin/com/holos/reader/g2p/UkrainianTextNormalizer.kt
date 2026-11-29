@@ -63,6 +63,20 @@ object UkrainianTextNormalizer {
         """(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії])I(?=[\s]*[«»"„“”:.,;!?\)\]]|\s+[А-ЩЬЮЯҐЄІЇа-щьюяґєії])"""
     )
 
+    private val LETTER_RANKS = mapOf(
+        "A" to "ей",
+        "B" to "бі",
+        "F" to "еф",
+        "FF" to "еф еф",
+        "S" to "ес",
+        "SS" to "ес ес",
+    )
+    private val RE_NAMED_LETTER_RANK =
+        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг[уаі]?)[ \t]+)([A-Z]+)(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
+    private val RE_SKILL_RANK_CONTEXT =
+        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t]*|[ \t]+))([^.!?…\r\n;]+)""")
+    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-Z]+)\)""")
+
     // Ukrainian hyphenated ordinals (supports ASCII hyphen, non-breaking hyphen U+2011, en/em-dash, minus; 0..999999)
     private val RE_ORDINAL = Regex(
         "(?iu)(?<!\\d)(\\d{1,6})[-\u2010\u2011\u2012\u2013\u2014\u2212]" +
@@ -374,6 +388,17 @@ object UkrainianTextNormalizer {
             if (num != null && num in 2..3999) num.toString() else m.value
         }
         text = RE_LATIN_I_NUMERAL.replace(text, "1")
+
+        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
+            LETTER_RANKS[match.groupValues[2]]?.let { match.groupValues[1] + it } ?: match.value
+        }
+        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
+            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
+                val spoken = LETTER_RANKS[match.groupValues[1]] ?: return@replace match.value
+                match.value.substringBefore('(') + "($spoken)"
+            }
+            context.groupValues[1] + items
+        }
 
         // 6. Ukrainian ordinals (1-й, 2-га, 3-тє, 5-го)
         text = RE_ORDINAL.replace(text) { m ->

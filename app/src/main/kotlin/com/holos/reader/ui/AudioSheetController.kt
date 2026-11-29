@@ -43,6 +43,8 @@ import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.HolosVoiceCatalog
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.PreviewAudioRequests
+import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.HolosTtsEngine
 import com.holos.reader.tts.OfflineAudioCache
@@ -56,7 +58,6 @@ import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Expandable Spotify-lyrics-style Audio Bottom Sheet + integrated "Select Voice" & Adaptive
@@ -91,15 +92,12 @@ class AudioSheetController(
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
-    private val previewCancel = AtomicBoolean(false)
-    private val previewGen = AtomicLong(0L)
+    private var voicePreview: PreviewAudioRequests.Request? = null
     private val offlineRenderCancel = AtomicBoolean(false)
     private val offlineRendering = AtomicBoolean(false)
 
     @Volatile
     private var previewingVoice: String? = null
-    @Volatile
-    private var activePreviewTrack: AudioTrack? = null
 
     val overlayRoot: FrameLayout
     private val sheetContainer: LinearLayout
@@ -1475,15 +1473,14 @@ class AudioSheetController(
     }
 
     private fun stopPreview() {
-        previewGen.incrementAndGet()
-        previewCancel.set(true)
+        voicePreview?.let(internalPreviewAudio::cancel)
+    }
+
+    private fun clearVoicePreview(request: PreviewAudioRequests.Request) {
+        if (voicePreview !== request) return
+        voicePreview = null
         previewingVoice = null
-        try {
-            activePreviewTrack?.pause()
-            activePreviewTrack?.flush()
-        } catch (_: Exception) {
-        }
-        activity.runOnUiThread { updatePreviewVisuals() }
+        updatePreviewVisuals()
     }
 
     private fun toggleVoicePreview(model: TtsModelId, voice: String) {
@@ -1491,12 +1488,13 @@ class AudioSheetController(
             stopPreview()
             return
         }
-        val myGen = previewGen.incrementAndGet()
-        previewCancel.set(true)
-        try {
-            activePreviewTrack?.pause()
-            activePreviewTrack?.flush()
-        } catch (_: Exception) {
+        val request = internalPreviewAudio.begin { stopped ->
+            activity.runOnUiThread { clearVoicePreview(stopped) }
+        }
+        voicePreview = request
+        if (request.cancelled.get()) {
+            clearVoicePreview(request)
+            return
         }
         previewingVoice = voice
         updatePreviewVisuals()
@@ -1508,16 +1506,13 @@ class AudioSheetController(
         }
 
         previewWorker.execute {
-            if (previewGen.get() != myGen) return@execute
-            previewCancel.set(false)
             try {
+                if (request.cancelled.get()) return@execute
                 val lease = HolosEngineHolder.acquireEngineLease(activity, model) ?: run {
                     activity.runOnUiThread {
-                        if (previewGen.get() == myGen) {
-                            previewingVoice = null
-                            updatePreviewVisuals()
+                        if (voicePreview === request && !request.cancelled.get()) {
+                            Toast.makeText(activity, tr("Спочатку завантажте модель HolosTTS", "Download a HolosTTS model first"), Toast.LENGTH_SHORT).show()
                         }
-                        Toast.makeText(activity, tr("Спочатку завантажте модель HolosTTS", "Download a HolosTTS model first"), Toast.LENGTH_SHORT).show()
                     }
                     return@execute
                 }
@@ -1550,18 +1545,17 @@ class AudioSheetController(
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setBufferSizeInBytes(maxOf(minBuf, outputRate * 4))
                     .build()
-                activePreviewTrack = track
                 var totalFramesWritten = 0L
                 try {
-                    // Start AudioTrack BEFORE writing so full-utterance Supertonic chunks never deadlock WRITE_BLOCKING
-                    track.play()
+                    // Start before writing so a full Supertonic chunk can drain.
+                    if (!request.startAudio(track::play) { runCatching { track.pause(); track.flush() } }) return@execute
                     fun writeChunkSafe(samples: FloatArray) {
                         var off = 0
-                        while (off < samples.size && previewGen.get() == myGen && !previewCancel.get()) {
+                        while (off < samples.size && !request.cancelled.get()) {
                             val slice = minOf(4096, samples.size - off)
                             val written = track.write(samples, off, slice, AudioTrack.WRITE_BLOCKING)
                             if (written < 0) {
-                                previewCancel.set(true)
+                                internalPreviewAudio.cancel(request)
                                 return
                             }
                             if (written == 0) {
@@ -1579,7 +1573,7 @@ class AudioSheetController(
                         rawParagraph = sampleText,
                         voice = voice,
                         speed = prefs.speechSpeed,
-                        cancelled = previewCancel,
+                        cancelled = request.cancelled,
                         customVoicesDir = HolosEngineHolder.getCustomVoicesDir(activity),
                         supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                         supertonicSteps = prefs.supertonicSteps,
@@ -1589,12 +1583,12 @@ class AudioSheetController(
                     }
 
                     // Drain buffered audio to the final frame so speech NEVER cuts off mid-sentence
-                    if (previewGen.get() == myGen && !previewCancel.get() && totalFramesWritten > 0L) {
+                    if (!request.cancelled.get() && totalFramesWritten > 0L) {
                         val tailPad = FloatArray((outputRate * 80) / 1000)
                         writeChunkSafe(tailPad)
                         val startDrainMs = android.os.SystemClock.elapsedRealtime()
                         val maxWaitMs = ((totalFramesWritten * 1000L) / outputRate).coerceAtLeast(1000L) + 2500L
-                        while (previewGen.get() == myGen && !previewCancel.get()) {
+                        while (!request.cancelled.get()) {
                             val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                             if (played >= totalFramesWritten) break
                             if (android.os.SystemClock.elapsedRealtime() - startDrainMs > maxWaitMs) break
@@ -1602,7 +1596,7 @@ class AudioSheetController(
                         }
                     }
                     try {
-                        if (previewCancel.get() || previewGen.get() != myGen) {
+                        if (request.cancelled.get()) {
                             track.pause()
                             track.flush()
                         } else {
@@ -1610,8 +1604,7 @@ class AudioSheetController(
                         }
                     } catch (_: Exception) {}
                 } finally {
-                    if (activePreviewTrack === track) activePreviewTrack = null
-                    try { track.release() } catch (_: Exception) {}
+                    request.releaseAudio { runCatching { track.release() } }
                 }
                 } finally {
                     flashSrLease?.close()
@@ -1619,15 +1612,13 @@ class AudioSheetController(
                 }
             } catch (t: Throwable) {
                 activity.runOnUiThread {
-                    Toast.makeText(activity, tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}"), Toast.LENGTH_SHORT).show()
-                }
-            } finally {
-                activity.runOnUiThread {
-                    if (previewGen.get() == myGen) {
-                        previewingVoice = null
-                        updatePreviewVisuals()
+                    if (voicePreview === request && !request.cancelled.get()) {
+                        Toast.makeText(activity, tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}"), Toast.LENGTH_SHORT).show()
                     }
                 }
+            } finally {
+                internalPreviewAudio.finish(request)
+                activity.runOnUiThread { clearVoicePreview(request) }
             }
         }
     }

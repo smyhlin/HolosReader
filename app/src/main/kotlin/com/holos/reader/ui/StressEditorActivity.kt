@@ -20,10 +20,11 @@ import com.holos.reader.R
 import com.holos.reader.g2p.UkrainianIpa
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.reader.tts.HolosEngineHolder
+import com.holos.reader.tts.PreviewAudioRequests
+import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.ReaderPreferences
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Interactive Ukrainian stress dictionary (`stress_user.txt`) editor + live G2P/TTS test lab.
@@ -33,7 +34,7 @@ class StressEditorActivity : Activity() {
     private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     private val worker = Executors.newSingleThreadExecutor()
-    private val cancelTest = AtomicBoolean(false)
+    private var testPreview: PreviewAudioRequests.Request? = null
 
     private lateinit var statusTv: TextView
     private lateinit var dictEditor: EditText
@@ -181,25 +182,39 @@ class StressEditorActivity : Activity() {
         }
     }
 
+    override fun onStop() {
+        stopTestPreview()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        cancelTest.set(true)
+        stopTestPreview()
         worker.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun stopTestPreview() {
+        testPreview?.let(internalPreviewAudio::cancel)
+        testPreview = null
     }
 
     private fun runTest() {
         HolosEngineHolder.saveUserOverrides(this, dictEditor.text.toString())
         val raw = testInput.text.toString().trim()
         if (raw.isEmpty()) return
-        cancelTest.set(false)
+        val request = internalPreviewAudio.begin()
+        testPreview = request
+        val cancelled = request.cancelled
 
         worker.execute {
             try {
+                if (cancelled.get()) return@execute
                 val stressifier = HolosEngineHolder.getStressifier(this)
                 val norm = UkrainianTextNormalizer.normalize(raw)
                 val stressed = stressifier.stressify(norm)
                 val ipa = UkrainianIpa.transcribe(stressed)
                 runOnUiThread {
+                    if (testPreview !== request || cancelled.get()) return@runOnUiThread
                     previewOut.text = tr("Нормалізація: $norm\n\nНаголоси: $stressed\n\nIPA: $ipa", "Normalized: $norm\n\nStress: $stressed\n\nIPA: $ipa")
                 }
 
@@ -239,14 +254,14 @@ class StressEditorActivity : Activity() {
 
                 var totalFramesWritten = 0L
                 try {
-                    track.play()
+                    if (!request.startAudio(track::play) { runCatching { track.pause(); track.flush() } }) return@execute
                     fun writeChunkSafe(samples: FloatArray) {
                         var off = 0
-                        while (off < samples.size && !cancelTest.get()) {
+                        while (off < samples.size && !cancelled.get()) {
                             val slice = minOf(4096, samples.size - off)
                             val written = track.write(samples, off, slice, AudioTrack.WRITE_BLOCKING)
                             if (written < 0) {
-                                cancelTest.set(true)
+                                internalPreviewAudio.cancel(request)
                                 return
                             }
                             if (written == 0) {
@@ -264,7 +279,7 @@ class StressEditorActivity : Activity() {
                         rawParagraph = raw,
                         voice = voice,
                         speed = prefs.speechSpeed,
-                        cancelled = cancelTest,
+                        cancelled = cancelled,
                         customVoicesDir = HolosEngineHolder.getCustomVoicesDir(this),
                         supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
                         supertonicSteps = prefs.supertonicSteps,
@@ -273,11 +288,11 @@ class StressEditorActivity : Activity() {
                         writeChunkSafe(chunk)
                     }
 
-                    if (!cancelTest.get() && totalFramesWritten > 0L) {
+                    if (!cancelled.get() && totalFramesWritten > 0L) {
                         writeChunkSafe(FloatArray((outputRate * 80) / 1000))
                         val startDrainMs = android.os.SystemClock.elapsedRealtime()
                         val maxWaitMs = ((totalFramesWritten * 1000L) / outputRate).coerceAtLeast(1000L) + 2500L
-                        while (!cancelTest.get()) {
+                        while (!cancelled.get()) {
                             val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                             if (played >= totalFramesWritten) break
                             if (android.os.SystemClock.elapsedRealtime() - startDrainMs > maxWaitMs) break
@@ -285,7 +300,7 @@ class StressEditorActivity : Activity() {
                         }
                     }
                     try {
-                        if (cancelTest.get()) {
+                        if (cancelled.get()) {
                             track.pause()
                             track.flush()
                         } else {
@@ -293,7 +308,7 @@ class StressEditorActivity : Activity() {
                         }
                     } catch (_: Exception) {}
                 } finally {
-                    try { track.release() } catch (_: Exception) {}
+                    request.releaseAudio { runCatching { track.release() } }
                 }
                 } finally {
                     flashSrLease?.close()
@@ -301,8 +316,13 @@ class StressEditorActivity : Activity() {
                 }
             } catch (t: Throwable) {
                 runOnUiThread {
-                    Toast.makeText(this, tr("Помилка тесту: ${t.message}", "Test error: ${t.message}"), Toast.LENGTH_LONG).show()
+                    if (testPreview === request && !cancelled.get()) {
+                        Toast.makeText(this, tr("Помилка тесту: ${t.message}", "Test error: ${t.message}"), Toast.LENGTH_LONG).show()
+                    }
                 }
+            } finally {
+                internalPreviewAudio.finish(request)
+                runOnUiThread { if (testPreview === request) testPreview = null }
             }
         }
     }

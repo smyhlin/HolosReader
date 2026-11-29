@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Per-file model & ONNX add-on bundle integrity manifest, diagnostics, and selective repair (#47).
@@ -91,18 +92,28 @@ object ModelIntegrityChecker {
         sourceUrl: String,
         variant: String = "",
         precomputedSha256: String? = null,
+        cancelled: AtomicBoolean? = null,
+        publication: DownloadCancellation? = null,
     ) {
+        require(publication == null || cancelled == null || publication.token === cancelled) { "Mismatched verification cancellation token" }
+        val token = publication?.token ?: cancelled
+        VerifiedHttpDownloader.ensureActive(token)
         if (!file.isFile || file.length() <= 0L) return
         bundleDir.mkdirs()
         val entries = readManifest(bundleDir)
-        val sha = precomputedSha256?.takeIf { it.isNotBlank() } ?: VerifiedHttpDownloader.sha256Hex(file)
+        val sha = precomputedSha256?.takeIf { it.isNotBlank() } ?: VerifiedHttpDownloader.sha256Hex(file, token)
+        VerifiedHttpDownloader.ensureActive(token)
         entries[relPath] = VerifiedEntry(
             size = file.length(),
             sha256 = sha.lowercase(),
             sourceUrl = sourceUrl,
             variant = variant,
         )
-        writeManifestAtomically(bundleDir, entries)
+        if (publication != null) publication.publish { writeManifestAtomically(bundleDir, entries) }
+        else {
+            VerifiedHttpDownloader.ensureActive(token)
+            writeManifestAtomically(bundleDir, entries)
+        }
     }
 
     private fun writeManifestAtomically(bundleDir: File, entries: Map<String, VerifiedEntry>) {
