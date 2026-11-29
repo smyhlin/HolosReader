@@ -24,19 +24,36 @@ internal fun readerNarrationSegments(raw: String, maxPoints: Int, stressify: (St
         throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
     }
     if (text.codePointCount(0, text.length) <= maxPoints) return listOf(text)
-    val phrases = SentenceSplitter.split(text, maxChars = maxPoints)
-    // The sentence splitter uses a minimum UTF-16 limit. Enforce smaller advertised limits in code points.
+    // Never split a word or detach an explicit stress mark at a transport limit.
+    // Old servers can advertise a very small code-point bound; refuse an unsplittable
+    // lexical token instead of emitting malformed or differently pronounced fragments.
+    val whitespace = Regex("[\\s\\p{Z}]+")
+    val sourceTokens = text.split(whitespace)
+    fun points(value: String) = value.codePointCount(0, value.length)
+    if (sourceTokens.any { points(it) > maxPoints }) throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
+    // SentenceSplitter's soft bound is measured in UTF-16 code units. Do not let it
+    // cut a fitting astral token before the second, actual code-point check below.
+    val utf16Bound = maxOf(maxPoints, sourceTokens.maxOf(String::length))
+    val phrases = SentenceSplitter.split(text, maxChars = utf16Bound)
     return buildList {
         for (phrase in phrases) {
-            var start = 0
-            var pointsLeft = phrase.codePointCount(0, phrase.length)
-            while (pointsLeft > 0) {
-                val size = minOf(pointsLeft, maxPoints)
-                val end = phrase.offsetByCodePoints(start, size)
-                phrase.substring(start, end).trim().takeIf(String::isNotEmpty)?.let(::add)
-                start = end
-                pointsLeft -= size
+            val current = StringBuilder()
+            var used = 0
+            for (word in phrase.split(whitespace).filter(String::isNotEmpty)) {
+                val size = points(word)
+                if (used != 0 && used + 1 + size > maxPoints) {
+                    add(current.toString())
+                    current.clear()
+                    used = 0
+                }
+                if (used != 0) {
+                    current.append(' ')
+                    used += 1
+                }
+                current.append(word)
+                used += size
             }
+            if (used != 0) add(current.toString())
         }
     }
 }
