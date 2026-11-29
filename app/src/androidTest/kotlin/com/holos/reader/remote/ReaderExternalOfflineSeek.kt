@@ -78,6 +78,8 @@ internal object ReaderExternalOfflineSeek {
                     "Offline seek did not begin at the stored later block"
                 }
                 check(manager.activeNetwork == null)
+                android.util.Log.i("HolosSeekLab",
+                    "network=absent sample_rate=${validated.sampleRate} start_block=2 start_frame=${validated.entries[1].startSample}")
             }
         } finally {
             clear(context)
