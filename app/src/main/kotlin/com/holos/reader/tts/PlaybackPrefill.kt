@@ -3,7 +3,6 @@ package com.holos.reader.tts
 /** Ordered PCM and block boundaries collected before AudioTrack starts or resumes. */
 internal class PlaybackPrefill<T>(private val sampleRate: Int, targetMs: Int) {
     private val targetFrames = sampleRate * targetMs / 1000
-    private val lowWaterFrames = sampleRate * 80 / 1000
     private val pending = ArrayList<T>(8)
     val packets: List<T> get() = pending
 
@@ -21,6 +20,6 @@ internal class PlaybackPrefill<T>(private val sampleRate: Int, targetMs: Int) {
         frames = 0
     }
 
-    fun trackNearEmpty(writtenFrames: Long, playedFrames: Long): Boolean =
-        playedFrames in 0..writtenFrames && writtenFrames - playedFrames <= lowWaterFrames
+    fun trackDrained(writtenFrames: Long, playedFrames: Long): Boolean =
+        writtenFrames > 0 && playedFrames == writtenFrames
 }

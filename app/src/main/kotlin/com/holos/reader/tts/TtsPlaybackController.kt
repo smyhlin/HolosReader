@@ -1163,7 +1163,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 } catch (_: Exception) {
                     return@synchronized false
                 }
-                if (!prebuffer.trackNearEmpty(totalFramesWritten, played)) return@synchronized false
+                if (!prebuffer.trackDrained(totalFramesWritten, played)) return@synchronized false
                 try {
                     // Keep unread PCM and its playback-head position.
                     track.pause()
