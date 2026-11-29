@@ -44,6 +44,7 @@ import android.widget.Toast
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.ReadingStatus
+import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.ModelDownloadService
@@ -81,6 +82,8 @@ class LibraryActivity : Activity() {
     private lateinit var importSession: LibraryImportSession
     private var opdsDialog: OpdsLibraryDialog? = null
     private var importErrorDialog: AlertDialog? = null
+    private var narrationChoiceDialog: AlertDialog? = null
+    private var narrationSetupNeeded = false
     private var articleDialog: AlertDialog? = null
     private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
@@ -267,9 +270,7 @@ class LibraryActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::prefs.isInitialized && !isFinishing) {
-            GitHubUpdater.checkInBackground(this, prefs)
-        }
+        if (hasFocus && ::prefs.isInitialized) checkNarrationStartup()
     }
 
     override fun onResume() {
@@ -338,6 +339,8 @@ class LibraryActivity : Activity() {
         feedDialog?.close()
         opdsDialog?.close()
         importErrorDialog?.dismiss()
+        narrationChoiceDialog?.setOnDismissListener(null)
+        narrationChoiceDialog?.dismiss()
         articleDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
@@ -462,11 +465,18 @@ class LibraryActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(d(12), d(9), d(12), d(9))
             minHeight = d(48)
-            setOnClickListener { openModelSelector(isFirstLaunch = false) }
+            setOnClickListener {
+                if (ModelDownloadService.status?.let { it.isModel && (it.running || it.failed) } == true) {
+                    openModelSelector(isFirstLaunch = false)
+                } else {
+                    showNarrationChoice()
+                }
+            }
         }
         modelBanner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             tag = "pill_bg"
+            visibility = View.GONE
             setPadding(d(12), d(10), d(12), d(10))
             addView(modelStatusTv)
             addView(modelProgress, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(6) })
@@ -1439,6 +1449,56 @@ class LibraryActivity : Activity() {
 
     // --- Model & Import Workers ---
 
+    private fun checkNarrationStartup() {
+        if (!hasWindowFocus() || isFinishing || isDestroyed) return
+        if (prefs.firstLaunchNarrationChoiceHandled) {
+            GitHubUpdater.checkInBackground(this, prefs)
+        } else if (narrationSetupNeeded && ModelDownloadService.status?.isModel != true) {
+            showNarrationChoice()
+        }
+    }
+
+    private fun showNarrationChoice() {
+        if (narrationChoiceDialog != null) return
+        fun rememberChoice() {
+            prefs.firstLaunchNarrationChoiceHandled = true
+        }
+        narrationChoiceDialog = UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Як озвучувати книги?", "How would you like to listen?"),
+            listOf(
+                IconMenuItem(
+                    R.drawable.ic_headphones,
+                    tr("Озвучення на пристрої", "On-device narration"),
+                    tr("Оберіть голос і завантажте модель.", "Choose a voice and download its model."),
+                ) {
+                    rememberChoice()
+                    openModelSelector(isFirstLaunch = true)
+                },
+                IconMenuItem(
+                    R.drawable.ic_link,
+                    tr("Підключитися до сервера", "Connect to a server"),
+                    tr("Введіть HTTPS-адресу свого сервера.", "Enter your server’s HTTPS address."),
+                ) {
+                    rememberChoice()
+                    ReaderServerDialog(this, prefs.theme).show {
+                        if (!isFinishing && !isDestroyed) checkModelStatus()
+                    }
+                },
+            ),
+            cancelLabel = tr("Не зараз", "Not now"),
+        ).apply {
+            setOnDismissListener {
+                narrationChoiceDialog = null
+                if (!isChangingConfigurations && !isDestroyed && !isFinishing) {
+                    rememberChoice()
+                    checkNarrationStartup()
+                }
+            }
+        }
+    }
+
     private fun openModelSelector(isFirstLaunch: Boolean) {
         ModelSelectorDialog.show(this, prefs, isFirstLaunch = isFirstLaunch) { chosenId ->
             if (HolosModelManager.isModelReady(this, chosenId)) {
@@ -1462,25 +1522,23 @@ class LibraryActivity : Activity() {
     private fun checkModelStatus() {
         worker.execute {
             try {
-                HolosEngineHolder.getStressifier(this)
                 val ready = HolosModelManager.hasAnyModelReady(this)
                 runOnUiThread {
                     if (isFinishing || isDestroyed || ModelDownloadService.status?.isModel == true) return@runOnUiThread
-                    if (ready) {
-                        modelBanner.visibility = View.GONE
-                    } else {
-                        modelStatusTv.text = AppStrings.t(
-                            this,
-                            tr("Читайте офлайн. Додайте голос, щоб слухати книги.", "Read offline. Add a voice to listen to your books."),
-                            "Read offline. Add a voice to listen to your books.",
-                        )
-                        downloadModelBtn.text = tr("Обрати голос", "Choose a voice")
-                        modelBanner.visibility = View.VISIBLE
-                        if (!prefs.firstLaunchModelPromptShown && !isFinishing) {
-                            prefs.firstLaunchModelPromptShown = true
-                            openModelSelector(isFirstLaunch = true)
-                        }
+                    val server = ReaderServerSettings(this)
+                    narrationSetupNeeded = !ready && server.forNarration() == null
+                    if (ready || server.configured() != null) {
+                        prefs.firstLaunchNarrationChoiceHandled = true
                     }
+                    modelBanner.visibility = if (narrationSetupNeeded) View.VISIBLE else View.GONE
+                    if (narrationSetupNeeded) {
+                        modelStatusTv.text = tr("Щоб слухати книги, налаштуйте озвучення.", "Set up narration to listen to your books.")
+                        downloadModelBtn.text = tr("Налаштувати озвучення", "Set up narration")
+                    }
+                    checkNarrationStartup()
+                }
+                if (ready && ReaderServerSettings(this).forNarration() == null) {
+                    HolosEngineHolder.getStressifier(this)
                 }
             } catch (e: Exception) {
                 runOnUiThread { modelStatusTv.text = tr("Помилка: ${e.message}", "Error: ${e.message}") }
@@ -1573,7 +1631,7 @@ class LibraryActivity : Activity() {
                 pendingRelinkBookId = null
                 if (uri != null && bookId != null) {
                     autoOpenedOnce = true
-                    if (!importSession.relink(bookId, uri)) showImportBusy()
+                    confirmRelink(bookId, uri)
                 }
             }
             REQ_PICK_FILE -> {
@@ -1588,6 +1646,29 @@ class LibraryActivity : Activity() {
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
         }
+    }
+
+    private fun confirmRelink(bookId: String, uri: Uri) {
+        val book = db.getBook(bookId) ?: return
+        if (!book.contentSha256.isNullOrBlank()) {
+            if (!importSession.relink(bookId, uri)) showImportBusy()
+            return
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Підтвердьте оригінальний EPUB", "Confirm the original EPUB"))
+            .setMessage(tr(
+                "Для «${book.title}» немає контрольної суми. Читалка порівняє шляхи та порядок розділів. " +
+                    "Навіть якщо вони збігаються, текст може відрізнятися, а закладки й позиція можуть вказувати на інші уривки. " +
+                    "Продовжуйте, лише якщо впевнені, що вибрали оригінальний файл.",
+                "There is no saved checksum for “${book.title}”. The reader will compare chapter paths and their order. " +
+                    "Even if those match, the text may differ and bookmarks and reading position may point to different passages. " +
+                    "Continue only if you are sure you selected the original file.",
+            ))
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Використати цей EPUB", "Use this EPUB")) { _, _ ->
+                if (!importSession.relink(bookId, uri, confirmedLegacy = true)) showImportBusy()
+            }
+            .showThemed()
     }
 
     private fun importMultipleUris(uris: List<Uri>) {

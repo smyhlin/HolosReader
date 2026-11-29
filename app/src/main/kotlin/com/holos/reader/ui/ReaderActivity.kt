@@ -1,5 +1,9 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
+
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -1097,8 +1101,34 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun startPlaybackAt(blockIdx: Int) {
-        cancelDelayedChapterPlayback()
         if (currentBlocks.isEmpty()) return
+        val server = ReaderServerSettings(this)
+        val remote = server.forNarration()
+        if (remote != null && server.needsContextualStressChoice(remote)) {
+            showRemoteContextualStressNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
+            showRemoteEmotionNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.needsFlashSrChoice(remote)) {
+            showRemoteFlashSrNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        if (remote != null && server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            showRemoteAdaptiveNotice(this, prefs.theme, server, remote) {
+                if (::audioSheet.isInitialized) audioSheet.refreshServerControls()
+            }
+            return
+        }
+        cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
@@ -1109,7 +1139,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
         val offlineFile = book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
-        val gen = controller.startFrom(currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true)
+        val gen = controller.startFrom(
+            currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
+            remoteCacheBook = book?.let { it.id to chapterIndex },
+        )
         if (gen > 0L) {
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
             val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
@@ -1385,6 +1418,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             ReaderAudioService.stop(this)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
+            miniPlayBtn.contentDescription = tr("Відтворити", "Play")
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
@@ -1469,7 +1503,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(chosen.spineIndex, scrollToBlock = 0, autoPlay = controller.isPlaying, targetFragment = frag)
             }
         }
-        dialog.show()
+        UiTheme.showThemedDialog(dialog, prefs.theme)
     }
 
     private fun toggleCurrentBookmark() {

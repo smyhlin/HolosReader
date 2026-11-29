@@ -1,0 +1,386 @@
+package com.holos.reader.remote
+
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.tts.NarrationPlan
+import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.OfflineStorageManager
+import com.holos.reader.tts.TtsDiagnostics
+import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.UUID
+
+internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes: Long) {
+    WAV("chapter.wav", 256L * 1024 * 1024 + 44),
+    INDEX("chapter.wav.idx", 256L * 1024),
+    READY("chapter.wav.ready", 4096),
+}
+
+internal enum class ReaderJobFailure(val wireValue: String) {
+    STAGE_UNAVAILABLE("stage_unavailable"),
+    SYNTHESIS_FAILED("synthesis_failed"),
+    NO_SPEECH("no_speech"),
+    OUTPUT_LIMIT("output_limit"),
+    ARTIFACT_WRITE_FAILED("artifact_write_failed"),
+    ARTIFACT_PUBLISH_FAILED("artifact_publish_failed"),
+}
+
+internal data class ReaderJobProgress(
+    val completed: Int, val ready: Boolean, val terminal: Boolean, val failure: ReaderJobFailure?,
+)
+
+internal enum class ReaderSaveStage { DISCOVER, PREPARE, SUBMIT, POLL, WAV, INDEX, READY, VALIDATE, PUBLISH }
+internal enum class ReaderSaveOutcome { START, READY, CANCELLED, FAILED }
+
+internal enum class ReaderSaveProblem {
+    NOT_ADVERTISED, EMPTY, BLOCK_LIMIT, SEGMENT_LIMIT, BYTE_LIMIT, CONSENT, TIMED_OUT,
+    JOB_STOPPED, INVALID_ARTIFACT, STORAGE, API, INVALID_CHAPTER,
+}
+
+internal class ReaderSaveException(
+    val stage: ReaderSaveStage,
+    val problem: ReaderSaveProblem,
+    val limit: Int = 0,
+    val api: ReaderApiException? = null,
+    val jobFailure: ReaderJobFailure? = null,
+) : IOException(problem.name)
+
+internal class ReaderChapterJob(
+    val chapterIndex: Int,
+    blocks: List<ReaderBlock>,
+    val speed: Float,
+    capabilities: ReaderCapabilities,
+    val offline: ReaderOfflineVoice,
+    val adaptivePlan: ReaderAdaptivePlan? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
+    contextualBlocks: Map<Int, List<PreparedStressOutputSegment>>? = null,
+    stressify: (String) -> String,
+) {
+    val id = UUID.randomUUID().toString().replace("-", "")
+    val path get() = "/v1/jobs/$id"
+    val recipe get() = flashSr?.offlineRecipe ?: adaptivePlan?.offlineRecipe ?: offline.voice.recipe
+    val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else offline.voice.sampleRate
+    val blockIds = blocks.map { it.index }
+    val body: ByteArray
+    val requestSha256: String
+    val voicePlanSha256: String?
+
+    init {
+        fun reject(problem: ReaderSaveProblem, limit: Int = 0): Nothing =
+            throw ReaderSaveException(ReaderSaveStage.PREPARE, problem, limit)
+        require(chapterIndex >= 0 && speed in .5f..2.5f)
+        if (blocks.isEmpty()) reject(ReaderSaveProblem.EMPTY)
+        if (blocks.size > offline.maxBlocksPerChapter) reject(ReaderSaveProblem.BLOCK_LIMIT, offline.maxBlocksPerChapter)
+        require(blockIds.first() >= 0 && blockIds.zipWithNext().all { it.first < it.second })
+        requirePreparedText(offline.voice)
+        require(adaptivePlan == null || flashSr == null)
+        adaptivePlan?.verify(capabilities, offline = true)
+        flashSr?.verify(capabilities)
+        val adaptiveBlocks = (flashSr?.combinedPlan ?: adaptivePlan)?.let { plan ->
+            blocks.map { block ->
+                val segments = contextualBlocks?.getValue(block.index)?.map { segment ->
+                    val role = segment.role.ordinal
+                    ReaderAdaptiveSegment(segment.text, plan.voiceIds[role], plan.offlineRecipes[role])
+                } ?: plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
+                if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                block.index to segments
+            }
+        }
+        voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
+        body = buildString {
+            val mode = buildString {
+                if (adaptiveBlocks != null) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
+                if (flashSr != null) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
+            }
+            append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
+            blocks.forEachIndexed { i, block ->
+                if (i != 0) append(',')
+                append("""{"id":${block.index},""")
+                if (adaptiveBlocks != null) {
+                    adaptiveBlocks[i].second.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",") {
+                        """{"text":${readerJsonQuote(it.text)},"voice":${readerJsonQuote(it.voice)},"recipe":${readerJsonQuote(it.recipe)}}"""
+                    }
+                } else {
+                    val segments = contextualBlocks?.getValue(block.index)?.map { it.text }
+                        ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+                    if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                    if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                    if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
+                    else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
+                }
+                append('}')
+                // UTF-8 uses at least one byte per UTF-16 code unit for valid text.
+                if (length > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
+            }
+            append("]}]}")
+        }.toByteArray(Charsets.UTF_8)
+        if (body.size > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
+        requestSha256 = sha256(body)
+    }
+}
+
+internal fun ByteArray.readerHex(): String = joinToString("") { "%02x".format(it) }
+private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).readerHex()
+
+/** Private immutable generations within the same directory as the local audio cache. */
+internal class ReaderChapterCache(
+    private val directory: File,
+    bookId: String,
+    val chapterIndex: Int,
+    origin: ReaderOrigin,
+    val speed: Float,
+    blocks: List<ReaderBlock>,
+    val adaptivePlan: ReaderAdaptivePlan? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
+    private val pronunciationRevision: String? = null,
+) {
+    val spoken: List<ReaderBlock>
+    private val prefix: String
+    private val legacyPrefix: String
+    private val ids: List<Int>
+
+    init {
+        require(adaptivePlan == null || flashSr == null)
+        require(pronunciationRevision == null || pronunciationRevision.matches(Regex("[0-9a-f]{64}")))
+        require(bookId.matches(Regex("[A-Za-z0-9_-]{1,128}")) && chapterIndex >= 0)
+        val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
+        spoken = blocks.filter { it.index in spokenIds }
+        ids = spoken.map { it.index }
+        fun cachePrefix(prepared: Boolean): String {
+            val hash = MessageDigest.getInstance("SHA-256")
+            fun add(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                hash.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                hash.update(bytes)
+            }
+            add("reader-api-v1")
+            if (prepared) {
+                add(READER_PREPARED_TEXT_MODE)
+                add(READER_PREPARATION_REVISION)
+                pronunciationRevision?.let { add("pronunciation"); add(it) }
+                adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
+                flashSr?.let { add("flashsr-v1"); add(it.encode()) }
+            }
+            add(origin.address)
+            add(speed.toString())
+            for (block in spoken) {
+                add(block.index.toString())
+                add(block.text)
+            }
+            return "${bookId}_ch${chapterIndex}_${hash.digest().readerHex().take(40)}"
+        }
+        prefix = cachePrefix(prepared = true)
+        legacyPrefix = cachePrefix(prepared = false)
+    }
+
+    fun find(): File? {
+        if (ids.isEmpty()) return null
+        val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
+        fun findWithPrefix(key: String): File? = markers.asSequence()
+            .filter { it.name.length == key.length + 40 + ".wav.ready".length && it.name.startsWith(key) }
+            .sortedByDescending(File::lastModified)
+            .map { File(directory, it.name.removeSuffix(".ready")) }
+            .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
+        // Previously downloaded audio remains playable on the device without a network request.
+        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null) findWithPrefix(legacyPrefix) else null
+    }
+
+    fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
+        require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
+            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr)
+        val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
+        require(validated.sampleRate == job.outputSampleRate)
+        val pause = validated.sampleRate.toLong() * job.offline.pauseMs / 1000L
+        var next = 0L
+        for (entry in validated.entries) {
+            require(entry.startSample == next)
+            next = entry.startSample + entry.speechSamples + pause
+        }
+        require(validated.totalSamples == next)
+        onValidated()
+        // A fresh path leaves the previous ready generation intact through any interruption.
+        val generation = sha256((job.recipe + ":" + job.requestSha256 + ":" + job.id).toByteArray(Charsets.UTF_8)).take(40)
+        val target = File(directory, "$prefix$generation.wav")
+        val lease = OfflineStorageManager.acquireWrite(target) ?: error("Audio cache is in use")
+        lease.use {
+            val targetIndex = OfflineAudioCache.indexFileFor(target)
+            val targetReady = OfflineAudioCache.readyFileFor(target)
+            check(!target.exists() && !targetIndex.exists() && !targetReady.exists())
+            var published = false
+            try {
+                checkActive()
+                check(stagedWav.renameTo(target))
+                check(OfflineAudioCache.indexFileFor(stagedWav).renameTo(targetIndex))
+                checkActive()
+                check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
+                published = true
+            } finally {
+                if (!published) {
+                    targetReady.delete()
+                    targetIndex.delete()
+                    target.delete()
+                }
+            }
+        }
+        return target
+    }
+
+    fun stage(): File = Files.createTempDirectory(directory.toPath(), ".reader-audio-").toFile()
+}
+
+internal class ReaderChapterRender(
+    private val api: ReaderApiV1,
+    private val collectDiagnostics: Boolean = false,
+    private val contextualStress: ReaderContextualStressSession? = null,
+    private val stressify: (String) -> String,
+) {
+    enum class Phase { RENDERING, DOWNLOADING }
+
+    fun render(
+        cache: ReaderChapterCache,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+        progress: (Phase, Int, Int) -> Unit,
+    ): File {
+        var stage = ReaderSaveStage.DISCOVER
+        var stagingDir: File? = null
+        var submitted: ReaderChapterJob? = null
+        val total = cache.spoken.size
+        fun trace(result: ReaderSaveOutcome, failure: ReaderSaveException? = null) {
+            if (TtsDiagnostics.ENABLED && collectDiagnostics) {
+                TtsDiagnostics.readerSave(stage, result, failure?.problem, failure?.api?.problem,
+                    failure?.api?.httpStatus ?: 0, total, failure?.limit ?: 0, failure?.jobFailure)
+            }
+        }
+        fun enter(next: ReaderSaveStage) {
+            stage = next
+            trace(ReaderSaveOutcome.START)
+        }
+        fun checkActive() {
+            cancel.check()
+            if (!maySendText()) throw ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
+        }
+        try {
+            trace(ReaderSaveOutcome.START)
+            checkActive()
+            val capabilities = api.discover(cancel)
+            val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
+            enter(ReaderSaveStage.PREPARE)
+            contextualStress?.verify(capabilities)
+            // Resolve the whole chapter before creating a job. A failed block submits no partial chapter.
+            val contextualBlocks = contextualStress?.let { session ->
+                requirePreparedText(offline.voice)
+                if (cache.spoken.isEmpty()) throw ReaderSaveException(stage, ReaderSaveProblem.EMPTY)
+                if (cache.spoken.size > offline.maxBlocksPerChapter) throw ReaderSaveException(
+                    stage, ReaderSaveProblem.BLOCK_LIMIT, limit = offline.maxBlocksPerChapter,
+                )
+                cache.flashSr?.verify(capabilities)
+                cache.adaptivePlan?.verify(capabilities, offline = true)
+                cache.spoken.associate { block ->
+                    checkActive()
+                    block.index to session.resolve(block.index, block.text, capabilities.maxTextCodePoints,
+                        cache.flashSr?.combinedPlan ?: cache.adaptivePlan, cancel, maySendText)
+                }
+            }
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
+                cache.adaptivePlan, cache.flashSr, contextualBlocks, stressify)
+            val directory = cache.stage()
+            stagingDir = directory
+            enter(ReaderSaveStage.SUBMIT)
+            checkActive()
+            submitted = job
+            retryTransient(cancel) { api.submit(job, cancel, maySendText) }
+            enter(ReaderSaveStage.POLL)
+            val deadline = System.nanoTime() + 30L * 60L * 1_000_000_000L
+            var completed = 0
+            while (true) {
+                checkActive()
+                if (System.nanoTime() - deadline >= 0) throw ReaderSaveException(stage, ReaderSaveProblem.TIMED_OUT)
+                val state = retryTransient(cancel) { api.chapterProgress(job, cancel) }
+                check(state.completed >= completed)
+                completed = state.completed
+                progress(Phase.RENDERING, completed, job.blockIds.size)
+                if (state.ready) break
+                if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
+                Thread.sleep(700)
+            }
+            for ((i, artifact) in ReaderChapterArtifact.entries.withIndex()) {
+                enter(when (artifact) {
+                    ReaderChapterArtifact.WAV -> ReaderSaveStage.WAV
+                    ReaderChapterArtifact.INDEX -> ReaderSaveStage.INDEX
+                    ReaderChapterArtifact.READY -> ReaderSaveStage.READY
+                })
+                checkActive()
+                progress(Phase.DOWNLOADING, i, ReaderChapterArtifact.entries.size)
+                retryTransient(cancel) {
+                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.nameOnServer), cancel)
+                }
+            }
+            enter(ReaderSaveStage.VALIDATE)
+            return cache.publish(
+                File(directory, ReaderChapterArtifact.WAV.nameOnServer), job,
+                onValidated = { enter(ReaderSaveStage.PUBLISH) }, checkActive = ::checkActive,
+            ).also { trace(ReaderSaveOutcome.READY) }
+        } catch (cancelled: InterruptedIOException) {
+            trace(ReaderSaveOutcome.CANCELLED)
+            throw cancelled
+        } catch (cancelled: InterruptedException) {
+            trace(ReaderSaveOutcome.CANCELLED)
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException()
+        } catch (error: Exception) {
+            val failure = when {
+                error is ReaderSaveException -> error
+                !maySendText() -> ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
+                error is ReaderApiException -> ReaderSaveException(stage, ReaderSaveProblem.API, api = error)
+                stage == ReaderSaveStage.VALIDATE -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_ARTIFACT)
+                error is IOException || stage == ReaderSaveStage.PUBLISH -> ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
+                else -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_CHAPTER)
+            }
+            trace(ReaderSaveOutcome.FAILED, failure)
+            throw failure
+        } finally {
+            stagingDir?.deleteRecursively()
+            submitted?.let { release(it, cancelled = runCatching { cancel.check() }.isFailure) }
+        }
+    }
+
+    private fun release(job: ReaderChapterJob, cancelled: Boolean) {
+        // Finishing and stopped jobs share DELETE. If the worker was rendering, it can
+        // acknowledge asynchronously and a terminal job may still need releasing.
+        val interrupted = Thread.interrupted()
+        try {
+            runCatching {
+                api.release(job)
+                if (cancelled) {
+                    repeat(3) {
+                        val progress = api.chapterProgress(job, ReaderRequestCancellation())
+                        if (progress.terminal) {
+                            api.release(job)
+                            return@runCatching
+                        }
+                        Thread.sleep(200)
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun <T> retryTransient(cancel: ReaderRequestCancellation, action: () -> T): T {
+        try {
+            return action()
+        } catch (error: ReaderApiException) {
+            if (error.problem != ReaderApiProblem.NETWORK && error.problem != ReaderApiProblem.BUSY) throw error
+            cancel.check()
+            Thread.sleep(1000)
+            cancel.check()
+            return action()
+        }
+    }
+}

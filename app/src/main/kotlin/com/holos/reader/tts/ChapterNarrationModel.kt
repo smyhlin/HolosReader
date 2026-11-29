@@ -9,9 +9,11 @@ import kotlin.math.roundToLong
  * so decorative scene breaks (e.g. `* * *`) that normalize to silence are excluded consistently.
  */
 object NarrationPlan {
+    internal fun isSpoken(block: ReaderBlock): Boolean =
+        block.isSpeakable && UkrainianTextNormalizer.normalize(block.text).isNotBlank()
+
     fun spokenBlockIds(blocks: List<ReaderBlock>): List<Int> =
-        blocks.filter { it.isSpeakable && UkrainianTextNormalizer.normalize(it.text).isNotBlank() }
-            .map { it.index }
+        blocks.filter(::isSpoken).map { it.index }
 }
 
 /**

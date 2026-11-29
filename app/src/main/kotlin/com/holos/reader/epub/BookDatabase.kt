@@ -10,6 +10,7 @@ import com.holos.reader.web.WebArticle
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -208,38 +209,61 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
-    fun relinkBookFile(bookId: String, uri: Uri, forceLegacy: Boolean = false): BookRecord {
-        val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
-        val staged = File(booksDir, "relink_${bookId}_${System.nanoTime()}.part")
+    fun relinkBookFile(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): BookRecord {
+        val staged = File.createTempFile("relink-", ".part", booksDir)
         try {
             val sha256 = copyUriBoundedWithSha256(uri, staged)
-            if (existing.contentSha256 != null) {
-                require(existing.contentSha256.equals(sha256, ignoreCase = true)) {
-                    "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
-                }
-            } else {
-                require(forceLegacy) {
-                    "Неможливо автоматично підтвердити стару книгу без SHA-256; потрібне підтвердження"
-                }
-            }
-            val meta = EpubStreamingParser.parsePackage(staged)
-            require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
             return synchronized(importIndexLock) {
-                check(getBook(bookId) != null) { "Книгу вже видалено" }
+                val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
+                check(isDetached(existing)) { "Файл книги вже доступний" }
+                val originalHash = existing.contentSha256
+                if (!originalHash.isNullOrBlank()) {
+                    require(originalHash.equals(sha256, ignoreCase = true)) {
+                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    }
+                }
+                val meta = EpubStreamingParser.parsePackage(staged)
+                require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
+                if (originalHash.isNullOrBlank()) {
+                    require(meta.spine.map { it.href } == getAllSpineHrefs(bookId)) {
+                        "Шляхи та порядок розділів EPUB не збігаються зі збереженою книгою (spine mismatch)"
+                    }
+                    require(confirmedLegacy) {
+                        "Для книги без SHA-256 підтвердьте, що вибрали оригінальний EPUB (confirmation required)"
+                    }
+                }
                 checkImportCancelled()
                 val dest = getBookFile(existing)
-                check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
-                writableDatabase.update(
-                    "books",
-                    ContentValues().apply { put("content_sha256", sha256) },
-                    "id=?",
-                    arrayOf(bookId),
-                )
+                val db = writableDatabase
+                db.beginTransaction()
+                var installed = false
+                var successful = false
+                var committed = false
+                try {
+                    check(db.update(
+                        "books",
+                        ContentValues().apply { put("content_sha256", sha256) },
+                        "id=?",
+                        arrayOf(bookId),
+                    ) == 1) { "Не вдалося оновити запис книги" }
+                    checkImportCancelled()
+                    check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
+                    installed = true
+                    checkImportCancelled()
+                    db.setTransactionSuccessful()
+                    successful = true
+                } finally {
+                    try {
+                        db.endTransaction()
+                        committed = successful
+                    } finally {
+                        if (installed && !committed) dest.delete()
+                    }
+                }
                 restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
             }
-        } catch (t: Throwable) {
+        } finally {
             staged.delete()
-            throw t
         }
     }
 
@@ -478,6 +502,48 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    /**
+     * Libraries from before schema 4 have no content digests. Recover a matching identity at
+     * import time, when the candidate length and SHA-256 are already known.
+     */
+    private fun findLegacyEpubMatch(sha256: String, bytes: Long): BookRecord? {
+        val db = writableDatabase
+        val id = db.rawQuery(
+            "SELECT id, file_name FROM books WHERE content_sha256 IS NULL OR content_sha256='' " +
+                "ORDER BY last_read_at DESC, added_at ASC, id ASC",
+            null,
+        ).use { cursor ->
+            var match: String? = null
+            while (cursor.moveToNext()) {
+                checkImportCancelled()
+                val name = cursor.getString(1)
+                if (name != File(name).name) continue
+                val file = File(booksDir, name)
+                if (!file.isFile || file.length() != bytes) continue
+                val digest = try {
+                    computeFileSha256(file)
+                } catch (cancelled: InterruptedIOException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    continue
+                }
+                if (digest == sha256) {
+                    match = cursor.getString(0)
+                    break
+                }
+            }
+            match
+        } ?: return null
+        checkImportCancelled()
+        db.update(
+            "books",
+            ContentValues().apply { put("content_sha256", sha256) },
+            "id=? AND (content_sha256 IS NULL OR content_sha256='')",
+            arrayOf(id),
+        )
+        return getBook(id)
+    }
+
     private fun restoreMissingCover(book: BookRecord, epubFile: File, parsed: ParsedEpubMeta? = null): BookRecord {
         if (getCoverFile(book) != null) return book
         val meta = parsed ?: try {
@@ -547,7 +613,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             }
         }
         val matches = findAllBySha256(sha256)
-        matches.firstOrNull { !isDetached(it) }?.let { healthy ->
+        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+        attached?.let { healthy ->
             stagedFile.delete()
             val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
             return ImportedBook(book, ImportStatus.DUPLICATE)

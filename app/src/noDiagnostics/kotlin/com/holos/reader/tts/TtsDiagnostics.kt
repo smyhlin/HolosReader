@@ -1,6 +1,11 @@
 package com.holos.reader.tts
 
 import android.content.Context
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderJobFailure
+import com.holos.reader.remote.ReaderSaveOutcome
+import com.holos.reader.remote.ReaderSaveProblem
+import com.holos.reader.remote.ReaderSaveStage
 
 /** Neither the logger nor its state exists in ordinary debug and release builds. */
 @Suppress("UNUSED_PARAMETER")
@@ -19,4 +24,8 @@ internal object TtsDiagnostics {
         trackQueuedFramesEstimate: Long, packetDepth: Int, packetPcmFrames: Long, consumerPendingPcmFrames: Int,
     ) = Unit
     fun event(stage: Int, block: Int = -1, a: Long = 0L, b: Long = 0L, c: Long = 0L) = Unit
+    fun readerSave(
+        stage: ReaderSaveStage, outcome: ReaderSaveOutcome, problem: ReaderSaveProblem?,
+        api: ReaderApiProblem?, status: Int, blocks: Int, limit: Int, jobFailure: ReaderJobFailure?,
+    ) = Unit
 }

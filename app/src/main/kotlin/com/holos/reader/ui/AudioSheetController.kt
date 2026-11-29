@@ -33,6 +33,29 @@ import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderContextualStressProfile
+import com.holos.reader.remote.ReaderContextualStressSession
+import com.holos.reader.remote.contextualPronunciationRevision
+import com.holos.reader.remote.ReaderChapterRender
+import com.holos.reader.remote.ReaderJobFailure
+import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.ReaderSaveException
+import com.holos.reader.remote.ReaderSaveProblem
+import com.holos.reader.remote.ReaderSaveStage
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderAdaptivePlan
+import com.holos.reader.remote.ReaderFlashSrProfile
+import com.holos.reader.remote.ReaderEmotionCache
+import com.holos.reader.remote.ReaderEmotionClient
+import com.holos.reader.remote.ReaderEmotionProfile
+import com.holos.reader.remote.ReaderEmotionSave
+import com.holos.reader.remote.emotionSpeedMilli
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
 import com.holos.reader.tts.AdaptiveVoicePlan
@@ -92,9 +115,11 @@ class AudioSheetController(
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
+    private val remoteRenderWorker = Executors.newSingleThreadExecutor()
     private var voicePreview: PreviewAudioRequests.Request? = null
     private val offlineRenderCancel = AtomicBoolean(false)
     private val offlineRendering = AtomicBoolean(false)
+    @Volatile private var remoteRenderRequest: ReaderRequestCancellation? = null
 
     @Volatile
     private var previewingVoice: String? = null
@@ -102,6 +127,7 @@ class AudioSheetController(
     val overlayRoot: FrameLayout
     private val sheetContainer: LinearLayout
     private val playerPage: LinearLayout
+    private val playerPageScroll: ScrollView
     private val voicePage: LinearLayout
     private val speedPage: LinearLayout
     private val sleepPage: LinearLayout
@@ -178,6 +204,8 @@ class AudioSheetController(
     private var cachedTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     @Volatile private var cachedOfflineKey: String = ""
     @Volatile private var cachedOfflineReady: Boolean = false
+    private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
+    private var lastPlaybackUiState: PlaybackUiState? = null
 
     fun onChapterCommitted(timeline: com.holos.reader.tts.ChapterTimeline) {
         cachedTimeline = timeline
@@ -201,7 +229,6 @@ class AudioSheetController(
 
     init {
         overlayRoot = FrameLayout(activity).apply {
-            setBackgroundColor(0x88000000.toInt())
             visibility = View.GONE
             setOnClickListener { hide() }
         }
@@ -213,6 +240,9 @@ class AudioSheetController(
         }
 
         playerPage = buildPlayerPage()
+        playerPageScroll = ScrollView(activity).apply {
+            addView(playerPage, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
         voicePage = buildVoicePage().apply { visibility = View.GONE }
         speedPage = buildSpeedPage().apply { visibility = View.GONE }
         sleepPage = buildSleepPage().apply { visibility = View.GONE }
@@ -226,7 +256,7 @@ class AudioSheetController(
         }
         attachSheetDragGesture(handleZone)
         sheetContainer.addView(handleZone, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        sheetContainer.addView(playerPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        sheetContainer.addView(playerPageScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(voicePage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(speedPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(sleepPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -250,6 +280,7 @@ class AudioSheetController(
         sleepPage.visibility = View.GONE
         sheetContainer.translationY = 0f
         setExpanded(false)
+        playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
         updateState(activeIdx, isPlaying, isPaused)
         overlayRoot.visibility = View.VISIBLE
@@ -349,10 +380,13 @@ class AudioSheetController(
     fun destroy() {
         stopPreview()
         offlineRenderCancel.set(true)
+        remoteRenderRequest?.disconnect()
+        remoteRenderWorker.shutdownNow()
         previewWorker.shutdownNow()
     }
 
     fun updateState(activeIdx: Int, isPlaying: Boolean, isPaused: Boolean) {
+        lastPlaybackUiState = PlaybackUiState(activeIdx, isPlaying, isPaused)
         val blocks = callbacks.getCurrentBlocks()
         val idx = activeIdx.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
 
@@ -374,8 +408,29 @@ class AudioSheetController(
 
         playCircleBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
         speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
-        voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
-        voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val adaptivePlan = remote?.let(server::remoteVoicePlan)
+        val flashSr = remote?.let(server::flashSrFor)
+        val emotion = remote?.let(server::emotionFor)
+        val emotionBlocked = remote != null && server.emotionWasRequested(remote) && emotion == null
+        val contextualStress = remote?.let(server::contextualStressFor)
+        val contextualStressBlocked = server.needsContextualStressChoice(remote)
+        val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
+        val flashBlocked = server.needsFlashSrChoice(remote)
+        voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
+            else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        voiceSubTv.text = when {
+            contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
+            emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
+            adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            emotion != null -> tr("Модуляція темпу · сервер", "Emotion Pacing · server")
+            flashSr != null -> "FlashSR · 48 kHz"
+            adaptivePlan?.isSingle == false -> tr("Адаптивні голоси сервера", "Adaptive server voices")
+            remote != null -> tr("Голос сервера", "Server voice")
+            prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
+            else -> tr("Диктор", "Narrator")
+        }
 
         val tl = if (cachedTimeline.blocks === blocks) cachedTimeline else com.holos.reader.tts.ChapterTimeline(blocks).also { cachedTimeline = it }
         val (elapsedSec, remainSec) = tl.estimateElapsedRemainingSec(idx, prefs.speechSpeed)
@@ -386,14 +441,44 @@ class AudioSheetController(
         scrubber.progress = idx
 
         if (!offlineRendering.get()) {
-            val wavFile = getChapterWavFile()
-            val cacheKey = "${callbacks.getBookId()}:${callbacks.getChapterIndex()}:${wavFile.name}:${wavFile.lastModified()}"
+            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
+                cachedOfflineKey = ""
+                cachedOfflineReady = false
+                offlineSubTv.text = when {
+                    contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
+                    emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
+                    flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
+                }
+                offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                return
+            }
+            val wavFile = if (remote == null) getChapterWavFile() else null
+            val bookId = callbacks.getBookId()
+            val chapter = callbacks.getChapterIndex()
+            val renderSpeed = prefs.speechSpeed
+            val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
+            val primary = server.overview()?.voice?.name
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
                 previewWorker.execute {
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
-                    val ok = spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
+                    val hasRemote = remote != null && runCatching {
+                        val revision = HolosEngineHolder.getRemotePronunciations(activity).revision
+                        val directory = TtsPlaybackController.offlineDir(activity)
+                        if (emotion != null) {
+                            ReaderEmotionCache(directory, bookId, chapter, remote.origin, emotionSpeedMilli(renderSpeed), blocks,
+                                emotion, adaptivePlan, requireNotNull(primary), revision).find() != null
+                        } else {
+                            ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
+                                adaptivePlan.takeIf { flashSr == null }, flashSr,
+                                contextualPronunciationRevision(revision, contextualStress)).find() != null
+                        }
+                    }.getOrDefault(false)
+                    val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
                         activity.runOnUiThread {
@@ -478,6 +563,7 @@ class AudioSheetController(
 
     fun applyPalette() {
         val p = UiTheme.palette(prefs.theme)
+        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
         sheetContainer.background = UiTheme.topRounded(p.sheetBg, d(28).toFloat())
         sheetContainer.findViewWithTag<View>("handle")?.background = UiTheme.rounded(p.handleColor, d(4).toFloat())
 
@@ -678,6 +764,7 @@ class AudioSheetController(
         }
         lyricActiveScroll = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
+            isNestedScrollingEnabled = true
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(d(22))
             isFillViewport = true
@@ -1174,6 +1261,20 @@ class AudioSheetController(
     }
 
     private fun openVoicePage() {
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        if (remote != null) {
+            if (server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
+                showRemoteEmotionNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            if (server.needsFlashSrChoice(remote)) {
+                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+            return
+        }
         playerPage.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.GONE
@@ -1182,6 +1283,12 @@ class AudioSheetController(
         pickerModel = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(editingRole) else null
         applyPalette()
         renderVoiceList()
+    }
+
+    internal fun refreshServerControls() {
+        cachedOfflineKey = ""
+        cachedOfflineReady = false
+        if (isVisible()) lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
     }
 
     private fun buildSleepPage(): LinearLayout {
@@ -1629,8 +1736,61 @@ class AudioSheetController(
     private fun preRenderChapterOffline() {
         if (offlineRendering.get()) {
             offlineRenderCancel.set(true)
+            remoteRenderRequest?.disconnect()
             offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
             Toast.makeText(activity, tr("Генерацію офлайн-аудіо зупинено", "Offline audio generation stopped"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        if (remote != null) {
+            if (server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
+                showRemoteEmotionNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            if (server.needsFlashSrChoice(remote)) {
+                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+                showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            if (server.needsContextualStressChoice(remote)) {
+                showRemoteContextualStressNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
+            val bookId = callbacks.getBookId()
+            val chapter = callbacks.getChapterIndex()
+            val blocks = callbacks.getCurrentBlocks().toList()
+            val speed = prefs.speechSpeed
+            val adaptivePlan = server.remoteVoicePlan(remote)
+            val flashSr = server.flashSrFor(remote)
+            val emotion = server.emotionFor(remote)
+            val contextualStress = server.contextualStressFor(remote)
+            val primary = server.overview()?.voice?.name
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(activity, prefs.theme)
+                    .setTitle(tr("Зберегти аудіо з сервера?", "Save audio from the server?"))
+                    .setMessage(tr(
+                        "Reader надішле підготовлений текст цього розділу на ${remote.origin.address}. Готове аудіо збережеться на пристрої.",
+                        "Reader will send the prepared text of this chapter to ${remote.origin.address}. The finished audio will be saved on this device.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
+                        if (server.needsFlashSrChoice(remote) || server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
+                        if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
+                            server.isAllowed(remote) && server.remoteVoicePlan(remote) == adaptivePlan &&
+                            server.flashSrFor(remote) == flashSr &&
+                            server.emotionWasRequested(remote) == (emotion != null) && server.emotionFor(remote) == emotion &&
+                            server.contextualStressMatches(remote, contextualStress) &&
+                            (emotion == null || server.overview()?.voice?.name == primary &&
+                                callbacks.getCurrentBlocks() == blocks && prefs.speechSpeed == speed) &&
+                            offlineRendering.compareAndSet(false, true)
+                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary, contextualStress)
+                    },
+                prefs.theme,
+            )
             return
         }
         val allBlocks = callbacks.getCurrentBlocks()
@@ -1804,6 +1964,196 @@ class AudioSheetController(
             } finally {
                 offlineRendering.set(false)
             }
+        }
+    }
+
+    private fun renderRemoteChapter(
+        settings: ReaderServerSettings,
+        endpoint: ReaderServerSettings.Endpoint,
+        bookId: String,
+        chapter: Int,
+        blocks: List<ReaderBlock>,
+        speed: Float,
+        adaptivePlan: ReaderAdaptivePlan?,
+        flashSr: ReaderFlashSrProfile?,
+        emotion: ReaderEmotionProfile?,
+        primary: String?,
+        contextualStress: ReaderContextualStressProfile?,
+    ) {
+        offlineRenderCancel.set(false)
+        val request = ReaderRequestCancellation { offlineRenderCancel.get() }
+        remoteRenderRequest = request
+        offlineSubTv.text = tr("Підключення до сервера…", "Connecting to the server…")
+        offlineBadgeTv.text = tr("Зупинити", "Stop")
+        offlineBadgeTv.setTextColor(0xFFE53935.toInt())
+        fun onCurrentChapter(): Boolean =
+            !activity.isDestroyed && !activity.isFinishing &&
+                callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter
+
+        remoteRenderWorker.execute {
+            val result = runCatching {
+                if (settings.needsFlashSrChoice(endpoint)) throw ReaderSaveException(
+                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
+                    api = ReaderApiException(ReaderApiProblem.RECIPE_CHANGED),
+                )
+                if (settings.needsExplicitSingleVoice(endpoint, prefs.adaptiveVoicesEnabled)) throw ReaderSaveException(
+                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
+                    api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
+                )
+                fun stillAllowed(): Boolean = settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
+                    settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
+                    settings.emotionWasRequested(endpoint) == (emotion != null) && settings.emotionFor(endpoint) == emotion &&
+                    settings.contextualStressMatches(endpoint, contextualStress) &&
+                    (emotion == null || settings.overview()?.voice?.name == primary)
+                if (!stillAllowed()) throw ReaderSaveException(ReaderSaveStage.DISCOVER, ReaderSaveProblem.CONSENT)
+                val pronunciations = HolosEngineHolder.getRemotePronunciations(activity)
+                val directory = TtsPlaybackController.offlineDir(activity)
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity, pronunciations) }
+                val progress: (ReaderChapterRender.Phase, Int, Int) -> Unit = { phase, done, total ->
+                    activity.runOnUiThread {
+                        if (remoteRenderRequest !== request || offlineRenderCancel.get() || !onCurrentChapter()) return@runOnUiThread
+                        offlineSubTv.text = when (phase) {
+                            ReaderChapterRender.Phase.RENDERING ->
+                                tr("Сервер готує аудіо ($done/$total)…", "Server rendering ($done/$total)…")
+                            ReaderChapterRender.Phase.DOWNLOADING ->
+                                tr("Завантаження аудіо ($done/$total)…", "Downloading audio ($done/$total)…")
+                        }
+                    }
+                }
+                if (emotion != null) {
+                    val cache = ReaderEmotionCache(directory, bookId, chapter, endpoint.origin, emotionSpeedMilli(speed), blocks,
+                        emotion, adaptivePlan, requireNotNull(primary), pronunciations.revision)
+                    try {
+                        ReaderEmotionSave(ReaderEmotionClient(endpoint.origin, requireNotNull(endpoint.token), emotion)) { stressifier }
+                            .render(cache, request, ::stillAllowed, progress)
+                    } catch (failure: ReaderSaveException) {
+                        if (failure.stage == ReaderSaveStage.DISCOVER &&
+                            failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED && stillAllowed()
+                        ) settings.markEmotionChanged(endpoint, emotion)
+                        throw failure
+                    }
+                } else {
+                    val cache = ReaderChapterCache(directory, bookId, chapter, endpoint.origin, speed, blocks,
+                        adaptivePlan.takeIf { flashSr == null }, flashSr,
+                        contextualPronunciationRevision(pronunciations.revision, contextualStress))
+                    val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
+                    val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
+                    ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
+                        stressifier.stressify(it)
+                    }.render(cache, request, ::stillAllowed, progress)
+                }
+            }
+            activity.runOnUiThread {
+                if (remoteRenderRequest !== request) return@runOnUiThread
+                remoteRenderRequest = null
+                offlineRendering.set(false)
+                cachedOfflineKey = ""
+                if (!onCurrentChapter()) return@runOnUiThread
+                cachedOfflineReady = result.isSuccess
+                offlineBadgeTv.text = if (result.isSuccess) tr("Готово", "Ready") else tr("Повторити ›", "Retry ›")
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                val cancelled = offlineRenderCancel.get()
+                val status = when {
+                    result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
+                    cancelled -> tr("Збереження скасовано", "Save cancelled")
+                    else -> remoteSaveError(result.exceptionOrNull() as? ReaderSaveException, emotion != null)
+                }
+                offlineSubTv.text = status
+                if (result.isFailure && !cancelled) {
+                    if (isVisible() && playerPage.visibility == View.VISIBLE) {
+                        UiTheme.showThemedDialog(
+                            UiTheme.dialogBuilder(activity, prefs.theme)
+                                .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
+                                .setMessage(status)
+                                .setPositiveButton("OK", null),
+                            prefs.theme,
+                        )
+                    } else {
+                        Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun remoteSaveError(failure: ReaderSaveException?, emotion: Boolean = false): String {
+        if (emotion && (failure?.api?.httpStatus in setOf(413, 422) ||
+                failure?.api?.problem == ReaderApiProblem.PREPARATION_FAILED ||
+                failure?.problem == ReaderSaveProblem.INVALID_CHAPTER)) {
+            return tr("Розділ не відповідає лімітам модуляції темпу. Змініть режим у налаштуваннях і спробуйте ще раз.",
+                "This chapter does not fit Emotion Pacing’s limits. Change the mode in settings and try again.")
+        }
+        if (emotion && failure?.stage == ReaderSaveStage.DISCOVER &&
+            failure.api?.problem in setOf(ReaderApiProblem.INCOMPATIBLE, ReaderApiProblem.RECIPE_CHANGED)) {
+            return tr("Сервер не підтвердив модуляцію темпу. Перевірте підключення або вимкніть цей режим у налаштуваннях.",
+                "The server did not confirm Emotion Pacing. Retest the connection or turn it off in settings.")
+        }
+        return when (failure?.problem) {
+        ReaderSaveProblem.NOT_ADVERTISED ->
+            tr("Сервер не пропонує збереження аудіо. Перевірте токен і налаштування сервера.", "The server does not offer Save Audio. Check its access token and settings.")
+        ReaderSaveProblem.EMPTY ->
+            tr("У розділі немає тексту для озвучення.", "This chapter has no text to narrate.")
+        ReaderSaveProblem.BLOCK_LIMIT ->
+            tr("Забагато абзаців для сервера. Ліміт: ${failure.limit}.", "Too many paragraphs for the server. Limit: ${failure.limit}.")
+        ReaderSaveProblem.SEGMENT_LIMIT ->
+            tr("Абзац перевищує ліміт сервера: ${failure.limit} фрагментів.", "A paragraph exceeds the server limit of ${failure.limit} segments.")
+        ReaderSaveProblem.BYTE_LIMIT ->
+            tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
+        ReaderSaveProblem.CONSENT ->
+            tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
+        ReaderSaveProblem.TIMED_OUT ->
+            tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.NO_SPEECH ->
+                tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
+            ReaderJobFailure.OUTPUT_LIMIT ->
+                tr("Аудіо перевищило ліміт сервера.", "The audio exceeded the server’s output limit.")
+            ReaderJobFailure.ARTIFACT_WRITE_FAILED, ReaderJobFailure.ARTIFACT_PUBLISH_FAILED ->
+                tr("Сервер не записав аудіо. Перевірте вільне місце на сервері.", "The server could not write the audio. Check its free storage.")
+            else ->
+                tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        }
+        ReaderSaveProblem.INVALID_ARTIFACT ->
+            tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
+        ReaderSaveProblem.STORAGE ->
+            tr("Не вдалося записати аудіо. Перевірте вільне місце.", "Could not write the audio. Check free storage.")
+        ReaderSaveProblem.API -> when (failure.api?.problem) {
+            ReaderApiProblem.AUTHENTICATION ->
+                tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
+            ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
+                tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
+            ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
+                tr("Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
+                    "Could not verify Contextual Stress. Test the connection or turn it off in settings.")
+            ReaderApiProblem.RECIPE_CHANGED ->
+                tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+            ReaderApiProblem.BUSY ->
+                tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
+            ReaderApiProblem.DIRECT_LAN_REQUIRED ->
+                tr("Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                    "A server without HTTPS requires the same local Wi-Fi or Ethernet network.")
+            ReaderApiProblem.LAN_POLICY_DENIED ->
+                tr("Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
+                    "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.")
+            ReaderApiProblem.NETWORK ->
+                tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
+            ReaderApiProblem.PREPARED_UNAVAILABLE ->
+                tr("Сервер не підтримує збереження підготовленого тексту Reader. Оновіть сервер.", "The server does not support prepared Reader text for Save Audio. Update the server.")
+            ReaderApiProblem.PREPARATION_FAILED ->
+                tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+            ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
+                tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
+            else -> when {
+                failure.api?.httpStatus == 413 ->
+                    tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
+                failure.stage in setOf(ReaderSaveStage.WAV, ReaderSaveStage.INDEX, ReaderSaveStage.READY) ->
+                    tr("Сервер не надав перевірені файли аудіо. Повторіть збереження.", "The server did not return verifiable audio files. Try saving again.")
+                else ->
+                    tr("Сервер відхилив запит на збереження. Перевірте сумісність Reader API.", "The server rejected Save Audio. Check Reader API compatibility.")
+            }
+        }
+        ReaderSaveProblem.INVALID_CHAPTER, null ->
+            tr("Не вдалося підготувати розділ до збереження.", "Could not prepare this chapter for saving.")
         }
     }
 
