@@ -2,9 +2,9 @@ package com.holos.reader.web
 
 import android.util.Xml
 import com.holos.reader.opds.OpdsClient
-import com.holos.reader.opds.OpdsJson
 import com.holos.reader.opds.OpdsRequest
 import com.holos.reader.opds.resolveHttps
+import com.holos.reader.util.BoundedJson
 import org.jsoup.Jsoup
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserException
@@ -76,7 +76,7 @@ internal object WebFeeds {
     }
 
     private fun json(text: String, url: URI): FeedPage {
-        val root = OpdsJson(text).read()
+        val root = BoundedJson(text).read()
         val version = root["version"] as? String
         if (version != "https://jsonfeed.org/version/1" && version != "https://jsonfeed.org/version/1.1") {
             throw WebImportException(WebProblem.UNSUPPORTED)
