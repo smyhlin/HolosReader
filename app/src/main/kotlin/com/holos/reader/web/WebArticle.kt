@@ -8,6 +8,7 @@ import com.holos.reader.opds.resolveHttps
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.io.IOException
+import java.io.InputStream
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
@@ -64,18 +65,22 @@ internal object WebArticles {
     fun fetch(source: URI, request: OpdsRequest): WebArticle = webRequest {
         OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, mime ->
             if (mime != "text/html" && mime != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
-            val page = Jsoup.parse(input, null, effective.toASCIIString())
-            val language = page.selectFirst("html")?.attr("lang").orEmpty()
-            val headline = page.selectFirst("meta[property=og:title]")?.attr("content").orEmpty()
-            page.select(NOISE).remove()
-            val candidates = page.select("[itemprop=articleBody], article, main, [role=main]")
-            val root = candidates.firstOrNull { it.select("p").isNotEmpty() } ?: page.body()
-            val title = root.selectFirst("h1")?.text().orEmpty().ifBlank { headline.ifBlank { page.title() } }
-            // Content is extracted as plain text from selected DOM blocks. Nothing can load a subresource.
-            val blocks = extract(root)
-            if (blocks.sumOf { it.text.length } < 60 || title.isBlank()) throw WebImportException(WebProblem.UNSUPPORTED)
-            article(effective, title, language, blocks)
+            parseHtml(input, effective)
         }
+    }
+
+    internal fun parseHtml(input: InputStream, source: URI): WebArticle {
+        val page = Jsoup.parse(input, null, source.toASCIIString())
+        val language = page.selectFirst("html")?.attr("lang").orEmpty()
+        val headline = page.selectFirst("meta[property=og:title]")?.attr("content").orEmpty()
+        page.select(NOISE).remove()
+        val candidates = page.select("[itemprop=articleBody], article, main, [role=main]")
+        val root = candidates.firstOrNull { it.select("p").isNotEmpty() } ?: page.body()
+        val title = root.selectFirst("h1")?.text().orEmpty().ifBlank { headline.ifBlank { page.title() } }
+        // Content is extracted as plain text from selected DOM blocks. Nothing can load a subresource.
+        val blocks = extract(root)
+        if (blocks.sumOf { it.text.length } < 60 || title.isBlank()) throw WebImportException(WebProblem.UNSUPPORTED)
+        return article(source, title, language, blocks)
     }
 
     private fun article(source: URI, title: String, language: String, blocks: List<WebArticle.Block>): WebArticle {
