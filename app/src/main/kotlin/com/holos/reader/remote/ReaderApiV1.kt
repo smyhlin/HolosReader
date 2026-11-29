@@ -1,0 +1,709 @@
+package com.holos.reader.remote
+
+import android.content.Context
+import com.holos.reader.util.BoundedJson
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.math.BigDecimal
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLException
+
+internal class ReaderOrigin private constructor(val uri: URI) {
+    val address: String get() = uri.toASCIIString()
+    val isPrivateLanHttp: Boolean get() = uri.scheme == "http"
+
+    companion object {
+        fun parseUserAddress(text: String): ReaderOrigin {
+            val address = text.trim()
+            return parse(if ("://" in address) address else "https://$address")
+        }
+
+        /** Only an explicitly confirmed, literal private LAN address may use plaintext. */
+        fun parsePrivateLanAddress(text: String): ReaderOrigin {
+            val address = text.trim()
+            val url = runCatching { URI(if ("://" in address) address else "http://$address") }.getOrNull()
+            require(url != null && url.scheme.equals("http", ignoreCase = true) && url.host != null &&
+                !url.rawAuthority.endsWith(':') && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null &&
+                (url.rawPath.isEmpty() || url.rawPath == "/") && (url.port == -1 || url.port in 1..65535)
+            ) { "Expected a literal private LAN address" }
+            val ip = requireNotNull(privateReaderIp(url.host))
+            return ReaderOrigin(URI("http", null, ip.hostAddress, url.port.takeUnless { it == 80 } ?: -1, null, null, null))
+        }
+
+        fun parseStored(text: String): ReaderOrigin =
+            if (text.startsWith("http://")) parsePrivateLanAddress(text) else parse(text)
+
+        fun parse(text: String): ReaderOrigin {
+            val url = runCatching { URI(text.trim()) }.getOrNull()
+            require(url != null && url.scheme.equals("https", ignoreCase = true) && url.host != null &&
+                !url.rawAuthority.endsWith(':') && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null &&
+                (url.rawPath.isEmpty() || url.rawPath == "/") && (url.port == -1 || url.port in 1..65535)
+            ) { "Expected a trusted HTTPS origin" }
+            return ReaderOrigin(URI("https", null, url.host.lowercase(Locale.ROOT), url.port.takeUnless { it == 443 } ?: -1, null, null, null))
+        }
+    }
+}
+
+internal data class ReaderVoice(
+    val voice: String,
+    val recipe: String,
+    val backend: String,
+    val sampleRate: Int,
+    val acceptsPreparedText: Boolean = false,
+    val model: String? = null,
+)
+
+internal data class ReaderOfflineVoice(
+    val voice: ReaderVoice,
+    val cacheVersion: Int,
+    val pauseMs: Int,
+    val maxRequestBytes: Int,
+    val maxChapters: Int,
+    val maxBlocksPerChapter: Int,
+    val maxSegmentsPerBlock: Int,
+)
+
+internal data class ReaderCapabilities(
+    val maxTextCodePoints: Int,
+    val live: ReaderVoice,
+    val offline: ReaderOfflineVoice?,
+    val adaptive: ReaderAdaptiveCatalog? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
+    val adaptiveFlashSr: ReaderAdaptiveCatalog? = null,
+    val emotion: ReaderEmotionProfile? = null,
+    val contextualStress: ReaderContextualStressProfile? = null,
+    val mixedVoices: ReaderAdaptiveCatalog? = null,
+    val mixedFlashVoices: ReaderAdaptiveCatalog? = null,
+    val voiceEnrollment: ReaderVoiceEnrollment? = null,
+)
+
+internal enum class ReaderApiProblem {
+    AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+}
+
+internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
+
+internal fun validReaderToken(token: String?): Boolean =
+    token == null || token.length in 1..2048 && token.all { it in '!'..'~' }
+
+internal class ReaderApiV1(
+    private val origin: ReaderOrigin,
+    private val token: String?,
+    private val context: Context? = null,
+    private val allowPrivateLanHttp: Boolean = false,
+    private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
+) {
+    init {
+        require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
+        require(validReaderToken(token)) {
+            "Invalid bearer token"
+        }
+    }
+
+    fun discover(cancel: ReaderRequestCancellation = ReaderRequestCancellation()): ReaderCapabilities =
+        request("/v1/capabilities", "application/json", null, cancel) { connection, input ->
+            if (connection.contentLengthLong > 128 * 1024 || !connection.hasMime("application/json")) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            readCapabilities(input.readLimited(128 * 1024))
+        }
+
+    fun streamBlock(
+        capabilities: ReaderCapabilities,
+        text: String,
+        speed: Float,
+        cancel: ReaderRequestCancellation,
+        stressify: (String) -> String,
+        awaitPlayback: () -> Boolean,
+        maySendText: () -> Boolean,
+        adaptivePlan: ReaderAdaptivePlan? = null,
+        flashSr: ReaderFlashSrProfile? = null,
+        contextualSegments: List<PreparedStressOutputSegment>? = null,
+        emotionPacing: ReaderEmotionProfile? = null,
+        onPacedPause: (Int) -> Unit = {},
+        onPcm: (FloatArray) -> Unit,
+    ): Boolean {
+        cancel.check()
+        requirePreparedText(capabilities.live)
+        require(adaptivePlan == null || flashSr == null)
+        flashSr?.verify(capabilities)
+        val plan = flashSr?.combinedPlan ?: adaptivePlan
+        plan?.verify(capabilities, offline = false, flash = flashSr != null)
+        val voices = plan?.catalog(capabilities, flashSr != null)?.live
+        val defaultVoice = flashSr?.liveDescriptor() ?: capabilities.live
+        val segments = when {
+            contextualSegments != null -> contextualSegments.map { segment ->
+                val voice = if (plan == null) defaultVoice
+                    else checkNotNull(voices).getValue(plan.voiceIds[segment.role.ordinal])
+                segment.text to voice
+            }
+            plan != null -> plan.segments(text, capabilities.maxTextCodePoints, offline = false, stressify).map { segment ->
+                segment.text to checkNotNull(voices).getValue(segment.voice)
+            }
+            else -> readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify).map { it to defaultVoice }
+        }
+        val effectiveSpeed = if (emotionPacing == null || segments.isEmpty()) speed else {
+            if (!awaitPlayback()) return false
+            if (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing)
+                throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            val (speedMilli, pauseMs) = resolvePacing(segments.map { it.first }, speed, emotionPacing, cancel, maySendText)
+            onPacedPause(pauseMs)
+            speedMilli / 1000f
+        }
+        for ((segment, voice) in segments) {
+            if (!awaitPlayback()) return false
+            stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
+                voice, adaptive = plan != null, flash = flashSr != null)
+        }
+        return true
+    }
+
+    private fun resolvePacing(
+        segments: List<String>,
+        speed: Float,
+        profile: ReaderEmotionProfile,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): Pair<Int, Int> {
+        val text = segments.joinToString(",", "[", "]", transform = ::readerJsonQuote)
+        val body = """{"recipe":${readerJsonQuote(profile.recipe)},"textMode":"$READER_PREPARED_TEXT_MODE","speed":$speed,"segments":$text}"""
+            .encodeToByteArray()
+        return request("/v1/emotion-pacing-prepared", "application/json", body, cancel, maySendText) { connection, input ->
+            val response = readJobJson(connection, input)
+            try {
+                require(response["recipe"] == profile.recipe)
+                val pause = response.int("pauseMs", 120..250)
+                require(pause in READER_PACING_PAUSES_MS)
+                response.int("speedMilli", 500..2500) to pause
+            } catch (_: IllegalArgumentException) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+        }
+    }
+
+    fun resolveStress(
+        exchange: ReaderStressExchange,
+        profile: ReaderContextualStressProfile,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): List<PreparedStressOutputSegment> =
+        request("/v1/contextual-stress-prepared", "application/json", exchange.body(), cancel, maySendText) { connection, input ->
+            try {
+                require(connection.hasMime("application/json") &&
+                    connection.contentLengthLong <= MAX_STRESS_RESPONSE_BYTES &&
+                    connection.getHeaderField("X-Holos-Stress-Recipe") == profile.recipe)
+                exchange.accept(input.readLimited(MAX_STRESS_RESPONSE_BYTES))
+            } catch (error: Exception) {
+                cancel.check()
+                if (error is ReaderApiException) throw error
+                throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+            }
+        }
+
+    private fun stream(
+        capabilities: ReaderCapabilities,
+        text: String,
+        speed: Float,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+        onPcm: (FloatArray) -> Unit,
+        voice: ReaderVoice,
+        adaptive: Boolean,
+        flash: Boolean = false,
+    ) {
+        require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
+        require(speed in 0.5f..2.5f)
+        val extension = buildString {
+            if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
+            if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
+            if (adaptive || flash) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
+        }
+        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
+        require(body.size <= 16_384)
+        request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
+            verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
+            if (!connection.hasMime("audio/pcm") ||
+                connection.getHeaderField("X-Holos-Audio-Format") != "pcm_s16le" ||
+                connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
+                connection.getHeaderField("X-Holos-Channels") != "1" ||
+                connection.getHeaderField("X-Holos-Recipe") != voice.recipe ||
+                ((adaptive || flash) && connection.getHeaderField("X-Holos-Voice") != voice.voice) ||
+                (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR)
+            ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            var trailing = 0
+            var frames = 0L
+            val buffer = ByteArray(8192)
+            while (true) {
+                cancel.check()
+                val count = input.read(buffer, trailing, buffer.size - trailing)
+                cancel.check()
+                if (count < 0) break
+                val end = count + trailing
+                val complete = end / 2
+                if (complete > 0) {
+                    frames += complete
+                    val pcm = FloatArray(complete) { i ->
+                        val lo = buffer[i * 2].toInt() and 0xff
+                        val hi = buffer[i * 2 + 1].toInt()
+                        ((hi shl 8) or lo) / 32768f
+                    }
+                    onPcm(pcm)
+                }
+                trailing = end % 2
+                if (trailing != 0) buffer[0] = buffer[end - 1]
+            }
+            val bytes = connection.contentLengthLong
+            if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+        }
+    }
+
+    fun submit(
+        job: ReaderChapterJob, cancel: ReaderRequestCancellation, maySendText: () -> Boolean,
+    ) {
+        request(job.path, "application/json", job.body, cancel, maySendText, method = "PUT", successCode = 202) { connection, input ->
+            val data = readJobJson(connection, input)
+            verifyPreparedMode(data["textMode"])
+            validJob(data["id"] == job.id && matchesJob(data, job))
+        }
+    }
+
+    fun chapterProgress(job: ReaderChapterJob, cancel: ReaderRequestCancellation): ReaderJobProgress =
+        request(job.path, "application/json", null, cancel) { connection, input ->
+            val data = readJobJson(connection, input)
+            verifyPreparedMode(data["textMode"])
+            validJob(matchesJob(data, job))
+            val speed = data["speed"] as? BigDecimal
+            // Some native v1 servers retain speed as float and then serialize its widened double.
+            // Require the exact requested float, not textual equality with its shortest decimal.
+            validJob(speed != null && speed >= BigDecimal("0.5") && speed <= BigDecimal("2.5") &&
+                speed.toFloat() == job.speed)
+            val chapters = data["chapters"] as? List<*>
+            val chapter = chapters?.singleOrNull() as? Map<*, *>
+            validJob((chapter?.get("id") as? BigDecimal)?.compareTo(job.chapterIndex.toBigDecimal()) == 0)
+            val ready = chapter?.get("ready") as? Boolean ?: throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            val total = data["totalBlocks"] as? BigDecimal
+            val completed = runCatching { (data["completedBlocks"] as? BigDecimal)?.intValueExact() }.getOrNull()
+            validJob(total?.compareTo(job.blockIds.size.toBigDecimal()) == 0 && completed != null && completed in 0..job.blockIds.size)
+            val state = data["state"]
+            validJob(state in setOf("queued", "rendering", "ready", "failed", "cancelled"))
+            val terminal = state in setOf("ready", "failed", "cancelled")
+            validJob((state == "ready") == ready && (!ready || completed == job.blockIds.size))
+            val failure = ReaderJobFailure.entries.firstOrNull { it.wireValue == data["failureCode"] }
+                .takeIf { state == "failed" }
+            ReaderJobProgress(checkNotNull(completed), ready, terminal, failure)
+        }
+
+    fun downloadChapterArtifact(
+        job: ReaderChapterJob,
+        artifact: ReaderChapterArtifact,
+        target: File,
+        cancel: ReaderRequestCancellation,
+    ) {
+        request("${job.path}/chapters/${job.chapterIndex}/${artifact.nameOnServer}", "*/*", null, cancel) { connection, input ->
+            val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
+            val expectedHash = connection.getHeaderField("X-Holos-Content-SHA256")
+            validJob(length != null && length in 1..artifact.maxBytes &&
+                expectedHash != null && expectedHash.length == 64 && expectedHash.all { it in '0'..'9' || it in 'a'..'f' } &&
+                connection.getHeaderField("Content-Encoding").let { it == null || it.equals("identity", ignoreCase = true) })
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            val deadline = System.nanoTime() + 10L * 60L * 1_000_000_000L
+            var received = 0L
+            FileOutputStream(target).use { output ->
+                while (true) {
+                    cancel.check()
+                    if (System.nanoTime() - deadline >= 0) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    received += count
+                    validJob(received <= checkNotNull(length))
+                    output.write(buffer, 0, count)
+                    digest.update(buffer, 0, count)
+                }
+                if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                validJob(digest.digest().readerHex() == expectedHash)
+                cancel.check()
+                output.fd.sync()
+            }
+        }
+    }
+
+    fun release(job: ReaderChapterJob) {
+        request(
+            job.path, "application/json", null, ReaderRequestCancellation(),
+            method = "DELETE", successCode = 202, allowMissing = true,
+        ) { _, _ -> Unit }
+    }
+
+    private fun readJobJson(connection: HttpURLConnection, input: InputStream): Map<String, Any?> {
+        validJob(connection.hasMime("application/json"))
+        try {
+            val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            return BoundedJson(utf8.decode(ByteBuffer.wrap(input.readLimited(64 * 1024))).toString()).read()
+        } catch (_: IllegalArgumentException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        }
+    }
+
+    private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
+        data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe &&
+            data["emotionPacingRecipe"] == job.emotionPacing?.recipe &&
+            (job.voicePlanSha256 == null || data["voicePlanSha256"] == job.voicePlanSha256 &&
+                (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0) &&
+            (job.flashSr == null || data["audioAddons"] == listOf(READER_FLASH_SR) &&
+                (data["audioAddonVersion"] as? BigDecimal)?.compareTo(READER_AUDIO_ADDON_VERSION.toBigDecimal()) == 0 &&
+                (data["sampleRate"] as? BigDecimal)?.compareTo(READER_FLASH_SR_RATE.toBigDecimal()) == 0)
+
+    private fun validJob(valid: Boolean) {
+        if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+    }
+
+    private fun verifyPreparedMode(mode: Any?) {
+        if (mode != READER_PREPARED_TEXT_MODE) throw ReaderApiException(ReaderApiProblem.PREPARED_UNAVAILABLE)
+    }
+
+    fun enrollVoice(
+        key: String,
+        wav: ByteArray,
+        capability: ReaderVoiceEnrollment,
+        cancel: ReaderRequestCancellation,
+        maySendSample: () -> Boolean,
+        progress: (Int, Int) -> Unit,
+    ): String {
+        require(!origin.isPrivateLanHttp && token != null)
+        require(key.length == 32 && key.all { it in '0'..'9' || it in 'a'..'f' })
+        require(wav.size in 44..capability.maxBytes)
+        return request("/v1/voice-enrollments/$key", "application/json", wav, cancel, maySendSample,
+            method = "PUT", contentType = "audio/wav", readTimeoutMillis = 60_000, uploadProgress = progress) { connection, input ->
+            val receipt = readJobJson(connection, input)
+            val id = receipt["id"] as? String
+            validJob(id != null && isPrivateServerVoice(id) && receipt["model"] == "holos-tts")
+            requireNotNull(id)
+        }
+    }
+
+    fun deletePrivateVoice(id: String, cancel: ReaderRequestCancellation) {
+        require(!origin.isPrivateLanHttp && token != null && isPrivateServerVoice(id))
+        request("/v1/private-voices/$id", "application/json", null, cancel, method = "DELETE") { connection, input ->
+            validJob(readJobJson(connection, input)["deleted"] == true)
+        }
+    }
+
+    internal fun <T> request(
+        path: String,
+        accept: String,
+        body: ByteArray?,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean = { false },
+        method: String = if (body == null) "GET" else "POST",
+        successCode: Int = 200,
+        allowMissing: Boolean = false,
+        readTimeoutMillis: Int? = null,
+        contentType: String = "application/json; charset=utf-8",
+        uploadProgress: ((Int, Int) -> Unit)? = null,
+        read: (HttpURLConnection, InputStream) -> T,
+    ): T {
+        try {
+            cancel.check()
+            check(body == null || maySendText()) { "Remote narration consent is required" }
+            val requestUrl = origin.uri.resolve(path)
+            require(path.startsWith('/') && !path.startsWith("//") &&
+                requestUrl.scheme == origin.uri.scheme && requestUrl.rawAuthority == origin.uri.rawAuthority)
+            val connection = if (origin.isPrivateLanHttp) {
+                requireNotNull(context) { "LAN transport requires an Android context" }
+                LanReaderHttpConnection(requestUrl) { address -> androidDirectLanSocket(context, address) }
+            } else {
+                connect(requestUrl)
+            }
+            try {
+                cancel.attach(connection)
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 8_000
+                connection.readTimeout = readTimeoutMillis ?: if (path == "/v1/synthesize") 130_000 else 12_000
+                connection.useCaches = false
+                connection.requestMethod = method
+                connection.setRequestProperty("Accept", accept)
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                if (path == "/v1/capabilities") {
+                    connection.setRequestProperty("X-Holos-Voice-Catalog", "mixed-pcm-v1")
+                    if (!origin.isPrivateLanHttp && token != null) connection.setRequestProperty("X-Holos-Voice-Enrollment", "1")
+                }
+                token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+                cancel.check()
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", contentType)
+                    connection.setFixedLengthStreamingMode(body.size)
+                    connection.outputStream.use {
+                        cancel.check()
+                        check(maySendText()) { "Remote narration consent is required" }
+                        if (uploadProgress == null) it.write(body) else {
+                            var sent = 0
+                            while (sent < body.size) {
+                                cancel.check()
+                                check(maySendText()) { "Voice sample consent is no longer current" }
+                                val count = minOf(16 * 1024, body.size - sent)
+                                it.write(body, sent, count)
+                                sent += count
+                                uploadProgress(sent, body.size)
+                            }
+                        }
+                    }
+                }
+                val status = connection.responseCode
+                when (status) {
+                    successCode -> Unit
+                    404 -> if (allowMissing) return read(connection, java.io.ByteArrayInputStream(byteArrayOf()))
+                        else throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
+                    in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT, status)
+                    401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
+                    405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
+                    412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
+                    422 -> {
+                        val problem = if (connection.hasMime("application/json")) {
+                            val code = try {
+                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
+                            } catch (_: IOException) {
+                                cancel.check()
+                                null
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                            when (code) {
+                                "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
+                                "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                                else -> ReaderApiProblem.SERVER
+                            }
+                        } else ReaderApiProblem.SERVER
+                        throw ReaderApiException(problem, status)
+                    }
+                    503 -> throw ReaderApiException(ReaderApiProblem.BUSY, status)
+                    else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
+                }
+                cancel.check()
+                return connection.inputStream.use { read(connection, it) }
+            } finally {
+                if (cancel.detach(connection)) connection.disconnect()
+            }
+        } catch (error: ReaderApiException) {
+            throw error
+        } catch (error: InterruptedIOException) {
+            cancel.check()
+            throw ReaderApiException(ReaderApiProblem.NETWORK)
+        } catch (_: SSLException) {
+            cancel.check()
+            throw ReaderApiException(ReaderApiProblem.TLS)
+        } catch (_: IOException) {
+            cancel.check()
+            throw ReaderApiException(ReaderApiProblem.NETWORK)
+        }
+    }
+
+    private fun HttpURLConnection.hasMime(type: String): Boolean =
+        getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
+
+    private fun readCapabilities(bytes: ByteArray): ReaderCapabilities {
+        try {
+            val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            val data = BoundedJson(utf8.decode(ByteBuffer.wrap(bytes)).toString()).read()
+            require(data.int("apiVersion", 1..1) == 1)
+            val offline = if (data["offline"] == null) {
+                require(data.containsKey("offline"))
+                null
+            } else {
+                val descriptor = data.obj("offline")
+                ReaderOfflineVoice(
+                    descriptor.voice(), descriptor.int("cacheVersion", 2..2), descriptor.int("pauseMs", 260..260),
+                    descriptor.int("maxRequestBytes", 1..2 * 1024 * 1024), descriptor.int("maxChapters", 1..256),
+                    descriptor.int("maxBlocksPerChapter", 1..1024), descriptor.int("maxSegmentsPerBlock", 1..16),
+                )
+            }
+            val live = data.obj("live").voice()
+            val adaptive = listOf("preparedVoiceCatalog", "adaptiveVoices").firstNotNullOfOrNull { key ->
+                data[key]?.let { runCatching { readAdaptiveCatalog(data.obj(key)) }.getOrNull() }
+            }
+            val flash = data["audioAddons"]?.takeIf { offline != null && offline.voice.voice == live.voice && offline.voice.acceptsPreparedText }
+                ?.let { runCatching { readFlashProfile(data.obj("audioAddons"), live.voice) }.getOrNull() }
+            val combined = if (offline != null && adaptive != null && live.acceptsPreparedText && offline.voice.acceptsPreparedText) {
+                runCatching {
+                    val addons = data.obj("adaptiveVoices")["audioAddons"] as? List<*> ?: return@runCatching null
+                    require(addons.size <= 32)
+                    val entry = addons.filterIsInstance<Map<*, *>>().filter { it["addons"] == listOf(READER_FLASH_SR) }.singleOrNull()
+                        ?: return@runCatching null
+                    readAdaptiveCatalog(entry, nested = true).also { catalog ->
+                        require(catalog.live.keys.all { it in adaptive.live } && catalog.offline.keys.all { it in adaptive.offline })
+                        require((catalog.live.values + catalog.offline.values).all { it.sampleRate == READER_FLASH_SR_RATE })
+                    }
+                }.getOrNull()
+            } else null
+            val paragraph = if (!origin.isPrivateLanHttp && token != null &&
+                offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText) runCatching {
+                val descriptor = data.obj("emotionPacing")
+                require(descriptor.int("version", 1..1) == 1 && descriptor["scope"] == "paragraph" &&
+                    descriptor["textMode"] == READER_PREPARED_TEXT_MODE && descriptor["precision"] == "int8" &&
+                    descriptor["recipe"] == READER_PARAGRAPH_PACING_RECIPE)
+                ReaderEmotionProfile(READER_PARAGRAPH_PACING_RECIPE, emptyMap())
+            }.getOrNull() else null
+            val legacyEmotion = if (!origin.isPrivateLanHttp && token != null && offline != null &&
+                live.acceptsPreparedText && offline.voice.acceptsPreparedText &&
+                live.sampleRate == EMOTION_LAB_RATE && offline.voice.sampleRate == EMOTION_LAB_RATE &&
+                live.voice == offline.voice.voice && live.backend == "ort-cpu" && offline.voice.backend == "ort-cpu"
+            ) runCatching {
+                ReaderEmotionProfile.research.takeIf {
+                    it.confirm(data.obj("emotionPreparedBlock"), ordinary = true)
+                    it.voices[live.voice] == live.recipe && it.voices[offline.voice.voice] == offline.voice.recipe
+                }
+            }.getOrNull() else null
+            val stress = if (!origin.isPrivateLanHttp &&
+                token != null && offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText
+            ) runCatching {
+                val fields = data.obj("contextualStressPrepared")
+                require(fields.keys == setOf("version", "profile", "textMode", "recipe"))
+                require(fields.int("version", 1..1) == 1 && fields["textMode"] == READER_PREPARED_TEXT_MODE)
+                ReaderContextualStressProfile(fields.text("profile"), fields.text("recipe"))
+            }.getOrNull() else null
+            fun mixed(key: String): ReaderAdaptiveCatalog? = runCatching {
+                val native = requireNotNull(adaptive)
+                readAdaptiveCatalog(data.obj(key)).takeIf { catalog ->
+                    catalog.live.keys == native.live.keys && catalog.offline.keys == native.offline.keys &&
+                        (catalog.live.values + catalog.offline.values).all { it.sampleRate == READER_FLASH_SR_RATE }
+                }
+            }.getOrNull()
+            val enrollment = if (!origin.isPrivateLanHttp && token != null && adaptive != null && offline != null) runCatching {
+                val fields = data.obj("voiceEnrollment")
+                require(fields.int("version", 1..1) == 1 &&
+                    fields["ownerScope"] == "deployment-owner-v1" && fields["mediaType"] == "audio/wav" &&
+                    fields["encoding"] == "pcm_s16le" && fields.int("channels", 1..1) == 1 &&
+                    (fields["operations"] as? List<*>)?.toSet() == setOf("enroll", "list", "delete"))
+                ReaderVoiceEnrollment(fields.int("maxBytes", 44..(16 * 1024 * 1024)),
+                    fields.int("minSeconds", 1..60), fields.int("maxSeconds", 1..60),
+                    fields.int("minSampleRate", 8000..192000), fields.int("maxSampleRate", 8000..192000))
+            }.getOrNull() else null
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash,
+                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment)
+        } catch (_: IllegalArgumentException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        } catch (_: ArithmeticException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+        }
+    }
+
+    private fun Map<*, *>.voice(): ReaderVoice {
+        require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
+        val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
+        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode, this["model"]?.let { text("model") })
+    }
+
+    private fun readAdaptiveCatalog(value: Map<*, *>, nested: Boolean = false): ReaderAdaptiveCatalog {
+        if (!nested) require(value.int("version", 1..1) == READER_ADAPTIVE_VOICE_VERSION)
+        fun voices(key: String): Map<String, ReaderVoice> {
+            val entries = value[key] as? List<*> ?: throw IllegalArgumentException()
+            require(entries.size <= READER_MAX_CATALOG_VOICES)
+            val parsed = entries.map {
+                val descriptor = it as? Map<*, *> ?: throw IllegalArgumentException()
+                descriptor.text("model")
+                descriptor.voice().also { result -> require(result.acceptsPreparedText) }
+            }
+            return parsed.associateBy(ReaderVoice::voice).also { require(it.size == parsed.size) }
+        }
+        val live = voices("live")
+        val offline = voices("offline")
+        require(live.isNotEmpty())
+        val recipe = value["offlineRecipe"]?.let { value.text("offlineRecipe") }
+        require(offline.isEmpty() == (recipe == null))
+        return ReaderAdaptiveCatalog(live, offline, recipe)
+    }
+
+    private fun readFlashProfile(value: Map<*, *>, primary: String): ReaderFlashSrProfile? {
+        require(value.int("version", 1..1) == READER_AUDIO_ADDON_VERSION)
+        fun find(key: String): ReaderVoice? {
+            val array = value[key] as? List<*> ?: return null
+            require(array.size <= 32)
+            return array.mapNotNull { item ->
+                val entry = item as? Map<*, *> ?: return@mapNotNull null
+                if (entry["addons"] != listOf(READER_FLASH_SR) || entry["voice"] != primary) return@mapNotNull null
+                entry.text("model")
+                entry.voice().takeIf { it.sampleRate == READER_FLASH_SR_RATE && it.acceptsPreparedText }
+            }.singleOrNull()
+        }
+        val live = find("live") ?: return null
+        val offline = find("offline") ?: return null
+        return ReaderFlashSrProfile(primary, live.recipe, offline.recipe)
+    }
+
+    private fun Map<*, *>.obj(key: String): Map<*, *> =
+        this[key] as? Map<*, *> ?: throw IllegalArgumentException()
+
+    private fun Map<*, *>.int(key: String, range: IntRange): Int =
+        ((this[key] as? BigDecimal)?.intValueExact() ?: throw IllegalArgumentException()).also { require(it in range) }
+
+    private fun Map<*, *>.text(key: String): String =
+        (this[key] as? String ?: throw IllegalArgumentException()).also {
+            require(it.length in 1..256 && it.all { char -> char in '!'..'~' })
+        }
+
+    private fun InputStream.readLimited(maxBytes: Int): ByteArray {
+        val deadline = System.nanoTime() + 12_000_000_000L
+        val buffer = ByteArray(4096)
+        val out = ByteArrayOutputStream()
+        while (true) {
+            if (Thread.currentThread().isInterrupted || System.nanoTime() - deadline >= 0) throw InterruptedIOException()
+            val size = read(buffer)
+            if (size < 0) return out.toByteArray()
+            if (out.size() + size > maxBytes) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            out.write(buffer, 0, size)
+        }
+    }
+}
+
+internal class ReaderRequestCancellation(private val ended: () -> Boolean = { false }) {
+    private val active = AtomicReference<HttpURLConnection?>()
+
+    fun check() {
+        if (ended() || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+    }
+
+    fun attach(connection: HttpURLConnection) {
+        check(active.compareAndSet(null, connection))
+        check()
+    }
+
+    fun detach(connection: HttpURLConnection): Boolean = active.compareAndSet(connection, null)
+
+    /** Stop/seek may run on the UI thread, so transport teardown runs off it. */
+    fun disconnect() {
+        val connection = active.getAndSet(null) ?: return
+        Thread({ runCatching { connection.disconnect() } }, "ReaderRemoteDisconnect").apply {
+            isDaemon = true
+            start()
+        }
+    }
+}
+
+internal fun readerJsonQuote(text: String): String = buildString {
+    append('"')
+    for (char in text) when (char) {
+        '"', '\\' -> append('\\').append(char)
+        in '\u0000'..'\u001f' -> append("\\u").append(char.code.toString(16).padStart(4, '0'))
+        else -> append(char)
+    }
+    append('"')
+}

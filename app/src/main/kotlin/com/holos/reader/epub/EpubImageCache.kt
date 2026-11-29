@@ -10,13 +10,53 @@ import java.io.File
 import java.util.zip.ZipFile
 
 /**
- * Keeps a single open [ZipFile] handle for the active book (avoiding expensive 6,000-entry
- * ZIP central-directory re-parses), decodes/caches downsampled inline illustrations via [LruCache],
- * and resolves embedded EPUB fonts (.ttf/.otf) or CSS generic font hints.
+ * Keeps a single open [ZipFile] handle for the active book with a reference-counted
+ * borrow/retire lifetime boundary (H02):
+ * - Every read borrows the handle via [borrowZip]; new borrows return `null` once retired.
+ * - [close] never blocks the UI thread waiting for in-flight reads; the last returning reader
+ *   closes the underlying [ZipFile] cleanly so closed-handle crashes cannot happen.
  */
+/**
+ * Pure-JVM bounded image sizing helper (#6): constrains width, height, and total decoded
+ * pixel count using 64-bit arithmetic so tall/giant EPUB illustrations or covers cannot
+ * exhaust heap memory.
+ */
+object BoundedImageSizing {
+    const val DEFAULT_MAX_ILLUSTRATION_PIXELS: Long = 4_000_000L // ~8-16 MB decoded
+    const val DEFAULT_MAX_COVER_PIXELS: Long = 500_000L          // ~1 MB RGB_565
+
+    fun computeSampleSize(
+        srcWidth: Int,
+        srcHeight: Int,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        maxPixels: Long = DEFAULT_MAX_ILLUSTRATION_PIXELS,
+    ): Int {
+        if (srcWidth <= 0 || srcHeight <= 0) return 1
+        val wLimit = maxWidthPx.coerceAtLeast(64).toLong()
+        val hLimit = maxHeightPx.coerceAtLeast(64).toLong()
+        val pxLimit = maxPixels.coerceAtLeast(16_384L)
+        var sample = 1L
+        while (sample < 1024L) {
+            val outW = (srcWidth.toLong() + sample - 1L) / sample
+            val outH = (srcHeight.toLong() + sample - 1L) / sample
+            val outPx = outW * outH
+            if (outW <= wLimit && outH <= hLimit && outPx <= pxLimit) break
+            sample *= 2L
+        }
+        return sample.toInt().coerceAtLeast(1)
+    }
+}
+
 class EpubSession(private val epubFile: File) : Closeable {
 
-    val zip: ZipFile = ZipFile(epubFile)
+    private val zip: ZipFile = ZipFile(epubFile)
+    private val stateLock = Any()
+    private val zipIoLock = Any()
+    private var activeReaders: Int = 0
+    private var retired: Boolean = false
+    private var zipClosed: Boolean = false
+
     private val cacheSizeKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(8192, 65536)
     private val bitmapCache = object : LruCache<String, Bitmap>(cacheSizeKb) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
@@ -28,45 +68,89 @@ class EpubSession(private val epubFile: File) : Closeable {
     private var embeddedBoldFont: Typeface? = null
     private var cssHintFamily: Typeface? = null
 
-    fun loadImage(entryPath: String, maxWidthPx: Int): Bitmap? {
-        val safeMaxWidth = maxWidthPx.coerceAtLeast(64)
-        val key = "$entryPath@$safeMaxWidth"
-        bitmapCache.get(key)?.let { return it }
+    val isRetired: Boolean
+        get() = synchronized(stateLock) { retired }
 
-        val bytes = synchronized(zip) {
-            EpubStreamingParser.extractEntryBytes(zip, entryPath)
-        } ?: return null
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sampleSize = 1
-        while (bounds.outWidth / sampleSize > safeMaxWidth * 2) {
-            sampleSize *= 2
+    fun <T> borrowZip(block: (ZipFile) -> T): T? {
+        synchronized(stateLock) {
+            if (retired || zipClosed) return null
+            activeReaders++
         }
-
-        val hasAlpha = entryPath.endsWith(".png", ignoreCase = true) ||
-            entryPath.endsWith(".webp", ignoreCase = true) ||
-            entryPath.endsWith(".gif", ignoreCase = true)
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = if (hasAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+        return try {
+            synchronized(zipIoLock) {
+                if (zipClosed) null else block(zip)
+            }
+        } finally {
+            var shouldCloseNow = false
+            synchronized(stateLock) {
+                activeReaders--
+                if (retired && activeReaders == 0 && !zipClosed) {
+                    zipClosed = true
+                    shouldCloseNow = true
+                }
+            }
+            if (shouldCloseNow) {
+                closeZipQuietly()
+            }
         }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
-        bitmapCache.put(key, bmp)
-        return bmp
     }
 
-    /**
-     * Resolves the EPUB's own embedded font (.ttf/.otf) or CSS generic font-family hint.
-     * Returns null if the EPUB specifies neither.
-     */
+    fun loadImage(
+        entryPath: String,
+        maxWidthPx: Int,
+        maxHeightPx: Int = (maxWidthPx.coerceAtLeast(64) * 3).coerceAtMost(4096),
+    ): Bitmap? {
+        val safeMaxWidth = maxWidthPx.coerceIn(64, 2048)
+        val safeMaxHeight = maxHeightPx.coerceIn(64, 4096)
+        val key = "$entryPath@${safeMaxWidth}x$safeMaxHeight"
+        bitmapCache.get(key)?.let { return it }
+
+        val bytes = try {
+            borrowZip { z -> EpubStreamingParser.extractEntryBytes(z, entryPath) }
+        } catch (t: Throwable) {
+            Log.w("EpubSession", "Failed reading image entry $entryPath: ${t.message}")
+            null
+        } ?: return null
+
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            val hasAlpha = entryPath.endsWith(".png", ignoreCase = true) ||
+                entryPath.endsWith(".webp", ignoreCase = true) ||
+                entryPath.endsWith(".gif", ignoreCase = true)
+            val bytesPerPx = if (hasAlpha) 4L else 2L
+            val maxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / bytesPerPx)
+                .coerceIn(500_000L, BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
+
+            val sampleSize = BoundedImageSizing.computeSampleSize(
+                srcWidth = bounds.outWidth,
+                srcHeight = bounds.outHeight,
+                maxWidthPx = safeMaxWidth,
+                maxHeightPx = safeMaxHeight,
+                maxPixels = maxHeapPixels,
+            )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = if (hasAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+            }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+            if (!isRetired) {
+                bitmapCache.put(key, bmp)
+            }
+            bmp
+        } catch (t: Throwable) {
+            Log.w("EpubSession", "Bounded decode failed for $entryPath: ${t.message}")
+            null
+        }
+    }
+
     fun resolveBookTypeface(cacheDir: File, bold: Boolean): Typeface? {
         if (!fontScanned) {
-            synchronized(zip) {
+            borrowZip { z ->
                 if (!fontScanned) {
-                    scanBookFonts(cacheDir)
+                    scanBookFonts(z, cacheDir)
                     fontScanned = true
                 }
             }
@@ -79,11 +163,11 @@ class EpubSession(private val epubFile: File) : Closeable {
         return if (bold) Typeface.create(hint, Typeface.BOLD) else hint
     }
 
-    private fun scanBookFonts(cacheDir: File) {
+    private fun scanBookFonts(z: ZipFile, cacheDir: File) {
         val fontEntries = ArrayList<String>()
         val cssEntries = ArrayList<String>()
         try {
-            val entries = zip.entries()
+            val entries = z.entries()
             while (entries.hasMoreElements()) {
                 val e = entries.nextElement()
                 if (e.isDirectory) continue
@@ -113,16 +197,15 @@ class EpubSession(private val epubFile: File) : Closeable {
 
             val fontDir = File(cacheDir, "epub_fonts").apply { mkdirs() }
             val bookPrefix = (epubFile.name + "_" + epubFile.length()).hashCode().toUInt().toString(16)
-            embeddedRegularFont = extractAndLoadFont(fontDir, bookPrefix, regularName)
+            embeddedRegularFont = extractAndLoadFont(z, fontDir, bookPrefix, regularName)
             if (boldName != null) {
-                embeddedBoldFont = extractAndLoadFont(fontDir, bookPrefix, boldName)
+                embeddedBoldFont = extractAndLoadFont(z, fontDir, bookPrefix, boldName)
             }
             if (embeddedRegularFont != null) return
         }
 
-        // Fallback: inspect CSS body/global font-family hint
         for (cssName in cssEntries.take(4)) {
-            val bytes = EpubStreamingParser.extractEntryBytes(zip, cssName) ?: continue
+            val bytes = EpubStreamingParser.extractEntryBytes(z, cssName) ?: continue
             val css = String(bytes, Charsets.UTF_8)
             val m = RE_CSS_FONT_FAMILY.find(css) ?: continue
             val valLow = m.groupValues[1].lowercase()
@@ -136,12 +219,12 @@ class EpubSession(private val epubFile: File) : Closeable {
         }
     }
 
-    private fun extractAndLoadFont(fontDir: File, bookPrefix: String, entryName: String): Typeface? {
+    private fun extractAndLoadFont(z: ZipFile, fontDir: File, bookPrefix: String, entryName: String): Typeface? {
         return try {
-            val safeName = entryName.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val safeName = entryName.substringAfterLast('/').replace(RE_UNSAFE_FILE_NAME, "_")
             val target = File(fontDir, "${bookPrefix}_$safeName")
             if (!target.exists() || target.length() == 0L) {
-                val bytes = EpubStreamingParser.extractEntryBytes(zip, entryName) ?: return null
+                val bytes = EpubStreamingParser.extractEntryBytes(z, entryName) ?: return null
                 target.writeBytes(bytes)
             }
             Typeface.createFromFile(target)
@@ -153,6 +236,20 @@ class EpubSession(private val epubFile: File) : Closeable {
 
     override fun close() {
         bitmapCache.evictAll()
+        var shouldCloseNow = false
+        synchronized(stateLock) {
+            retired = true
+            if (activeReaders == 0 && !zipClosed) {
+                zipClosed = true
+                shouldCloseNow = true
+            }
+        }
+        if (shouldCloseNow) {
+            closeZipQuietly()
+        }
+    }
+
+    private fun closeZipQuietly() {
         try {
             zip.close()
         } catch (e: Exception) {
@@ -161,6 +258,7 @@ class EpubSession(private val epubFile: File) : Closeable {
     }
 
     companion object {
+        private val RE_UNSAFE_FILE_NAME = Regex("[^a-zA-Z0-9._-]")
         private const val TAG = "EpubSession"
         private val RE_CSS_FONT_FAMILY = Regex("""font-family\s*:\s*([^;}{]+)""", RegexOption.IGNORE_CASE)
     }

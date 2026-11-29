@@ -9,6 +9,11 @@ import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.ui.AppStrings
 import com.holos.tts.HolosOnnx
+import com.holos.tts.ContextualStressOnnx
+import com.holos.tts.FlashSrOnnx
+import com.holos.tts.SupertonicOnnx
+import com.holos.tts.UkrainianEmotionOnnx
+import com.holos.reader.g2p.ContextualHomographResolver
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
@@ -35,13 +40,36 @@ object HolosEngineHolder {
     const val EP_NNAPI = "NNAPI"
     const val EP_XNNPACK = "XNNPACK"
     const val EP_CPU = "CPU"
+    const val EP_LITERT = "LiteRT"
 
     private val engineLock = Any()
     private val stressLock = Any()
     private val overridesLock = Any()
 
+    private val enginePool = EngineLeasePool<HolosTtsEngine> { retired ->
+        Thread({
+            try {
+                retired.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing retired TTS engine", e)
+            }
+        }, "HolosEngineRetire").start()
+    }
+
+    private val alternateEnginePool = EngineLeasePool<HolosTtsEngine> { retired ->
+        Thread({
+            try {
+                retired.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing retired alternate TTS engine", e)
+            }
+        }, "HolosAlternateRetire").start()
+    }
+
     @Volatile
-    private var engine: HolosOnnx? = null
+    private var engine: HolosTtsEngine? = null
+    @Volatile
+    private var loadedRequestedModel: TtsModelId? = null
     @Volatile
     private var loadedThreads: Int = -1
     @Volatile
@@ -87,26 +115,160 @@ object HolosEngineHolder {
     }
 
     /** Non-blocking voice list peek safe to call on the UI thread. */
-    fun peekVoicesOrEmpty(): List<String> = engine?.voices ?: emptyList()
+    fun peekVoicesOrEmpty(modelId: TtsModelId? = null): List<String> =
+        engine?.takeIf { modelId == null || it.modelId == modelId }?.voices.orEmpty()
 
     /**
      * Closes the active [HolosOnnx] engine so updated CPU threads or hardware accelerator
      * settings take effect immediately on the next synthesis without restarting the app.
      */
+
+    private val addonLock = Any()
+    private val flashSrPool = EngineLeasePool<FlashSrOnnx> { old ->
+        Thread({ try { old.close() } catch (_: Throwable) {} }, "HolosFlashSrRetire").start()
+    }
+    private val emotionPool = EngineLeasePool<UkrainianEmotionOnnx> { old ->
+        Thread({ try { old.close() } catch (_: Throwable) {} }, "HolosEmotionRetire").start()
+    }
+    private val contextualStressPool = EngineLeasePool<ContextualStressOnnx> { old ->
+        Thread({ try { old.close() } catch (_: Throwable) {} }, "HolosCtxStressRetire").start()
+    }
+
+    fun resetAddons() {
+        flashSrPool.retireCurrent()
+        emotionPool.retireCurrent()
+        contextualStressPool.retireCurrent()
+        synchronized(addonLock) {
+            stressifier?.contextualResolver = null
+        }
+    }
+
+    private fun releaseDynamicCpuMemory(options: OrtSession.SessionOptions) {
+        // Sentence and classifier input lengths vary. Reuse model weights, but avoid retaining
+        // the largest temporary buffers across both native sessions on Android.
+        options.setCPUArenaAllocator(false)
+        options.setMemoryPatternOptimization(false)
+    }
+
+    private fun <T> tryCreateAddon(
+        prefs: ReaderPreferences,
+        label: String,
+        threads: Int = prefs.cpuThreads,
+        retainCpuBuffers: Boolean = true,
+        factory: (OrtSession.SessionOptions) -> T,
+    ): T? {
+        val wantAccel = prefs.onnxAccelerator
+        val candidates: List<String> = when (wantAccel) {
+            EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+            EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
+            EP_CPU -> listOf(EP_CPU)
+            else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+        }
+        for (ep in candidates) {
+            val opts = OrtSession.SessionOptions()
+            try {
+                opts.setIntraOpNumThreads(threads)
+                if (!retainCpuBuffers) releaseDynamicCpuMemory(opts)
+                opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+                when (ep) {
+                    EP_NNAPI -> opts.addNnapi()
+                    EP_XNNPACK -> opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+                return factory(opts)
+            } catch (t: Throwable) {
+                try { opts.close() } catch (_: Throwable) {}
+                Log.w(TAG, "Add-on $label EP=$ep failed; trying fallback", t)
+            }
+        }
+        return null
+    }
+
+    fun acquireFlashSrLease(context: Context): EngineLeasePool.Lease<FlashSrOnnx>? {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        if (!prefs.flashSrEnabled || !OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.FLASH_SR)) {
+            return null
+        }
+        val modelFile = File(OnnxAddonManager.getAddonDir(appCtx, OnnxAddonId.FLASH_SR), "model.onnx")
+        val key = "fsr|${prefs.onnxAccelerator}|${prefs.cpuThreads}|${modelFile.length()}|${modelFile.lastModified()}"
+        return flashSrPool.acquire(key) {
+            try {
+                traceTts(TtsTraceStage.FLASHSR_INIT) {
+                    tryCreateAddon(prefs, "FlashSR") { opts -> FlashSrOnnx(modelFile, options = opts, closeOptionsOnClose = true) }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load FlashSR ONNX", t)
+                null
+            }
+        }
+    }
+
+    fun acquireEmotionLease(context: Context): EngineLeasePool.Lease<UkrainianEmotionOnnx>? {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        if (!prefs.emotionPacingEnabled || !OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.UK_EMOTION)) {
+            return null
+        }
+        val dir = OnnxAddonManager.getAddonDir(appCtx, OnnxAddonId.UK_EMOTION)
+        val modelFile = File(dir, "model_quantized.onnx")
+        val key = "emo|${prefs.onnxAccelerator}|1|${modelFile.length()}|${modelFile.lastModified()}"
+        return emotionPool.acquire(key) {
+            try {
+                traceTts(TtsTraceStage.EMOTION_INIT) {
+                    tryCreateAddon(prefs, "Emotion", threads = 1, retainCpuBuffers = false) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load UkrainianEmotionOnnx", t)
+                null
+            }
+        }
+    }
+
+    fun acquireContextualStressLease(context: Context): EngineLeasePool.Lease<ContextualStressOnnx>? {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        if (!prefs.contextualStressEnabled || !OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.CONTEXTUAL_STRESS)) {
+            return null
+        }
+        val dir = OnnxAddonManager.getAddonDir(appCtx, OnnxAddonId.CONTEXTUAL_STRESS)
+        val modelFile = File(dir, "uk_stress_contextual.onnx")
+        val key = "ctx|${prefs.onnxAccelerator}|${prefs.cpuThreads}|${modelFile.length()}|${modelFile.lastModified()}"
+        return contextualStressPool.acquire(key) {
+            try {
+                traceTts(TtsTraceStage.CONTEXTUAL_INIT) {
+                    tryCreateAddon(prefs, "ContextualStress") { opts -> ContextualStressOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load ContextualStressOnnx", t)
+                null
+            }
+        }
+    }
+
+    fun syncContextualStress(context: Context, target: UkrainianStressifier) {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        if (!prefs.contextualStressEnabled || !OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.CONTEXTUAL_STRESS)) {
+            target.contextualResolver = null
+            return
+        }
+        target.contextualResolver = ContextualHomographResolver { txt, s, e, cands ->
+            val lease = traceTts(TtsTraceStage.CONTEXTUAL_ACQUIRE) { acquireContextualStressLease(appCtx) }
+            lease?.use {
+                traceTts(TtsTraceStage.CONTEXTUAL) { it.engine.predictVowelOrdinal(txt, s, e, cands) }
+            }
+        }
+    }
+
     fun resetEngine() {
         synchronized(engineLock) {
-            val old = engine
             engine = null
             loadedThreads = -1
             loadedAccelPref = null
-            if (old != null) {
-                try {
-                    old.close()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error closing previous HolosOnnx engine", e)
-                }
-            }
+            loadedRequestedModel = null
         }
+        enginePool.retireCurrent()
+        alternateEnginePool.retireCurrent()
     }
 
     fun getStressStatusSummary(context: Context): String {
@@ -133,17 +295,37 @@ object HolosEngineHolder {
         }
     }
 
-    fun getStressifier(context: Context): UkrainianStressifier {
+    fun getStressifier(context: Context): UkrainianStressifier =
+        getBaseStressifier(context).also { syncContextualStress(context, it) }
+
+    internal fun getRemotePronunciations(context: Context) = getUserOverrides(context).snapshot
+
+    internal fun peekRemotePronunciationRevision(): String? = userOverrides?.snapshot?.revision
+
+    internal fun getRemoteStressifier(context: Context, pronunciations: UserStressOverrides.Snapshot): UkrainianStressifier {
+        val base = getBaseStressifier(context)
+        check(stressDict != null && neuralAccentor != null)
+        return base.withoutContextualResolver(pronunciations)
+    }
+
+    private fun getBaseStressifier(context: Context): UkrainianStressifier {
         stressifier?.let { return it }
         synchronized(stressLock) {
             stressifier?.let { return it }
             val appCtx = context.applicationContext
 
-            // 1. Unpack & mmap v2 stress dictionary (handles both .bin.gz and AAPT-stripped .bin)
+            val assetVer = bundledAssetVersionTag(appCtx)
+            val stressVerFile = File(appCtx.filesDir, "$STRESS_UNPACKED.ver")
+            val accentorVerFile = File(appCtx.filesDir, "$ACCENTOR_ASSET.ver")
+
+            // 1. Unpack & mmap v2 stress dictionary (refreshes when APK version changes — H25)
             val outFile = File(appCtx.filesDir, STRESS_UNPACKED)
             val dict = try {
-                if (!outFile.exists() || outFile.length() == 0L) {
+                val stressStale = !outFile.exists() || outFile.length() == 0L ||
+                    !stressVerFile.exists() || stressVerFile.readText().trim() != assetVer
+                if (stressStale) {
                     unpackStressDict(appCtx, outFile)
+                    stressVerFile.writeText(assetVer)
                 }
                 try {
                     UkrainianStressDict(outFile)
@@ -163,8 +345,11 @@ object HolosEngineHolder {
             // 2. Copy & load bundled 1.17 MB accentor-lite.onnx neural accentor
             val accentorFile = File(appCtx.filesDir, ACCENTOR_ASSET)
             val accentor = try {
-                if (!accentorFile.exists() || accentorFile.length() == 0L) {
+                val accStale = !accentorFile.exists() || accentorFile.length() == 0L ||
+                    !accentorVerFile.exists() || accentorVerFile.readText().trim() != assetVer
+                if (accStale) {
                     copyAsset(appCtx, ACCENTOR_ASSET, accentorFile)
+                    accentorVerFile.writeText(assetVer)
                 }
                 NeuralAccentor(accentorFile).also { neuralAccentor = it }
             } catch (e: Exception) {
@@ -177,49 +362,75 @@ object HolosEngineHolder {
         }
     }
 
-    fun getEngine(context: Context): HolosOnnx? {
+    /**
+     * Acquires a reference-counted [EngineLeasePool.Lease] pinning the active [HolosTtsEngine]
+     * generation across the entire synthesis operation (#15). Callers MUST close the lease in
+     * `finally` (e.g. `.use { lease -> ... }`).
+     */
+    fun acquireEngineLease(
+        context: Context,
+        modelOverride: TtsModelId? = null,
+    ): EngineLeasePool.Lease<HolosTtsEngine>? {
         val appCtx = context.applicationContext
         val prefs = ReaderPreferences(appCtx)
         val wantThreads = prefs.cpuThreads
         val wantAccel = prefs.onnxAccelerator
+        val wantModel = modelOverride ?: prefs.selectedTtsModelId
+        val useLiteRt = LiteRtBundle.canSelect(appCtx, prefs, wantModel)
+        val effectiveModel = if (useLiteRt || HolosModelManager.isModelReady(appCtx, wantModel)) wantModel
+        else if (modelOverride != null) return null
+        else HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: return null
+        val leaseKey = "${effectiveModel.id}|$wantAccel|$wantThreads"
 
-        engine?.let { existing ->
-            if (loadedThreads == wantThreads && loadedAccelPref == wantAccel) {
-                return existing
-            }
-        }
-
-        synchronized(engineLock) {
-            engine?.let { existing ->
-                if (loadedThreads == wantThreads && loadedAccelPref == wantAccel) {
-                    return existing
+        val isAlternate = modelOverride != null && modelOverride != prefs.selectedTtsModelId
+        val pool = if (isAlternate) alternateEnginePool else enginePool
+        return pool.acquire(leaseKey) {
+            if (useLiteRt) {
+                val lite = runCatching {
+                    HolosTtsEngine.Holos(effectiveModel, LiteRtRuntime.open(appCtx))
+                }.getOrElse { error ->
+                    Log.w(TAG, "LiteRT could not initialize its GPU profile", error)
+                    null
                 }
-                try {
-                    existing.close()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error closing stale HolosOnnx engine", e)
+                if (lite != null) {
+                    if (!isAlternate) {
+                        synchronized(engineLock) {
+                            engine = lite
+                            loadedThreads = wantThreads
+                            loadedAccelPref = wantAccel
+                            loadedRequestedModel = wantModel
+                        }
+                        activeAccelerator = "LiteRT (CPU + GPU decoder)"
+                    }
+                    return@acquire lite
                 }
-                engine = null
+                if (!HolosModelManager.isModelReady(appCtx, effectiveModel)) {
+                    if (!isAlternate) activeAccelerator = "LiteRT unavailable"
+                    return@acquire null
+                }
             }
-
-            if (!HolosModelManager.isModelReady(appCtx)) return null
-            val bundleDir = HolosModelManager.getBundleDir(appCtx)
-
+            val bundleDir = HolosModelManager.getBundleDir(appCtx, effectiveModel)
             val candidates: List<String> = when (wantAccel) {
                 EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
                 EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
                 EP_CPU -> listOf(EP_CPU)
-                else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU) // AUTO
+                else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
             }
-
             for (ep in candidates) {
-                val created = tryCreateEngine(bundleDir, wantThreads, ep)
+                val created = traceTts(TtsTraceStage.ENGINE_INIT) {
+                    tryCreateEngine(effectiveModel, bundleDir, wantThreads, ep)
+                }
                 if (created != null) {
-                    engine = created
-                    loadedThreads = wantThreads
-                    loadedAccelPref = wantAccel
+                    if (isAlternate) return@acquire created
+                    synchronized(engineLock) {
+                        engine = created
+                        loadedThreads = wantThreads
+                        loadedAccelPref = wantAccel
+                        loadedRequestedModel = wantModel
+                    }
                     activeAccelerator = when {
-                        ep == EP_NNAPI -> "NNAPI (GPU/NPU)"
+                        wantAccel == EP_LITERT -> "$ep (LiteRT fallback)"
+                        ep == EP_NNAPI -> "NNAPI"
                         ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
                         ep == EP_XNNPACK -> "XNNPACK (SIMD)"
                         wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"
@@ -227,17 +438,25 @@ object HolosEngineHolder {
                         else -> "CPU ($wantThreads th)"
                     }
                     Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, threads=$wantThreads)")
-                    return created
+                    return@acquire created
                 }
             }
-            return null
+            null
         }
     }
 
-    private fun tryCreateEngine(bundleDir: File, threads: Int, ep: String): HolosOnnx? {
+    fun getEngine(context: Context): HolosTtsEngine? {
+        val lease = acquireEngineLease(context) ?: return null
+        val eng = lease.engine
+        lease.close()
+        return eng
+    }
+
+    private fun tryCreateEngine(modelId: TtsModelId, bundleDir: File, threads: Int, ep: String): HolosTtsEngine? {
         val options = OrtSession.SessionOptions()
         return try {
             options.setIntraOpNumThreads(threads)
+            if (modelId == TtsModelId.SUPERTONIC_3) releaseDynamicCpuMemory(options)
             options.addConfigEntry("session.intra_op.allow_spinning", "0")
             when (ep) {
                 EP_NNAPI -> {
@@ -247,16 +466,22 @@ object HolosEngineHolder {
                     options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
                 }
             }
-            HolosOnnx(bundleDir, streaming = true, options = options)
-        } catch (t: Throwable) {
-            Log.w(TAG, "ONNX EP=$ep failed to initialize; trying fallback", t)
-            null
-        } finally {
-            try {
-                options.close()
-            } catch (_: Throwable) {
+            when (modelId) {
+                TtsModelId.HOLOS_INT8, TtsModelId.HOLOS_FP32 -> HolosTtsEngine.Holos(modelId, HolosOnnx(bundleDir, streaming = true, options = options, closeOptionsOnClose = true))
+                TtsModelId.SUPERTONIC_3 -> HolosTtsEngine.Supertonic(SupertonicOnnx(bundleDir, options = options, closeOptionsOnClose = true))
             }
+        } catch (t: Throwable) {
+            try { options.close() } catch (_: Throwable) {}
+            Log.w(TAG, "ONNX $modelId EP=$ep failed to initialize; trying fallback", t)
+            null
         }
+    }
+
+    private fun bundledAssetVersionTag(context: Context): String = try {
+        val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+        "${pi.longVersionCode}_${pi.lastUpdateTime}"
+    } catch (_: Throwable) {
+        "v1"
     }
 
     private fun openStressAsset(context: Context): InputStream {

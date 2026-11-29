@@ -35,6 +35,10 @@ class PillSliderView(context: Context) : View(context) {
 
     var onValueLive: ((Float) -> Unit)? = null
     var onValueCommitted: ((Float) -> Unit)? = null
+    var onValueCancelled: ((Float) -> Unit)? = null
+    var accessibilityValueFormatter: ((Float) -> String)? = null
+    private var valueAtDown: Float = 0f
+    private var dragging = false
 
     private val dp = context.resources.displayMetrics.density
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -83,7 +87,7 @@ class PillSliderView(context: Context) : View(context) {
     }
 
     private fun snap(raw: Float): Float {
-        val clamped = raw.coerceIn(minValue, maxValue)
+        val clamped = (if (raw.isFinite()) raw else minValue).coerceIn(minValue, maxValue)
         if (step <= 0f) return clamped
         val steps = ((clamped - minValue) / step).roundToInt()
         return (minValue + steps * step).coerceIn(minValue, maxValue)
@@ -160,8 +164,22 @@ class PillSliderView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) return false
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_DOWN -> {
+                dragging = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+                valueAtDown = value
+                val v = valueForX(event.x)
+                if (v != value) {
+                    value = v
+                    invalidate()
+                    onValueLive?.invoke(value)
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging) return false
                 parent?.requestDisallowInterceptTouchEvent(true)
                 val v = valueForX(event.x)
                 if (v != value) {
@@ -171,15 +189,95 @@ class PillSliderView(context: Context) : View(context) {
                 }
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                if (!dragging) return false
+                dragging = false
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val v = valueForX(event.x)
                 value = v
                 invalidate()
+                performClick()
                 onValueCommitted?.invoke(value)
+                sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED)
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (!dragging) return false
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (value != valueAtDown) {
+                    value = valueAtDown
+                    invalidate()
+                    onValueLive?.invoke(value)
+                }
+                onValueCancelled?.invoke(value)
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    init {
+        isFocusable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+
+    private fun applySteppedValue(target: Float): Boolean {
+        if (!isEnabled || dragging || !target.isFinite()) return false
+        val clamped = snap(target.coerceIn(minValue, maxValue))
+        if (clamped == value) return false
+        value = clamped
+        invalidate()
+        onValueLive?.invoke(value)
+        onValueCommitted?.invoke(value)
+        sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED)
+        return true
+    }
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (!isEnabled) return super.onKeyDown(keyCode, event)
+        return when (keyCode) {
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_MINUS -> applySteppedValue(value - step)
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.KEYCODE_PLUS -> applySteppedValue(value + step)
+            android.view.KeyEvent.KEYCODE_MOVE_HOME -> applySteppedValue(minValue)
+            android.view.KeyEvent.KEYCODE_MOVE_END -> applySteppedValue(maxValue)
+            else -> super.onKeyDown(keyCode, event)
+        }
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = android.widget.SeekBar::class.java.name
+        info.rangeInfo = android.view.accessibility.AccessibilityNodeInfo.RangeInfo.obtain(
+            android.view.accessibility.AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
+            minValue,
+            maxValue,
+            value,
+        )
+        val formatted = accessibilityValueFormatter?.invoke(value) ?: thumbValueFormatter?.invoke(value) ?: value.toString()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) info.stateDescription = formatted
+        else info.text = formatted
+        info.isScrollable = isEnabled && maxValue > minValue
+        if (isEnabled) {
+            if (value < maxValue) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            if (value > minValue) info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+            info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
+        }
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+        if (!isEnabled) return super.performAccessibilityAction(action, arguments)
+        return when (action) {
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> applySteppedValue(value + step)
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> applySteppedValue(value - step)
+            android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id -> {
+                val key = android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE
+                val target = arguments?.takeIf { it.containsKey(key) }?.getFloat(key)
+                target != null && applySteppedValue(target)
+            }
+            else -> super.performAccessibilityAction(action, arguments)
+        }
     }
 }

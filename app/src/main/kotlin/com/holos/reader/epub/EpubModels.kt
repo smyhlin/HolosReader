@@ -3,10 +3,12 @@ package com.holos.reader.epub
 /**
  * Full EPUB 3 / EPUB 2 domain models optimized for massive 6,000+ chapter web novels.
  */
-enum class ReadingStatus(val code: String, val label: String) {
-    UNREAD("UNREAD", "Непрочитано"),
-    READING("READING", "Читаю"),
-    FINISHED("FINISHED", "Прочитано");
+enum class ReadingStatus(val code: String, val label: String, val labelEn: String) {
+    UNREAD("UNREAD", "Непрочитано", "Unread"),
+    READING("READING", "Читаю", "Reading"),
+    FINISHED("FINISHED", "Прочитано", "Finished");
+
+    fun label(en: Boolean): String = if (en) labelEn else label
 
     companion object {
         fun fromCode(code: String?): ReadingStatus =
@@ -30,12 +32,14 @@ data class BookRecord(
     val readingTimeSec: Long = 0L,
     val addedAtMs: Long = System.currentTimeMillis(),
     val lastReadAtMs: Long = 0L,
+    val contentSha256: String? = null,
+    val parserVersion: Int = 3,
 ) {
     val progressPercent: Int
         get() {
             if (status == ReadingStatus.FINISHED) return 100
-            if (chapterCount <= 1) return if (lastReadAtMs > 0L) 100 else 0
-            return ((lastChapterIndex * 100) / (chapterCount - 1).coerceAtLeast(1)).coerceIn(0, 100)
+            if (chapterCount <= 1) return if (lastBlockIndex > 0) 50 else 0
+            return ((lastChapterIndex * 100) / (chapterCount - 1).coerceAtLeast(1)).coerceIn(0, 99)
         }
 }
 
@@ -52,6 +56,7 @@ data class SpineItem(
     val id: String,
     val href: String,
     val mediaType: String,
+    val linear: Boolean = true,
 )
 
 data class TocEntry(
@@ -59,7 +64,11 @@ data class TocEntry(
     val href: String,
     val spineIndex: Int,
     val depth: Int = 0,
-)
+    val fragment: String? = null,
+    val generatedTitle: Boolean = false,
+) {
+    fun effectiveFragment(): String? = fragment?.takeIf { it.isNotBlank() }
+}
 
 data class BookmarkRecord(
     val id: Long = 0L,
@@ -106,6 +115,7 @@ data class ReaderBlock(
     val text: String,
     val spans: List<InlineSpan> = emptyList(),
     val imageEntryPath: String? = null,
+    val anchorId: String? = null,
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
@@ -119,4 +129,9 @@ data class ParsedEpubMeta(
     val coverEntryPath: String?,
     val spine: List<SpineItem>,
     val toc: List<TocEntry>,
+)
+
+data class ParsedChapter(
+    val blocks: List<ReaderBlock>,
+    val anchorToBlock: Map<String, Int> = emptyMap(),
 )

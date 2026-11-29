@@ -1,0 +1,193 @@
+package com.holos.reader.opds
+
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.net.URI
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+
+internal class OpdsHttpException(val status: Int) : IOException("Catalog HTTP status $status")
+internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
+
+/** Cancellation actively closes a blocked socket, as well as preventing later redirects/search requests. */
+internal class OpdsRequest {
+    private val cancelled = AtomicBoolean()
+    private val active = AtomicReference<HttpsURLConnection?>()
+
+    fun cancel() {
+        cancelled.set(true)
+        val connection = active.getAndSet(null) ?: return
+        // Some HTTPS implementations wait for an in-flight read during disconnect. The
+        // cancellation flag is immediate; socket teardown must never block Android's UI.
+        Thread({ runCatching { connection.disconnect() } }, "HolosOpdsCancel").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun check(deadline: Long) {
+        if (cancelled.get() || Thread.currentThread().isInterrupted) throw InterruptedIOException("OPDS request cancelled")
+        if (System.nanoTime() - deadline >= 0) throw java.net.SocketTimeoutException("OPDS request timed out")
+    }
+
+    fun attach(connection: HttpsURLConnection, deadline: Long) {
+        active.set(connection)
+        check(deadline)
+    }
+
+    fun detach(connection: HttpsURLConnection) { active.compareAndSet(connection, null) }
+}
+
+internal data class WebDocument(val contentType: String?, val status: Int, val etag: String?, val lastModified: String?)
+
+internal class OpdsClient(
+    private val source: URI,
+    username: String = "",
+    password: String = "",
+    private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
+) {
+    init {
+        requireHttps(source)
+        require(':' !in username && (username.isNotBlank() || password.isEmpty()) &&
+            username.none { it.isISOControl() } && password.none { it == '\r' || it == '\n' }
+        ) { "Invalid OPDS username" }
+    }
+
+    private val auth = username.takeIf(String::isNotBlank)?.let {
+        "Basic " + Base64.getEncoder().encodeToString("$it:$password".toByteArray(Charsets.UTF_8))
+    }
+
+    fun feed(url: URI, request: OpdsRequest = OpdsRequest()): OpdsFeed = get(
+        url, "application/opds+json, application/atom+xml;q=0.9, application/opds-publication+json;q=0.8, application/xml;q=0.5, text/xml;q=0.5",
+        2L * 1024 * 1024, 45, request,
+    ) { input, effective, _ -> OpdsCatalog.feed(input, effective) }
+
+    fun search(link: OpdsSearch, query: String, request: OpdsRequest = OpdsRequest()): OpdsFeed {
+        require(query.isNotBlank() && query.length <= 1024) { "Invalid OPDS search query" }
+        val url = when (link) {
+            is OpdsSearch.Description -> get(
+                link.url, "application/opensearchdescription+xml, application/xml, text/xml", 128L * 1024, 45, request,
+            ) { input, effective, _ -> OpdsCatalog.search(input, effective, query) }
+            is OpdsSearch.Template -> OpdsCatalog.searchUrl(link.base, link.href, query)
+                ?: throw IOException("Unsupported OPDS search URL")
+            is OpdsSearch.UriTemplate -> OpdsJsonCatalog.searchUrl(link.base, link.href, query)
+                ?: throw IOException("Unsupported OPDS search URL")
+        }
+        return feed(url, request)
+    }
+
+    fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
+        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
+
+    fun <T> document(
+        url: URI,
+        accept: String,
+        request: OpdsRequest,
+        etag: String? = null,
+        lastModified: String? = null,
+        consume: (InputStream, URI, WebDocument) -> T,
+    ): T = get(url, accept, 2L * 1024 * 1024, 45, request, etag, lastModified, consume)
+
+    private fun <T> get(
+        start: URI,
+        accept: String,
+        maxBytes: Long,
+        maxSeconds: Long,
+        request: OpdsRequest,
+        etag: String? = null,
+        lastModified: String? = null,
+        consume: (InputStream, URI, WebDocument) -> T,
+    ): T {
+        var url = requireHttps(start)
+        val deadline = System.nanoTime() + maxSeconds * 1_000_000_000L
+        repeat(6) {
+            request.check(deadline)
+            val connection = connect(url)
+            try {
+                request.attach(connection, deadline)
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 15_000
+                connection.useCaches = false
+                connection.setRequestProperty("Accept", accept)
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                if (auth != null && sameOrigin(source, url)) connection.setRequestProperty("Authorization", auth)
+                val conditional = url == start && (etag != null || lastModified != null)
+                if (conditional) {
+                    etag?.let { connection.setRequestProperty("If-None-Match", it) }
+                    lastModified?.let { connection.setRequestProperty("If-Modified-Since", it) }
+                }
+                val status = connection.responseCode
+                request.check(deadline)
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    url = connection.getHeaderField("Location")?.let { resolveHttps(url, it) }
+                        ?: throw IOException("Unsafe or missing OPDS redirect")
+                } else {
+                    val response = WebDocument(
+                        connection.contentType?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT),
+                        status, connection.getHeaderField("ETag").safeValidator(),
+                        connection.getHeaderField("Last-Modified").safeValidator(),
+                    )
+                    if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
+                    if (status != 200) throw OpdsHttpException(status)
+                    if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
+                    connection.inputStream.use {
+                        return consume(BoundedInput(it, maxBytes, deadline, request), url,
+                            if (url == start) response else response.copy(etag = null, lastModified = null))
+                    }
+                }
+            } finally {
+                request.detach(connection)
+                connection.disconnect()
+            }
+        }
+        throw IOException("Too many OPDS redirects")
+    }
+
+    private class BoundedInput(
+        input: InputStream,
+        private val maxBytes: Long,
+        private val deadline: Long,
+        private val request: OpdsRequest,
+    ) : FilterInputStream(input) {
+        private var total = 0L
+
+        override fun read(): Int {
+            request.check(deadline)
+            val value = `in`.read()
+            if (value != -1) count(1)
+            return value
+        }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            request.check(deadline)
+            val size = `in`.read(bytes, offset, length)
+            if (size > 0) count(size.toLong())
+            return size
+        }
+
+        override fun skip(n: Long): Long {
+            request.check(deadline)
+            return `in`.skip(n).also(::count)
+        }
+
+        private fun count(size: Long) {
+            total += size
+            if (total > maxBytes) throw OpdsLimitException()
+            request.check(deadline)
+        }
+    }
+}
+
+private fun sameOrigin(a: URI, b: URI) =
+    a.scheme.equals(b.scheme, ignoreCase = true) && a.host.equals(b.host, ignoreCase = true) && httpsPort(a) == httpsPort(b)
+
+private fun httpsPort(uri: URI): Int = if (uri.port == -1) 443 else uri.port
+
+private fun String?.safeValidator(): String? = this?.takeIf { value ->
+    value.length in 1..512 && value.all { it in ' '..'~' }
+}

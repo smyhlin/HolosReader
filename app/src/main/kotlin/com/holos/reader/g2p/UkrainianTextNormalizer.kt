@@ -1,6 +1,13 @@
 package com.holos.reader.g2p
 
 import java.text.Normalizer
+import ua.numeric.CalendarWords
+import ua.numeric.Case
+import ua.numeric.Gender
+import ua.numeric.NumberForm
+import ua.numeric.Quantity
+import ua.numeric.UaNumericEngine
+import ua.numeric.quantity
 
 /**
  * Production Ukrainian Book / Light Novel / LitRPG Text Normalizer & Symbol Verbalizer
@@ -31,8 +38,11 @@ object UkrainianTextNormalizer {
     private val RE_RUN_STARS = Regex("[★⭐✪✦]{2,}")
     private val RE_NUM_STARS = Regex("(?<!\\d)(\\d+)\\s*[★⭐✪✦]")
 
-    // Dates DD.MM.YYYY (e.g., 22.08.2025)
-    private val RE_DATE_FULL = Regex("(?<!\\d)(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})(?!\\d)")
+    private val RE_SPACE_GROUPED = Regex("""(?<![\d.,])([1-9]\d{0,2})(?: \d{3})+(?!\d)""")
+    private val RE_COMMA_GROUPED = Regex("""(?<![\d.,])([1-9]\d{0,2})(,\d{3})+(?!\d|,\d)""")
+    private val RE_CYRILLIC = Regex("""\p{IsCyrillic}""")
+    private const val UNARY_SIGN = """(?:(?<![\p{L}\p{N}])[+±−-])?"""
+    private const val AMOUNT = """\d+(?:[.,]\d+)?"""
 
     // Roman numerals after chapter/skill/rank/title nouns (supports Latin I/V/X and Cyrillic І/ІІ/ІІІ)
     private val RE_CHAPTER_ROMAN = Regex(
@@ -53,6 +63,20 @@ object UkrainianTextNormalizer {
         """(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії])I(?=[\s]*[«»"„“”:.,;!?\)\]]|\s+[А-ЩЬЮЯҐЄІЇа-щьюяґєії])"""
     )
 
+    private val LETTER_RANKS = mapOf(
+        "A" to "ей",
+        "B" to "бі",
+        "F" to "еф",
+        "FF" to "еф еф",
+        "S" to "ес",
+        "SS" to "ес ес",
+    )
+    private val RE_NAMED_LETTER_RANK =
+        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг[уаі]?)[ \t]+)([A-Z]+)(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
+    private val RE_SKILL_RANK_CONTEXT =
+        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t]*|[ \t]+))([^.!?…\r\n;]+)""")
+    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-Z]+)\)""")
+
     // Ukrainian hyphenated ordinals (supports ASCII hyphen, non-breaking hyphen U+2011, en/em-dash, minus; 0..999999)
     private val RE_ORDINAL = Regex(
         "(?iu)(?<!\\d)(\\d{1,6})[-\u2010\u2011\u2012\u2013\u2014\u2212]" +
@@ -61,29 +85,28 @@ object UkrainianTextNormalizer {
             "го|му|ми|ша|га|тя|та|тє|те|ше|ге|ті|ші|гі|ту|тю|шу|гу|й|а|я|е|є|ї|у|ю|і|м|х)(?![\\p{L}])"
     )
 
-    // Time HH:MM
-    private val RE_TIME = Regex("(?<!\\d)(\\d{1,2}):(\\d{2})(?!\\d)")
+    private val RE_TIME = Regex("""(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])""")
 
-    // Currencies ($100 or 100$, €50, ₴500, £20, ¥1000)
-    private val RE_CURR_PREFIX = Regex("([$€₴£¥₩₿])\\s*(\\d+(?:[.,]\\d+)?)")
-    private val RE_CURR_SUFFIX = Regex("(?<!\\d)(\\d+(?:[.,]\\d+)?)\\s*([$€₴£¥₩₿])")
+    private val RE_CURR_PREFIX = Regex("""($UNARY_SIGN)([$€₴£¥₩₿])\s*($AMOUNT)""")
+    private val RE_CURR_SUFFIX = Regex("""(?<!\d)($UNARY_SIGN)($AMOUNT)\s*([$€₴£¥₩₿])""")
 
     // RPG stat transitions (10 -> 25, 10 → 25, Lv.5 ⇒ Lv.6)
     private val RE_ARROW_TRANSITION = Regex("\\s*(?:->|=>|→|⇒|➜|➔|⟶)\\s*")
 
     // HP/MP/XP fractions (120/150)
-    private val RE_FRACTION = Regex("(?<!\\d)(\\d+)\\s*/\\s*(\\d+)(?!\\d)")
+    private val RE_FRACTION = Regex("""(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])""")
 
     // Multipliers (×3, x3, 3×, 3x)
     private val RE_MULT_PREFIX = Regex("(?<!\\p{L})[×xX]\\s*(\\d+(?:[.,]\\d+)?)")
     private val RE_MULT_SUFFIX = Regex("(?<!\\d)(\\d+(?:[.,]\\d+)?)\\s*[×xX](?!\\p{L})")
 
     // Degrees (°C, °F, °), Percentages (%), Permille (‰), Superscript powers
-    private val RE_DEG_C = Regex("(?<!\\d)([+-]?\\d+(?:[.,]\\d+)?)\\s*°\\s*[CcСс]")
-    private val RE_DEG_F = Regex("(?<!\\d)([+-]?\\d+(?:[.,]\\d+)?)\\s*°\\s*[Ff]")
-    private val RE_DEG = Regex("(?<!\\d)([+-]?\\d+(?:[.,]\\d+)?)\\s*°")
-    private val RE_PERCENT = Regex("(\\d+[.,]\\d+|\\d+)\\s*%")
-    private val RE_PERMILLE = Regex("(\\d+[.,]\\d+|\\d+)\\s*‰")
+    private val RE_DEG_C = Regex("""(?<!\d)($UNARY_SIGN$AMOUNT)\s*°\s*[CcСс](?!\p{L})""")
+    private val RE_DEG_F = Regex("""(?<!\d)($UNARY_SIGN$AMOUNT)\s*°\s*[Ff](?!\p{L})""")
+    private val RE_DEG = Regex("""(?<!\d)($UNARY_SIGN$AMOUNT)\s*°""")
+    // Only a standalone sign belongs to the value. A dash after a digit remains a range separator.
+    private val RE_PERCENT = Regex("((?:(?<![\\p{L}\\p{N}])[+±-])?\\d+(?:[.,]\\d+)?)\\s*%")
+    private val RE_PERMILLE = Regex("((?:(?<![\\p{L}\\p{N}])[+±-])?\\d+(?:[.,]\\d+)?)\\s*‰")
 
     // Signed deltas (+50, -20, ±5)
     private val RE_PLUS_MINUS = Regex("±\\s*(\\d+(?:[.,]\\d+)?)")
@@ -97,6 +120,50 @@ object UkrainianTextNormalizer {
     private val RE_LATIN_WORD = Regex("[A-Za-z]+")
     private val RE_ALL_DASHES = Regex("[\\u1806\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015\\u207B\\u208B\\u2212\\u2E3A\\u2E3B]")
 
+    private data class CountedUnit(
+        val one: String,
+        val few: String,
+        val many: String,
+        val feminine: Boolean = false,
+        val neuter: Boolean = false,
+    ) {
+        fun form(value: Long): String = pluralForm(value, one, few, many)
+
+        fun count(value: Long): String {
+            val gender = when {
+                neuter -> Gender.NEUTER
+                feminine -> Gender.FEMININE
+                else -> Gender.MASCULINE
+            }
+            return "${cardinalToWords(value, gender)} ${form(value)}"
+        }
+    }
+
+    private val HOUR = CountedUnit("година", "години", "годин", feminine = true)
+    private val MINUTE = CountedUnit("хвилина", "хвилини", "хвилин", feminine = true)
+    private val SECOND = CountedUnit("секунда", "секунди", "секунд", feminine = true)
+    private val HRYVNIA = CountedUnit("гривня", "гривні", "гривень", feminine = true)
+    private val DEGREE = CountedUnit("градус", "градуси", "градусів")
+    private val PERCENT = CountedUnit("відсоток", "відсотки", "відсотків")
+    private val NUMBER_UNITS = mapOf(
+        "тис" to CountedUnit("тисяча", "тисячі", "тисяч", feminine = true),
+        "млн" to CountedUnit("мільйон", "мільйони", "мільйонів"),
+        "млрд" to CountedUnit("мільярд", "мільярди", "мільярдів"),
+        "ст" to CountedUnit("століття", "століття", "століть", neuter = true),
+        "км" to CountedUnit("кілометр", "кілометри", "кілометрів"),
+        "см" to CountedUnit("сантиметр", "сантиметри", "сантиметрів"),
+        "мм" to CountedUnit("міліметр", "міліметри", "міліметрів"),
+        "кг" to CountedUnit("кілограм", "кілограми", "кілограмів"),
+        "год" to HOUR,
+        "хв" to MINUTE,
+        "сек" to SECOND,
+        "с" to SECOND,
+        "грн" to HRYVNIA,
+    )
+    private val RE_NUMBER_UNIT = Regex(
+        """(?iu)(?<!\d)($UNARY_SIGN$AMOUNT)\s*(млрд|млн|год|сек|грн|км|см|мм|кг|хв|тис(?=\.)|ст(?=\.)|с(?=\.))(?![\p{L}\d])(\.)?"""
+    )
+
     private val ABBREVIATIONS = listOf(
         Regex("(?iu)(?<![\\p{L}])і т\\.\\s*д\\.") to "і так далі",
         Regex("(?iu)(?<![\\p{L}])і т\\.\\s*п\\.") to "і тому подібне",
@@ -104,23 +171,11 @@ object UkrainianTextNormalizer {
         Regex("(?iu)(?<![\\p{L}])т\\.\\s*п\\.") to "тому подібне",
         Regex("(?iu)(?<![\\p{L}])н\\.\\s*е\\.") to "нашої ери",
         Regex("(?iu)(?<![\\p{L}])до н\\.\\s*е\\.") to "до нашої ери",
-        Regex("(?iu)(?<![\\p{L}])тис\\.(?=\\s|$|,)") to "тисяч",
-        Regex("(?iu)(?<![\\p{L}])млн(?![\\p{L}])\\.?") to "мільйонів",
-        Regex("(?iu)(?<![\\p{L}])млрд(?![\\p{L}])\\.?") to "мільярдів",
         Regex("(?iu)(?<![\\p{L}])рр\\.(?=\\s|$|,)") to "років",
         Regex("(?<=\\d)\\s*р\\.(?=\\s|$|,)") to " року",
-        Regex("(?<=\\d)\\s*ст\\.(?=\\s|$|,)") to " століття",
-        Regex("(?<=\\d)\\s*км(?![\\p{L}])\\.?") to " кілометрів",
-        Regex("(?<=\\d)\\s*см(?![\\p{L}])\\.?") to " сантиметрів",
-        Regex("(?<=\\d)\\s*мм(?![\\p{L}])\\.?") to " міліметрів",
-        Regex("(?<=\\d)\\s*кг(?![\\p{L}])\\.?") to " кілограмів",
-        Regex("(?<=\\d)\\s*хв(?![\\p{L}])\\.?") to " хвилин",
-        Regex("(?<=\\d)\\s*сек(?![\\p{L}])\\.?") to " секунд",
-        Regex("(?<=\\d)\\s*с\\.(?=\\s|$|,|;|\\)|!|\\?)") to " секунд",
         Regex("(?iu)(?<![\\p{L}])макс\\.") to "максимального",
         Regex("(?iu)(?<![\\p{L}])мін\\.") to "мінімального",
         Regex("(?iu)(?<![\\p{L}])прибл\\.") to "приблизно",
-        Regex("(?<=\\d)\\s*год(?![\\p{L}])\\.?") to " годин",
         // Popular LitRPG / web-novel abbreviations
         Regex("\\bHP\\b") to "ейч-пі",
         Regex("\\bMP\\b") to "ем-пі",
@@ -192,6 +247,86 @@ object UkrainianTextNormalizer {
         "「" to " ", "」" to " ", "『" to " ", "』" to " ", "《" to " ", "》" to " ",
     )
 
+
+    private val RE_HYPHEN_STRETCH = Regex("""(?<![\p{L}-])([А-ЯІЇЄҐа-яіїєґ]{1,6}(?:-[А-ЯІЇЄҐа-яіїєґ]{1,6}){1,})(?![\p{L}-])""")
+    private val RE_LAUGH_REPEAT = Regex("""(?<![\p{L}-])((?:[Хх][аеіо]|[Гг]і|[Мм]у|[Бб]у)(?:-(?:[Хх][аеіо]|[Гг]і|[Мм]у|[Бб]у)){3,})(?![\p{L}-])""")
+    private val RE_LONG_LETTER_RUN = Regex("""([А-ЯІЇЄҐа-яіїєґ])\1{3,}""")
+    private const val UKR_VOWELS_ALL = "аеєиіїоуюяАЕЄИІЇОУЮЯ"
+
+    /**
+     * Collapses hyphen-stretched screams/groans (`А-А-А-АРГХ!` -> `Аааргх!`,
+     * `М-м-м-гх-х-х-а-а-а…` -> `Ммгххааа…`), single-letter stutters (`Щ-що?!` -> `Що?!`),
+     * and excessive laughter repeats (`Хе-хе-хе-хе` -> `Хе-хе-хе`) so HolosTTS
+     * voices them smoothly instead of spelling out isolated letters.
+     */
+    internal fun normalizeStretchedInterjections(input: String): String {
+        var text = input
+
+        // 1. Cap excessive laughter repetitions (4+ identical syllables -> 3)
+        text = RE_LAUGH_REPEAT.replace(text) { m ->
+            m.value.split('-').take(3).joinToString("-")
+        }
+
+        // 2. Hyphen-stretched screams/groans & single-letter stutters (`А-А-А-АРГХ`, `М-м-м-гх-х-х-а-а-а`, `Щ-що`, `Кх-х`)
+        text = RE_HYPHEN_STRETCH.replace(text) { m ->
+            val parts = m.value.split('-')
+            val isStutterWord = parts.size == 2 && parts[0].length == 1 && parts[1].length >= 2 &&
+                parts[0][0].lowercaseChar() == parts[1][0].lowercaseChar() &&
+                !m.value.equals("з-за", ignoreCase = true)
+            val isLaughter = parts.all { it.length == 2 && it.equals(parts[0], ignoreCase = true) }
+            val isLongStretch = !isLaughter && parts.size >= 3 && parts.count { it.length <= 2 } >= 2
+            val isTrailingEcho = parts.size == 2 && parts[1].length <= 2 &&
+                parts[1].all { it.lowercaseChar() == parts[1].first().lowercaseChar() } &&
+                parts[0].last().lowercaseChar() == parts[1].first().lowercaseChar() &&
+                !m.value.equals("з-за", ignoreCase = true)
+            when {
+                isStutterWord -> parts[0] + parts[1].substring(1)
+                isLongStretch || isTrailingEcho -> {
+                    val joined = buildString {
+                        parts.forEachIndexed { idx, part ->
+                            if (idx == 0) {
+                                append(part.first())
+                                if (part.length > 1) append(part.substring(1).lowercase())
+                            } else {
+                                append(part.lowercase())
+                            }
+                        }
+                    }
+                    capRepeatedLetters(joined)
+                }
+                else -> m.value
+            }
+        }
+
+        // 4. Non-hyphenated 4+ letter runs (`Аггггх` -> `Аггх`, `Ааааа` -> `Ааа`)
+        text = RE_LONG_LETTER_RUN.replace(text) { m ->
+            val ch = m.groupValues[1]
+            val cap = if (ch[0] in UKR_VOWELS_ALL) 3 else 2
+            ch + ch.lowercase().repeat(cap - 1)
+        }
+        return text
+    }
+
+    private fun capRepeatedLetters(s: String): String {
+        if (s.length <= 2) return s
+        val out = StringBuilder(s.length)
+        var runChar = '\u0000'
+        var runCount = 0
+        for (ch in s) {
+            val lower = ch.lowercaseChar()
+            if (lower == runChar) {
+                runCount++
+                val maxRun = if (ch in UKR_VOWELS_ALL) 3 else 2
+                if (runCount <= maxRun) out.append(ch)
+            } else {
+                runChar = lower
+                runCount = 1
+                out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
     fun normalize(raw: String, ensureTerminalPunctuation: Boolean = false): String {
         var text = RE_INVISIBLE.replace(raw, "").trim()
         if (text.isEmpty() || RE_SCENE_BREAK.matches(text)) return ""
@@ -210,15 +345,23 @@ object UkrainianTextNormalizer {
         text = Normalizer.normalize(text, Normalizer.Form.NFKC)
         text = text.replace("...", "…")
 
+        // Resolve separators before amounts, units, and plain numbers take different paths.
+        val cyrillicContext = RE_CYRILLIC.containsMatchIn(text) || text.any { it in "₴%‰°" }
+        text = RE_SPACE_GROUPED.replace(text) { it.value.replace(" ", "") }
+        text = RE_COMMA_GROUPED.replace(text) { m ->
+            val unambiguousGrouping = m.value.count { it == ',' } > 1 ||
+                text.getOrNull(m.range.last + 1) == '.' && text.getOrNull(m.range.last + 2)?.isDigit() == true
+            if (unambiguousGrouping || !cyrillicContext) m.value.replace(",", "") else m.value
+        }
+
+        // 2b. Collapse stretched screams/groans & stutters before dash/prosody rules
+        text = normalizeStretchedInterjections(text)
+
         // 3. Star ratings & ranks (★★★☆☆, ★★★, 5★)
         text = RE_MIXED_STARS.replace(text) { m ->
             val filled = m.groupValues[1].length.toLong()
             val total = (m.groupValues[1].length + m.groupValues[2].length).toLong()
-            val totalGen = when (total.toInt()) {
-                1 -> "однієї"; 2 -> "двох"; 3 -> "трьох"; 4 -> "чотирьох"; 5 -> "п'яти"
-                6 -> "шести"; 7 -> "семи"; 8 -> "восьми"; 9 -> "дев'яти"; 10 -> "десяти"
-                else -> numberToWords(total)
-            }
+            val totalGen = UaNumericEngine.cardinal(total, Case.GENITIVE, Gender.FEMININE).toNormalizerApostrophe()
             " ${numberToWords(filled, feminine = true)} з $totalGen ${pluralForm(total, "зірки", "зірок", "зірок")} "
         }
         text = RE_NUM_STARS.replace(text) { m ->
@@ -230,15 +373,8 @@ object UkrainianTextNormalizer {
             " ${numberToWords(n, feminine = true)} ${pluralForm(n, "зірка", "зірки", "зірок")} "
         }
 
-        // 4. Full dates DD.MM.YYYY (e.g. 22.08.2025 -> двадцять другого серпня дві тисячі двадцять п'ятого року)
-        text = RE_DATE_FULL.replace(text) { m ->
-            val day = m.groupValues[1].toIntOrNull()
-            val month = m.groupValues[2].toIntOrNull()
-            val year = m.groupValues[3].toIntOrNull()
-            if (day != null && month != null && year != null && day in 1..31 && month in 1..12) {
-                "${dayGenitive(day)} ${MONTHS_GEN[month - 1]} ${yearGenitive(year)} року"
-            } else m.value
-        }
+        // 4. Full dates and calendar year phrases.
+        text = normalizeCalendarPhrases(text)
 
         // 5. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
         text = RE_CHAPTER_ROMAN.replace(text) { m ->
@@ -253,6 +389,17 @@ object UkrainianTextNormalizer {
         }
         text = RE_LATIN_I_NUMERAL.replace(text, "1")
 
+        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
+            LETTER_RANKS[match.groupValues[2]]?.let { match.groupValues[1] + it } ?: match.value
+        }
+        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
+            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
+                val spoken = LETTER_RANKS[match.groupValues[1]] ?: return@replace match.value
+                match.value.substringBefore('(') + "($spoken)"
+            }
+            context.groupValues[1] + items
+        }
+
         // 6. Ukrainian ordinals (1-й, 2-га, 3-тє, 5-го)
         text = RE_ORDINAL.replace(text) { m ->
             val n = m.groupValues[1].toIntOrNull() ?: return@replace m.value
@@ -260,39 +407,54 @@ object UkrainianTextNormalizer {
             ordinalToWords(n, suf) ?: "${numberToWords(n.toLong())}-$suf"
         }
 
-        // 7. Time HH:MM
+        // 7. Clock times with optional seconds.
         text = RE_TIME.replace(text) { m ->
-            val h = m.groupValues[1].toLongOrNull()
-            val min = m.groupValues[2].toLongOrNull()
-            if (h != null && min != null && h in 0..23 && min in 0..59) {
-                val mWord = if (min == 0L) "годин" else numberToWords(min)
-                "${numberToWords(h)} $mWord"
-            } else m.value
+            val hours = m.groupValues[1].toLong()
+            val minutes = m.groupValues[2].toLong()
+            val seconds = m.groupValues[3].toLongOrNull()
+            if (hours !in 0..23 || minutes !in 0..59 || (seconds != null && seconds !in 0..59)) {
+                return@replace m.value
+            }
+            buildList {
+                add(HOUR.count(hours))
+                if (minutes != 0L || seconds != null) add(clockPart(minutes, MINUTE))
+                if (seconds != null) add(clockPart(seconds, SECOND))
+            }.joinToString(" ")
         }
 
-        // 8. Currencies ($100, 100₴, €50)
-        text = RE_CURR_PREFIX.replace(text) { m -> currencyToWords(m.groupValues[2], m.groupValues[1]) }
-        text = RE_CURR_SUFFIX.replace(text) { m -> currencyToWords(m.groupValues[1], m.groupValues[2]) }
+        // 8. Currencies and Unicode minus.
+        text = RE_CURR_PREFIX.replace(text) { m -> spokenSign(m.groupValues[1]) + currencyToWords(m.groupValues[3], m.groupValues[2]) }
+        text = RE_CURR_SUFFIX.replace(text) { m -> spokenSign(m.groupValues[1]) + currencyToWords(m.groupValues[2], m.groupValues[3]) }
+        text = Regex("\u2212(?=\\d)").replace(text, "-")
 
         // 9. Degrees, percentages, permille
-        text = RE_DEG_C.replace(text) { m -> "${signedNumToWords(m.groupValues[1])} градусів Цельсія" }
-        text = RE_DEG_F.replace(text) { m -> "${signedNumToWords(m.groupValues[1])} градусів Фаренгейта" }
-        text = RE_DEG.replace(text) { m -> "${signedNumToWords(m.groupValues[1])} градусів" }
-        text = RE_PERCENT.replace(text) { m -> "${numOrDecimalToWords(m.groupValues[1])} відсотків" }
-        text = RE_PERMILLE.replace(text) { m -> "${numOrDecimalToWords(m.groupValues[1])} проміле" }
+        text = RE_DEG_C.replace(text) { m -> "${speakMeasurement(m.groupValues[1], DEGREE)} Цельсія" }
+        text = RE_DEG_F.replace(text) { m -> "${speakMeasurement(m.groupValues[1], DEGREE)} Фаренгейта" }
+        text = RE_DEG.replace(text) { m -> speakMeasurement(m.groupValues[1], DEGREE) }
+        text = RE_PERCENT.replace(text) { m -> speakMeasurement(m.groupValues[1], PERCENT) }
+        text = RE_PERMILLE.replace(text) { m -> "${signedNumToWords(m.groupValues[1])} проміле" }
+
+        text = RE_NUMBER_UNIT.replace(text) { m ->
+            val amount = m.groupValues[1]
+            val unit = NUMBER_UNITS.getValue(m.groupValues[2].lowercase())
+            val spoken = if (unit == HRYVNIA) {
+                spokenSign(amount.takeWhile { it in "+-±" }) + currencyToWords(amount.trimStart('+', '-', '±'), "₴")
+            } else speakMeasurement(amount, unit)
+            val punctuation = if (m.groupValues[3].isNotEmpty() &&
+                text.substring(m.range.last + 1).isBlank()) "." else ""
+            spoken + punctuation
+        }
 
         // 10. RPG arrows, HP/MP fractions, multipliers, signed deltas
         text = RE_ARROW_TRANSITION.replace(text, " переходить у ")
         text = RE_FRACTION.replace(text) { m ->
-            val a = m.groupValues[1].toLongOrNull() ?: 0L
-            val b = m.groupValues[2].toLongOrNull() ?: 0L
-            "${numberToWords(a)} на ${numberToWords(b)}"
+            "${integerToWords(m.groupValues[1])} на ${integerToWords(m.groupValues[2])}"
         }
         text = RE_MULT_PREFIX.replace(text) { m -> "на ${numOrDecimalToWords(m.groupValues[1])}" }
         text = RE_MULT_SUFFIX.replace(text) { m -> "${numOrDecimalToWords(m.groupValues[1])} ікс" }
         text = RE_PLUS_MINUS.replace(text) { m -> "плюс-мінус ${numOrDecimalToWords(m.groupValues[1])}" }
         text = RE_POS_DELTA.replace(text) { m -> "плюс ${numOrDecimalToWords(m.groupValues[1])}" }
-        text = RE_NEG_DELTA.replace(text) { m -> "мінус ${numOrDecimalToWords(m.groupValues[1])}" }
+        text = RE_NEG_DELTA.replace(text) { m -> signedNumToWords(m.value) }
 
         // 11. Abbreviations (Ukrainian + LitRPG)
         for ((re, repl) in ABBREVIATIONS) {
@@ -300,20 +462,14 @@ object UkrainianTextNormalizer {
         }
 
         // 12. Hash numbers (#12 -> номер дванадцять), ranges, decimals, remaining integers
-        text = RE_HASH_NUM.replace(text) { m -> "номер ${numberToWords(m.groupValues[1].toLongOrNull() ?: 0L)}" }
+        text = RE_HASH_NUM.replace(text) { m -> "номер ${integerToWords(m.groupValues[1])}" }
         text = RE_RANGE.replace(text) { m ->
             val a = m.groupValues[1].toLongOrNull()
             val b = m.groupValues[2].toLongOrNull()
             if (a != null && b != null) "${numberToWords(a)} — ${numberToWords(b)}" else m.value
         }
-        // Strip English-style thousands commas (10,000 -> 10000) before decimal handling
-        text = Regex("(?<!\\d)(\\d{1,3}(?:,\\d{3})+)(?!\\d)").replace(text) { m -> m.groupValues[1].replace(",", "") }
         text = RE_DECIMAL.replace(text) { m -> decimalToWords("${m.groupValues[1]},${m.groupValues[2]}") }
-        text = RE_INT.replace(text) { m ->
-            val rawNum = m.value
-            if (rawNum.length > 12) rawNum.map { digitToWord(it) }.joinToString(" ")
-            else numberToWords(rawNum.toLongOrNull() ?: 0L)
-        }
+        text = RE_INT.replace(text) { integerToWords(it.value) }
 
         // 13. Popular novel / status symbols -> Ukrainian words
         for ((sym, word) in SYMBOL_WORDS) {
@@ -336,145 +492,75 @@ object UkrainianTextNormalizer {
         return text
     }
 
+    private fun clockPart(value: Long, unit: CountedUnit): String =
+        (if (value in 1..9) "нуль " else "") + unit.count(value)
+
+    private fun spokenSign(sign: String): String = when (sign) {
+        "+" -> "плюс "
+        "-", "−" -> "мінус "
+        "±" -> "плюс-мінус "
+        else -> ""
+    }
+
+    private fun speakMeasurement(amount: String, unit: CountedUnit): String {
+        val magnitude = amount.trimStart('+', '-', '±')
+        val value = magnitude.toLongOrNull()
+        return if (value == null) "${signedNumToWords(amount)} ${unit.many}"
+        else spokenSign(amount.takeWhile { it in "+-±" }) + unit.count(value)
+    }
+
     private fun signedNumToWords(s: String): String = when {
+        s.startsWith("±") -> "плюс-мінус ${numOrDecimalToWords(s.substring(1))}"
         s.startsWith("+") -> "плюс ${numOrDecimalToWords(s.substring(1))}"
-        s.startsWith("-") -> "мінус ${numOrDecimalToWords(s.substring(1))}"
+        s.startsWith("-") -> s.toLongOrNull()?.takeIf { it == Long.MIN_VALUE }?.let { numberToWords(it) }
+            ?: "мінус ${numOrDecimalToWords(s.substring(1))}"
         else -> numOrDecimalToWords(s)
     }
 
     private fun numOrDecimalToWords(s: String): String =
-        if ('.' in s || ',' in s) decimalToWords(s) else numberToWords(s.toLongOrNull() ?: 0L)
+        if ('.' in s || ',' in s) decimalToWords(s) else integerToWords(s)
 
     private fun currencyToWords(numStr: String, sym: String): String {
         val isDec = '.' in numStr || ',' in numStr
-        val n = if (isDec) 5L else (numStr.toLongOrNull() ?: 0L)
+        val n = numStr.toLongOrNull() ?: 0L
         val fem = sym == "₴"
         val spokenNum = if (isDec) decimalToWords(numStr) else numberToWords(n, feminine = fem)
         val unit = when (sym) {
-            "$" -> pluralForm(n, "долар", "долари", "доларів")
+            "$" -> if (isDec) "долара" else pluralForm(n, "долар", "долари", "доларів")
             "€" -> "євро"
-            "₴" -> pluralForm(n, "гривня", "гривні", "гривень")
-            "£" -> pluralForm(n, "фунт", "фунти", "фунтів")
-            "¥" -> pluralForm(n, "єна", "єни", "єн")
-            "₩" -> pluralForm(n, "вона", "вони", "вон")
-            "₿" -> pluralForm(n, "біткоїн", "біткоїни", "біткоїнів")
+            "₴" -> if (isDec) "гривні" else HRYVNIA.form(n)
+            "£" -> if (isDec) "фунта" else pluralForm(n, "фунт", "фунти", "фунтів")
+            "¥" -> if (isDec) "єни" else pluralForm(n, "єна", "єни", "єн")
+            "₩" -> if (isDec) "вони" else pluralForm(n, "вона", "вони", "вон")
+            "₿" -> if (isDec) "біткоїна" else pluralForm(n, "біткоїн", "біткоїни", "біткоїнів")
             else -> ""
         }
         return "$spokenNum $unit"
     }
 
-    private val MONTHS_GEN = arrayOf(
-        "січня", "лютого", "березня", "квітня", "травня", "червня",
-        "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"
-    )
+    private fun String.toNormalizerApostrophe(): String = replace('’', '\'')
 
-    private val DAYS_GEN = arrayOf(
-        "", "першого", "другого", "третього", "четвертого", "п'ятого",
-        "шостого", "сьомого", "восьмого", "дев'ятого", "десятого",
-        "одинадцятого", "дванадцятого", "тринадцятого", "чотирнадцятого", "п'ятнадцятого",
-        "шістнадцятого", "сімнадцятого", "вісімнадцятого", "дев'ятнадцятого", "двадцятого",
-        "двадцять першого", "двадцять другого", "двадцять третього", "двадцять четвертого", "двадцять п'ятого",
-        "двадцять шостого", "двадцять сьомого", "двадцять восьмого", "двадцять дев'ятого", "тридцятого",
-        "тридцять першого"
-    )
-
-    private fun dayGenitive(day: Int): String = DAYS_GEN.getOrElse(day) { numberToWords(day.toLong()) }
-
-    private fun yearGenitive(year: Int): String =
-        ordinalToWords(year, "го") ?: numberToWords(year.toLong())
+    internal fun normalizeCalendarPhrases(text: String): String =
+        CalendarWords.replaceInText(text) { it.toNormalizerApostrophe() }
 
     private fun ordinalToWords(n: Int, suf: String): String? {
         if (n < 0 || n > 999_999) return null
-        val slot = when (suf) {
-            "й", "ий", "ій", "тий", "тій", "ший", "гий" -> "NOM_M"
-            "а", "ша", "га", "тя", "та", "я" -> "NOM_F"
-            "е", "є", "тє", "те", "ше", "ге" -> "NOM_N"
-            "і", "ті", "ші", "гі" -> "NOM_PL"
-            "го", "ого", "ього", "того", "шого" -> "GEN_M"
-            "ї", "ої", "ьої", "тої", "тьої", "шої" -> "GEN_F"
-            "му", "ому", "ьому", "тому", "шому" -> "DAT_M"
-            "у", "ю", "ту", "тю", "шу", "гу" -> "ACC_F"
-            "м", "им", "ім", "тим", "тім", "шим", "гим" -> "INS_M"
-            "ою", "ьою", "тою", "тьою", "шою" -> "INS_F"
-            "х", "их", "іх", "тих", "тіх", "ших", "гих" -> "GEN_PL"
-            "ми", "ими", "іми", "тими", "тіми", "шими" -> "INS_PL"
+        val (case, gender, number) = when (suf) {
+            "й", "ий", "ій", "тий", "тій", "ший", "гий" -> Triple(Case.NOMINATIVE, Gender.MASCULINE, NumberForm.SINGULAR)
+            "а", "ша", "га", "тя", "та", "я" -> Triple(Case.NOMINATIVE, Gender.FEMININE, NumberForm.SINGULAR)
+            "е", "є", "тє", "те", "ше", "ге" -> Triple(Case.NOMINATIVE, Gender.NEUTER, NumberForm.SINGULAR)
+            "і", "ті", "ші", "гі" -> Triple(Case.NOMINATIVE, Gender.MASCULINE, NumberForm.PLURAL)
+            "го", "ого", "ього", "того", "шого" -> Triple(Case.GENITIVE, Gender.MASCULINE, NumberForm.SINGULAR)
+            "ї", "ої", "ьої", "тої", "тьої", "шої" -> Triple(Case.GENITIVE, Gender.FEMININE, NumberForm.SINGULAR)
+            "му", "ому", "ьому", "тому", "шому" -> Triple(Case.DATIVE, Gender.MASCULINE, NumberForm.SINGULAR)
+            "у", "ю", "ту", "тю", "шу", "гу" -> Triple(Case.ACCUSATIVE, Gender.FEMININE, NumberForm.SINGULAR)
+            "м", "им", "ім", "тим", "тім", "шим", "гим" -> Triple(Case.INSTRUMENTAL, Gender.MASCULINE, NumberForm.SINGULAR)
+            "ою", "ьою", "тою", "тьою", "шою" -> Triple(Case.INSTRUMENTAL, Gender.FEMININE, NumberForm.SINGULAR)
+            "х", "их", "іх", "тих", "тіх", "ших", "гих" -> Triple(Case.GENITIVE, Gender.MASCULINE, NumberForm.PLURAL)
+            "ми", "ими", "іми", "тими", "тіми", "шими" -> Triple(Case.INSTRUMENTAL, Gender.MASCULINE, NumberForm.PLURAL)
             else -> return null
         }
-
-        fun declineStem(stem: String, soft: Boolean): String = stem + when (slot) {
-            "NOM_M" -> if (soft) "ій" else "ий"
-            "NOM_F" -> if (soft) "я" else "а"
-            "NOM_N" -> if (soft) "є" else "е"
-            "NOM_PL" -> "і"
-            "GEN_M" -> if (soft) "ього" else "ого"
-            "GEN_F" -> if (soft) "ьої" else "ої"
-            "DAT_M" -> if (soft) "ьому" else "ому"
-            "ACC_F" -> if (soft) "ю" else "у"
-            "INS_M" -> if (soft) "ім" else "им"
-            "INS_F" -> if (soft) "ьою" else "ою"
-            "GEN_PL" -> if (soft) "іх" else "их"
-            "INS_PL" -> if (soft) "іми" else "ими"
-            else -> "ий"
-        }
-
-        if (n == 0) return declineStem("нульов", soft = false)
-
-        val unitStems = mapOf(
-            1 to "перш", 2 to "друг", 3 to "трет", 4 to "четверт", 5 to "п'ят",
-            6 to "шост", 7 to "сьом", 8 to "восьм", 9 to "дев'ят", 10 to "десят",
-            11 to "одинадцят", 12 to "дванадцят", 13 to "тринадцят", 14 to "чотирнадцят",
-            15 to "п'ятнадцят", 16 to "шістнадцят", 17 to "сімнадцят", 18 to "вісімнадцят",
-            19 to "дев'ятнадцят"
-        )
-        val tenStems = mapOf(
-            20 to "двадцят", 30 to "тридцят", 40 to "сороков", 50 to "п'ятдесят",
-            60 to "шістдесят", 70 to "сімдесят", 80 to "вісімдесят", 90 to "дев'яност"
-        )
-        val hundredStems = mapOf(
-            100 to "сот", 200 to "двохсот", 300 to "трьохсот", 400 to "чотирьохсот",
-            500 to "п'ятисот", 600 to "шестисот", 700 to "семисот", 800 to "восьмисот",
-            900 to "дев'ятисот"
-        )
-
-        // Exact thousands (e.g., 1000-го -> тисячного, 2000-го -> двохтисячного)
-        if (n % 1000 == 0) {
-            val th = n / 1000
-            val thPrefix = when (th) {
-                1 -> ""
-                2 -> "двох"
-                3 -> "трьох"
-                4 -> "чотирьох"
-                5 -> "п'яти"
-                6 -> "шести"
-                7 -> "семи"
-                8 -> "восьми"
-                9 -> "дев'яти"
-                10 -> "десяти"
-                else -> "${numberToWords(th.toLong())} "
-            }
-            return thPrefix + declineStem("тисячн", soft = false)
-        }
-
-        // Exact hundreds (e.g., 100-го -> сотого, 1200-го -> тисяча двохсотого)
-        if (n % 100 == 0) {
-            val head = n - (n % 1000)
-            val hStem = hundredStems[n % 1000] ?: return null
-            val tail = declineStem(hStem, soft = false)
-            return if (head > 0) "${numberToWords(head.toLong())} $tail" else tail
-        }
-
-        val rem100 = n % 100
-        val head100 = n - rem100
-        val tailWord = when {
-            rem100 in 1..19 -> declineStem(unitStems[rem100]!!, soft = rem100 == 3)
-            rem100 % 10 == 0 -> declineStem(tenStems[rem100]!!, soft = false)
-            else -> {
-                val tens = (rem100 / 10) * 10
-                val unit = rem100 % 10
-                "${numberToWords(tens.toLong())} ${declineStem(unitStems[unit]!!, soft = unit == 3)}"
-            }
-        }
-        return if (head100 > 0) "${numberToWords(head100.toLong())} $tailWord" else tailWord
+        return UaNumericEngine.ordinal(n.toLong(), case, gender, number).toNormalizerApostrophe()
     }
 
     private fun parseRoman(s: String): Int? {
@@ -495,11 +581,15 @@ object UkrainianTextNormalizer {
         val frac = parts[1].toLongOrNull() ?: 0L
         val wholeWords = numberToWords(whole, feminine = true)
         val fracWords = numberToWords(frac, feminine = true)
-        val wholeLabel = if (whole % 10 == 1L && whole % 100 != 11L) "ціла" else "цілих"
+        val wholeLabel = pluralForm(whole, "ціла", "цілі", "цілих")
         val fracUnit = when (parts[1].length) {
-            1 -> if (frac % 10 == 1L && frac % 100 != 11L) "десята" else "десятих"
-            2 -> if (frac % 10 == 1L && frac % 100 != 11L) "сота" else "сотих"
-            else -> if (frac % 10 == 1L && frac % 100 != 11L) "тисячна" else "тисячних"
+            1 -> pluralForm(frac, "десята", "десяті", "десятих")
+            2 -> pluralForm(frac, "сота", "соті", "сотих")
+            3 -> pluralForm(frac, "тисячна", "тисячні", "тисячних")
+            4 -> pluralForm(frac, "десятитисячна", "десятитисячні", "десятитисячних")
+            5 -> pluralForm(frac, "стотисячна", "стотисячні", "стотисячних")
+            6 -> pluralForm(frac, "мільйонна", "мільйонні", "мільйонних")
+            else -> return "$wholeWords кома ${parts[1].map { digitToWord(it) }.joinToString(" ")}"
         }
         return "$wholeWords $wholeLabel $fracWords $fracUnit"
     }
@@ -510,59 +600,24 @@ object UkrainianTextNormalizer {
         else -> ""
     }
 
-    fun numberToWords(n: Long, feminine: Boolean = false): String {
-        if (n == 0L) return "нуль"
-        if (n == Long.MIN_VALUE) return "мінус " + "9223372036854775808".map { digitToWord(it) }.joinToString(" ")
-        if (n < 0L) return "мінус ${numberToWords(-n, feminine)}"
-        if (n >= 1_000_000_000_000L) return n.toString().map { digitToWord(it) }.joinToString(" ")
-        val parts = mutableListOf<String>()
-        var rem = n
-        val billions = rem / 1_000_000_000L
-        if (billions > 0) {
-            parts.add(tripletToWords(billions.toInt(), false))
-            parts.add(pluralForm(billions, "мільярд", "мільярди", "мільярдів"))
-            rem %= 1_000_000_000L
-        }
-        val millions = rem / 1_000_000L
-        if (millions > 0) {
-            parts.add(tripletToWords(millions.toInt(), false))
-            parts.add(pluralForm(millions, "мільйон", "мільйони", "мільйонів"))
-            rem %= 1_000_000L
-        }
-        val thousands = rem / 1_000L
-        if (thousands > 0) {
-            parts.add(tripletToWords(thousands.toInt(), true))
-            parts.add(pluralForm(thousands, "тисяча", "тисячі", "тисяч"))
-            rem %= 1_000L
-        }
-        if (rem > 0) parts.add(tripletToWords(rem.toInt(), feminine))
-        return parts.joinToString(" ")
-    }
+    private fun integerToWords(digits: String): String =
+        digits.toLongOrNull()?.let { numberToWords(it) } ?: digits.map(::digitToWord).joinToString(" ")
 
-    private fun tripletToWords(n: Int, feminine: Boolean): String {
-        val hundreds = arrayOf("", "сто", "двісті", "триста", "чотириста", "п'ятсот", "шістсот", "сімсот", "вісімсот", "дев'ятсот")
-        val tens = arrayOf("", "", "двадцять", "тридцять", "сорок", "п'ятдесят", "шістдесят", "сімдесят", "вісімдесят", "дев'яносто")
-        val teens = arrayOf("десять", "одинадцять", "дванадцять", "тринадцять", "чотирнадцять", "п'ятнадцять", "шістнадцять", "сімнадцять", "вісімнадцять", "дев'ятнадцять")
-        val unitsM = arrayOf("", "один", "два", "три", "чотири", "п'ять", "шість", "сім", "вісім", "дев'ять")
-        val unitsF = arrayOf("", "одна", "дві", "три", "чотири", "п'ять", "шість", "сім", "вісім", "дев'ять")
-        val out = mutableListOf<String>()
-        val h = n / 100; val t = (n % 100) / 10; val u = n % 10
-        if (h > 0) out.add(hundreds[h])
-        if (t == 1) out.add(teens[u]) else {
-            if (t >= 2) out.add(tens[t])
-            if (u > 0) out.add(if (feminine) unitsF[u] else unitsM[u])
-        }
-        return out.joinToString(" ")
-    }
+    fun numberToWords(n: Long, feminine: Boolean = false): String =
+        cardinalToWords(n, if (feminine) Gender.FEMININE else Gender.MASCULINE)
 
-    private fun pluralForm(n: Long, one: String, few: String, many: String): String {
-        val mod100 = (n % 100).toInt(); val mod10 = (n % 10).toInt()
-        return when {
-            mod100 in 11..19 -> many
-            mod10 == 1 -> one
-            mod10 in 2..4 -> few
-            else -> many
-        }
+    private fun cardinalToWords(n: Long, gender: Gender): String =
+        UaNumericEngine.cardinal(
+            n,
+            gender = gender,
+            // Keep the reader's established treatment of thousands, millions and billions.
+            explicitScaleOnes = n in -999_999_999_999L..999_999_999_999L,
+        ).toNormalizerApostrophe()
+
+    private fun pluralForm(n: Long, one: String, few: String, many: String): String = when (quantity(n)) {
+        Quantity.ONE -> one
+        Quantity.FEW -> few
+        Quantity.MANY -> many
     }
 
     private fun transliterateLatin(word: String): String {

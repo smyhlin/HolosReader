@@ -3,16 +3,18 @@ package com.holos.reader.tts
 import android.content.Context
 import android.content.SharedPreferences
 
-enum class ReaderTheme(val id: Int, val label: String) {
-    LIGHT(0, "Світла"),
-    GRAY(1, "Сіра"),
-    SEPIA(2, "Сепія"),
-    GREEN(3, "Трава"),
-    DARK(4, "Темна"),
-    CHERRY(5, "Вишня"),
-    SKY(6, "Небо"),
-    NORD(7, "Nord"),
-    AMOLED(8, "AMOLED");
+enum class ReaderTheme(val id: Int, val label: String, val labelEn: String) {
+    LIGHT(0, "Світла", "Light"),
+    GRAY(1, "Сіра", "Gray"),
+    SEPIA(2, "Сепія", "Sepia"),
+    GREEN(3, "Трава", "Green"),
+    DARK(4, "Темна", "Dark"),
+    CHERRY(5, "Вишня", "Cherry"),
+    SKY(6, "Небо", "Sky"),
+    NORD(7, "Nord", "Nord"),
+    AMOLED(8, "AMOLED", "AMOLED");
+
+    fun label(en: Boolean): String = if (en) labelEn else label
 
     companion object {
         fun fromId(id: Int): ReaderTheme = entries.firstOrNull { it.id == id } ?: DARK
@@ -29,6 +31,47 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putString("app_language", v).apply()
 
     // --- TTS & Voices ---
+    var selectedTtsModel: String
+        get() = prefs.getString("tts_model_id", TtsModelId.HOLOS_INT8.id) ?: TtsModelId.HOLOS_INT8.id
+        set(v) = prefs.edit().putString("tts_model_id", v).apply()
+
+    var selectedTtsModelId: TtsModelId
+        get() = TtsModelId.fromId(selectedTtsModel)
+        set(v) { selectedTtsModel = v.id }
+
+    var supertonicEnglishPronunciation: Boolean
+        get() = prefs.getBoolean("supertonic_en_pronunciation", false)
+        set(v) = prefs.edit().putBoolean("supertonic_en_pronunciation", v).apply()
+
+    var supertonicSteps: Int
+        get() = prefs.getInt("supertonic_steps", 5).coerceIn(2, 12)
+        set(v) = prefs.edit().putInt("supertonic_steps", v.coerceIn(2, 12)).apply()
+
+    var flashSrEnabled: Boolean
+        get() = prefs.getBoolean("addon_flash_sr_enabled", false)
+        set(v) = prefs.edit().putBoolean("addon_flash_sr_enabled", v).apply()
+
+    var emotionPacingEnabled: Boolean
+        get() = prefs.getBoolean("addon_emotion_pacing_enabled", false)
+        set(v) = prefs.edit().putBoolean("addon_emotion_pacing_enabled", v).apply()
+
+    var contextualStressEnabled: Boolean
+        get() = prefs.getBoolean("addon_contextual_stress_enabled", false)
+        set(v) = prefs.edit().putBoolean("addon_contextual_stress_enabled", v).apply()
+
+    var showModelDownloadPopup: Boolean
+        get() = prefs.getBoolean("show_model_download_popup", false)
+        set(value) = prefs.edit().putBoolean("show_model_download_popup", value).apply()
+
+    var modelDownloadNotificationPermissionAsked: Boolean
+        get() = prefs.getBoolean("model_download_notification_permission_asked", false)
+        set(value) = prefs.edit().putBoolean("model_download_notification_permission_asked", value).apply()
+
+    // Reuse the old model-prompt key so upgrades do not repeat onboarding.
+    var firstLaunchNarrationChoiceHandled: Boolean
+        get() = prefs.getBoolean("first_launch_model_prompt_shown", false)
+        set(v) = prefs.edit().putBoolean("first_launch_model_prompt_shown", v).apply()
+
     var selectedVoice: String?
         get() = prefs.getString("voice", null)
         set(v) = prefs.edit().putString("voice", v).apply()
@@ -44,6 +87,25 @@ class ReaderPreferences(context: Context) {
     var dialogueVoice: String?
         get() = prefs.getString("voice_dialogue", null)
         set(v) = prefs.edit().putString("voice_dialogue", v).apply()
+
+    fun assignNarratorVoice(model: TtsModelId, voice: String) {
+        prefs.edit().putString("tts_model_id", model.id).putString("voice", voice).apply()
+    }
+
+    fun roleModel(role: VoiceRole): TtsModelId? {
+        val id = prefs.getString("adaptive_model_${role.name}", null)
+        return TtsModelId.entries.firstOrNull { it.id == id }
+    }
+
+    fun roleVoice(role: VoiceRole): String? =
+        prefs.getString("adaptive_voice_${role.name}", null)
+
+    fun assignRoleVoice(role: VoiceRole, model: TtsModelId, voice: String) {
+        prefs.edit()
+            .putString("adaptive_model_${role.name}", model.id)
+            .putString("adaptive_voice_${role.name}", voice)
+            .apply()
+    }
 
     var speechSpeed: Float
         get() = prefs.getFloat("speed", 1.1f).coerceIn(0.5f, 2.5f)
@@ -189,6 +251,46 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("auto_chapter", true)
         set(v) = prefs.edit().putBoolean("auto_chapter", v).apply()
 
+    var sleepFadeEnabled: Boolean
+        get() = prefs.getBoolean("sleep_fade", true)
+        set(v) = prefs.edit().putBoolean("sleep_fade", v).apply()
+
+    var audioEdgeFadeEnabled: Boolean
+        get() = prefs.getBoolean("audio_edge_fade", true)
+        set(v) = prefs.edit().putBoolean("audio_edge_fade", v).apply()
+
+    var smartResumeEnabled: Boolean
+        get() = prefs.getBoolean("smart_resume", true)
+        set(v) = prefs.edit().putBoolean("smart_resume", v).apply()
+
+    var chapterPauseEnabled: Boolean
+        get() = prefs.getBoolean("chapter_pause", true)
+        set(v) = prefs.edit().putBoolean("chapter_pause", v).apply()
+
+    var chapterToneEnabled: Boolean
+        get() = prefs.getBoolean("chapter_tone", false)
+        set(v) = prefs.edit().putBoolean("chapter_tone", v).apply()
+
+    var hapticFeedback: Boolean
+        get() = prefs.getBoolean("haptic_feedback", true)
+        set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
+
+    var chapterPullStyle: String
+        get() = prefs.getString("chapter_pull_style", "ELASTIC_CAPSULE_BADGE") ?: "ELASTIC_CAPSULE_BADGE"
+        set(v) = prefs.edit().putString("chapter_pull_style", v).apply()
+
+    var showChapterTimeLeft: Boolean
+        get() = prefs.getBoolean("chapter_time_left", true)
+        set(v) = prefs.edit().putBoolean("chapter_time_left", v).apply()
+
+    var warmNightTint: Boolean
+        get() = prefs.getBoolean("warm_night_tint", false)
+        set(v) = prefs.edit().putBoolean("warm_night_tint", v).apply()
+
+    var continuePulse: Boolean
+        get() = prefs.getBoolean("continue_pulse", true)
+        set(v) = prefs.edit().putBoolean("continue_pulse", v).apply()
+
     // --- Library ---
     var isGridView: Boolean
         get() = prefs.getBoolean("lib_grid", true)
@@ -217,4 +319,10 @@ class ReaderPreferences(context: Context) {
     var dismissedUpdateTag: String?
         get() = prefs.getString("dismissed_update_tag", null)
         set(v) = prefs.edit().putString("dismissed_update_tag", v).apply()
+
+    var downloadConcurrency: Int
+        get() = VerifiedHttpDownloader.normalizeConcurrency(
+            prefs.getInt("download_concurrency", VerifiedHttpDownloader.DEFAULT_CONCURRENCY),
+        )
+        set(v) = prefs.edit().putInt("download_concurrency", VerifiedHttpDownloader.normalizeConcurrency(v)).apply()
 }

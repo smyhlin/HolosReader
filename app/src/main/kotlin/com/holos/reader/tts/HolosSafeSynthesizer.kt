@@ -4,32 +4,151 @@ import com.holos.reader.g2p.SentenceSplitter
 import com.holos.reader.g2p.UkrainianIpa
 import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UkrainianTextNormalizer
-import com.holos.tts.HolosOnnx
+import com.holos.tts.FlashSrOnnx
+import com.holos.tts.SupertonicOnnx
+import com.holos.tts.UkrainianEmotion
+import com.holos.tts.UkrainianEmotionOnnx
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Production-grade safe synthesis wrapper around [HolosOnnx]:
- * - Full novel/LitRPG normalization + Space prosody rules (NFKC, ` - ` -> `: `, terminal punctuation)
- * - Supports both preset voices AND imported custom cloned `.pt`/`.npy`/`.bin` 256-float vectors
- * - Enforces the post-encoder 1,000-frame (25 s) bisection guard (HF Discussion #3)
- * - Cooperative per-window cancellation passed directly into [HolosOnnx.stream]
+ * Production-grade safe synthesis wrapper around [HolosTtsEngine] (HolosTTS INT8/FP32 & Supertonic 3):
+ * - Full novel/LitRPG normalization + stretched scream/groan collapse
+ * - For HolosTTS: 4-stage Ukrainian G2P + 1,000-frame bisection guard + custom cloned voices
+ * - For Supertonic 3: native 44.1 kHz multilingual flow-matching + optional Experimental English word routing
  */
 object HolosSafeSynthesizer {
 
-    private const val INTER_SENTENCE_PAUSE_MS = 180
+    internal const val INTER_SENTENCE_PAUSE_MS = 180
+    private const val LANG_SWITCH_PAUSE_MS = 55
+
+    internal fun paceSpeed(speed: Float, emotion: UkrainianEmotion?): Float =
+        if (emotion == null) speed else (speed * emotion.speedMultiplier).coerceIn(0.5f, 2.5f)
 
     fun synthesizeParagraphStreaming(
-        engine: HolosOnnx,
+        engine: HolosTtsEngine,
         stressifier: UkrainianStressifier,
         rawParagraph: String,
         voice: String?,
         speed: Float,
         cancelled: AtomicBoolean,
         customVoicesDir: File? = null,
+        supertonicEnglishPronunciation: Boolean = false,
+        supertonicSteps: Int = 5,
+        flashSr: FlashSrOnnx? = null,
+        emotionClassifier: UkrainianEmotionOnnx? = null,
+        readyEmotion: UkrainianEmotion? = null,
+        streamLiveFlashSr: Boolean = false,
         onChunk: (FloatArray) -> Unit,
     ) {
-        val normalized = UkrainianTextNormalizer.normalize(rawParagraph, ensureTerminalPunctuation = true)
+        val emotion = readyEmotion ?: try {
+            emotionClassifier?.let { traceTts(TtsTraceStage.EMOTION_CLASSIFY) { it.classify(rawParagraph) } }
+        } catch (_: Throwable) {
+            null
+        }
+        val effectiveSpeed = paceSpeed(speed, emotion)
+        val pauseMs = emotion?.pauseMs ?: INTER_SENTENCE_PAUSE_MS
+        val outputRate = if (flashSr != null && engine is HolosTtsEngine.Holos) FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
+        when (engine) {
+            is HolosTtsEngine.Holos -> synthesizeHolos(
+                engine = engine.runtime,
+                stressifier = stressifier,
+                rawParagraph = rawParagraph,
+                voice = voice,
+                speed = effectiveSpeed,
+                pauseMs = pauseMs,
+                outputSampleRate = outputRate,
+                cancelled = cancelled,
+                customVoicesDir = customVoicesDir,
+                flashSr = flashSr,
+                streamLiveFlashSr = streamLiveFlashSr,
+                onChunk = onChunk,
+            )
+            is HolosTtsEngine.Supertonic -> synthesizeSupertonic(
+                engine = engine.onnx,
+                rawParagraph = rawParagraph,
+                voice = voice,
+                speed = effectiveSpeed,
+                pauseMs = pauseMs,
+                steps = supertonicSteps,
+                englishPronunciation = supertonicEnglishPronunciation,
+                cancelled = cancelled,
+                onChunk = onChunk,
+            )
+        }
+    }
+
+    private fun synthesizeSupertonic(
+        engine: SupertonicOnnx,
+        rawParagraph: String,
+        voice: String?,
+        speed: Float,
+        pauseMs: Int,
+        steps: Int,
+        englishPronunciation: Boolean,
+        cancelled: AtomicBoolean,
+        onChunk: (FloatArray) -> Unit,
+    ) {
+        val rawClean = rawParagraph.trim()
+        if (rawClean.isEmpty()) return
+
+        val sentences = traceTts(TtsTraceStage.TEXT) {
+            if (englishPronunciation) {
+                SentenceSplitter.split(SupertonicLanguageSplitter.prepareParagraph(rawClean), maxChars = 240)
+            } else {
+                val normalized = UkrainianTextNormalizer.normalize(rawClean, ensureTerminalPunctuation = true)
+                if (normalized.isBlank()) return
+                SentenceSplitter.split(normalized, maxChars = 240)
+            }
+        }
+        val pauseSamples = FloatArray((engine.sampleRate * pauseMs) / 1000)
+        val switchPause = FloatArray((engine.sampleRate * LANG_SWITCH_PAUSE_MS) / 1000)
+
+        for ((idx, sentence) in sentences.withIndex()) {
+            if (cancelled.get()) return
+            val spans = traceTts(TtsTraceStage.TEXT) { prepareSupertonicSpans(sentence, englishPronunciation) }
+            for ((spanIdx, span) in spans.withIndex()) {
+                if (cancelled.get()) return
+                val wav = traceTts(TtsTraceStage.CORE_STREAM) {
+                    engine.synthesize(
+                        text = span.text,
+                        lang = span.lang,
+                        voice = voice,
+                        speed = speed,
+                        steps = steps,
+                        isCancelled = { cancelled.get() },
+                    )
+                }
+                if (cancelled.get() || wav.isEmpty()) continue
+                softClampAndFadeTail(wav, fadeSamples = minOf(132, wav.size))
+                onChunk(wav)
+                if (!cancelled.get() && spanIdx < spans.lastIndex) {
+                    onChunk(switchPause)
+                }
+            }
+            if (!cancelled.get() && idx < sentences.lastIndex) {
+                onChunk(pauseSamples)
+            }
+        }
+    }
+
+    private fun synthesizeHolos(
+        engine: HolosSpeechRuntime,
+        stressifier: UkrainianStressifier,
+        rawParagraph: String,
+        voice: String?,
+        speed: Float,
+        pauseMs: Int,
+        outputSampleRate: Int,
+        cancelled: AtomicBoolean,
+        customVoicesDir: File?,
+        flashSr: FlashSrOnnx?,
+        streamLiveFlashSr: Boolean,
+        onChunk: (FloatArray) -> Unit,
+    ) {
+        val normalized = traceTts(TtsTraceStage.TEXT) {
+            UkrainianTextNormalizer.normalize(rawParagraph, ensureTerminalPunctuation = true)
+        }
         if (normalized.isBlank()) return
 
         val customVec = if (voice != null && customVoicesDir != null) {
@@ -37,14 +156,14 @@ object HolosSafeSynthesizer {
         } else null
 
         val safeMaxChars = (180f * speed.coerceIn(0.6f, 1.5f)).toInt().coerceIn(90, 220)
-        val sentences = SentenceSplitter.split(normalized, maxChars = safeMaxChars)
-        val pauseSamples = FloatArray((engine.sampleRate * INTER_SENTENCE_PAUSE_MS) / 1000)
+        val sentences = traceTts(TtsTraceStage.TEXT) { SentenceSplitter.split(normalized, maxChars = safeMaxChars) }
+        val pauseSamples = FloatArray((outputSampleRate * pauseMs) / 1000)
 
         for ((idx, sentence) in sentences.withIndex()) {
             if (cancelled.get()) return
             val trimmedSent = sentence.trimEnd(',', ';', ' ')
             val cleanSent = if (trimmedSent.isNotEmpty() && trimmedSent.last() !in ".?!:…") "$trimmedSent." else trimmedSent
-            synthesizeSafeUtterance(engine, stressifier, cleanSent, voice, customVec, speed, cancelled, depth = 0, onChunk)
+            synthesizeSafeUtterance(engine, stressifier, cleanSent, voice, customVec, speed, cancelled, depth = 0, flashSr, streamLiveFlashSr, onChunk)
             if (!cancelled.get() && idx < sentences.lastIndex) {
                 onChunk(pauseSamples)
             }
@@ -52,7 +171,7 @@ object HolosSafeSynthesizer {
     }
 
     private fun synthesizeSafeUtterance(
-        engine: HolosOnnx,
+        engine: HolosSpeechRuntime,
         stressifier: UkrainianStressifier,
         text: String,
         voiceName: String?,
@@ -60,27 +179,33 @@ object HolosSafeSynthesizer {
         speed: Float,
         cancelled: AtomicBoolean,
         depth: Int,
+        flashSr: FlashSrOnnx?,
+        streamLiveFlashSr: Boolean,
         onChunk: (FloatArray) -> Unit,
     ) {
         if (cancelled.get() || text.isBlank()) return
-        val stressed = stressifier.stressify(text)
-        val phonemes = UkrainianIpa.transcribe(stressed, monosyllabicAllophones = true).trim()
+        val stressed = traceTts(TtsTraceStage.STRESS) { stressifier.stressify(text) }
+        val phonemes = traceTts(TtsTraceStage.TEXT) {
+            UkrainianIpa.transcribe(stressed, monosyllabicAllophones = false).trim()
+        }
         if (phonemes.isEmpty()) return
 
         val encoded = try {
-            if (customVector != null) {
-                engine.encode(phonemes, customVector, speed = speed)
-            } else {
-                val safeName = voiceName?.takeIf { it in engine.voices } ?: engine.voices.firstOrNull()
-                engine.encode(phonemes, voice = safeName, speed = speed)
+            traceTts(TtsTraceStage.CORE_ENCODE) {
+                if (customVector != null) {
+                    engine.encode(phonemes, null, customVector, speed)
+                } else {
+                    val safeName = voiceName?.takeIf { it in engine.voices } ?: engine.voices.firstOrNull()
+                    engine.encode(phonemes, safeName, null, speed)
+                }
             }
         } catch (e: IllegalArgumentException) {
             val msg = e.message.orEmpty()
             if (depth < 4 && (msg.contains("outside 1..") || msg.contains("frames"))) {
                 val (left, right) = bisectText(text)
                 if (left.isNotEmpty() && right.isNotEmpty()) {
-                    synthesizeSafeUtterance(engine, stressifier, left, voiceName, customVector, speed, cancelled, depth + 1, onChunk)
-                    synthesizeSafeUtterance(engine, stressifier, right, voiceName, customVector, speed, cancelled, depth + 1, onChunk)
+                    synthesizeSafeUtterance(engine, stressifier, left, voiceName, customVector, speed, cancelled, depth + 1, flashSr, streamLiveFlashSr, onChunk)
+                    synthesizeSafeUtterance(engine, stressifier, right, voiceName, customVector, speed, cancelled, depth + 1, flashSr, streamLiveFlashSr, onChunk)
                     return
                 }
             }
@@ -88,32 +213,117 @@ object HolosSafeSynthesizer {
         }
 
         if (cancelled.get()) return
-        var pending: FloatArray? = null
-        engine.stream(
-            encoded = encoded,
-            trimSilence = true,
-            isCancelled = { cancelled.get() },
-        ) { audio ->
-            if (cancelled.get()) return@stream
-            // Soft-clamp to prevent DAC clipping clicks
-            for (k in audio.indices) {
-                val v = audio[k]
-                if (v > 0.98f) audio[k] = 0.98f else if (v < -0.98f) audio[k] = -0.98f
+        val streamed = if (flashSr != null && streamLiveFlashSr) {
+            FlashSrPcmStream(
+                inputRate = engine.sampleRate,
+                isCancelled = cancelled::get,
+                enhance = { samples ->
+                    traceTts(TtsTraceStage.FLASHSR) {
+                        flashSr.enhanceTo48k(samples, engine.sampleRate, cancelled::get)
+                    }
+                },
+            ) { pcm, final ->
+                if (final) softClampAndFadeTail(pcm, fadeSamples = minOf(144, pcm.size))
+                onChunk(pcm)
             }
-            pending?.let { prev -> onChunk(prev) }
-            pending = audio
+        } else null
+        val utteranceChunks = if (streamed == null && flashSr != null) ArrayList<FloatArray>() else null
+        fun emit(samples: FloatArray) {
+            when {
+                streamed != null -> streamed.push(samples)
+                utteranceChunks != null -> utteranceChunks.add(samples)
+                else -> onChunk(samples)
+            }
+        }
+        var pending: FloatArray? = null
+        val streamStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+        var callbackNs = 0L
+        try {
+            encoded.stream(cancelled::get) { audio ->
+                if (cancelled.get()) return@stream
+                val callbackStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+                try {
+                    for (k in audio.indices) {
+                        val v = audio[k]
+                        if (v > 0.98f) audio[k] = 0.98f else if (v < -0.98f) audio[k] = -0.98f
+                    }
+                    pending?.let { prev -> emit(prev) }
+                    pending = audio
+                } finally {
+                    // The synchronous callback can block on our producer queue. Keep that out of decoder time.
+                    if (TtsDiagnostics.ENABLED) callbackNs += TtsDiagnostics.now() - callbackStarted
+                }
+            }
+        } finally {
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.CORE_STREAM, streamStarted, callbackNs)
         }
         pending?.let { last ->
             if (!cancelled.get()) {
-                // Apply gentle 3 ms fade-out on utterance tail to eliminate clicks without clipping final syllables
-                val fadeOut = minOf(72, last.size)
-                val start = last.size - fadeOut
-                for (i in 0 until fadeOut) {
-                    last[start + i] *= (fadeOut - 1 - i).toFloat() / fadeOut.toFloat()
-                }
-                onChunk(last)
+                softClampAndFadeTail(last, fadeSamples = minOf(72, last.size))
+                emit(last)
             }
         }
+        streamed?.finish()
+        if (flashSr != null && !cancelled.get() && !utteranceChunks.isNullOrEmpty()) {
+            val utterance = FloatArray(utteranceChunks.sumOf { it.size })
+            var position = 0
+            for (chunk in utteranceChunks) {
+                chunk.copyInto(utterance, position)
+                position += chunk.size
+            }
+            val enhanced = try {
+                traceTts(TtsTraceStage.FLASHSR) {
+                    flashSr.enhanceTo48k(utterance, engine.sampleRate, cancelled::get)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("HolosSafeSynthesizer", "FlashSR failed; using original speech", e)
+                FlashSrOnnx.resampleLinear(utterance, engine.sampleRate, FlashSrOnnx.OUTPUT_RATE)
+            }
+            if (!cancelled.get() && enhanced.isNotEmpty()) {
+                softClampAndFadeTail(enhanced, fadeSamples = minOf(144, enhanced.size))
+                onChunk(enhanced)
+            }
+        }
+    }
+
+    private fun softClampAndFadeTail(audio: FloatArray, fadeSamples: Int) {
+        for (k in audio.indices) {
+            val v = audio[k]
+            if (v > 0.98f) audio[k] = 0.98f else if (v < -0.98f) audio[k] = -0.98f
+        }
+        if (fadeSamples > 1 && audio.size >= fadeSamples) {
+            val start = audio.size - fadeSamples
+            for (i in 0 until fadeSamples) {
+                audio[start + i] *= (fadeSamples - 1 - i).toFloat() / fadeSamples.toFloat()
+            }
+        }
+    }
+
+    /**
+     * Prepares ordered `(text, lang)` spans for Supertonic 3 without destructively transliterating
+     * English spans when [englishPronunciation] is enabled (H18).
+     */
+    internal fun prepareSupertonicSpans(
+        sentence: String,
+        englishPronunciation: Boolean,
+    ): List<SupertonicLanguageSplitter.LanguageSpan> {
+        if (!englishPronunciation) {
+            val uk = UkrainianTextNormalizer.normalize(sentence, ensureTerminalPunctuation = true)
+            return if (uk.isBlank()) emptyList() else listOf(SupertonicLanguageSplitter.LanguageSpan(uk, "uk"))
+        }
+        val rawSpans = SupertonicLanguageSplitter.split(sentence, true)
+        val out = ArrayList<SupertonicLanguageSplitter.LanguageSpan>(rawSpans.size)
+        for (span in rawSpans) {
+            val prepared = if (span.lang == "uk") {
+                UkrainianTextNormalizer.normalize(span.text, ensureTerminalPunctuation = false)
+            } else {
+                span.text.trim()
+            }
+            if (prepared.isNotBlank()) {
+                out.add(SupertonicLanguageSplitter.LanguageSpan(prepared, span.lang))
+            }
+        }
+        return out
     }
 
     internal fun bisectText(text: String): Pair<String, String> {

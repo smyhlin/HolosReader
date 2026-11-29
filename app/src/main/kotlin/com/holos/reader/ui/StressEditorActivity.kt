@@ -20,19 +20,21 @@ import com.holos.reader.R
 import com.holos.reader.g2p.UkrainianIpa
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.reader.tts.HolosEngineHolder
+import com.holos.reader.tts.PreviewAudioRequests
+import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.ReaderPreferences
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Interactive Ukrainian stress dictionary (`stress_user.txt`) editor + live G2P/TTS test lab.
  * Lets readers fix character names, LitRPG terms, or homographs (`ка+ва`, `Сяо=Ся+о`) instantly.
  */
 class StressEditorActivity : Activity() {
+    private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     private val worker = Executors.newSingleThreadExecutor()
-    private val cancelTest = AtomicBoolean(false)
+    private var testPreview: PreviewAudioRequests.Request? = null
 
     private lateinit var statusTv: TextView
     private lateinit var dictEditor: EditText
@@ -52,7 +54,7 @@ class StressEditorActivity : Activity() {
             setColorFilter(p.primaryText)
         }
         val title = TextView(this).apply {
-            text = "Власні наголоси"
+            text = tr("Власні наголоси", "Custom Stress Rules")
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(p.primaryText)
@@ -65,7 +67,7 @@ class StressEditorActivity : Activity() {
         }
 
         statusTv = TextView(this).apply {
-            text = "Перевірка вбудованого словника наголосів…"
+            text = tr("Перевірка вбудованого словника наголосів…", "Checking built-in stress dictionary…")
             textSize = 12f
             setTextColor(p.secondaryText)
             setPadding(d(12), d(8), d(12), d(8))
@@ -73,8 +75,12 @@ class StressEditorActivity : Activity() {
         }
 
         val hint = TextView(this).apply {
-            text = "Поставте + після наголошеної голосної (напр., ка+ва) або задайте заміну (Сюань=Сюа+нь). " +
-                "Ці правила мають найвищий пріоритет над основним словником."
+            text = tr(
+                "Поставте + після наголошеної голосної (напр., ка+ва) або задайте заміну (Сюань=Сюа+нь). " +
+                    "Ці правила мають найвищий пріоритет над основним словником.",
+                "Place + after the stressed vowel (e.g., ка+ва) or define a replacement (Сюань=Сюа+нь). " +
+                    "These rules override the built-in dictionary.",
+            )
             textSize = 13f
             setTextColor(p.secondaryText)
         }
@@ -93,7 +99,7 @@ class StressEditorActivity : Activity() {
         }
 
         val saveBtn = TextView(this).apply {
-            text = "Зберегти словник"
+            text = tr("Зберегти словник", "Save Dictionary")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -105,14 +111,14 @@ class StressEditorActivity : Activity() {
                 refreshStatus()
                 Toast.makeText(
                     this@StressEditorActivity,
-                    "Збережено (${HolosEngineHolder.getUserOverrides(this@StressEditorActivity).size()} правил)",
+                    tr("Збережено (${HolosEngineHolder.getUserOverrides(this@StressEditorActivity).size()} правил)", "Saved (${HolosEngineHolder.getUserOverrides(this@StressEditorActivity).size()} rules)"),
                     Toast.LENGTH_SHORT
                 ).show()
             }
         }
 
         val testLabel = TextView(this).apply {
-            text = "Перевірка вимови (наголоси + IPA + звук):"
+            text = tr("Перевірка вимови (наголоси + IPA + звук):", "Pronunciation test (stress + IPA + audio):")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(p.primaryText)
@@ -127,7 +133,7 @@ class StressEditorActivity : Activity() {
             setText("Навичка II «Бенкет»: Перезаряджання 40 с. Замок стояв на пагорбі.")
         }
         val testBtn = TextView(this).apply {
-            text = "Перевірити та озвучити"
+            text = tr("Перевірити та озвучити", "Test & Speak")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -170,39 +176,64 @@ class StressEditorActivity : Activity() {
             val summary = try {
                 HolosEngineHolder.getStressStatusSummary(this)
             } catch (t: Throwable) {
-                "Помилка перевірки словника: ${t.message}"
+                tr("Помилка перевірки словника: ${t.message}", "Dictionary check error: ${t.message}")
             }
             runOnUiThread { statusTv.text = summary }
         }
     }
 
+    override fun onStop() {
+        stopTestPreview()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        cancelTest.set(true)
+        stopTestPreview()
         worker.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun stopTestPreview() {
+        testPreview?.let(internalPreviewAudio::cancel)
+        testPreview = null
     }
 
     private fun runTest() {
         HolosEngineHolder.saveUserOverrides(this, dictEditor.text.toString())
         val raw = testInput.text.toString().trim()
         if (raw.isEmpty()) return
-        cancelTest.set(false)
+        val request = internalPreviewAudio.begin()
+        testPreview = request
+        val cancelled = request.cancelled
 
         worker.execute {
             try {
+                if (cancelled.get()) return@execute
                 val stressifier = HolosEngineHolder.getStressifier(this)
                 val norm = UkrainianTextNormalizer.normalize(raw)
                 val stressed = stressifier.stressify(norm)
                 val ipa = UkrainianIpa.transcribe(stressed)
                 runOnUiThread {
-                    previewOut.text = "Нормалізація: $norm\n\nНаголоси: $stressed\n\nIPA: $ipa"
+                    if (testPreview !== request || cancelled.get()) return@runOnUiThread
+                    previewOut.text = tr("Нормалізація: $norm\n\nНаголоси: $stressed\n\nIPA: $ipa", "Normalized: $norm\n\nStress: $stressed\n\nIPA: $ipa")
                 }
 
-                val engine = try { HolosEngineHolder.getEngine(this) } catch (_: Exception) { null } ?: return@execute
+                val lease = try { HolosEngineHolder.acquireEngineLease(this) } catch (_: Exception) { null } ?: return@execute
+                lease.use { activeLease ->
+                val engine = activeLease.engine
                 val prefs = ReaderPreferences(this)
                 val voice = prefs.selectedVoice?.takeIf {
                     it.startsWith(com.holos.reader.tts.CustomVoiceLoader.CUSTOM_PREFIX) || it in engine.voices
                 } ?: engine.voices.firstOrNull()
+                val flashSrLease = if (engine is com.holos.reader.tts.HolosTtsEngine.Holos) HolosEngineHolder.acquireFlashSrLease(this) else null
+                try {
+                val flashSr = flashSrLease?.engine
+                val outputRate = if (flashSr != null) com.holos.tts.FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
+                val minBuf = AudioTrack.getMinBufferSize(
+                    outputRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_FLOAT,
+                ).coerceAtLeast(outputRate * 4 / 4)
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -213,36 +244,85 @@ class StressEditorActivity : Activity() {
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .setSampleRate(engine.sampleRate)
+                            .setSampleRate(outputRate)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(2 * engine.sampleRate * 4)
+                    .setBufferSizeInBytes(maxOf(minBuf, outputRate * 4))
                     .build()
 
+                var totalFramesWritten = 0L
                 try {
+                    if (!request.startAudio(track::play) { runCatching { track.pause(); track.flush() } }) return@execute
+                    fun writeChunkSafe(samples: FloatArray) {
+                        var off = 0
+                        while (off < samples.size && !cancelled.get()) {
+                            val slice = minOf(4096, samples.size - off)
+                            val written = track.write(samples, off, slice, AudioTrack.WRITE_BLOCKING)
+                            if (written < 0) {
+                                internalPreviewAudio.cancel(request)
+                                return
+                            }
+                            if (written == 0) {
+                                Thread.sleep(10)
+                            } else {
+                                off += written
+                                totalFramesWritten += written.toLong()
+                            }
+                        }
+                    }
+
                     HolosSafeSynthesizer.synthesizeParagraphStreaming(
                         engine = engine,
                         stressifier = stressifier,
                         rawParagraph = raw,
                         voice = voice,
                         speed = prefs.speechSpeed,
-                        cancelled = cancelTest,
+                        cancelled = cancelled,
                         customVoicesDir = HolosEngineHolder.getCustomVoicesDir(this),
+                        supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                        supertonicSteps = prefs.supertonicSteps,
+                        flashSr = flashSr,
                     ) { chunk ->
-                        track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+                        writeChunkSafe(chunk)
                     }
-                    Thread.sleep(300)
-                    track.stop()
+
+                    if (!cancelled.get() && totalFramesWritten > 0L) {
+                        writeChunkSafe(FloatArray((outputRate * 80) / 1000))
+                        val startDrainMs = android.os.SystemClock.elapsedRealtime()
+                        val maxWaitMs = ((totalFramesWritten * 1000L) / outputRate).coerceAtLeast(1000L) + 2500L
+                        while (!cancelled.get()) {
+                            val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                            if (played >= totalFramesWritten) break
+                            if (android.os.SystemClock.elapsedRealtime() - startDrainMs > maxWaitMs) break
+                            Thread.sleep(25)
+                        }
+                    }
+                    try {
+                        if (cancelled.get()) {
+                            track.pause()
+                            track.flush()
+                        } else {
+                            track.stop()
+                        }
+                    } catch (_: Exception) {}
                 } finally {
-                    track.release()
+                    request.releaseAudio { runCatching { track.release() } }
+                }
+                } finally {
+                    flashSrLease?.close()
+                }
                 }
             } catch (t: Throwable) {
                 runOnUiThread {
-                    Toast.makeText(this, "Помилка тесту: ${t.message}", Toast.LENGTH_LONG).show()
+                    if (testPreview === request && !cancelled.get()) {
+                        Toast.makeText(this, tr("Помилка тесту: ${t.message}", "Test error: ${t.message}"), Toast.LENGTH_LONG).show()
+                    }
                 }
+            } finally {
+                internalPreviewAudio.finish(request)
+                runOnUiThread { if (testPreview === request) testPreview = null }
             }
         }
     }

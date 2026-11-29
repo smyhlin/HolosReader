@@ -1,0 +1,152 @@
+package com.holos.reader.remote
+
+import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.util.BoundedJson
+import java.security.MessageDigest
+import org.junit.Assert.*
+import org.junit.Test
+
+class ReaderAdaptiveVoiceTest {
+    private val lead = ReaderVoice("a", "live-a", "cpu", 24000, true)
+    private val other = ReaderVoice("b", "live-b", "cpu", 24000, true)
+    private val saveLead = lead.copy(recipe = "save-a")
+    private val saveOther = other.copy(recipe = "save-b")
+    private val catalog = ReaderAdaptiveCatalog(
+        mapOf("a" to lead, "b" to other), mapOf("a" to saveLead, "b" to saveOther), "adaptive-save-r1",
+    )
+    private val offline = ReaderOfflineVoice(saveLead, 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
+    private val caps = ReaderCapabilities(2000, lead, offline, catalog)
+
+    @Test fun alternateSingleAndRolePlanRetainDistinctRecipesAndRejectFreshDrift() {
+        val choices = checkNotNull(catalog.choices())
+        assertEquals(choices, ReaderVerifiedVoiceCatalog.decode(choices.encode()))
+        val single = checkNotNull(choices.plan(listOf("b", "b", "b")))
+        val roles = checkNotNull(choices.plan(listOf("a", "b", "b")))
+        assertNull(choices.plan(listOf("missing", "b", "b")))
+        assertTrue(single.isSingle)
+        assertFalse(roles.isSingle)
+        assertEquals(roles, ReaderAdaptivePlan.decode(roles.encode()))
+        assertNotEquals(single.cacheFingerprint, roles.cacheFingerprint)
+        assertEquals(setOf("b"), single.segments("[СИСТЕМА] Нагорода 3.", 2000, false) { it }.map { it.voice }.toSet())
+        val text = "Автор пише. [СИСТЕМА] Нагорода 3."
+        val live = roles.segments(text, 2000, false) { it }
+        val saved = roles.segments(text, 2000, true) { it }
+        assertEquals(listOf("a", "b", "a"), live.map { it.voice })
+        assertEquals(live.map { it.text to it.voice }, saved.map { it.text to it.voice })
+        assertEquals(listOf("live-a", "live-b", "live-a"), live.map { it.recipe })
+        assertEquals(listOf("save-a", "save-b", "save-a"), saved.map { it.recipe })
+        assertTrue(saved.none { segment -> segment.text.any { it.isDigit() } })
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            roles.verify(caps.copy(adaptive = catalog.copy(offline = mapOf("a" to saveLead))), true)
+        }.problem)
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            single.verify(caps.copy(adaptive = catalog.copy(live = mapOf("a" to lead, "b" to other.copy(recipe = "new-b")))), false)
+        }.problem)
+    }
+
+    @Test fun chapterEncodesExplicitSegmentsAndIndependentVoicePlanDigest() {
+        val plan = checkNotNull(catalog.choices()?.plan(listOf("a", "b", "b")))
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Оповідач 12."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода 3."),
+        )
+        val job = ReaderChapterJob(5, blocks, 1.1f, caps, offline, plan) { it }
+        val wire = job.body.decodeToString()
+        assertTrue(wire.contains(""""adaptiveVoiceVersion":1"""))
+        assertTrue(wire.contains(""""recipe":"adaptive-save-r1""""))
+        assertTrue(wire.contains("""{"id":0,"segments":[{"text":"""))
+        assertTrue(wire.contains(""""voice":"a","recipe":"save-a""""))
+        assertTrue(wire.contains(""""voice":"b","recipe":"save-b""""))
+        assertFalse(wire.contains("Оповідач 12."))
+        val exact = "holos-adaptive-voice-plan-v1\n5\t0\t0\ta\tsave-a\n5\t2\t0\tb\tsave-b\n"
+        assertEquals(MessageDigest.getInstance("SHA-256").digest(exact.toByteArray()).readerHex(), job.voicePlanSha256)
+        assertNotEquals(job.requestSha256, job.voicePlanSha256)
+    }
+
+    @Test fun flashJobPinsThePrimaryRecipeAnd48kWithoutChangingTheRoleProtocol() {
+        val flash = ReaderFlashSrProfile("a", "flash-live", "flash-save")
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Було 12 яблук."))
+        val job = ReaderChapterJob(5, blocks, 1.15f, caps.copy(flashSr = flash), offline, flashSr = flash) { it }
+        val wire = job.body.decodeToString()
+        assertEquals(48000, job.outputSampleRate)
+        assertNull(job.voicePlanSha256)
+        assertEquals("flash-save", job.recipe)
+        assertTrue(wire.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"]"""))
+        assertFalse(wire.contains(""""voice":"""))
+        assertFalse(wire.contains("Було 12 яблук."))
+        val primary = checkNotNull(catalog.choices()?.plan(listOf("a", "a", "a")))
+        val roles = checkNotNull(catalog.choices()?.plan(listOf("a", "b", "b")))
+        val alternate = checkNotNull(catalog.choices()?.plan(listOf("b", "b", "b")))
+        assertTrue(readerFlashCompatible(primary, flash))
+        assertFalse(readerFlashCompatible(roles, flash))
+        assertFalse(readerFlashCompatible(alternate, flash))
+        assertThrows(IllegalArgumentException::class.java) {
+            ReaderChapterJob(5, blocks, 1f, caps.copy(flashSr = flash), offline, roles, flash) { it }
+        }
+    }
+
+    @Test fun combinedSaveUses48kPerVoiceRecipesAndBothImmutableReceipts() {
+        fun wireVoice(base: ReaderVoice) = base.copy(recipe = "flash-" + base.recipe, sampleRate = 48000)
+        val joint = ReaderAdaptiveCatalog(catalog.live.mapValues { wireVoice(it.value) },
+            catalog.offline.mapValues { wireVoice(it.value) }, "combined-save-r1")
+        val selected = checkNotNull(joint.choices()?.plan(listOf("b", "a", "b")))
+        val profile = ReaderFlashSrProfile.fromCombined(selected)
+        assertEquals(profile, ReaderFlashSrProfile.decode(profile.encode()))
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Оповідач 12."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода 3."),
+        )
+        val supported = caps.copy(adaptiveFlashSr = joint)
+        val job = ReaderChapterJob(5, blocks, 1.15f, supported, offline, flashSr = profile) { it }
+        val config = (BoundedJson(job.body.decodeToString()).read()["config"] as Map<*, *>)
+        assertEquals("combined-save-r1", config["recipe"])
+        assertEquals("1", config["adaptiveVoiceVersion"].toString())
+        assertEquals("1", config["audioAddonVersion"].toString())
+        assertEquals(listOf("flashsr"), config["audioAddons"])
+        assertEquals(48000, job.outputSampleRate)
+        assertFalse(job.body.decodeToString().contains("Оповідач 12."))
+        val exact = "holos-adaptive-voice-plan-v1\n5\t0\t0\tb\tflash-save-b\n5\t2\t0\ta\tflash-save-a\n"
+        assertEquals(MessageDigest.getInstance("SHA-256").digest(exact.toByteArray()).readerHex(), job.voicePlanSha256)
+        assertNotEquals(job.requestSha256, job.voicePlanSha256)
+        val alternate = ReaderFlashSrProfile.fromCombined(checkNotNull(joint.choices()?.plan(listOf("b", "b", "b"))))
+        val alternateJob = ReaderChapterJob(5, blocks, 1.15f, supported, offline, flashSr = alternate) { it }
+        assertNotEquals(job.voicePlanSha256, alternateJob.voicePlanSha256)
+        assertNotEquals(profile.encode(), alternate.encode())
+        assertThrows(ReaderApiException::class.java) { profile.verify(caps) }
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")))
+        }.problem)
+    }
+    @Test fun mixedFlashSaveBindsEachRoleAndTheParagraphPacingRecipe() {
+        val supertonic = other.copy(sampleRate = 44100)
+        val native = catalog.copy(live = catalog.live + ("b" to supertonic),
+            offline = catalog.offline + ("b" to supertonic.copy(recipe = saveOther.recipe)))
+        val roles = listOf("a", "b", "a")
+        assertNull(native.choices()?.plan(roles))
+
+        val mixedFlash = ReaderAdaptiveCatalog(
+            mapOf("a" to lead.copy(recipe = "a-flashsr", sampleRate = 48000),
+                "b" to supertonic.copy(recipe = "b-pcm48", sampleRate = 48000)),
+            mapOf("a" to saveLead.copy(recipe = "a-flashsr-save", sampleRate = 48000),
+                "b" to saveOther.copy(recipe = "b-pcm48-save", sampleRate = 48000)),
+            "mixed-flash-save",
+        )
+        val pacing = ReaderEmotionProfile(READER_PARAGRAPH_PACING_RECIPE, emptyMap())
+        val supported = caps.copy(adaptive = native, mixedFlashVoices = mixedFlash, emotion = pacing)
+        val profile = ReaderFlashSrProfile.fromCombined(checkNotNull(mixedFlash.choices()?.plan(roles)))
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Оповідач говорить."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода."))
+        val job = ReaderChapterJob(5, blocks, 1f, supported, offline, flashSr = profile, emotionPacing = pacing) { it }
+        val wire = job.body.decodeToString()
+        assertEquals(48000, job.outputSampleRate)
+        assertTrue(wire.contains(""""emotionPacingRecipe":"${pacing.recipe}""""))
+        assertTrue(wire.contains(""""voice":"a","recipe":"a-flashsr-save""""))
+        assertTrue(wire.contains(""""voice":"b","recipe":"b-pcm48-save""""))
+        assertThrows(ReaderApiException::class.java) {
+            ReaderChapterJob(5, blocks, 1f, supported.copy(emotion = null), offline,
+                flashSr = profile, emotionPacing = pacing) { it }
+        }
+    }
+
+}

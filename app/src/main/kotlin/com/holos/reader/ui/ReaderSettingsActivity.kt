@@ -1,19 +1,25 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
+
 import android.app.Activity
+import android.net.Uri
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -22,6 +28,18 @@ import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
+import com.holos.reader.tts.HolosModelManager
+import com.holos.reader.tts.LiteRtBundle
+import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.tts.ModelDownloadService
+import com.holos.reader.tts.AddonDownloadState
+import com.holos.reader.tts.DownloadRequestResult
+import com.holos.reader.tts.TtsModelCatalog
+import com.holos.reader.tts.OnnxAddonCatalog
+import com.holos.reader.tts.OnnxAddonId
+import com.holos.reader.tts.OnnxAddonManager
+import com.holos.reader.tts.TtsModelId
+import com.holos.tts.VoiceEncoderOnnx
 import com.holos.reader.tts.HolosVoiceCatalog
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
@@ -53,11 +71,37 @@ class ReaderSettingsActivity : Activity() {
     private var activeTabIndex: Int = 0
     private var asBottomSheet: Boolean = false
     private var sheetExpanded: Boolean = false
+    private val tabScrollPositions = IntArray(tabs.size)
+    private var renderedTabIndex = -1
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var rootScroll: ScrollView
     private lateinit var rootCol: LinearLayout
     private lateinit var contentHost: LinearLayout
+
+    private lateinit var downloadStrip: TextView
+    private lateinit var downloadQueue: DownloadQueueView
+    private val addonDownloadRows = mutableMapOf<OnnxAddonId, () -> Unit>()
+    private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = {
+        downloadQueue.render(if (ReaderServerSettings(this).forNarration() == null) it else emptyList())
+        addonDownloadRows.values.forEach { render -> render() }
+    }
+    private var downloadPopup: android.app.AlertDialog? = null
+    private var downloadPopupText: TextView? = null
+    private var downloadPopupRequestKey: String? = null
+    private var renderedDownloadRevision = -1L
+    private var canShowDownloadSuccess = false
+    private val downloadObserver: (ModelDownloadService.Status?) -> Unit = { status ->
+        renderDownloadStatus(status)
+        addonDownloadRows.values.forEach { render -> render() }
+    }
+
+    private fun refreshSpeechDownloadUi() {
+        if (activeTabIndex != 4 || renderedDownloadRevision == ModelDownloadService.installedRevision) return
+        val offset = rootScroll.scrollY
+        rebuildFullUi()
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
+    }
 
     private val dp get() = resources.displayMetrics.density
     private fun d(v: Int): Int = (v * dp).toInt()
@@ -72,10 +116,14 @@ class ReaderSettingsActivity : Activity() {
             activeTabIndex = (savedInstanceState?.getInt(STATE_TAB_INDEX)
                 ?: intent?.getIntExtra(EXTRA_TAB_INDEX, 0)
                 ?: 0).coerceIn(0, tabs.lastIndex)
+            sheetExpanded = savedInstanceState?.getBoolean(STATE_SHEET_EXPANDED) ?: false
+            savedInstanceState?.getIntArray(STATE_TAB_SCROLL_POSITIONS)?.let { restored ->
+                restored.copyInto(tabScrollPositions, endIndex = minOf(restored.size, tabScrollPositions.size))
+            }
             rebuildFullUi()
         } catch (t: Throwable) {
             val tv = TextView(this).apply {
-                text = "Settings error: ${t.javaClass.simpleName}: ${t.message}"
+                text = tr("Помилка налаштувань: ${t.javaClass.simpleName}: ${t.message}", "Settings error: ${t.javaClass.simpleName}: ${t.message}")
                 setTextColor(Color.WHITE)
                 setBackgroundColor(0xFF161618.toInt())
                 setPadding(32, 64, 32, 32)
@@ -84,12 +132,64 @@ class ReaderSettingsActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!::downloadStrip.isInitialized) return
+        ModelDownloadService.observe(
+            downloadObserver,
+            refreshInstalled = {
+                downloadPopup?.dismiss()
+                refreshSpeechDownloadUi()
+            },
+            showSuccess = { result ->
+                if (canShowDownloadSuccess && !isFinishing && ReaderServerSettings(this).forNarration() == null) {
+                    Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+                    true
+                } else false
+            },
+        )
+        ModelDownloadService.observeQueue(queueObserver)
+        refreshSpeechDownloadUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        canShowDownloadSuccess = true
+    }
+
+    override fun onPause() {
+        canShowDownloadSuccess = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        ModelDownloadService.removeObserver(downloadObserver)
+        ModelDownloadService.removeQueueObserver(queueObserver)
+        downloadPopup?.dismiss()
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val nextTab = intent.getIntExtra(EXTRA_TAB_INDEX, activeTabIndex).coerceIn(0, tabs.lastIndex)
+        if (activeTabIndex != nextTab) {
+            activeTabIndex = nextTab
+            rebuildFullUi()
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_TAB_INDEX, activeTabIndex)
+        if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
+        outState.putIntArray(STATE_TAB_SCROLL_POSITIONS, tabScrollPositions.copyOf())
+        outState.putBoolean(STATE_SHEET_EXPANDED, sheetExpanded)
     }
 
     private fun rebuildFullUi() {
+        addonDownloadRows.clear()
+        if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
             UiTheme.applySystemBars(this, prefs.theme)
@@ -100,7 +200,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(0x66000000)
+                setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)
@@ -229,6 +329,18 @@ class ReaderSettingsActivity : Activity() {
         }
         rootCol.addView(tabBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(16) })
 
+        downloadStrip = TextView(this).apply {
+            textSize = 13f
+            setTextColor(pal.primaryText)
+            setPadding(d(12), d(9), d(12), d(9))
+            background = UiTheme.rounded(pal.cardBg, d(12).toFloat())
+            setOnClickListener { showDownloadDetails() }
+        }
+        rootCol.addView(downloadStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+        renderDownloadStatus(ModelDownloadService.status)
+        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        rootCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+
         contentHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         rootCol.addView(contentHost, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
@@ -237,7 +349,11 @@ class ReaderSettingsActivity : Activity() {
             1 -> renderLayoutTab(contentHost)
             2 -> renderThemeTab(contentHost)
             3 -> renderBehaviorTab(contentHost)
-            4 -> renderTtsTab(contentHost)
+            4 -> {
+                renderTtsTab(contentHost)
+                refreshRemoteNarrationCapabilities(contentHost)
+                renderedDownloadRevision = ModelDownloadService.installedRevision
+            }
         }
 
         rootScroll = ScrollView(this).apply {
@@ -270,6 +386,21 @@ class ReaderSettingsActivity : Activity() {
             rootFrame.addView(rootScroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         setContentView(rootFrame)
+        renderedTabIndex = activeTabIndex
+        val restoredScroll = tabScrollPositions[renderedTabIndex]
+        val renderedScroll = rootScroll
+        if (restoredScroll > 0) {
+            renderedScroll.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                override fun onLayoutChange(
+                    view: View,
+                    left: Int, top: Int, right: Int, bottom: Int,
+                    oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
+                ) {
+                    view.removeOnLayoutChangeListener(this)
+                    if (rootScroll === renderedScroll) renderedScroll.scrollTo(0, restoredScroll)
+                }
+            })
+        }
     }
 
     // ==================== TAB 0: FONT ====================
@@ -322,26 +453,36 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Книжкові шрифти та читання", "Reading Fonts")))
-        val fontOptions = listOf(
-            "NOTO_SERIF" to tr("Noto Serif (книжковий)", "Noto Serif (Book)"),
-            "NOTO_SERIF_DISPLAY" to tr("Noto Serif Display (літературний)", "Noto Serif Display (Editorial)"),
-            "DEJAVU_SERIF" to tr("DejaVu Serif (e-ink стиль)", "DejaVu Serif (E-Ink)"),
-            "LIBERATION_SERIF" to tr("Liberation Serif (друкована книга)", "Liberation Serif (Classic Print)"),
-            "CARLITO" to tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)"),
-            "NOTO_SANS" to tr("Noto Sans (сучасний)", "Noto Sans (Modern)"),
-            "DEJAVU_SANS" to tr("DejaVu Sans (широкий)", "DejaVu Sans (Wide)"),
-            "NOTO_MONO" to tr("Noto Sans Mono (моноширинний)", "Noto Sans Mono (Monospace)"),
+        val packagedFonts = try { assets.list("fonts")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
+        val candidateBundled = listOf(
+            Triple("NOTO_SERIF", "NotoSerif-Regular.ttf", tr("Noto Serif (книжковий)", "Noto Serif (Book)")),
+            Triple("NOTO_SERIF_DISPLAY", "NotoSerifDisplay-Regular.ttf", tr("Noto Serif Display (літературний)", "Noto Serif Display (Editorial)")),
+            Triple("DEJAVU_SERIF", "DejaVuSerif.ttf", tr("DejaVu Serif (e-ink стиль)", "DejaVu Serif (E-Ink)")),
+            Triple("LIBERATION_SERIF", "LiberationSerif-Regular.ttf", tr("Liberation Serif (друкована книга)", "Liberation Serif (Classic Print)")),
+            Triple("CARLITO", "Carlito-Regular.ttf", tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)")),
+            Triple("NOTO_SANS", "NotoSans-Regular.ttf", tr("Noto Sans (сучасний)", "Noto Sans (Modern)")),
+            Triple("DEJAVU_SANS", "DejaVuSans.ttf", tr("DejaVu Sans (широкий)", "DejaVu Sans (Wide)")),
+            Triple("NOTO_MONO", "NotoSansMono-Regular.ttf", tr("Noto Sans Mono (моноширинний)", "Noto Sans Mono (Monospace)")),
         )
-        val familyLabels = fontOptions.toMap() + mapOf(
-            "SERIF" to tr("Noto Serif (книжковий)", "Noto Serif (Book)"),
-            "SANS" to tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)"),
-            "MONO" to tr("Noto Sans Mono (моноширинний)", "Noto Sans Mono (Monospace)"),
+        val platformOptions = listOf(
+            "SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
+            "SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
+            "MONO" to tr("Системний моноширинний (Mono)", "System Monospace"),
         )
+        val availableBundled = candidateBundled.filter { it.second in packagedFonts }.map { it.first to it.third }
+        val fontOptions = availableBundled + platformOptions
+        val familyLabels = fontOptions.toMap()
+        fun currentFontKey(): String = prefs.fontFamily.let {
+            if (it in familyLabels) it else platformFontKey(it)
+        }
         host.addView(groupedCard(listOf(
             pickerRow(
                 label = tr("Основний шрифт", "Preferred Font"),
-                currentLabel = { familyLabels[prefs.fontFamily] ?: tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)") },
+                currentLabel = { familyLabels.getValue(currentFontKey()) },
                 options = fontOptions,
+                selectedKey = ::currentFontKey,
+                itemIcon = { R.drawable.ic_font },
+                itemSample = tr("Плавне читання щодня", "Clear reading every day"),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
                 currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
@@ -374,9 +515,9 @@ class ReaderSettingsActivity : Activity() {
             ),
             stepperRow(
                 label = tr("Міжрядковий інтервал", "Line Spacing"),
-                valueText = { String.format(Locale.US, "%.1f", prefs.lineSpacingMult) },
-                onMinus = { prefs.lineSpacingMult = ((prefs.lineSpacingMult * 10).toInt() - 1) / 10f },
-                onPlus = { prefs.lineSpacingMult = ((prefs.lineSpacingMult * 10).toInt() + 1) / 10f },
+                valueText = { String.format(Locale.US, "%.2f", prefs.lineSpacingMult) },
+                onMinus = { prefs.lineSpacingMult = kotlin.math.round((prefs.lineSpacingMult - 0.1f) * 100f) / 100f },
+                onPlus = { prefs.lineSpacingMult = kotlin.math.round((prefs.lineSpacingMult + 0.1f) * 100f) / 100f },
             ),
             stepperRow(
                 label = tr("Міжлітерний інтервал", "Letter Spacing"),
@@ -438,6 +579,14 @@ class ReaderSettingsActivity : Activity() {
                     "PORTRAIT" to tr("Книжкова (Portrait)", "Portrait"),
                     "LANDSCAPE" to tr("Альбомна (Landscape)", "Landscape"),
                 ),
+                selectedKey = { prefs.screenOrientation.takeIf { it in orientLabels } ?: "AUTO" },
+                itemIcon = { key ->
+                    when (key) {
+                        "PORTRAIT" -> R.drawable.ic_orientation_portrait
+                        "LANDSCAPE" -> R.drawable.ic_orientation_landscape
+                        else -> R.drawable.ic_orientation_auto
+                    }
+                },
                 onPicked = { prefs.screenOrientation = it },
             )
         )))
@@ -530,6 +679,20 @@ class ReaderSettingsActivity : Activity() {
                     AppStrings.LANG_UK to "Українська",
                     AppStrings.LANG_EN to "English",
                 ),
+                selectedKey = {
+                    when (val saved = prefs.appLanguage) {
+                        AppStrings.LANG_UK, AppStrings.LANG_EN -> saved
+                        else -> AppStrings.LANG_SYSTEM
+                    }
+                },
+                itemIcon = { key ->
+                    when (key) {
+                        AppStrings.LANG_UK -> R.drawable.ic_flag_uk
+                        AppStrings.LANG_EN -> R.drawable.ic_flag_gb
+                        else -> R.drawable.ic_language_system
+                    }
+                },
+                tintItemIcon = { it == AppStrings.LANG_SYSTEM },
                 onPicked = {
                     prefs.appLanguage = it
                     rebuildFullUi()
@@ -567,6 +730,120 @@ class ReaderSettingsActivity : Activity() {
             ),
         )))
 
+        host.addView(sectionLabel(tr("Прослуховування", "Listening")))
+        host.addView(groupedCard(listOf(
+            toggleRow(
+                label = tr("Затихання перед сном", "Sleep-timer fade"),
+                subtitle = tr(
+                    "Останні 15 секунд таймера гучність озвучення спадає до тиші",
+                    "The last 15 seconds of the sleep timer fade the narration out",
+                ),
+                initial = prefs.sleepFadeEnabled,
+                onChanged = { prefs.sleepFadeEnabled = it },
+            ),
+            toggleRow(
+                label = tr("М’який старт і пауза", "Soft play and pause"),
+                subtitle = tr(
+                    "Коротке наростання гучності, щоб не клацало",
+                    "A short volume ramp so play and pause do not click",
+                ),
+                initial = prefs.audioEdgeFadeEnabled,
+                onChanged = { prefs.audioEdgeFadeEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Повтор абзацу після довгої паузи", "Replay paragraph after a long pause"),
+                subtitle = tr(
+                    "Якщо пауза довша за 2 хвилини, абзац починається спочатку",
+                    "A pause longer than 2 minutes replays the current paragraph",
+                ),
+                initial = prefs.smartResumeEnabled,
+                onChanged = { prefs.smartResumeEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Пауза між розділами", "Pause between chapters"),
+                subtitle = tr(
+                    "Близько 0,8 с тиші перед автопереходом",
+                    "About 0.8s of quiet before the next chapter starts",
+                ),
+                initial = prefs.chapterPauseEnabled,
+                onChanged = { prefs.chapterPauseEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Тихий сигнал нового розділу", "Quiet chapter chime"),
+                subtitle = tr(
+                    "Короткий тихий тон. Вимкнено за замовчуванням",
+                    "A short quiet tone. Off by default",
+                ),
+                initial = prefs.chapterToneEnabled,
+                onChanged = { prefs.chapterToneEnabled = it },
+            ),
+        )))
+
+        host.addView(sectionLabel(tr("Затишок", "Comfort")))
+        host.addView(groupedCard(listOf(
+            toggleRow(
+                label = tr("Легка вібрація", "Gentle haptics"),
+                subtitle = tr(
+                    "Закладка, край розділу і відпускання повзунка",
+                    "Bookmark, chapter edge and slider release",
+                ),
+                initial = prefs.hapticFeedback,
+                onChanged = { prefs.hapticFeedback = it },
+            ),
+            pickerRow(
+                label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
+                subtitle = tr(
+                    "Стиль індикатора при потягуванні вгору або вниз",
+                    "Overscroll indicator style when pulling to next or previous chapter",
+                ),
+                currentLabel = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") {
+                        tr("Кільце прогресу", "Progress Ring & Pop")
+                    } else {
+                        tr("Еластична капсула", "Elastic Capsule & Badge")
+                    }
+                },
+                options = listOf(
+                    "ELASTIC_CAPSULE_BADGE" to tr("Еластична капсула", "Elastic Capsule & Badge"),
+                    "PROGRESS_RING_POP" to tr("Кільце прогресу", "Progress Ring & Pop"),
+                ),
+                selectedKey = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") "PROGRESS_RING_POP" else "ELASTIC_CAPSULE_BADGE"
+                },
+                itemIcon = {
+                    if (it == "PROGRESS_RING_POP") R.drawable.ic_chapter_pull_ring else R.drawable.ic_chapter_pull_capsule
+                },
+                onPicked = { prefs.chapterPullStyle = it },
+            ),
+            toggleRow(
+                label = tr("Скільки ще читати", "Time left in chapter"),
+                subtitle = tr(
+                    "Оцінка хвилин у нижньому лічильнику",
+                    "A minute estimate in the footer",
+                ),
+                initial = prefs.showChapterTimeLeft,
+                onChanged = { prefs.showChapterTimeLeft = it },
+            ),
+            toggleRow(
+                label = tr("Теплий нічний відтінок", "Warm night tint"),
+                subtitle = tr(
+                    "Легкий бурштиновий шар поверх тексту. Вимкнено за замовчуванням",
+                    "A light amber wash over the text. Off by default",
+                ),
+                initial = prefs.warmNightTint,
+                onChanged = { prefs.warmNightTint = it },
+            ),
+            toggleRow(
+                label = tr("Підсвітити, де зупинились", "Pulse where you left off"),
+                subtitle = tr(
+                    "Якщо книгу не відкривали кілька годин, абзац м’яко підсвічується",
+                    "If the book was closed for hours, the paragraph glows briefly",
+                ),
+                initial = prefs.continuePulse,
+                onChanged = { prefs.continuePulse = it },
+            ),
+        )))
+
         host.addView(sectionLabel(tr("Пристрій", "Device")))
         host.addView(groupedCard(listOf(
             toggleRow(
@@ -589,20 +866,229 @@ class ReaderSettingsActivity : Activity() {
     }
 
     // ==================== TAB 4: TTS ====================
+    private fun refreshRemoteNarrationCapabilities(host: LinearLayout) {
+        val settings = ReaderServerSettings(this)
+        val endpoint = settings.forNarration() ?: return
+        Thread({
+            val capabilities = runCatching {
+                ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan).discover()
+            }.getOrNull() ?: return@Thread
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && activeTabIndex == 4 && host.isAttachedToWindow &&
+                    settings.isAllowed(endpoint) && settings.saveTested(endpoint, capabilities, endpoint)) {
+                    refreshNarrationRows(host)
+                }
+            }
+        }, "ReaderNarrationSettingsDiscovery").start()
+    }
+
+    private fun showServerModelInventory(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint) {
+        val request = com.holos.reader.remote.ReaderRequestCancellation()
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Моделі сервера", "Server Models"))
+            .setMessage(tr("Отримуємо список моделей…", "Fetching the model list…"))
+            .setPositiveButton(tr("Закрити", "Close"), null)
+            .create()
+        var closed = false
+        dialog.setOnDismissListener { closed = true; request.disconnect() }
+        UiTheme.showThemedDialog(dialog, prefs.theme)
+        Thread({
+            val result = runCatching {
+                val caps = ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan)
+                    .discover(request)
+                val catalog = caps.adaptive
+                val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
+                val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
+                fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
+                    voices.groupBy { voice ->
+                        voice.model ?: when {
+                            voice.voice.startsWith("holos-uk") -> "holos-tts"
+                            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
+                            else -> voice.backend
+                        }
+                    }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
+                        val name = when (model) {
+                            "holos-tts" -> "Holos FP32"
+                            "supertonic-3" -> "Supertonic 3"
+                            else -> model
+                        }
+                        val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
+                        "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
+                    }
+                tr("Відтворення", "Play") + "\n" + describe(live) + "\n\n" + tr("Зберегти аудіо", "Save Audio") +
+                    "\n" + describe(offline).ifEmpty { tr("Недоступно", "Unavailable") }
+            }
+            runOnUiThread {
+                if (!closed && !isFinishing && !isDestroyed && settings.isAllowed(endpoint)) {
+                    dialog.setMessage(result.getOrElse {
+                        tr("Не вдалося отримати список. Перевірте підключення в налаштуваннях сервера.",
+                            "Could not fetch the model list. Check the connection in server settings.")
+                    })
+                }
+            }
+        }, "ReaderServerModels").start()
+    }
+
+    private fun refreshNarrationRows(host: LinearLayout) {
+        val offset = rootScroll.scrollY
+        renderDownloadStatus(ModelDownloadService.status)
+        queueObserver(ModelDownloadService.queuedDownloads)
+        if (ReaderServerSettings(this).forNarration() != null) downloadPopup?.dismiss()
+        host.removeAllViews()
+        renderTtsTab(host)
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
+    }
+
+    private fun remoteOptionStatus(title: String, detail: String, status: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(d(14), d(12), d(14), d(12))
+        isScreenReaderFocusable = true
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = "$title · $status"
+            textSize = 14f
+            setTextColor(p.primaryText)
+        })
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(p.secondaryText)
+        })
+    }
+
     private fun renderTtsTab(host: LinearLayout) {
-        host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
+        val en = AppStrings.isEnglish(this)
+        val remoteSettings = ReaderServerSettings(this)
+        val remote = remoteSettings.forNarration()
+        val activeModelId = prefs.selectedTtsModelId
+        if (remote == null) {
+            val activeSpec = TtsModelCatalog.byId(activeModelId)
+            val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
+
+            host.addView(sectionLabel(tr("Модель озвучення", "TTS Voice Model")))
+            val modelRows = ArrayList<View>()
+            modelRows.add(
+                actionRow(
+                    label = tr("Активна модель TTS", "Active TTS Model"),
+                    subtitle = "${activeSpec.displayName(en)} · ${activeSpec.qualityBadge}" +
+                        if (modelReady) "" else tr(" (не завантажено)", " (not downloaded)"),
+                    trailing = tr("Змінити ›", "Change ›"),
+                    onClick = {
+                        ModelSelectorDialog.show(this, prefs, isFirstLaunch = false) { chosenId ->
+                            if (HolosModelManager.isModelReady(this, chosenId)) {
+                                prefs.selectedTtsModelId = chosenId
+                                HolosEngineHolder.resetEngine()
+                                val chosenSpec = TtsModelCatalog.byId(chosenId)
+                                Toast.makeText(
+                                    this,
+                                    tr("Обрано ${chosenSpec.displayName(false)}", "Switched to ${chosenSpec.displayName(true)}"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                rebuildFullUi()
+                            } else {
+                                downloadModelFromSettings(chosenId)
+                            }
+                        }
+                    },
+                )
+            )
+            modelRows.add(
+                toggleRow(
+                    label = tr("Попапи завантаження", "Download pop-ups"),
+                    subtitle = tr("Прогрес завжди доступний у налаштуваннях", "Progress is always available in settings"),
+                    initial = prefs.showModelDownloadPopup,
+                    onChanged = { prefs.showModelDownloadPopup = it },
+                )
+            )
+            if (activeModelId == TtsModelId.SUPERTONIC_3) {
+                modelRows.add(
+                    toggleRow(
+                        label = tr("Вимова англійських слів (Експериментально)", "English Words Pronunciation (Experimental)"),
+                        subtitle = tr(
+                            "Озвучувати вбудовані англійські слова й терміни нативною англійською у Supertonic 3",
+                            "Speak embedded English words & phrases natively via Supertonic 3 <en> mode",
+                        ),
+                        initial = prefs.supertonicEnglishPronunciation,
+                        onChanged = { prefs.supertonicEnglishPronunciation = it },
+                    )
+                )
+                modelRows.add(
+                    stepperRow(
+                        label = tr("Кроки якості Supertonic 3", "Supertonic 3 Quality Steps"),
+                        valueText = { prefs.supertonicSteps.toString() },
+                        onMinus = { prefs.supertonicSteps = prefs.supertonicSteps - 1 },
+                        onPlus = { prefs.supertonicSteps = prefs.supertonicSteps + 1 },
+                    )
+                )
+            }
+            host.addView(groupedCard(modelRows))
+        }
+
+        host.addView(groupedCard(listOf(
+            actionRow(
+                label = tr("Сервер озвучення", "Narration server"),
+                subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
+                trailing = tr("Налаштувати ›", "Configure ›"),
+                onClick = {
+                    ReaderServerDialog(this, prefs.theme).show {
+                        if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                    }
+                },
+            ),
+        )))
+
+        host.addView(sectionLabel(if (remote == null) tr("Голос та рушій ONNX", "Voice & ONNX Engine")
+            else tr("Серверне озвучення", "Server Narration")))
+        val liteRtReady = remote == null && LiteRtBundle.isInstalled(this)
+        val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
         val accelLabels = mapOf(
+            HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)"),
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
-            HolosEngineHolder.EP_NNAPI to "NNAPI (GPU / NPU)",
+            HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
             HolosEngineHolder.EP_CPU to "CPU",
         )
-        host.addView(groupedCard(listOf(
-            toggleRow(
+        val savedVoicePlan = remote?.let(remoteSettings::remoteVoicePlan)
+        host.addView(groupedCard(listOfNotNull(
+            if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
                 initial = prefs.adaptiveVoicesEnabled,
                 onChanged = { prefs.adaptiveVoicesEnabled = it },
+            ) else if (remoteSettings.overview()?.voiceCatalog != null ||
+                remoteSettings.needsExplicitSingleVoice(remote)) remoteOptionStatus(
+                tr("Адаптивні голоси сервера", "Adaptive server voices"),
+                when {
+                    remoteSettings.adaptiveVoiceWasRequested(remote) &&
+                        (savedVoicePlan == null || remoteSettings.needsFlashSrChoice(remote) ||
+                            !remoteSettings.canChooseVoiceWithEmotion(remote, savedVoicePlan)) -> tr(
+                        "Збережені голоси більше не сумісні. Перевірте сервер або оберіть голоси знову.",
+                        "Saved voices are no longer compatible. Check the server or choose voices again.",
+                    )
+                    savedVoicePlan?.isSingle == false -> tr(
+                        "Активні. Використовуються голоси сервера для трьох ролей.",
+                        "Active. Server voices are used for the three roles.",
+                    )
+                    savedVoicePlan?.isSingle == true -> {
+                        val voice = savedVoicePlan.voiceIds.first()
+                        tr("Один голос: $voice", "Single voice: $voice")
+                    }
+                    remoteSettings.compatibleRoleGroups(remote).isNotEmpty() -> tr(
+                        "Ролі ще не збережено. Оберіть голоси для трьох ролей.",
+                        "Roles are not saved yet. Choose voices for the three roles.",
+                    )
+                    remoteSettings.overview()?.voiceCatalog == null -> tr(
+                        "Цей сервер пропонує один голос.", "This server offers one voice.",
+                    )
+                    else -> tr(
+                        "Для ролей потрібні два голоси, сумісні з поточними параметрами.",
+                        "Roles require two voices compatible with the current options.",
+                    )
+                },
+                tr("У програвачі", "In player"),
+            ) else remoteOptionStatus(
+                tr("Голос сервера", "Server voice"),
+                tr("Озвучення одним голосом; локальні налаштування не змінено.", "Single-voice narration; your on-device settings are unchanged."),
+                tr("Один голос", "Single voice"),
             ),
             stepperRow(
                 label = tr("Швидкість озвучення", "Speech Speed"),
@@ -610,30 +1096,50 @@ class ReaderSettingsActivity : Activity() {
                 onMinus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() - 1) / 20f },
                 onPlus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() + 1) / 20f },
             ),
-            pickerRow(
-                label = tr("Прискорення ONNX", "ONNX Accelerator"),
+            if (remote == null) pickerRow(
+                label = tr("Прискорення озвучення", "Speech acceleration"),
                 subtitle = tr(
                     "Активний рушій: ${HolosEngineHolder.activeAccelerator}",
                     "Active runtime: ${HolosEngineHolder.activeAccelerator}",
                 ),
                 currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
+                selectedKey = { prefs.onnxAccelerator },
+                itemIcon = { R.drawable.ic_speed },
+                unavailableItems = (listOf("Qualcomm QNN") + listOfNotNull("LiteRT".takeUnless { canChooseLiteRt })).map { name ->
+                    IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = name,
+                        subtitle = when {
+                            name != "LiteRT" || !LiteRtRuntime.available -> tr("Недоступно в цій збірці", "Not available in this build")
+                            !LiteRtBundle.hasSupportedAbi() -> tr("Потрібен ARM64", "Requires ARM64")
+                            !liteRtReady -> tr("Потрібно імпортувати комплект LiteRT", "Import the LiteRT bundle first")
+                            else -> tr("Потрібно вибрати HolosTTS", "Select a HolosTTS model")
+                        },
+                        checked = false,
+                        enabled = false,
+                        disabledExplanation = tr(
+                            "Підтримку на цьому пристрої ще не перевірено. Потрібні сумісні рушій і модель та підтверджене виконання на пристрої.",
+                            "Device support is not yet verified. Requires a compatible runtime, a compatible model, and confirmed execution on this device.",
+                        ),
+                    ) {}
+                },
                 options = listOf(
                     HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI → XNNPACK → CPU)", "Auto (NNAPI → XNNPACK → CPU)"),
-                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (Adreno GPU / NPU)", "NNAPI (Adreno GPU / NPU)"),
+                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
                     HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
                     HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
-                ),
+                ) + listOfNotNull((HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)")).takeIf { canChooseLiteRt }),
                 onPicked = {
                     prefs.onnxAccelerator = it
                     HolosEngineHolder.resetEngine()
                     Toast.makeText(
                         this,
-                        tr("Рушій ONNX перезапуститься при наступному відтворенні", "ONNX engine will reload on next playback"),
+                        tr("Рушій ONNX перезапуститься при наступному відтворенні", "Speech engine will reload on next playback"),
                         Toast.LENGTH_SHORT,
                     ).show()
                 },
-            ),
-            stepperRow(
+            ) else null,
+            if (remote == null) stepperRow(
                 label = tr("Потоки CPU (ONNX)", "CPU Threads (ONNX)"),
                 valueText = { prefs.cpuThreads.toString() },
                 onMinus = {
@@ -644,7 +1150,7 @@ class ReaderSettingsActivity : Activity() {
                     prefs.cpuThreads += 1
                     HolosEngineHolder.resetEngine()
                 },
-            ),
+            ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
                 subtitle = tr(
@@ -655,6 +1161,242 @@ class ReaderSettingsActivity : Activity() {
                 onClick = { startActivity(Intent(this, StressEditorActivity::class.java)) },
             ),
         )))
+
+        if (remote == null && LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady) {
+            host.addView(groupedCard(listOf(actionRow(
+                label = tr("Імпортувати комплект LiteRT", "Import LiteRT bundle"),
+                subtitle = tr("Виберіть папку з моделлю HolosTTS LiteRT", "Choose the folder containing the HolosTTS LiteRT bundle"),
+                trailing = tr("Імпортувати ›", "Import ›"),
+                onClick = { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_IMPORT_LITERT) },
+            ))))
+        }
+
+        host.addView(sectionLabel(tr("Додаткові ONNX-модулі (Опціонально)", "Optional ONNX Add-ons")))
+        val addonRows = ArrayList<View>()
+
+        if (remote != null) {
+            val flashLabel = OnnxAddonCatalog.FLASH_SR.title(en)
+            val flash = remoteSettings.availableFlashSrFor(remote)
+            addonRows += when {
+                remoteSettings.needsFlashSrChoice(remote) -> toggleRow(
+                    label = flashLabel,
+                    subtitle = tr("Збережений профіль змінився. Вимкніть FlashSR або повторно виберіть сумісний голос.",
+                        "The saved profile changed. Turn off FlashSR or reselect a compatible voice."),
+                    initial = true,
+                    onChanged = { on ->
+                        if (!on) remoteSettings.setFlashSr(remote, null)
+                        refreshNarrationRows(host)
+                    },
+                )
+                flash != null && !remoteSettings.needsExplicitSingleVoice(remote) -> toggleRow(
+                    label = flashLabel,
+                    subtitle = tr("FlashSR для голосів Holos. У змішаних ролях Supertonic також відтворюється у 48 кГц.",
+                        "FlashSR enhances Holos voices. Supertonic also plays at 48 kHz in mixed roles."),
+                    initial = remoteSettings.flashSrFor(remote) != null,
+                    onChanged = { on ->
+                        remoteSettings.setFlashSr(remote, flash.takeIf { on })
+                        refreshNarrationRows(host)
+                    },
+                )
+                else -> remoteOptionStatus(
+                    flashLabel,
+                    if (remoteSettings.emotionWasRequested(remote) && remoteSettings.overview()?.emotion?.paragraphPacing != true) tr(
+                        "Спершу вимкніть модуляцію темпу на сервері.", "Turn off server Emotion Pacing first.",
+                    ) else if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
+                        "Серверний FlashSR недоступний для вибраних голосів.", "Server FlashSR is unavailable with the selected voices.",
+                    ) else tr(
+                        "Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
+                        "This connection does not support this add-on for both playback and Save Audio.",
+                    ),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+            val emotionLabel = tr("Динамічні емоції", "Dynamic Emotions")
+            val emotionRequested = remoteSettings.emotionWasRequested(remote)
+            val emotionActive = remoteSettings.emotionFor(remote) != null
+            val emotion = remoteSettings.availableEmotionFor(remote)
+                ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote) }
+            addonRows += when {
+                emotion?.paragraphPacing == true -> toggleRow(
+                    label = emotionLabel,
+                    subtitle = tr("Змінює темп і паузи за емоцією абзацу. Модель може помилятися, особливо з гнівом, огидою й здивуванням.",
+                        "Adjusts speed and pauses for each paragraph. Anger, disgust, and surprise can be misclassified."),
+                    initial = emotionActive,
+                    onChanged = { on ->
+                        remoteSettings.setEmotion(remote, emotion.takeIf { on })
+                        refreshNarrationRows(host)
+                    },
+                )
+                emotionRequested -> actionRow(
+                    label = emotionLabel,
+                    subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
+                        "FP16 speed and pauses for short passages.") else tr(
+                        "Збережений режим або голос недоступний. Reader не перемкнеться автоматично.",
+                        "The saved profile or voice is unavailable. Reader will not switch automatically."),
+                    trailing = if (emotionActive) tr("Увімкнено ›", "On ›")
+                        else tr("Недоступно · варіанти ›", "Unavailable · options ›"),
+                    onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+                emotion != null -> actionRow(
+                    label = emotionLabel,
+                    subtitle = tr("Необов’язкова обробка коротких уривків на сервері; без завантаження на пристрій.",
+                        "Optional server processing for short passages; no on-device download."),
+                    trailing = tr("Вимкнено ›", "Off ›"),
+                    onClick = { showRemoteEmotionOptIn(this, prefs.theme, remoteSettings, remote, emotion) { refreshNarrationRows(host) } },
+                )
+                else -> remoteOptionStatus(
+                    emotionLabel,
+                    when {
+                        remoteSettings.flashSrWasRequested(remote) && remoteSettings.overview()?.emotion?.paragraphPacing == false -> tr(
+                            "Спершу вимкніть FlashSR на сервері.", "Turn off server FlashSR first.",
+                        )
+                        remoteSettings.overview()?.emotion != null -> tr(
+                            "Виберіть або повторно підтвердьте серверні голоси.",
+                            "Select or reconfirm your server voices.",
+                        )
+                        else -> tr(
+                            "Цей сервер не надав готової моделі динамічних емоцій.",
+                            "This server does not advertise a ready Dynamic Emotions model.",
+                        )
+                    },
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+            val stressTitle = OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en)
+            val stress = remoteSettings.availableContextualStressFor(remote)
+            val stressActive = remoteSettings.contextualStressFor(remote) != null
+            val stressBlocked = remoteSettings.needsContextualStressChoice(remote)
+            addonRows += if (stress != null || stressBlocked) toggleRow(
+                label = stressTitle,
+                subtitle = tr("Контекстні наголоси для озвучення й збереження аудіо.", "Contextual stress for Play and Save Audio."),
+                initial = stressActive,
+                onChanged = { enabled ->
+                    val selected = remoteSettings.availableContextualStressFor(remote)
+                    if (!enabled || selected != null) remoteSettings.setContextualStress(remote, selected.takeIf { enabled })
+                    refreshNarrationRows(host)
+                },
+            ) else remoteOptionStatus(
+                stressTitle,
+                tr("Сервер не підтримує цей модуль для озвучення й збереження аудіо.",
+                    "The server does not support this add-on for both playback and Save Audio."),
+                tr("Недоступно", "Unavailable"),
+            )
+        } else {
+
+        // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)
+        val flashSrReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.FLASH_SR)
+        if (flashSrReady) {
+            addonRows.add(
+                toggleRow(
+                    label = tr("FlashSR 48 кГц апскейлер", "FlashSR 48 kHz Upsampler"),
+                    subtitle = tr(
+                        "Піднімає якість звуку HolosTTS з 24 до 48 кГц (~0,5 МБ)",
+                        "Neural super-resolution lifting HolosTTS 24 kHz audio to 48 kHz (~0.5 MB)",
+                    ),
+                    initial = prefs.flashSrEnabled,
+                    onChanged = {
+                        prefs.flashSrEnabled = it
+                        HolosEngineHolder.resetAddons()
+                    },
+                )
+            )
+        } else {
+            addonRows.add(
+                actionRow(
+                    addon = OnnxAddonId.FLASH_SR,
+                    label = OnnxAddonCatalog.FLASH_SR.title(en),
+                    subtitle = "${OnnxAddonCatalog.FLASH_SR.summary(en)} (${OnnxAddonCatalog.FLASH_SR.sizeLabel(en)})",
+                    trailing = tr("Завантажити ›", "Download ›"),
+                    onClick = { downloadAddonFromSettings(OnnxAddonId.FLASH_SR) },
+                )
+            )
+        }
+
+        // 2. Ukrainian Emotion Pacing (~580 MB direct download)
+        val emotionReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.UK_EMOTION)
+        if (emotionReady) {
+            addonRows.add(
+                toggleRow(
+                    label = tr("Емоційна динаміка (7 емоцій)", "Ukrainian Emotion Pacing (7 Emotions)"),
+                    subtitle = tr(
+                        "Коригує темп і паузи за готовим результатом аналізу наступного абзацу. Класифікатор може помилятися.",
+                        "Adjusts speed and pauses when an analysis of the upcoming paragraph is ready. The classifier can misread emotions.",
+                    ),
+                    initial = prefs.emotionPacingEnabled,
+                    onChanged = {
+                        prefs.emotionPacingEnabled = it
+                        HolosEngineHolder.resetAddons()
+                    },
+                )
+            )
+        } else {
+            addonRows.add(
+                actionRow(
+                    addon = OnnxAddonId.UK_EMOTION,
+                    label = OnnxAddonCatalog.UK_EMOTION.title(en),
+                    subtitle = "${OnnxAddonCatalog.UK_EMOTION.summary(en)} (${OnnxAddonCatalog.UK_EMOTION.sizeLabel(en)})",
+                    trailing = tr("Завантажити ›", "Download ›"),
+                    onClick = { downloadAddonFromSettings(OnnxAddonId.UK_EMOTION) },
+                )
+            )
+        }
+
+        // 3. Contextual Ukrainian Stress (Homographs) — import exported ONNX
+        val ctxStressReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.CONTEXTUAL_STRESS)
+        if (ctxStressReady) {
+            addonRows.add(
+                toggleRow(
+                    label = tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"),
+                    subtitle = tr(
+                        "Розрізняє за́мок/замо́к, му́ка/мука́ за контекстом речення",
+                        "Disambiguates Ukrainian homographs (за́мок/замо́к, му́ка/мука́) in context",
+                    ),
+                    initial = prefs.contextualStressEnabled,
+                    onChanged = {
+                        prefs.contextualStressEnabled = it
+                        HolosEngineHolder.resetAddons()
+                    },
+                )
+            )
+        } else {
+            addonRows.add(
+                actionRow(
+                    addon = OnnxAddonId.CONTEXTUAL_STRESS,
+                    label = OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en),
+                    subtitle = "${OnnxAddonCatalog.CONTEXTUAL_STRESS.summary(en)} (${OnnxAddonCatalog.CONTEXTUAL_STRESS.sizeLabel(en)})",
+                    trailing = tr("Завантажити ›", "Download ›"),
+                    onClick = { showContextualStressDownloadPicker() },
+                )
+            )
+        }
+
+        // 4. On-Device Voice Cloner (voice_encoder.onnx, ~97 MB direct download)
+        val voiceEncReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.VOICE_ENCODER)
+        if (voiceEncReady) {
+            addonRows.add(
+                actionRow(
+                    label = tr("Клонувати голос із WAV-файлу", "Clone Voice from WAV Clip"),
+                    subtitle = tr(
+                        "Оберіть 5–15 с WAV-запис для створення власного диктора HolosTTS",
+                        "Pick a 5–15s 16-bit PCM WAV sample to create a custom HolosTTS voice",
+                    ),
+                    trailing = tr("Обрати WAV ›", "Pick WAV ›"),
+                    onClick = { launchAddonFilePicker(REQ_CLONE_WAV, "audio/*") },
+                )
+            )
+        } else {
+            addonRows.add(
+                actionRow(
+                    addon = OnnxAddonId.VOICE_ENCODER,
+                    label = OnnxAddonCatalog.VOICE_ENCODER.title(en),
+                    subtitle = "${OnnxAddonCatalog.VOICE_ENCODER.summary(en)} (${OnnxAddonCatalog.VOICE_ENCODER.sizeLabel(en)})",
+                    trailing = tr("Завантажити ›", "Download ›"),
+                    onClick = { downloadAddonFromSettings(OnnxAddonId.VOICE_ENCODER) },
+                )
+            )
+        }
+        } // On-device add-ons are never managed from remote playback settings.
+        host.addView(groupedCard(addonRows))
 
         host.addView(sectionLabel(tr("Підсвічування TTS", "TTS Highlighting")))
         val granLabels = mapOf(
@@ -691,6 +1433,43 @@ class ReaderSettingsActivity : Activity() {
             quickColorRow(),
         )))
 
+        if (remote == null) {
+            host.addView(sectionLabel(tr("Завантаження та цілісність моделей", "Downloads & Model Integrity")))
+            host.addView(groupedCard(listOf(
+                pickerRow(
+                    label = tr("Потоки завантаження (Range)", "Parallel Download Connections"),
+                    currentLabel = { "${prefs.downloadConcurrency}×" },
+                    options = listOf(
+                        "1" to tr("1 потік (послідовно)", "1 connection (sequential)"),
+                        "2" to tr("2 потоки", "2 connections"),
+                        "4" to tr("4 потоки", "4 connections"),
+                        "6" to tr("6 потоків", "6 connections"),
+                        "8" to tr("8 потоків ★ Рекомендовано", "8 connections ★ Recommended"),
+                        "16" to tr("16 потоків (експериментально)", "16 connections (experimental)"),
+                    ),
+                    onPicked = { v -> prefs.downloadConcurrency = v.toIntOrNull() ?: com.holos.reader.tts.VerifiedHttpDownloader.DEFAULT_CONCURRENCY },
+                ),
+                actionRow(
+                    label = tr("Перевірити / Відновити моделі", "Verify / Repair Models & Add-ons"),
+                    subtitle = tr(
+                        "Перевірка SHA-256 і заголовків ONNX та вибіркове відновлення пошкоджених файлів",
+                        "Verify SHA-256 & ONNX headers and selectively re-download corrupt or mismatched files",
+                    ),
+                    trailing = tr("Перевірити ›", "Verify ›"),
+                    onClick = { showModelIntegrityDialog() },
+                )
+            )))
+        } else {
+            host.addView(sectionLabel(tr("Моделі сервера", "Server Models")))
+            host.addView(groupedCard(listOf(actionRow(
+                label = tr("Перевірити моделі сервера", "Check Server Models"),
+                subtitle = tr("Показати доступні моделі, голоси й частоти для Play і Save Audio.",
+                    "Show available models, voices, and sample rates for Play and Save Audio."),
+                trailing = tr("Перевірити ›", "Check ›"),
+                onClick = { showServerModelInventory(remoteSettings, remote) },
+            ))))
+        }
+
         host.addView(sectionLabel(tr("Кеш офлайн-аудіо", "Offline Audio Cache")))
         val persistentDir = File(filesDir, "offline_chapters")
         val legacyCacheDir = File(cacheDir, "offline_chapters")
@@ -699,24 +1478,420 @@ class ReaderSettingsActivity : Activity() {
         val cacheMb = totalBytes / (1024.0 * 1024.0)
         host.addView(groupedCard(listOf(
             actionRow(
-                label = tr("Очистити збережені розділи", "Clear Offline Chapter Audio"),
+                label = tr("Сховище офлайн-аудіо по книгах", "Offline Audio Storage by Book"),
                 subtitle = tr(
-                    String.format(Locale.US, "Зайнято: %.1f МБ", cacheMb),
-                    String.format(Locale.US, "Used: %.1f MB", cacheMb),
+                    String.format(Locale.US, "Зайнято: %.1f МБ · керування по книгах та очищення застарілих", cacheMb),
+                    String.format(Locale.US, "Used: %.1f MB · manage per-book & prune stale caches", cacheMb),
                 ),
-                trailing = tr("Очистити", "Clear"),
-                onClick = {
-                    persistentDir.listFiles()?.forEach { it.delete() }
-                    legacyCacheDir.listFiles()?.forEach { it.delete() }
-                    Toast.makeText(
-                        this,
-                        tr("Офлайн-аудіо очищено", "Offline audio cleared"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    rebuildFullUi()
-                },
+                trailing = tr("Керувати ›", "Manage ›"),
+                onClick = { showOfflineStorageDialog(listOf(persistentDir, legacyCacheDir)) },
             )
         )))
+    }
+
+    private fun showOfflineStorageDialog(dirs: List<File>) {
+        val en = AppStrings.isEnglish(this)
+        val currentRecipeHex = com.holos.reader.tts.TtsPlaybackController.resolveOfflineSnapshot(this, prefs).recipe.cacheKeyHex()
+        Thread({
+            val summaries = com.holos.reader.tts.OfflineStorageManager.scan(dirs, currentRecipeHex)
+            val db = com.holos.reader.epub.BookDatabase(this)
+            val titles = summaries.associate { sum ->
+                val t = if (sum.bookId == "__orphan__") tr("Інші/неповні файли", "Orphan/partial files")
+                else db.getBook(sum.bookId)?.title ?: sum.bookId
+                sum.bookId to t
+            }
+            val totalStaleMb = summaries.sumOf { it.staleBytes } / (1024.0 * 1024.0)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val labels = summaries.map { sum ->
+                    val mb = sum.totalBytes / (1024.0 * 1024.0)
+                    val staleMb = sum.staleBytes / (1024.0 * 1024.0)
+                    val name = titles[sum.bookId] ?: sum.bookId
+                    if (en) {
+                        String.format(Locale.US, "%s — %.1f MB (%d valid ch, %.1f MB stale)", name, mb, sum.validChapterCount, staleMb)
+                    } else {
+                        String.format(Locale.US, "%s — %.1f МБ (%d розд., %.1f МБ застар.)", name, mb, sum.validChapterCount, staleMb)
+                    }
+                }.toTypedArray()
+
+                val b = UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Сховище офлайн-аудіо", "Offline Audio Storage"))
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+
+                if (labels.isEmpty()) {
+                    b.setMessage(tr("Збереженого офлайн-аудіо немає.", "No offline chapter audio stored."))
+                } else {
+                    b.setItems(labels) { _, which ->
+                        val picked = summaries[which]
+                        val title = titles[picked.bookId] ?: picked.bookId
+                        UiTheme.showThemedDialog(
+                            UiTheme.dialogBuilder(this, prefs.theme)
+                                .setTitle(title)
+                                .setMessage(
+                                    tr(
+                                        String.format(Locale.US, "Видалити весь офлайн-кеш цієї книги (%.1f МБ)?", picked.totalBytes / (1024.0 * 1024.0)),
+                                        String.format(Locale.US, "Delete all offline audio for this book (%.1f MB)?", picked.totalBytes / (1024.0 * 1024.0)),
+                                    )
+                                )
+                                .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
+                                    Thread({
+                                        val res = com.holos.reader.tts.OfflineStorageManager.deleteBook(dirs, picked.bookId)
+                                        runOnUiThread {
+                                            val freedMb = res.freedBytes / (1024.0 * 1024.0)
+                                            Toast.makeText(
+                                                this,
+                                                tr(
+                                                    String.format(Locale.US, "Звільнено %.1f МБ (помилок: %d)", freedMb, res.failedFiles),
+                                                    String.format(Locale.US, "Freed %.1f MB (failures: %d)", freedMb, res.failedFiles),
+                                                ),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                            rebuildFullUi()
+                                        }
+                                    }, "HolosOfflineDelete").start()
+                                }
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null),
+                            prefs.theme,
+                        )
+                    }
+                    b.setNeutralButton(
+                        tr(
+                            String.format(Locale.US, "Застарілі (%.1f МБ)", totalStaleMb),
+                            String.format(Locale.US, "Prune Stale (%.1f MB)", totalStaleMb),
+                        )
+                    ) { _, _ ->
+                        Thread({
+                            val res = com.holos.reader.tts.OfflineStorageManager.pruneStale(dirs, currentRecipeHex)
+                            runOnUiThread {
+                                val freedMb = res.freedBytes / (1024.0 * 1024.0)
+                                Toast.makeText(
+                                    this,
+                                    tr(
+                                        String.format(Locale.US, "Очищено застарілих: %.1f МБ", freedMb),
+                                        String.format(Locale.US, "Pruned stale caches: %.1f MB", freedMb),
+                                    ),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                rebuildFullUi()
+                            }
+                        }, "HolosOfflinePrune").start()
+                    }
+                    b.setPositiveButton(tr("Очистити все", "Clear All")) { _, _ ->
+                        UiTheme.showThemedDialog(
+                            UiTheme.dialogBuilder(this, prefs.theme)
+                                .setTitle(tr("Очистити все офлайн-аудіо?", "Clear all offline audio?"))
+                                .setPositiveButton(tr("Очистити", "Clear")) { _, _ ->
+                                    Thread({
+                                        val res = com.holos.reader.tts.OfflineStorageManager.clearAll(dirs)
+                                        runOnUiThread {
+                                            val freedMb = res.freedBytes / (1024.0 * 1024.0)
+                                            Toast.makeText(
+                                                this,
+                                                tr(
+                                                    String.format(Locale.US, "Очищено %.1f МБ (пропущено активних: %d)", freedMb, res.skippedActiveFiles),
+                                                    String.format(Locale.US, "Cleared %.1f MB (skipped active: %d)", freedMb, res.skippedActiveFiles),
+                                                ),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                            rebuildFullUi()
+                                        }
+                                    }, "HolosOfflineClearAll").start()
+                                }
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null),
+                            prefs.theme,
+                        )
+                    }
+                }
+                UiTheme.showThemedDialog(b, prefs.theme)
+            }
+        }, "HolosOfflineScan").start()
+    }
+
+    private fun showModelIntegrityDialog() {
+        val en = AppStrings.isEnglish(this)
+        val statusTv = TextView(this).apply {
+            text = tr("Перевірка файлів моделей та ONNX-модулів…", "Verifying model and ONNX add-on bundles…")
+            textSize = 13.5f
+            setTextColor(p.primaryText)
+            setPadding(d(20), d(14), d(20), d(14))
+        }
+        val progressDlg = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(tr("Перевірка цілісності", "Integrity Diagnostics"))
+                .setView(statusTv)
+                .setCancelable(false),
+            prefs.theme,
+        )
+        Thread({
+            val lines = ArrayList<String>()
+            val repairableModels = ArrayList<TtsModelId>()
+            val repairableAddons = ArrayList<OnnxAddonId>()
+            for (m in TtsModelId.entries) {
+                val dir = HolosModelManager.getBundleDir(this, m)
+                if (!dir.exists()) continue
+                val rep = HolosModelManager.diagnoseModel(this, m, deepHashCheck = true)
+                lines.add("${TtsModelCatalog.byId(m).displayName(en)}: ${rep.status.name} (${rep.verifiedCount}/${rep.files.size})")
+                if (rep.repairableCount > 0) repairableModels.add(m)
+            }
+            for (a in OnnxAddonId.entries) {
+                val dir = OnnxAddonManager.getAddonDir(this, a)
+                if (!dir.exists()) continue
+                val rep = OnnxAddonManager.diagnoseAddon(this, a, deepHashCheck = true)
+                lines.add("${OnnxAddonCatalog.byId(a).title(en)}: ${rep.status.name} (${rep.verifiedCount}/${rep.files.size})")
+                if (rep.repairableCount > 0) repairableAddons.add(a)
+            }
+            val summary = if (lines.isEmpty()) {
+                tr("Немає встановлених моделей або ONNX-модулів.", "No installed models or ONNX add-ons found.")
+            } else {
+                lines.joinToString("\n")
+            }
+            runOnUiThread {
+                if (progressDlg.isShowing) progressDlg.dismiss()
+                val b = UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Діагностика моделей", "Model Diagnostics"))
+                    .setMessage(summary)
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+                if (repairableModels.isNotEmpty() || repairableAddons.isNotEmpty()) {
+                    b.setPositiveButton(tr("Відновити пошкоджені", "Repair Broken")) { _, _ ->
+                        Thread({
+                            try {
+                                ModelDownloadService.withFileAccess {
+                                    for (m in repairableModels) HolosModelManager.repairModel(this, m)
+                                    for (a in repairableAddons) OnnxAddonManager.repairAddon(this, a)
+                                }
+                                HolosEngineHolder.resetEngine()
+                                HolosEngineHolder.resetAddons()
+                                runOnUiThread {
+                                    Toast.makeText(this, tr("Відновлення завершено", "Repair complete"), Toast.LENGTH_SHORT).show()
+                                    rebuildFullUi()
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    Toast.makeText(this, tr("Помилка відновлення: ${e.message}", "Repair failed: ${e.message}"), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }, "HolosModelRepair").start()
+                    }
+                }
+                UiTheme.showThemedDialog(b, prefs.theme)
+            }
+        }, "HolosModelVerify").start()
+    }
+
+    private fun downloadModelFromSettings(modelId: TtsModelId) {
+        if (ModelDownloadService.startModel(this, modelId) == DownloadRequestResult.STARTED) {
+            prefs.selectedTtsModelId = modelId
+            if (prefs.showModelDownloadPopup) showDownloadDetails()
+        }
+    }
+
+    private fun renderDownloadStatus(status: ModelDownloadService.Status?) {
+        if (status == null || ReaderServerSettings(this).forNarration() != null) {
+            downloadStrip.visibility = View.GONE
+            return
+        }
+        downloadStrip.visibility = View.VISIBLE
+        val detail = if (status.cancelling) status.message
+            else status.percent?.let { "${status.message} · $it%" } ?: status.message
+        downloadStrip.text = "${status.title}\n$detail"
+        val cancel = downloadPopup?.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)
+        if (status.requestKey == downloadPopupRequestKey) {
+            downloadPopupText?.text = detail
+            cancel?.visibility = if (status.running) View.VISIBLE else View.GONE
+            cancel?.text = if (status.cancelling) tr("Скасування…", "Cancelling…") else tr("Скасувати завантаження", "Cancel download")
+            cancel?.isEnabled = status.running && !status.cancelling && ModelDownloadService.activeDownload?.key == downloadPopupRequestKey
+        } else {
+            // A queued transfer may start while this dialog still shows the previous one.
+            cancel?.visibility = View.GONE
+        }
+    }
+
+    private fun showDownloadDetails() {
+        val status = ModelDownloadService.status ?: return
+        if (downloadPopup?.isShowing == true) return
+        val details = TextView(this).apply {
+            setTextColor(p.primaryText)
+            setPadding(d(20), d(14), d(20), d(10))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val requestKey = status.requestKey
+        downloadPopupRequestKey = requestKey
+        downloadPopupText = details
+        downloadPopup = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(status.title)
+                .setView(details)
+                .setNeutralButton(tr("Скасувати завантаження", "Cancel download"), null)
+                .setNegativeButton(tr("Приховати", "Hide"), null),
+            prefs.theme,
+        ).apply {
+            getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (requestKey != null && ModelDownloadService.cancelActive(requestKey)) {
+                    renderDownloadStatus(ModelDownloadService.status)
+                }
+            }
+            setOnDismissListener {
+                downloadPopup = null
+                downloadPopupText = null
+                downloadPopupRequestKey = null
+            }
+        }
+        renderDownloadStatus(status)
+    }
+
+    private fun launchAddonFilePicker(requestCode: Int, mimeType: String) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType
+        }
+        startActivityForResult(intent, requestCode)
+    }
+
+    @Deprecated("Framework activity result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_IMPORT_STRESS_ONNX -> importAddonFromUri(OnnxAddonId.CONTEXTUAL_STRESS, uri)
+            REQ_IMPORT_VOICE_ENCODER_ONNX -> importAddonFromUri(OnnxAddonId.VOICE_ENCODER, uri)
+            REQ_CLONE_WAV -> cloneVoiceFromWavUri(uri)
+            REQ_IMPORT_LITERT -> importLiteRt(uri)
+        }
+    }
+
+    private fun importLiteRt(uri: Uri) {
+        Toast.makeText(this, tr("Перевіряємо файли LiteRT…", "Verifying LiteRT files…"), Toast.LENGTH_SHORT).show()
+        val context = applicationContext
+        Thread({
+            val result = runCatching { LiteRtBundle.importDirectory(context, uri) }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                val message = if (result.isSuccess) {
+                    HolosEngineHolder.resetEngine()
+                    tr("Комплект LiteRT встановлено. Відкрийте налаштування озвучення, щоб вибрати його.", "LiteRT bundle installed. Reopen Speech settings to select it.")
+                } else tr("Не вдалося перевірити комплект LiteRT.", "Could not verify the LiteRT bundle.")
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }, "HolosLiteRtImport").start()
+    }
+
+    private fun showContextualStressDownloadPicker() {
+        val recFp16 = OnnxAddonManager.recommendFp16Stress(this)
+        val recommended = tr("Рекомендовано", "Recommended")
+        fun details(text: String, advise: Boolean): String = if (advise) "$text · $recommended" else text
+
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Контекстні наголоси (омографи)", "Contextual Stress (Homographs)"),
+            items = listOf(
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити FP16", "Download FP16"),
+                    details(tr("~221 МБ · GPU / NNAPI", "~221 MB · GPU / NNAPI"), recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = true) },
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Завантажити INT8", "Download INT8"),
+                    details(tr("~111 МБ · CPU / XNNPACK", "~111 MB · CPU / XNNPACK"), !recFp16),
+                ) { downloadAddonFromSettings(OnnxAddonId.CONTEXTUAL_STRESS, preferFp16 = false) },
+                IconMenuItem(
+                    R.drawable.ic_file_import,
+                    tr("Імпортувати .onnx", "Import .onnx"),
+                    tr("Вибрати локальний файл", "Choose a local file"),
+                ) { launchAddonFilePicker(REQ_IMPORT_STRESS_ONNX, "*/*") },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
+        )
+    }
+
+    private fun canRequestAddonDownload(addonId: OnnxAddonId): Boolean =
+        ModelDownloadService.addonDownloadState(this, addonId) == AddonDownloadState.AVAILABLE
+
+    private fun downloadAddonFromSettings(addonId: OnnxAddonId, preferFp16: Boolean = false) {
+        if (!canRequestAddonDownload(addonId)) return
+        if (ModelDownloadService.startAddon(this, addonId, preferFp16) == DownloadRequestResult.STARTED && prefs.showModelDownloadPopup) {
+            showDownloadDetails()
+        }
+    }
+
+    private fun importAddonFromUri(addonId: OnnxAddonId, uri: android.net.Uri) {
+        val en = AppStrings.isEnglish(this)
+        val spec = OnnxAddonCatalog.byId(addonId)
+        val msgTv = TextView(this).apply {
+            text = tr("Імпорт ONNX-модуля…", "Importing ONNX add-on…")
+            textSize = 13.5f
+            setTextColor(p.primaryText)
+            setPadding(d(20), d(14), d(20), d(10))
+        }
+        val dlgBuilder = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(spec.title(en))
+            .setView(msgTv)
+            .setCancelable(false)
+        val dlg = UiTheme.showThemedDialog(dlgBuilder, prefs.theme)
+
+        Thread {
+            try {
+                ModelDownloadService.withFileAccess {
+                    OnnxAddonManager.importOnnxFile(this, addonId, uri) { msg, pct ->
+                        runOnUiThread { msgTv.text = "$msg ($pct%)" }
+                    }
+                }
+                if (addonId == OnnxAddonId.CONTEXTUAL_STRESS) prefs.contextualStressEnabled = true
+                HolosEngineHolder.resetAddons()
+                runOnUiThread {
+                    dlg.dismiss()
+                    Toast.makeText(this, tr("${spec.title(false)} імпортовано!", "${spec.title(true)} imported!"), Toast.LENGTH_SHORT).show()
+                    rebuildFullUi()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    Toast.makeText(this, tr("Помилка імпорту: ", "Import failed: ") + (e.message ?: e.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun cloneVoiceFromWavUri(uri: android.net.Uri) {
+        val msgTv = TextView(this).apply {
+            text = tr("Вилучення вектора голосу…", "Extracting 256-dim voice embedding…")
+            textSize = 13.5f
+            setTextColor(p.primaryText)
+            setPadding(d(20), d(14), d(20), d(10))
+        }
+        val dlgBuilder = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Клонування голосу", "Voice Cloning"))
+            .setView(msgTv)
+            .setCancelable(false)
+        val dlg = UiTheme.showThemedDialog(dlgBuilder, prefs.theme)
+
+        Thread {
+            try {
+                val encFile = File(OnnxAddonManager.getAddonDir(this, OnnxAddonId.VOICE_ENCODER), "voice_encoder.onnx")
+                VoiceEncoderOnnx(encFile).use { encoder ->
+                    val embedding = contentResolver.openInputStream(uri)?.use { encoder.extractFromWav(it) }
+                        ?: throw IllegalStateException("Cannot open WAV file")
+                    val name = "Cloned_${java.util.UUID.randomUUID().toString().substring(0, 6)}"
+                    val outFile = File(HolosEngineHolder.getCustomVoicesDir(this), "$name.bin")
+                    VoiceEncoderOnnx.saveEmbeddingBin(embedding, outFile)
+                    if (TtsModelCatalog.byId(prefs.selectedTtsModelId).supportsCustomVoices) {
+                        prefs.selectedVoice = "custom:$name"
+                    }
+                    runOnUiThread {
+                        dlg.dismiss()
+                        Toast.makeText(this, tr("Голос $name створено та обрано!", "Voice $name cloned and selected!"), Toast.LENGTH_LONG).show()
+                        rebuildFullUi()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    Toast.makeText(this, tr("Помилка клонування: ", "Voice clone failed: ") + (e.message ?: e.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     // ==================== REUSABLE CONTROLS ====================
@@ -772,6 +1947,7 @@ class ReaderSettingsActivity : Activity() {
             thumb.layoutParams = thumbLp
         }
 
+        track.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         track.addView(thumb, thumbLp)
         renderSwitch()
 
@@ -796,6 +1972,19 @@ class ReaderSettingsActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = listOfNotNull(label, subtitle).joinToString(", ")
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Switch::class.java.name
+                    info.isCheckable = true
+                    info.isChecked = checked
+                }
+            }
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(12) })
             addView(track, LinearLayout.LayoutParams(d(46), d(26)))
             setOnClickListener {
@@ -814,35 +2003,50 @@ class ReaderSettingsActivity : Activity() {
     ): LinearLayout {
         val valTv = TextView(this).apply {
             text = valueText()
+            contentDescription = "$label, ${valueText()}"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(p.primaryText)
             gravity = Gravity.CENTER
             minWidth = d(40)
         }
-        fun roundBtn(sym: String, action: () -> Unit): TextView = TextView(this).apply {
+        fun roundBtn(sym: String, description: String, action: () -> Unit): TextView = android.widget.Button(this).apply {
             text = sym
             textSize = 18f
             gravity = Gravity.CENTER
+            contentDescription = description
+            setPadding(0, 0, 0, 0)
+            minWidth = d(48)
+            minHeight = d(48)
             setTextColor(p.primaryText)
             background = UiTheme.circle(p.inlineHighlightBg)
             setOnClickListener {
                 action()
                 valTv.text = valueText()
+                valTv.contentDescription = "$label, ${valueText()}"
             }
         }
-        return LinearLayout(this).apply {
+        val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
+            addView(roundBtn("−", tr("Зменшити: $label", "Decrease $label"), onMinus), LinearLayout.LayoutParams(d(48), d(48)).apply { rightMargin = d(8) })
+            addView(roundBtn("+", tr("Збільшити: $label", "Increase $label"), onPlus), LinearLayout.LayoutParams(d(48), d(48)))
+        }
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        return LinearLayout(this).apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(11), d(14), d(11))
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
                 setTextColor(p.primaryText)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(valTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(10) })
-            addView(roundBtn("−", onMinus), LinearLayout.LayoutParams(d(32), d(32)).apply { rightMargin = d(8) })
-            addView(roundBtn("+", onPlus), LinearLayout.LayoutParams(d(32), d(32)))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+               else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(controls, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
         }
     }
 
@@ -851,20 +2055,54 @@ class ReaderSettingsActivity : Activity() {
         subtitle: String? = null,
         currentLabel: () -> String,
         options: List<Pair<String, String>>,
+        selectedKey: (() -> String)? = null,
+        itemIcon: ((String) -> Int)? = null,
+        tintItemIcon: (String) -> Boolean = { true },
+        itemSample: String? = null,
         itemTypeface: ((String) -> Typeface)? = null,
         currentTypeface: (() -> Typeface)? = null,
+        unavailableItems: List<IconMenuItem> = emptyList(),
         onPicked: (String) -> Unit,
     ): LinearLayout {
-        val chipTv = TextView(this).apply {
-            text = "${currentLabel()} ⌄"
+        val stacked = resources.configuration.fontScale >= 1.3f || resources.configuration.screenWidthDp < 360
+        val row = LinearLayout(this)
+        val value = TextView(this).apply {
+            text = currentLabel()
             textSize = 13f
             setTextColor(p.primaryText)
+            if (!stacked) {
+                maxWidth = d(resources.configuration.screenWidthDp / 2).coerceAtLeast(d(72))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            currentTypeface?.invoke()?.let { typeface = it }
+        }
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             background = UiTheme.rounded(p.inlineHighlightBg, d(10).toFloat())
             setPadding(d(12), d(7), d(12), d(7))
-            currentTypeface?.invoke()?.let { typeface = it }
+            addView(value, if (stacked) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                else LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_chevron_down)
+                setColorFilter(p.primaryText)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(d(16), d(16)).apply { marginStart = d(6) })
+        }
+        fun updateDescription() {
+            row.contentDescription = listOfNotNull(label, currentLabel(), subtitle).joinToString(", ")
+        }
+        fun pick(key: String) {
+            onPicked(key)
+            value.text = currentLabel()
+            currentTypeface?.invoke()?.let { value.typeface = it }
+            updateDescription()
         }
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(TextView(context).apply {
                 text = label
                 textSize = 15f
@@ -879,45 +2117,54 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        return row.apply {
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = d(48)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                }
+            }
             setPadding(d(16), d(12), d(14), d(12))
-            addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(chipTv)
+            addView(textCol, if (stacked) LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) }
+                else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
+            addView(chip, LinearLayout.LayoutParams(if (stacked) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT))
+            updateDescription()
             setOnClickListener {
-                val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
-                    .setTitle(label)
-                if (itemTypeface != null) {
-                    val adapter = object : BaseAdapter() {
-                        override fun getCount(): Int = options.size
-                        override fun getItem(position: Int): Pair<String, String> = options[position]
-                        override fun getItemId(position: Int): Long = position.toLong()
-                        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                            val tv = (convertView as? TextView) ?: TextView(this@ReaderSettingsActivity).apply {
-                                textSize = 16f
-                                setTextColor(p.primaryText)
-                                setPadding(d(24), d(14), d(24), d(14))
-                            }
-                            val (key, textLabel) = options[position]
-                            tv.text = textLabel
-                            tv.typeface = itemTypeface(key)
-                            return tv
-                        }
-                    }
-                    builder.setAdapter(adapter) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                        currentTypeface?.invoke()?.let { chipTv.typeface = it }
-                    }
+                val selected = selectedKey?.invoke() ?: options.firstOrNull { it.second == currentLabel() }?.first
+                if (itemIcon != null || unavailableItems.isNotEmpty()) {
+                    UiTheme.showIconMenuDialog(
+                        this@ReaderSettingsActivity,
+                        prefs.theme,
+                        label,
+                        options.map { (key, title) ->
+                            IconMenuItem(
+                                iconRes = itemIcon?.invoke(key) ?: R.drawable.ic_settings,
+                                tintIcon = tintItemIcon(key),
+                                title = title,
+                                subtitle = itemSample,
+                                checked = selected?.let { it == key },
+                                subtitleTypeface = itemTypeface?.invoke(key),
+                            ) { pick(key) }
+                        } + unavailableItems.map { it.copy(enabled = false) },
+                        cancelLabel = tr("Скасувати", "Cancel"),
+                        singleChoice = true,
+                    )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    builder.setItems(labels) { _, which ->
-                        onPicked(options[which].first)
-                        chipTv.text = "${currentLabel()} ⌄"
-                    }
+                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
+                        .setTitle(label)
+                        .setSingleChoiceItems(labels, options.indexOfFirst { it.first == selected }) { dialog, which ->
+                            dialog.dismiss()
+                            pick(options[which].first)
+                        }
+                        .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    UiTheme.showThemedDialog(builder, prefs.theme)
                 }
-                UiTheme.showThemedDialog(builder, prefs.theme)
             }
         }
     }
@@ -926,6 +2173,7 @@ class ReaderSettingsActivity : Activity() {
         label: String,
         subtitle: String? = null,
         trailing: String,
+        addon: OnnxAddonId? = null,
         onClick: () -> Unit,
     ): LinearLayout {
         val textCol = LinearLayout(this).apply {
@@ -944,18 +2192,63 @@ class ReaderSettingsActivity : Activity() {
                 })
             }
         }
-        return LinearLayout(this).apply {
+        val action = TextView(this).apply {
+            text = trailing
+            textSize = 14f
+            setTextColor(p.accentBlue)
+        }
+        var hasActiveDownload = false
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(16), d(13), d(16), d(13))
             addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
-            addView(TextView(context).apply {
-                text = trailing
-                textSize = 14f
-                setTextColor(p.accentBlue)
-            })
-            setOnClickListener { onClick() }
+            addView(action)
+            minimumHeight = d(48)
+            isFocusable = true
+            setOnClickListener {
+                if (hasActiveDownload) showDownloadDetails()
+                else if (addon == null || canRequestAddonDownload(addon)) onClick()
+            }
         }
+        if (addon != null) {
+            row.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            row.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            textCol.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            action.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val horizontalText = textCol.layoutParams
+            val horizontalAction = action.layoutParams
+            val stackedText = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            val stackedAction = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) }
+            addonDownloadRows[addon] = {
+                val downloadState = ModelDownloadService.addonDownloadState(this, addon)
+                hasActiveDownload = downloadState == AddonDownloadState.DOWNLOADING
+                val cancelling = hasActiveDownload && ModelDownloadService.status?.cancelling == true
+                val state = when (downloadState) {
+                    AddonDownloadState.AVAILABLE -> trailing
+                    AddonDownloadState.QUEUED -> tr("У черзі", "Queued")
+                    AddonDownloadState.DOWNLOADING -> if (cancelling) tr("Скасування…", "Cancelling…") else tr("Завантажується", "Downloading")
+                    AddonDownloadState.INSTALLED -> tr("Встановлено", "Installed")
+                }
+                val actionable = downloadState == AddonDownloadState.AVAILABLE
+                val compact = actionable && resources.configuration.fontScale < 1.3f && resources.configuration.screenWidthDp >= 360
+                val orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (row.orientation != orientation) {
+                    row.orientation = orientation
+                    textCol.layoutParams = if (compact) horizontalText else stackedText
+                    action.layoutParams = if (compact) horizontalAction else stackedAction
+                }
+                if (action.text.toString() != state) action.text = state
+                row.isEnabled = actionable || hasActiveDownload
+                row.isClickable = actionable || hasActiveDownload
+                action.setTextColor(if (actionable) p.accentBlue else p.secondaryText)
+                val description = listOfNotNull(label, subtitle, state.removeSuffix(" ›"),
+                    if (hasActiveDownload) tr("Деталі завантаження", "Download details") else null).joinToString(", ")
+                if (row.contentDescription != description) row.contentDescription = description
+            }
+            addonDownloadRows.getValue(addon).invoke()
+        }
+        return row
     }
 
     private fun quickColorRow(): LinearLayout {
@@ -1009,11 +2302,23 @@ class ReaderSettingsActivity : Activity() {
     }
 
     companion object {
+        private const val REQ_IMPORT_STRESS_ONNX = 9401
+        private const val REQ_IMPORT_VOICE_ENCODER_ONNX = 9402
+        private const val REQ_CLONE_WAV = 9403
+        private const val REQ_IMPORT_LITERT = 9404
                 const val EXTRA_TAB_INDEX = "tab_index"
         const val EXTRA_AS_SHEET = "as_sheet"
+        private const val STATE_TAB_SCROLL_POSITIONS = "tab_scroll_positions"
+        private const val STATE_SHEET_EXPANDED = "sheet_expanded"
         private const val STATE_TAB_INDEX = "state_tab_index"
 
         private val fontCache = ConcurrentHashMap<String, Typeface>()
+
+        private fun platformFontKey(familyKey: String): String = when {
+            familyKey.contains("SERIF") -> "SERIF"
+            familyKey.contains("MONO") -> "MONO"
+            else -> "SANS"
+        }
 
         fun resolveFontAsset(
             context: Context,
@@ -1034,9 +2339,9 @@ class ReaderSettingsActivity : Activity() {
                 try {
                     Typeface.createFromAsset(context.applicationContext.assets, assetName)
                 } catch (_: Throwable) {
-                    val fb = when {
-                        familyKey.contains("SERIF") -> Typeface.SERIF
-                        familyKey.contains("MONO") -> Typeface.MONOSPACE
+                    val fb = when (platformFontKey(familyKey)) {
+                        "SERIF" -> Typeface.SERIF
+                        "MONO" -> Typeface.MONOSPACE
                         else -> Typeface.SANS_SERIF
                     }
                     if (bold) Typeface.create(fb, Typeface.BOLD) else fb

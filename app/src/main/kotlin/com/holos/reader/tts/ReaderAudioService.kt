@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -27,6 +26,7 @@ import com.holos.reader.R
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.ReaderActivity
+import com.holos.reader.util.BitmapDecode
 
 /**
  * Foreground Media Playback Service (pure framework Android, zero-AndroidX):
@@ -47,7 +47,8 @@ class ReaderAudioService : Service() {
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                activeController?.pauseIfPlaying()
+                pausedByFocusLoss = false
+                activeController?.pauseIfPlaying(immediate = true)
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
             }
@@ -58,7 +59,7 @@ class ReaderAudioService : Service() {
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 pausedByFocusLoss = false
-                activeController?.pauseIfPlaying()
+                activeController?.pauseIfPlaying(immediate = true)
                 releaseWakeLock()
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
@@ -68,7 +69,7 @@ class ReaderAudioService : Service() {
                 val ctrl = activeController
                 if (ctrl != null && ctrl.isPlaying && !ctrl.isPaused) {
                     pausedByFocusLoss = true
-                    ctrl.pauseIfPlaying()
+                    ctrl.pauseIfPlaying(immediate = true)
                     updateMediaSessionState()
                     updateNotification(currentTitle, currentSubtitle)
                 }
@@ -107,9 +108,13 @@ class ReaderAudioService : Service() {
                 override fun onPlay() {
                     val ctrl = activeController
                     if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
-                        requestAudioFocus()
-                        ctrl.togglePause()
-                        acquireWakeLock()
+                        if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                            ctrl.resumeIfPaused()
+                            acquireWakeLock()
+                        } else {
+                            ctrl.pauseIfPlaying()
+                            releaseWakeLock()
+                        }
                         updateMediaSessionState()
                         updateNotification(currentTitle, currentSubtitle)
                     }
@@ -156,10 +161,19 @@ class ReaderAudioService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE_PAUSE -> {
-                val nowPaused = activeController?.togglePause() == true
-                if (nowPaused) releaseWakeLock() else {
-                    requestAudioFocus()
-                    acquireWakeLock()
+                val ctrl = activeController
+                if (ctrl != null && ctrl.isPlaying) {
+                    if (ctrl.isPaused) {
+                        if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                            ctrl.resumeIfPaused()
+                            acquireWakeLock()
+                        } else {
+                            releaseWakeLock()
+                        }
+                    } else {
+                        ctrl.pauseIfPlaying()
+                        releaseWakeLock()
+                    }
                 }
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
@@ -182,6 +196,20 @@ class ReaderAudioService : Service() {
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
             }
+            ACTION_RESUME -> {
+                val ctrl = activeController
+                if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
+                    if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        ctrl.resumeIfPaused()
+                        acquireWakeLock()
+                    } else {
+                        ctrl.pauseIfPlaying()
+                        releaseWakeLock()
+                    }
+                    updateMediaSessionState()
+                    updateNotification(currentTitle, currentSubtitle)
+                }
+            }
             ACTION_STOP -> {
                 activeController?.stop()
                 abandonAudioFocus()
@@ -202,20 +230,39 @@ class ReaderAudioService : Service() {
                 if (intent?.hasExtra(EXTRA_DUR_MS) == true) currentDurationMs = intent.getLongExtra(EXTRA_DUR_MS, 0L)
                 if (intent?.hasExtra(EXTRA_SPEED) == true) currentSpeed = intent.getFloatExtra(EXTRA_SPEED, 1.0f)
 
-                requestAudioFocus()
-                acquireWakeLock()
                 updateMediaSessionMetadata(currentTitle, currentSubtitle)
-                updateMediaSessionState()
                 val notif = buildNotification(currentTitle, currentSubtitle)
+                var fgOk = false
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
                     } else {
                         startForeground(NOTIF_ID, notif)
                     }
+                    fgOk = true
                 } catch (e: Exception) {
                     Log.w(TAG, "startForeground failed", e)
                     stopSelf()
+                }
+                val sessionGen = intent?.getLongExtra(EXTRA_SESSION_GEN, 0L) ?: 0L
+                if (fgOk) {
+                    if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        acquireWakeLock()
+                        if (sessionGen > 0L) {
+                            activeController?.onAudioFocusGranted(sessionGen)
+                        }
+                    } else {
+                        if (sessionGen > 0L) {
+                            activeController?.onAudioFocusDenied(sessionGen)
+                        } else {
+                            activeController?.pauseIfPlaying()
+                        }
+                        releaseWakeLock()
+                    }
+                    updateMediaSessionState()
+                    updateNotification(currentTitle, currentSubtitle)
+                } else if (sessionGen > 0L) {
+                    activeController?.onAudioFocusDenied(sessionGen)
                 }
             }
         }
@@ -240,9 +287,9 @@ class ReaderAudioService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun requestAudioFocus() {
-        val am = audioManager ?: return
-        try {
+    private fun requestAudioFocus(): Int {
+        val am = audioManager ?: return AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        return try {
             if (focusRequest == null) {
                 focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(
@@ -254,9 +301,10 @@ class ReaderAudioService : Service() {
                     .setOnAudioFocusChangeListener(focusChangeListener)
                     .build()
             }
-            focusRequest?.let { am.requestAudioFocus(it) }
+            focusRequest?.let { am.requestAudioFocus(it) } ?: AudioManager.AUDIOFOCUS_REQUEST_FAILED
         } catch (e: Exception) {
             Log.w(TAG, "AudioFocus request failed", e)
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
     }
 
@@ -277,9 +325,8 @@ class ReaderAudioService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(4 * 60 * 60 * 1000L) // 4h safety ceiling
-            }
+            // Renew the 4h safety ceiling on playback refreshes (setReferenceCounted(false)) so long sessions never hit a gap.
+            wakeLock?.acquire(4 * 60 * 60 * 1000L)
         } catch (e: Exception) {
             Log.w(TAG, "WakeLock acquire failed", e)
         }
@@ -300,7 +347,7 @@ class ReaderAudioService : Service() {
             val db = BookDatabase(this)
             val rec = db.getBook(bid) ?: return null
             val cf = db.getCoverFile(rec) ?: return null
-            BitmapFactory.decodeFile(cf.absolutePath)?.also { cachedCoverBitmap = it }
+            BitmapDecode.decodeFileBounded(cf.absolutePath, 256)?.also { cachedCoverBitmap = it }
         } catch (_: Exception) {
             null
         }
@@ -447,7 +494,9 @@ class ReaderAudioService : Service() {
         const val ACTION_PREV = "com.holos.reader.ACTION_PREV"
         const val ACTION_NEXT = "com.holos.reader.ACTION_NEXT"
                 const val ACTION_REFRESH = "com.holos.reader.ACTION_REFRESH"
+        const val ACTION_RESUME = "com.holos.reader.ACTION_RESUME"
         const val ACTION_STOP = "com.holos.reader.ACTION_STOP"
+        const val EXTRA_SESSION_GEN = "session_gen"
         const val EXTRA_TITLE = "title"
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_ALBUM = "album"
@@ -490,6 +539,7 @@ class ReaderAudioService : Service() {
             positionMs: Long = 0L,
             durationMs: Long = 0L,
             speed: Float = 1.0f,
+            sessionGen: Long = 0L,
         ) {
             val intent = Intent(context, ReaderAudioService::class.java).apply {
                 action = ACTION_START
@@ -500,6 +550,7 @@ class ReaderAudioService : Service() {
                 putExtra(EXTRA_POS_MS, positionMs)
                 putExtra(EXTRA_DUR_MS, durationMs)
                 putExtra(EXTRA_SPEED, speed)
+                if (sessionGen > 0L) putExtra(EXTRA_SESSION_GEN, sessionGen)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -509,6 +560,21 @@ class ReaderAudioService : Service() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to start foreground service", e)
+                if (sessionGen > 0L) {
+                    activeController?.onAudioFocusDenied(sessionGen)
+                }
+            }
+        }
+
+        fun requestResume(context: Context) {
+            val intent = Intent(context, ReaderAudioService::class.java).apply {
+                action = ACTION_RESUME
+            }
+            try {
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to request audio focus resume", e)
+                activeController?.pauseIfPlaying()
             }
         }
 

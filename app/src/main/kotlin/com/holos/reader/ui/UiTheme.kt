@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,10 +13,12 @@ import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -48,6 +51,10 @@ data class IconMenuItem(
     val title: String,
     val subtitle: String? = null,
     val checked: Boolean? = null,
+    val subtitleTypeface: Typeface? = null,
+    val tintIcon: Boolean = true,
+    val enabled: Boolean = true,
+    val disabledExplanation: String? = null,
     val onClick: () -> Unit,
 )
 
@@ -252,8 +259,23 @@ object UiTheme {
     }
 
     fun showThemedDialog(builder: AlertDialog.Builder, theme: ReaderTheme): AlertDialog {
+        return showThemedDialog(builder.create(), theme)
+    }
+
+    internal fun modalDimAmount(theme: ReaderTheme): Float = if (palette(theme).isDark) 0.58f else 0.46f
+
+    /** Match the native modal dim for sheets drawn inside the reader, without tinting their content. */
+    internal fun modalScrimColor(theme: ReaderTheme): Int =
+        Color.argb((modalDimAmount(theme) * 255f + 0.5f).toInt(), 0, 0, 0)
+
+    fun showThemedDialog(dialog: AlertDialog, theme: ReaderTheme): AlertDialog {
         val p = palette(theme)
-        val dialog = builder.create()
+        // Let the WindowManager own the dim layer, including nested dialogs and Back/outside
+        // dismissal. A view in the dialog would tint the foreground and outlive nested windows.
+        dialog.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(modalDimAmount(theme))
+        }
         dialog.show()
         val dp = dialog.context.resources.displayMetrics.density
         dialog.window?.setBackgroundDrawable(
@@ -273,6 +295,8 @@ object UiTheme {
         theme: ReaderTheme,
         title: String,
         items: List<IconMenuItem>,
+        cancelLabel: String? = null,
+        singleChoice: Boolean = false,
     ): AlertDialog {
         val p = palette(theme)
         val dp = activity.resources.displayMetrics.density
@@ -287,6 +311,7 @@ object UiTheme {
 
         col.addView(TextView(activity).apply {
             text = title
+            isAccessibilityHeading = true
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(p.primaryText)
@@ -294,40 +319,75 @@ object UiTheme {
         })
 
         items.forEachIndexed { idx, item ->
+            val detail = listOfNotNull(item.subtitle, item.disabledExplanation.takeIf { !item.enabled })
+                .filter(String::isNotBlank).joinToString("\n").takeIf(String::isNotBlank)
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(d(8), d(12), d(8), d(12))
                 val out = TypedValue()
-                if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
+                if (item.enabled && activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
                     setBackgroundResource(out.resourceId)
                 }
-                setOnClickListener {
-                    dialog.dismiss()
-                    item.onClick()
+                isEnabled = item.enabled
+                isFocusable = true
+                isScreenReaderFocusable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                contentDescription = listOfNotNull(item.title, detail).joinToString(", ")
+                if (item.enabled) {
+                    setOnClickListener {
+                        dialog.dismiss()
+                        item.onClick()
+                    }
+                }
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.className = when {
+                            item.checked == null -> android.widget.Button::class.java.name
+                            singleChoice -> android.widget.RadioButton::class.java.name
+                            else -> android.widget.CheckBox::class.java.name
+                        }
+                        item.checked?.let { checked ->
+                            info.isCheckable = true
+                            info.isChecked = checked
+                        }
+                        if (!item.enabled) {
+                            info.isEnabled = false
+                            info.isClickable = false
+                            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+                        }
+                    }
                 }
             }
 
             val iconBox = ImageView(activity).apply {
                 setImageResource(item.iconRes)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(d(7), d(7), d(7), d(7))
                 background = rounded(p.cardBg, d(10).toFloat())
-                setColorFilter(if (item.checked == true) p.accentBlue else p.primaryText)
+                if (item.tintIcon) setColorFilter(when {
+                    !item.enabled -> p.secondaryText
+                    item.checked == true -> p.accentBlue
+                    else -> p.primaryText
+                })
             }
             row.addView(iconBox, LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(12) })
 
             val textCol = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(TextView(activity).apply {
                     text = item.title
                     textSize = 15f
-                    setTextColor(p.primaryText)
+                    setTextColor(if (item.enabled) p.primaryText else p.secondaryText)
                 })
-                if (!item.subtitle.isNullOrBlank()) {
+                if (detail != null) {
                     addView(TextView(activity).apply {
-                        text = item.subtitle
-                        textSize = 12f
+                        text = detail
+                        textSize = if (item.subtitleTypeface != null) 14f else 12f
+                        item.subtitleTypeface?.let { typeface = it }
                         setTextColor(p.secondaryText)
                         setPadding(0, d(2), 0, 0)
                     })
@@ -338,9 +398,10 @@ object UiTheme {
             if (item.checked != null) {
                 val checkIv = ImageView(activity).apply {
                     setImageResource(R.drawable.ic_check)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setColorFilter(if (item.checked) p.accentBlue else p.mutedText)
-                    alpha = if (item.checked) 1f else 0.25f
+                    alpha = if (item.checked) 1f else 0f
                 }
                 row.addView(checkIv, LinearLayout.LayoutParams(d(20), d(20)).apply { leftMargin = d(8) })
             }
@@ -356,6 +417,7 @@ object UiTheme {
 
         val scroll = ScrollView(activity).apply { addView(col) }
         val builder = dialogBuilder(activity, theme).setView(scroll)
+        if (cancelLabel != null) builder.setNegativeButton(cancelLabel, null)
         dialog = showThemedDialog(builder, theme)
         return dialog
     }
@@ -389,11 +451,12 @@ object UiTheme {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(p.primaryText)
         })
+        val installedVersion = com.holos.reader.update.GitHubUpdater.installedVersionName(activity)
         col.addView(TextView(activity).apply {
             text = if (en) {
-                "Version 5.1.0 · Offline EPUB 3 Reader & Ukrainian ONNX Neural TTS"
+                "Version $installedVersion · Offline EPUB Reader & Ukrainian Neural TTS"
             } else {
-                "Версія 5.1.0 · Офлайн EPUB 3 читалка та українська ONNX-озвучка"
+                "Версія $installedVersion · Офлайн EPUB-читалка та українська нейромережева озвучка"
             }
             textSize = 13f
             setTextColor(p.secondaryText)
@@ -460,6 +523,7 @@ object UiTheme {
         drawableRes: Int,
         padDp: Int = 8,
         tagName: String = "tb_icon",
+        description: String? = null,
         onClick: (() -> Unit)? = null,
     ): ImageView {
         val dp = context.resources.displayMetrics.density
@@ -469,7 +533,12 @@ object UiTheme {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(pad, pad, pad, pad)
             tag = tagName
+            contentDescription = description
+            tooltipText = description
             if (onClick != null) {
+                isFocusable = true
+                minimumWidth = (48 * dp).toInt()
+                minimumHeight = (48 * dp).toInt()
                 val out = TypedValue()
                 if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, out, true)) {
                     setBackgroundResource(out.resourceId)

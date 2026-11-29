@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <application android:allowBackup="false" tools:replace="android:allowBackup">
+        <service
+            android:name="com.holos.reader.tts.ModelDownloadService"
+            android:foregroundServiceType="dataSync" />
+        <service
+            android:name="com.holos.reader.tts.ReaderAudioService"
+            android:foregroundServiceType="mediaPlayback" />
+        <service android:name=".tts.HolosTtsService" android:enabled="false" />
+    </application>
+</manifest>

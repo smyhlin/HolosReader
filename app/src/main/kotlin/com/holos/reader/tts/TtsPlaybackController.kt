@@ -4,8 +4,35 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UserStressOverrides
+import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.PreparedStressPart
+import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderAdaptivePlan
+import com.holos.reader.remote.ReaderFlashSrProfile
+import com.holos.reader.remote.READER_FLASH_SR_RATE
+import com.holos.reader.remote.needsFlashSrChoice
+import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderContextualStressProfile
+import com.holos.reader.remote.ReaderContextualStressSession
+import com.holos.reader.remote.contextualPronunciationRevision
+import com.holos.reader.remote.ReaderEmotionBlock
+import com.holos.reader.remote.ReaderEmotionCache
+import com.holos.reader.remote.ReaderEmotionClient
+import com.holos.reader.remote.ReaderEmotionProfile
+import com.holos.reader.remote.EMOTION_LAB_RATE
+import com.holos.reader.remote.emotionSpeedMilli
+import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.requirePreparedText
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.BionicTextHelper
 import java.io.File
@@ -15,7 +42,11 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -30,14 +61,16 @@ import java.util.concurrent.atomic.AtomicLong
  * - Supports real pre-rendered offline chapter WAV playback (zero ONNX CPU usage) with `.idx` sync.
  * - Supports true A–B block loop ([setAbLoop] / [clearAbLoop]).
  */
-class TtsPlaybackController(context: Context) {
+class TtsPlaybackController(context: Context) : AutoCloseable {
 
     interface Listener {
         fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String)
         fun onActiveBlockChanged(blockIndex: Int)
         fun onActiveWordChanged(blockIndex: Int, wordStart: Int, wordEnd: Int) {}
-        fun onChapterFinished()
+        fun onChapterFinished(stopForSleepTimer: Boolean = false)
         fun onError(message: String)
+        /** Pause lasted long enough that the current paragraph should be spoken again. */
+        fun onLongResumeRewind(generation: Long) {}
     }
 
     data class OfflineBlockIndex(
@@ -63,12 +96,31 @@ class TtsPlaybackController(context: Context) {
 
     @Volatile
     private var activeCancel: AtomicBoolean? = null
+    @Volatile private var activeRemote: ReaderRequestCancellation? = null
     private val pausedFlag = AtomicBoolean(false)
+    private val pauseLock = ReentrantLock()
+    private val pauseChanged = pauseLock.newCondition()
+    private val listeningPrefs = ReaderPreferences(appContext)
+    @Volatile private var pausedAtElapsedMs = 0L
+    // Gain and the first-play flag are protected by trackLock.
+    private var trackHasPlayed = false
+    private var trackWaitingForPcm = false
+    private var edgeFrom = 1f
+    private var edgeTo = 1f
+    private var edgeGain = 1f
+    private var edgeStartedAt = 0L
+    private var lastAppliedGain = -1f
     private val playingFlag = AtomicBoolean(false)
-    private val sleepDeadlineMs = AtomicLong(0L)
+    private val sleepTracker = SleepDeadlineTracker()
     private val sleepAtChapterEnd = AtomicBoolean(false)
     private val activeBlock = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    @Volatile private var diagnosticSystemSession = 0L
+    private val producedSamplesAtomic = AtomicLong(0L)
+    @Volatile private var sessionStartMs: Long = 0L
+    @Volatile private var perfModeTag: String = "LIVE"
+    @Volatile private var perfEmotionOn: Boolean = false
+    @Volatile private var perfFlashSrOn: Boolean = false
 
     // True A-B loop bounds (inclusive block indices; -1 = disabled)
     @Volatile
@@ -110,32 +162,134 @@ class TtsPlaybackController(context: Context) {
         abLoopEnd = -1
     }
 
+    private val sleepScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "HolosSleepDeadline").apply { isDaemon = true }
+    }
+    @Volatile
+    private var sleepFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    internal val focusGate = PlaybackFocusGate()
+    val currentSessionGeneration: Long get() = sessionGen.get()
+
+    fun onAudioFocusGranted(generation: Long) {
+        focusGate.onFocusGranted(generation)
+    }
+
+    fun onAudioFocusDenied(generation: Long) {
+        if (focusGate.onFocusDenied(generation) && sessionGen.get() == generation) {
+            activeCancel?.set(true)
+            activeRemote?.disconnect()
+            playingFlag.set(false)
+            pausedFlag.set(false)
+            signalPauseWaiters()
+            listener?.onPlaybackStateChanged(
+                false,
+                false,
+                AppStrings.t(appContext, "Не вдалося отримати аудіофокус", "Audio focus denied"),
+            )
+        }
+    }
+
+    private fun cancelScheduledSleep() {
+        sleepFuture?.cancel(false)
+        sleepFuture = null
+    }
+
+    private fun scheduleSleepDeadline(gen: Long, sessionCancel: AtomicBoolean) {
+        cancelScheduledSleep()
+        if (!sleepTracker.hasActiveDeadline()) return
+        val delayMs = sleepTracker.remainingMs()
+        sleepFuture = sleepScheduler.schedule({
+            if (sessionGen.get() == gen && !sessionCancel.get()) {
+                handleSleepExpiry(sessionCancel)
+            }
+        }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
     fun setSleepTimerMinutes(minutes: Int) {
         sleepAtChapterEnd.set(false)
-        sleepDeadlineMs.set(
-            if (minutes <= 0) 0L else System.currentTimeMillis() + minutes * 60_000L
-        )
+        sleepTracker.setMinutes(minutes)
+        val cancel = activeCancel
+        if (minutes > 0 && cancel != null && playingFlag.get()) {
+            scheduleSleepDeadline(sessionGen.get(), cancel)
+        } else {
+            cancelScheduledSleep()
+        }
     }
 
     fun setSleepAtChapterEnd(enabled: Boolean) {
-        sleepDeadlineMs.set(0L)
+        sleepTracker.clear()
+        cancelScheduledSleep()
         sleepAtChapterEnd.set(enabled)
+    }
+
+    private fun handleSleepExpiry(sessionCancel: AtomicBoolean): Boolean {
+        if (!sleepTracker.consumeIfExpired()) return false
+        cancelScheduledSleep()
+        sessionCancel.set(true)
+        if (activeCancel === sessionCancel) activeRemote?.disconnect()
+        playingFlag.set(false)
+        pausedFlag.set(false)
+        signalPauseWaiters()
+        synchronized(trackLock) {
+            try {
+                currentTrack?.pause()
+                currentTrack?.flush()
+            } catch (_: Exception) {}
+        }
+        listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
+        return true
     }
 
     fun startFrom(
         blocks: List<ReaderBlock>,
         startBlockIndex: Int,
         offlineWavFile: File? = null,
-    ) {
+        requireFocusGrant: Boolean = false,
+        remoteCacheBook: Pair<String, Int>? = null,
+    ): Long {
+        val startingSettings = ReaderServerSettings(appContext)
+        val startingEndpoint = startingSettings.forNarration()
+        if (remoteCacheBook == null || startingSettings.privateCacheSelection(startingEndpoint) == null) {
+            if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
+                listener?.onError(contextualStressRemoteNotAvailable())
+                return 0L
+            }
+            if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
+                listener?.onError(flashRemoteNotAvailable())
+                return 0L
+            }
+            if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
+                startingSettings.emotionFor(startingEndpoint) == null) {
+                listener?.onError(emotionRemoteNotAvailable())
+                return 0L
+            }
+            if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
+                listener?.onError(adaptiveRemoteNotAvailable())
+                return 0L
+            }
+        }
+        internalPreviewAudio.bookPlaybackRequested()
         stop()
-        if (blocks.isEmpty()) return
+        if (blocks.isEmpty()) return 0L
+        if (sleepTracker.consumeIfExpired()) {
+            listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
+            return 0L
+        }
 
         val gen = sessionGen.incrementAndGet()
         val sessionCancel = AtomicBoolean(false)
         activeCancel = sessionCancel
+        val remoteCancellation = ReaderRequestCancellation { !isCurrent(gen, sessionCancel) }
+        activeRemote = remoteCancellation
+        focusGate.beginSession(gen, requireFocusGrant)
         pausedFlag.set(false)
         playingFlag.set(true)
+        scheduleSleepDeadline(gen, sessionCancel)
 
+        sessionStartMs = SystemClock.elapsedRealtime()
+        producedSamplesAtomic.set(0L)
+        val diagnosticSession = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+        if (TtsDiagnostics.ENABLED) diagnosticSystemSession = diagnosticSession
         val startIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
         listener?.onPlaybackStateChanged(
             isPlaying = true,
@@ -144,34 +298,118 @@ class TtsPlaybackController(context: Context) {
         )
 
         val bootstrap = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
+            if (!isCurrent(gen, sessionCancel) || handleSleepExpiry(sessionCancel)) {
+                return@Thread
+            }
+            if (TtsDiagnostics.ENABLED) {
+                TtsDiagnostics.startSystemSampler(appContext, diagnosticSession) {
+                    isCurrent(gen, sessionCancel) && playingFlag.get()
+                }
+            }
             val prefs = ReaderPreferences(appContext)
             val speed = prefs.speechSpeed
 
-            // Check if a valid pre-rendered offline WAV + .idx exists for this exact chapter & voice config
-            val idxFile = offlineWavFile?.let { File(it.path + ".idx") }
-            val offlineIndex = if (offlineWavFile != null && offlineWavFile.exists() && offlineWavFile.length() > 44L && idxFile != null && idxFile.exists()) {
-                readOfflineIndex(idxFile)
-            } else null
+            val spokenIds = NarrationPlan.spokenBlockIds(blocks)
+            if (spokenIds.isEmpty() || spokenIds.none { it >= startIdx }) {
+                if (isCurrent(gen, sessionCancel)) {
+                    playingFlag.set(false)
+                    listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Немає тексту для озвучення", "No text to read"))
+                }
+                return@Thread
+            }
+            val remoteSettings = ReaderServerSettings(appContext)
+            val remote = remoteSettings.forNarration()
+            val flashBlocked = remoteSettings.needsFlashSrChoice(remote)
+            val emotion = remote?.let(remoteSettings::emotionFor)
+            val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
+            val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
+            val blocked = contextualStressBlocked || emotionBlocked || flashBlocked ||
+                remoteSettings.needsExplicitSingleVoice(remote)
+            val privateCache = remoteSettings.privateCacheSelection(remote).takeIf { blocked && remoteCacheBook != null }
+            val blockedMessage = {
+                when {
+                    privateCache != null -> AppStrings.t(appContext,
+                        "Власний голос або його рецепт недоступний. Виберіть голос у налаштуваннях озвучки.",
+                        "The private voice or its recipe is unavailable. Choose a voice in narration settings.")
+                    contextualStressBlocked -> contextualStressRemoteNotAvailable()
+                    emotionBlocked -> emotionRemoteNotAvailable()
+                    flashBlocked -> flashRemoteNotAvailable()
+                    else -> adaptiveRemoteNotAvailable()
+                }
+            }
+            if (blocked && privateCache == null) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(blockedMessage())
+                }
+                return@Thread
+            }
+            val contextualStress = remote?.let(remoteSettings::contextualStressFor)
+            val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
+            val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
+            val pronunciations = if (remote == null) null else try {
+                HolosEngineHolder.getRemotePronunciations(appContext)
+            } catch (_: Exception) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(AppStrings.t(appContext, "Не вдалося прочитати словник наголосів.", "Could not read the pronunciation dictionary."))
+                }
+                return@Thread
+            }
+            val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
+                val cachePlan = privateCache?.plan ?: adaptivePlan
+                val cacheFlash = privateCache?.flash ?: remoteFlashSr
+                val cacheEmotion = privateCache?.emotion ?: emotion
+                val cacheStress = privateCache?.stress ?: contextualStress
+                if (cacheEmotion != null && !cacheEmotion.paragraphPacing) ReaderEmotionCache(
+                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
+                    emotionSpeedMilli(speed), blocks, cacheEmotion, cachePlan, checkNotNull(primary),
+                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
+                ).find() else ReaderChapterCache(
+                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
+                    cachePlan.takeIf { cacheFlash == null }, cacheFlash,
+                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
+                    emotionPacing = cacheEmotion?.takeIf { it.paragraphPacing },
+                ).find()
+            }.getOrNull() else null
+            for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
+                val readLease = OfflineStorageManager.acquireRead(cachedFile)
+                if (readLease != null) {
+                    var handedOff = false
+                    try {
+                        val validated = OfflineAudioCache.validate(cachedFile, spokenIds)
+                        if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
+                            startOfflineWavPipeline(gen, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession)
+                            handedOff = true
+                            return@Thread
+                        }
+                    } finally {
+                        if (!handedOff) readLease.close()
+                    }
+                }
+            }
 
-            val useOfflineWav = offlineWavFile != null && !offlineIndex.isNullOrEmpty() &&
-                offlineIndex.any { it.blockIndex >= startIdx }
+            if (blocked) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(blockedMessage())
+                }
+                return@Thread
+            }
 
-            if (useOfflineWav) {
-                startOfflineWavPipeline(
-                    gen = gen,
-                    sessionCancel = sessionCancel,
-                    blocks = blocks,
-                    startIdx = startIdx,
-                    speed = speed,
-                    wavFile = offlineWavFile!!,
-                    index = offlineIndex!!,
+            if (remote != null) {
+                startRemotePipeline(
+                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
+                    checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary, contextualStress,
                 )
                 return@Thread
             }
 
             // Live ONNX streaming pipeline
-            val engine = try {
-                HolosEngineHolder.getEngine(appContext)
+            val engineLease = try {
+                traceTts(TtsTraceStage.ENGINE_ACQUIRE) { HolosEngineHolder.acquireEngineLease(appContext) }
             } catch (t: Throwable) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
@@ -182,7 +420,11 @@ class TtsPlaybackController(context: Context) {
                 }
                 return@Thread
             }
-            if (!isCurrent(gen, sessionCancel)) return@Thread
+            if (!isCurrent(gen, sessionCancel)) {
+                engineLease?.close()
+                return@Thread
+            }
+            val engine = engineLease?.engine
             if (engine == null) {
                 playingFlag.set(false)
                 listener?.onError(
@@ -196,7 +438,7 @@ class TtsPlaybackController(context: Context) {
             }
 
             val stressifier = try {
-                HolosEngineHolder.getStressifier(appContext)
+                traceTts(TtsTraceStage.STRESS_INIT) { HolosEngineHolder.getStressifier(appContext) }
             } catch (t: Throwable) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
@@ -205,17 +447,57 @@ class TtsPlaybackController(context: Context) {
                             (t.message ?: t.javaClass.simpleName)
                     )
                 }
+                engineLease.close()
                 return@Thread
             }
-            if (!isCurrent(gen, sessionCancel)) return@Thread
+            if (!isCurrent(gen, sessionCancel)) {
+                engineLease.close()
+                return@Thread
+            }
 
+            val voicePlan = AdaptiveVoicePlan.capture(appContext, prefs)
+            val roleEngines = try {
+                traceTts(TtsTraceStage.ADAPTIVE_ACQUIRE) { AdaptiveEngineSet.acquire(appContext, engine, voicePlan) }
+            } catch (t: Throwable) {
+                engineLease.close()
+                if (isCurrent(gen, sessionCancel)) {
+                    playingFlag.set(false)
+                    listener?.onError(t.message ?: t.javaClass.simpleName)
+                }
+                return@Thread
+            }
             val customDir = HolosEngineHolder.getCustomVoicesDir(appContext)
-            val defaultVoice = prefs.selectedVoice?.takeIf {
-                it.startsWith(CustomVoiceLoader.CUSTOM_PREFIX) || it in engine.voices
-            } ?: engine.voices.firstOrNull()
+            val flashSrLease = if (roleEngines.hasHolos) {
+                traceTts(TtsTraceStage.FLASHSR_ACQUIRE) { HolosEngineHolder.acquireFlashSrLease(appContext) }
+            } else null
+            val liveEmotion = if (prefs.emotionPacingEnabled) {
+                LiveEmotionPacing(emotionWorker, { !isCurrent(gen, sessionCancel) }, diagnosticSession) { text ->
+                    try {
+                        val lease = traceTts(TtsTraceStage.EMOTION_ACQUIRE) { HolosEngineHolder.acquireEmotionLease(appContext) }
+                        lease?.use {
+                            if (isCurrent(gen, sessionCancel)) {
+                                traceTts(TtsTraceStage.EMOTION_CLASSIFY) { it.engine.classify(text) }
+                            } else null
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Live emotion inference failed", error)
+                        null
+                    }
+                }
+            } else null
+            val flashSr = flashSrLease?.engine
+            val releaseAllLeases = {
+                liveEmotion?.close()
+                flashSrLease?.close()
+                roleEngines.close()
+                engineLease.close()
+            }
+            val outputSampleRate = roleEngines.outputRate(flashSr != null)
+            val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
 
             val hasSpeakable = (startIdx until blocks.size).any { blocks[it].isSpeakable }
             if (!hasSpeakable) {
+                releaseAllLeases()
                 playingFlag.set(false)
                 if (isCurrent(gen, sessionCancel)) {
                     listener?.onChapterFinished()
@@ -232,33 +514,87 @@ class TtsPlaybackController(context: Context) {
             )
 
             // Producer: pre-synthesizes current + upcoming paragraphs ahead of playback (with A-B loop & per-block isolation)
+            perfModeTag = "LIVE"
+            perfEmotionOn = liveEmotion != null
+            perfFlashSrOn = flashSr != null
+            if (TtsDiagnostics.ENABLED) {
+                val flags = (if (flashSr != null) 1L else 0L) or
+                    (if (liveEmotion != null) 2L else 0L) or
+                    (if (prefs.contextualStressEnabled) 4L else 0L) or
+                    (if (voicePlan.enabled) 8L else 0L)
+                TtsDiagnostics.event(TtsTraceStage.RUN_CONFIG, a = 1L, b = flags, c = outputSampleRate.toLong())
+                val provider = when {
+                    HolosEngineHolder.activeAccelerator.startsWith("NNAPI") -> 1L
+                    HolosEngineHolder.activeAccelerator.startsWith("XNNPACK") -> 2L
+                    HolosEngineHolder.activeAccelerator.startsWith("CPU") -> 3L
+                    else -> 0L
+                }
+                TtsDiagnostics.event(TtsTraceStage.ENGINE_CONFIG, a = engine.modelId.ordinal.toLong(), b = provider, c = prefs.cpuThreads.toLong())
+            }
             val prod = Thread({
+                if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
                 try {
                     var i = startIdx
+                    var totalProducedFrames = 0L
+                    var loopIterationsWithoutSpeech = 0
                     while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                         val block = blocks[i]
                         if (block.isSpeakable) {
+                            val blockSynthStartMs = SystemClock.elapsedRealtime()
+                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(i)
+                            val pacing = liveEmotion?.readyEmotion(block.text)
+                            if (TtsDiagnostics.ENABLED && liveEmotion != null) {
+                                val decision = pacing?.id?.toLong() ?: if (liveEmotion.isUnavailable()) -2L else -1L
+                                val effectiveSpeed = HolosSafeSynthesizer.paceSpeed(speed, pacing)
+                                TtsDiagnostics.event(TtsTraceStage.EMOTION_PACING, i, a = decision,
+                                    b = (effectiveSpeed * 1000).toLong(),
+                                    c = (pacing?.pauseMs ?: HolosSafeSynthesizer.INTER_SENTENCE_PAUSE_MS).toLong())
+                            }
+                            if (liveEmotion != null && !roleEngines.hasHolos) {
+                                val loopStart = abLoopStart
+                                val loopEnd = abLoopEnd
+                                val end = loopEnd.takeIf { loopStart >= 0 && it >= loopStart } ?: blocks.lastIndex
+                                liveEmotion.prefetchNext(blocks, i, end) {
+                                    abLoopStart == loopStart && abLoopEnd == loopEnd
+                                }
+                            } else if (liveEmotion != null && totalProducedFrames > 0L) {
+                                // Aim past the next block so slow inference has time to finish.
+                                val end = abLoopEnd.takeIf { abLoopStart >= 0 && it >= i } ?: blocks.lastIndex
+                                val upcoming = blocks.subList(i + 1, end.coerceAtMost(blocks.lastIndex) + 1)
+                                    .asSequence()
+                                    .filter { it.isSpeakable }
+                                    .take(2)
+                                    .map { it.text }
+                                    .toList()
+                                liveEmotion.prefetch(upcoming.asReversed())
+                            }
                             var speechFrames = 0L
                             try {
-                                if (prefs.adaptiveVoicesEnabled) {
+                                if (voicePlan.enabled) {
                                     val segments = AdaptiveVoiceRouter.segmentParagraph(block.text)
                                     for ((segIdx, seg) in segments.withIndex()) {
                                         if (!isCurrent(gen, sessionCancel)) return@Thread
-                                        val segVoice = AdaptiveVoiceRouter.resolveVoice(seg.role, prefs, engine.voices)
+                                        val route = roleEngines.route(seg.role)
                                         HolosSafeSynthesizer.synthesizeParagraphStreaming(
-                                            engine = engine,
+                                            engine = route.engine,
                                             stressifier = stressifier,
                                             rawParagraph = seg.text,
-                                            voice = segVoice,
+                                            voice = route.voice,
                                             speed = speed,
                                             cancelled = sessionCancel,
                                             customVoicesDir = customDir,
+                                            supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                                            supertonicSteps = prefs.supertonicSteps,
+                                            flashSr = flashSr,
+                                            readyEmotion = pacing,
+                                            streamLiveFlashSr = true,
                                         ) { chunk ->
-                                            speechFrames += chunk.size.toLong()
-                                            offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
+                                            val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
+                                            speechFrames += output.size.toLong()
+                                            offerBlocking(queue, Packet.Audio(i, output), gen, sessionCancel)
                                         }
                                         if (segIdx < segments.lastIndex && isCurrent(gen, sessionCancel)) {
-                                            val rolePause = FloatArray((engine.sampleRate * 135) / 1000)
+                                            val rolePause = FloatArray((outputSampleRate * 135) / 1000)
                                             speechFrames += rolePause.size.toLong()
                                             offerBlocking(queue, Packet.Audio(i, rolePause), gen, sessionCancel)
                                         }
@@ -272,6 +608,11 @@ class TtsPlaybackController(context: Context) {
                                         speed = speed,
                                         cancelled = sessionCancel,
                                         customVoicesDir = customDir,
+                                        supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                                        supertonicSteps = prefs.supertonicSteps,
+                                        flashSr = flashSr,
+                                        readyEmotion = pacing,
+                                        streamLiveFlashSr = true,
                                     ) { chunk ->
                                         speechFrames += chunk.size.toLong()
                                         offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
@@ -283,24 +624,56 @@ class TtsPlaybackController(context: Context) {
                             }
 
                             if (isCurrent(gen, sessionCancel) && speechFrames > 0L) {
+                                totalProducedFrames += speechFrames
+                                loopIterationsWithoutSpeech = 0
                                 blockSpeechFrames[i] = speechFrames
-                                val paraPause = FloatArray((engine.sampleRate * 260) / 1000)
+                                val paraPause = FloatArray((outputSampleRate * 260) / 1000)
+                                producedSamplesAtomic.addAndGet(speechFrames + paraPause.size.toLong())
+                                val synthMs = (SystemClock.elapsedRealtime() - blockSynthStartMs).coerceAtLeast(1L)
+                                val audioMs = (speechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
+                                if (audioMs > 0L) {
+                                    val rtf = synthMs.toDouble() / audioMs.toDouble()
+                                    Log.i(
+                                        PERF_TAG,
+                                        String.format(
+                                            java.util.Locale.US,
+                                            "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
+                                            i, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                                        ),
+                                    )
+                                }
                                 offerBlocking(queue, Packet.Audio(i, paraPause), gen, sessionCancel)
                                 offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
                             }
+                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(speechFrames, outputSampleRate)
                         }
 
                         // True A-B loop check
                         val loopA = abLoopStart
                         val loopB = abLoopEnd
                         if (loopA >= 0 && loopB >= loopA && i >= loopB) {
-                            i = loopA.coerceIn(0, blocks.lastIndex)
+                            val hasSpeakableInLoop = (loopA.coerceIn(0, blocks.lastIndex)..loopB.coerceIn(0, blocks.lastIndex))
+                                .any { blocks[it].isSpeakable }
+                            if (hasSpeakableInLoop && loopIterationsWithoutSpeech < 2) {
+                                loopIterationsWithoutSpeech++
+                                i = loopA.coerceIn(0, blocks.lastIndex)
+                            } else {
+                                clearAbLoop()
+                                i++
+                            }
                         } else {
                             i++
                         }
                     }
                     if (isCurrent(gen, sessionCancel)) {
-                        offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
+                        if (totalProducedFrames > 0L) {
+                            offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
+                        } else {
+                            sessionCancel.set(true)
+                            listener?.onError(
+                                AppStrings.t(appContext, "Не вдалося синтезувати жодного абзацу розділу", "Failed to synthesize any paragraph in this chapter")
+                            )
+                        }
                     }
                 } catch (t: Throwable) {
                     if (isCurrent(gen, sessionCancel)) {
@@ -310,25 +683,235 @@ class TtsPlaybackController(context: Context) {
                                 (t.message ?: t.javaClass.simpleName)
                         )
                     }
+                } finally {
+                    releaseAllLeases()
                 }
             }, "HolosProducer")
 
             launchConsumer(
                 gen = gen,
                 sessionCancel = sessionCancel,
+                diagnosticSession = diagnosticSession,
                 blocks = blocks,
-                sampleRate = engine.sampleRate,
+                sampleRate = outputSampleRate,
                 speed = speed,
                 queue = queue,
                 blockSpeechFrames = blockSpeechFrames,
                 producer = prod,
                 prebufferMs = 1200,
+                recoverFromStarvation = true,
                 playingLabel = AppStrings.t(appContext, "Озвучення…", "Playing…"),
+                onProducerNotStarted = { releaseAllLeases() },
             )
         }, "HolosBootstrap")
 
         initThread = bootstrap
         bootstrap.start()
+        return gen
+    }
+
+    private fun adaptiveRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Для адаптивного озвучення оберіть локальні голоси або явно оберіть один голос сервера.",
+        "For adaptive narration, choose on-device voices or explicitly choose one server voice.",
+    )
+
+    private fun flashRemoteNotAvailable() = AppStrings.t(appContext,
+        "Серверний FlashSR змінився. Перевірте сервер або явно вимкніть FlashSR.",
+        "Server FlashSR changed. Test the server again or explicitly turn off FlashSR.")
+
+    private fun emotionRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Серверний ритм емоцій недоступний. Перевірте сервер або явно вимкніть цей режим.",
+        "Server Emotion Pacing is unavailable. Test the server again or explicitly turn it off.",
+    )
+
+    private fun contextualStressRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Серверні контекстні наголоси недоступні. Перевірте сервер або вимкніть цей режим.",
+        "Server Contextual Stress is unavailable. Test the connection or turn it off in settings.",
+    )
+
+    private fun startRemotePipeline(
+        endpoint: ReaderServerSettings.Endpoint,
+        settings: ReaderServerSettings,
+        request: ReaderRequestCancellation,
+        gen: Long,
+        sessionCancel: AtomicBoolean,
+        blocks: List<ReaderBlock>,
+        startIdx: Int,
+        speed: Float,
+        diagnosticSession: Long,
+        adaptivePlan: ReaderAdaptivePlan?,
+        flashSr: ReaderFlashSrProfile?,
+        pronunciations: UserStressOverrides.Snapshot,
+        emotion: ReaderEmotionProfile?,
+        chapter: Int?,
+        primary: String?,
+        contextualStress: ReaderContextualStressProfile?,
+    ) {
+        fun consentStillCurrent(): Boolean =
+            settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
+                settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
+                settings.emotionFor(endpoint) == emotion && settings.emotionWasRequested(endpoint) == (emotion != null) &&
+                settings.contextualStressMatches(endpoint, contextualStress) &&
+                (emotion == null || settings.overview()?.voice?.name == primary)
+
+        fun fail(error: Exception) {
+            if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
+            request.disconnect()
+            signalPauseWaiters()
+            Handler(Looper.getMainLooper()).post {
+                if (sessionGen.get() != gen) return@post
+                playingFlag.set(false)
+                pausedFlag.set(false)
+                val e = error as? ReaderApiException
+                val detail = if (emotion != null && ((e?.httpStatus == 422 && e.problem == ReaderApiProblem.SERVER) ||
+                    e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
+                    AppStrings.t(appContext,
+                        "Ритм емоцій підтримує лише короткі підготовлені блоки. Озвучення не перемкнулося автоматично.",
+                        "Emotion Pacing supports only short prepared blocks. Narration did not switch automatically.")
+                } else when (e?.problem) {
+                    ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
+                    ReaderApiProblem.DIRECT_LAN_REQUIRED -> AppStrings.t(
+                        appContext, "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                        "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
+                    )
+                    ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
+                    ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
+                    ReaderApiProblem.RECIPE_CHANGED -> AppStrings.t(appContext,
+                        "Голос або рецепт сервера змінився. Перевірте сервер та налаштування голосу й модулів.",
+                        "The server voice or recipe changed. Test the connection and review voice and add-on settings.")
+                    ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
+                    ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+                    ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE -> contextualStressRemoteNotAvailable()
+                    ReaderApiProblem.EMOTION_UNAVAILABLE -> AppStrings.t(appContext,
+                        "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
+                        "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.")
+                    ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED -> AppStrings.t(appContext,
+                        "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
+                        "Could not verify Contextual Stress. Retry or turn it off in settings.")
+                    ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
+                    else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
+                }
+                listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
+            }
+        }
+
+        val api: ReaderApiV1
+        val paced: ReaderEmotionClient?
+        val capabilities = try {
+            api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
+            paced = emotion?.takeUnless { it.paragraphPacing }?.let {
+                check(flashSr == null && chapter != null && consentStillCurrent())
+                ReaderEmotionClient(endpoint.origin, checkNotNull(endpoint.token), it)
+            }
+            (paced?.discoverOrdinary(request) ?: api.discover(request)).also {
+                requirePreparedText(it.live)
+                contextualStress?.verify(it)
+                if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
+                if (emotion != null && (it.emotion != emotion || primary != it.live.voice ||
+                    !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
+            }
+        } catch (error: Exception) {
+            if (emotion != null && (error as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED &&
+                isCurrent(gen, sessionCancel) && consentStillCurrent()) settings.markEmotionChanged(endpoint, emotion)
+            fail(error)
+            return
+        }
+        if (!isCurrent(gen, sessionCancel)) return
+
+        val queue = LinkedBlockingQueue<Packet>(48)
+        val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+        val rate = if (paced != null) EMOTION_LAB_RATE else
+            if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
+        perfModeTag = "REMOTE"
+        perfEmotionOn = emotion != null
+        perfFlashSrOn = flashSr != null
+        val producer = Thread({
+            try {
+                // Do not send book text until this playback generation has audio focus.
+                if (!focusGate.awaitGrant(gen, sessionCancel)) {
+                    fail(IllegalStateException("Audio focus unavailable"))
+                    return@Thread
+                }
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext, pronunciations) }
+                val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
+                var i = startIdx
+                while (i < blocks.size && isCurrent(gen, sessionCancel)) {
+                    val block = blocks[i]
+                    if (block.isSpeakable) {
+                        var speechFrames = 0L
+                        var pauseMs = 260
+                        fun feed(pcm: FloatArray) {
+                            request.check()
+                            check(consentStillCurrent())
+                            speechFrames += pcm.size
+                            offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
+                        }
+                        if (paced != null && emotion != null) {
+                            if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                            val resolve = contextualSession?.let { session ->
+                                { parts: List<PreparedStressPart> ->
+                                    session.resolveParts(block.index, parts, capabilities.maxTextCodePoints, request, ::consentStillCurrent)
+                                }
+                            }
+                            val prepared = ReaderEmotionBlock.prepareReaderBlock(
+                                checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
+                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
+                            )
+                            paced.play(prepared, request, ::consentStillCurrent) { bytes ->
+                                feed(FloatArray(bytes.size / 2) { frame ->
+                                    ((bytes[2 * frame + 1].toInt() shl 8) or (bytes[2 * frame].toInt() and 0xff)) / 32768f
+                                })
+                            }
+                        } else {
+                            val contextualSegments = contextualSession?.let {
+                                if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                                it.resolve(block.index, block.text, capabilities.maxTextCodePoints,
+                                    flashSr?.combinedPlan ?: adaptivePlan, request, ::consentStillCurrent)
+                            }
+                            val delivered = api.streamBlock(
+                                capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
+                                awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
+                                maySendText = ::consentStillCurrent,
+                                adaptivePlan = adaptivePlan.takeIf { flashSr == null },
+                                flashSr = flashSr,
+                                contextualSegments = contextualSegments,
+                                emotionPacing = emotion?.takeIf { it.paragraphPacing },
+                                onPacedPause = { pauseMs = it },
+                                onPcm = ::feed,
+                            )
+                            if (!delivered) return@Thread
+                        }
+                        if (speechFrames > 0) {
+                            val pause = FloatArray(rate * pauseMs / 1000)
+                            producedSamplesAtomic.addAndGet(speechFrames + pause.size)
+                            offerBlocking(queue, Packet.Audio(i, pause), gen, sessionCancel)
+                            offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
+                        }
+                    }
+                    val loopStart = abLoopStart
+                    val loopEnd = abLoopEnd
+                    i = if (loopStart in blocks.indices && loopEnd >= loopStart && i >= loopEnd &&
+                        (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { NarrationPlan.isSpoken(blocks[it]) }
+                    ) loopStart else i + 1
+                }
+                if (isCurrent(gen, sessionCancel)) offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
+            } catch (error: Exception) {
+                fail(error)
+            }
+        }, "ReaderRemoteProducer")
+
+        launchConsumer(
+            gen, sessionCancel, diagnosticSession, blocks, rate, speed, queue, blockSpeechFrames, producer,
+            prebufferMs = 1200,
+            recoverFromStarvation = true,
+            playingLabel = AppStrings.t(appContext, "Віддалене озвучення…", "Remote narration…"),
+            onConsumerStopped = request::disconnect,
+        )
     }
 
     /**
@@ -340,10 +923,13 @@ class TtsPlaybackController(context: Context) {
         blocks: List<ReaderBlock>,
         startIdx: Int,
         speed: Float,
-        wavFile: File,
-        index: List<OfflineBlockIndex>,
+        validated: OfflineAudioCache.ValidatedChapter,
+        readLease: OfflineStorageManager.Lease,
+        diagnosticSession: Long,
     ) {
-        val sampleRate = readWavSampleRate(wavFile)
+        val wavFile = validated.wavFile
+        val index = validated.entries
+        val sampleRate = validated.sampleRate
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         for (entry in index) {
@@ -357,7 +943,14 @@ class TtsPlaybackController(context: Context) {
             statusText = AppStrings.t(appContext, "Офлайн-аудіо…", "Offline audio…"),
         )
 
+        perfModeTag = "WAV"
+        perfEmotionOn = false
+        perfFlashSrOn = false
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.event(TtsTraceStage.RUN_CONFIG, a = 2L, c = sampleRate.toLong())
+        }
         val prod = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
             try {
                 RandomAccessFile(wavFile, "r").use { raf ->
                     val dataBytesTotal = (raf.length() - 44L).coerceAtLeast(0L)
@@ -375,7 +968,9 @@ class TtsPlaybackController(context: Context) {
                         while (remaining > 0L && isCurrent(gen, sessionCancel)) {
                             val toReadSamples = minOf(remaining, (bufBytes.size / 2).toLong()).toInt()
                             val nBytes = raf.read(bufBytes, 0, toReadSamples * 2)
-                            if (nBytes <= 0) break
+                            if (nBytes <= 0 || (nBytes and 1) != 0) {
+                                throw java.io.EOFException("Premature EOF in offline WAV at block ${entry.blockIndex}")
+                            }
                             val actualSamples = nBytes / 2
                             val floats = FloatArray(actualSamples)
                             var bi = 0
@@ -386,6 +981,7 @@ class TtsPlaybackController(context: Context) {
                                 floats[s] = pcm16 / 32768f
                                 bi += 2
                             }
+                            producedSamplesAtomic.addAndGet(actualSamples.toLong())
                             offerBlocking(queue, Packet.Audio(entry.blockIndex, floats), gen, sessionCancel)
                             remaining -= actualSamples
                         }
@@ -415,12 +1011,15 @@ class TtsPlaybackController(context: Context) {
                             (t.message ?: t.javaClass.simpleName)
                     )
                 }
+            } finally {
+                readLease.close()
             }
         }, "HolosOfflineProducer")
 
         launchConsumer(
             gen = gen,
             sessionCancel = sessionCancel,
+            diagnosticSession = diagnosticSession,
             blocks = blocks,
             sampleRate = sampleRate,
             speed = speed,
@@ -429,12 +1028,14 @@ class TtsPlaybackController(context: Context) {
             producer = prod,
             prebufferMs = 200,
             playingLabel = AppStrings.t(appContext, "Офлайн-аудіо", "Offline audio"),
+            onProducerNotStarted = readLease::close,
         )
     }
 
     private fun launchConsumer(
         gen: Long,
         sessionCancel: AtomicBoolean,
+        diagnosticSession: Long,
         blocks: List<ReaderBlock>,
         sampleRate: Int,
         speed: Float,
@@ -442,9 +1043,14 @@ class TtsPlaybackController(context: Context) {
         blockSpeechFrames: ConcurrentHashMap<Int, Long>,
         producer: Thread,
         prebufferMs: Int,
+        recoverFromStarvation: Boolean = false,
         playingLabel: String,
+        onProducerNotStarted: (() -> Unit)? = null,
+        onConsumerStopped: (() -> Unit)? = null,
     ) {
         val cons = Thread({
+            if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
+            val trackInitStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
             val track = try {
                 AudioTrack.Builder()
                     .setAudioAttributes(
@@ -473,15 +1079,58 @@ class TtsPlaybackController(context: Context) {
                             (t.message ?: t.javaClass.simpleName)
                     )
                 }
+                onConsumerStopped?.invoke()
                 return@Thread
+            } finally {
+                if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.TRACK_INIT, trackInitStarted)
             }
-            synchronized(trackLock) { currentTrack = track }
+            synchronized(trackLock) {
+                currentTrack = track
+                trackHasPlayed = false
+                trackWaitingForPcm = false
+                lastAppliedGain = -1f
+                edgeGain = 1f
+                edgeFrom = 1f
+                edgeTo = 1f
+            }
 
             val pendingMarkers = ConcurrentLinkedQueue<BlockMarker>()
             val syncRunning = AtomicBoolean(true)
             var lastEnqueuedBlock = -1
             var totalFramesWritten = 0L
             var chapterEndedNaturally = false
+            var legacyUnderruns = 0
+            var lastLoggedUnderruns = 0
+            var firstWrite = true
+            var lastTrackSample = 0L
+            var emptySince = 0L
+            val framePosition = AudioTrackFramePosition()
+
+            fun readPlaybackPosition(): Long = synchronized(trackLock) {
+                framePosition.update(track.playbackHeadPosition)
+            }
+
+            fun sampleTrack(blockIndex: Int, consumerPendingFrames: Int): Long {
+                if (!TtsDiagnostics.ENABLED) return -1L
+                val now = TtsDiagnostics.now()
+                if (lastTrackSample != 0L && now - lastTrackSample < 250_000_000L) return -1L
+                lastTrackSample = now
+                val played = try { readPlaybackPosition() } catch (_: Exception) { null }
+                val queued = played?.let { audioTrackQueuedFramesEstimate(totalFramesWritten, it.toInt()) } ?: -1L
+                val packets = queue.toTypedArray()
+                val queuedPcm = packets.sumOf { if (it is Packet.Audio) it.samples.size.toLong() else 0L }
+                TtsDiagnostics.trackSample(
+                    blockIndex, sampleRate, totalFramesWritten, played ?: -1L,
+                    queued, packets.size, queuedPcm, consumerPendingFrames,
+                )
+                val count = try { track.underrunCount } catch (_: Exception) { lastLoggedUnderruns }
+                val delta = (count - lastLoggedUnderruns).coerceAtLeast(0)
+                if (delta > 0) {
+                    TtsDiagnostics.event(TtsTraceStage.TRACK_UNDERRUN, blockIndex, count.toLong(), delta.toLong(), queued)
+                }
+                lastLoggedUnderruns = count
+                return queued
+            }
 
             val sync = Thread({
                 var currentMarker: BlockMarker? = null
@@ -495,7 +1144,7 @@ class TtsPlaybackController(context: Context) {
                     synchronized(trackLock) {
                         if (currentTrack === track) {
                             playedFrames = try {
-                                track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                readPlaybackPosition()
                             } catch (_: Exception) {
                                 -1L
                             }
@@ -507,6 +1156,7 @@ class TtsPlaybackController(context: Context) {
                         }
                     }
                     if (playedFrames < 0L) break
+                    applyTrackVolume(track)
 
                     if (isTrackPlaying) {
                         while (true) {
@@ -519,7 +1169,7 @@ class TtsPlaybackController(context: Context) {
                                 lastWordEnd = -1
                                 activeBlock.set(head.blockIndex)
                                 listener?.onActiveBlockChanged(head.blockIndex)
-                                listener?.onPlaybackStateChanged(true, false, playingLabel)
+                                if (!pausedFlag.get()) listener?.onPlaybackStateChanged(true, false, playingLabel)
                             } else {
                                 break
                             }
@@ -550,12 +1200,62 @@ class TtsPlaybackController(context: Context) {
             syncThread = sync
             sync.start()
 
-            val prebufferTargetSamples = (sampleRate * prebufferMs) / 1000
-            val prebuffer = ArrayList<Packet.Audio>(8)
-            var prebufferSamples = 0
+            val prebuffer = PlaybackPrefill<Packet>(sampleRate, prebufferMs)
             var playbackStarted = false
+            var recovering = false
 
-            fun writeAudioPacket(ap: Packet.Audio): Boolean {
+            fun holdTrackForRefill(): Boolean = synchronized(trackLock) {
+                if (currentTrack !== track || pausedFlag.get() || !isCurrent(gen, sessionCancel) ||
+                    track.playState != AudioTrack.PLAYSTATE_PLAYING
+                ) return@synchronized false
+                val played = try {
+                    readPlaybackPosition()
+                } catch (_: Exception) {
+                    return@synchronized false
+                }
+                if (!prebuffer.trackDrained(totalFramesWritten, played)) return@synchronized false
+                try {
+                    // Keep unread PCM and its playback-head position.
+                    track.pause()
+                    trackWaitingForPcm = true
+                    true
+                } catch (_: IllegalStateException) {
+                    false
+                }
+            }
+
+            fun ensureTrackStarted(): Boolean {
+                if (!focusGate.awaitGrant(gen, sessionCancel)) {
+                    if (isCurrent(gen, sessionCancel)) {
+                        sessionCancel.set(true)
+                        playingFlag.set(false)
+                        pausedFlag.set(false)
+                        listener?.onPlaybackStateChanged(
+                            false,
+                            false,
+                            AppStrings.t(appContext, "Не вдалося отримати аудіофокус", "Audio focus denied"),
+                        )
+                    }
+                    return false
+                }
+                return synchronized(trackLock) {
+                    if (currentTrack === track && isCurrent(gen, sessionCancel) &&
+                        track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get() && !trackWaitingForPcm
+                    ) {
+                        if (!trackHasPlayed) {
+                            edgeGain = if (listeningPrefs.audioEdgeFadeEnabled) 0f else 1f
+                            beginEdgeRamp(1f, listeningPrefs.audioEdgeFadeEnabled)
+                            trackHasPlayed = true
+                        }
+                        applyTrackVolume(track)
+                        track.play()
+                    }
+                    currentTrack === track && isCurrent(gen, sessionCancel) &&
+                        track.playState == AudioTrack.PLAYSTATE_PLAYING
+                }
+            }
+
+            fun writeAudioPacket(ap: Packet.Audio, laterPrefillFrames: Int = 0): Boolean {
                 if (ap.blockIndex != lastEnqueuedBlock) {
                     lastEnqueuedBlock = ap.blockIndex
                     val txt = blocks.getOrNull(ap.blockIndex)?.text.orEmpty()
@@ -564,8 +1264,14 @@ class TtsPlaybackController(context: Context) {
                 var offset = 0
                 val total = ap.samples.size
                 while (offset < total && isCurrent(gen, sessionCancel)) {
+                    if (handleSleepExpiry(sessionCancel)) return false
+                    if (!awaitUnpaused(gen, sessionCancel)) return false
+                    if (!isCurrent(gen, sessionCancel)) return false
                     val w = try {
-                        track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
+                        if (!ensureTrackStarted()) continue
+                        traceTts(TtsTraceStage.TRACK_WRITE) {
+                            track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "AudioTrack.write failed", e)
                         return false
@@ -579,76 +1285,136 @@ class TtsPlaybackController(context: Context) {
                     } else {
                         offset += w
                         totalFramesWritten += w.toLong()
+                        if (TtsDiagnostics.ENABLED) {
+                            if (firstWrite) {
+                                firstWrite = false
+                                TtsDiagnostics.event(TtsTraceStage.FIRST_WRITE, ap.blockIndex, totalFramesWritten, sampleRate.toLong())
+                            }
+                            sampleTrack(ap.blockIndex, laterPrefillFrames + total - offset)
+                        }
                     }
                 }
-                return true
+                return isCurrent(gen, sessionCancel)
             }
 
-            fun ensurePlaying() {
+            fun flushPrebuffer(): Boolean {
+                if (prebuffer.packets.isEmpty() && !recovering) return true
+                // Start AudioTrack before any blocking write exceeding stopped buffer capacity (H13).
+                if (!awaitUnpaused(gen, sessionCancel)) return false
                 synchronized(trackLock) {
-                    if (currentTrack === track && track.playState != AudioTrack.PLAYSTATE_PLAYING && !pausedFlag.get()) {
-                        track.play()
-                    }
+                    if (currentTrack === track) trackWaitingForPcm = false
                 }
-            }
-
-            fun flushPrebuffer() {
-                if (prebuffer.isEmpty()) return
-                for (ap in prebuffer) {
-                    if (!isCurrent(gen, sessionCancel)) return
-                    if (!writeAudioPacket(ap)) return
-                    ensurePlaying()
+                var laterPrefillFrames = if (TtsDiagnostics.ENABLED) prebuffer.frames else 0
+                for (packet in prebuffer.packets) {
+                    if (!isCurrent(gen, sessionCancel)) return false
+                    when (packet) {
+                        is Packet.Audio -> {
+                            if (TtsDiagnostics.ENABLED) laterPrefillFrames -= packet.samples.size
+                            if (!writeAudioPacket(packet, laterPrefillFrames)) {
+                                if (isCurrent(gen, sessionCancel)) {
+                                    listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
+                                    sessionCancel.set(true)
+                                }
+                                return false
+                            }
+                        }
+                        is Packet.BlockEnd -> lastEnqueuedBlock = -1
+                        Packet.ChapterEnd -> Unit
+                    }
                 }
                 prebuffer.clear()
-                prebufferSamples = 0
                 playbackStarted = true
+                if (!recovering) {
+                    val ttfpMs = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
+                    Log.i(
+                        PERF_TAG,
+                        String.format(
+                            java.util.Locale.US,
+                            "ttfp mode=%s ttfpMs=%d screenOn=%b emotion=%b flashSr=%b ep=%s",
+                            perfModeTag, ttfpMs, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                        ),
+                    )
+                    if (TtsDiagnostics.ENABLED) {
+                        TtsDiagnostics.event(TtsTraceStage.FIRST_BUFFER, a = totalFramesWritten, b = sampleRate.toLong())
+                    }
+                } else if (TtsDiagnostics.ENABLED) {
+                    TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 0, b = totalFramesWritten, c = sampleRate.toLong())
+                }
+                recovering = false
+                return true
             }
 
             try {
                 while (isCurrent(gen, sessionCancel)) {
-                    val deadline = sleepDeadlineMs.get()
-                    if (deadline > 0L && System.currentTimeMillis() >= deadline) {
-                        sleepDeadlineMs.set(0L)
-                        sessionCancel.set(true)
-                        listener?.onPlaybackStateChanged(
-                            false,
-                            false,
-                            AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"),
-                        )
-                        break
-                    }
+                    if (handleSleepExpiry(sessionCancel)) break
 
                     while (pausedFlag.get() && isCurrent(gen, sessionCancel)) {
-                        synchronized(trackLock) {
-                            if (currentTrack === track && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                                track.pause()
-                            }
-                        }
-                        Thread.sleep(40)
+                        if (handleSleepExpiry(sessionCancel)) break
+                        if (!awaitUnpaused(gen, sessionCancel)) break
                     }
                     if (!isCurrent(gen, sessionCancel)) break
 
-                    val packet = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                    val takeStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
+                    val packet = traceTts(TtsTraceStage.QUEUE_TAKE) { queue.poll(100, TimeUnit.MILLISECONDS) }
+                    if (TtsDiagnostics.ENABLED) {
+                        if (packet == null) {
+                            if (emptySince == 0L) emptySince = takeStarted
+                            val estimate = sampleTrack(lastEnqueuedBlock, prebuffer.frames)
+                            TtsDiagnostics.event(
+                                TtsTraceStage.QUEUE_EMPTY, lastEnqueuedBlock,
+                                (TtsDiagnostics.now() - emptySince) / 1_000, estimate,
+                                if (playbackStarted) 1L else 0L,
+                            )
+                        } else {
+                            emptySince = 0L
+                        }
+                    }
+                    if (packet == null) {
+                        if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
+                            recovering = true
+                            playbackStarted = false
+                            if (TtsDiagnostics.ENABLED) {
+                                TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 1, b = totalFramesWritten, c = sampleRate.toLong())
+                            }
+                        }
+                        continue
+                    }
                     when (packet) {
                         is Packet.Audio -> {
                             if (!playbackStarted) {
-                                prebuffer.add(packet)
-                                prebufferSamples += packet.samples.size
-                                if (prebufferSamples >= prebufferTargetSamples) {
-                                    flushPrebuffer()
-                                }
+                                prebuffer.add(packet, packet.samples.size)
+                                if (prebuffer.ready && !flushPrebuffer()) break
                             } else {
-                                ensurePlaying()
                                 if (!writeAudioPacket(packet)) break
                             }
                         }
                         is Packet.BlockEnd -> {
                             blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                            lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
-                            if (!playbackStarted) flushPrebuffer()
+                            if (recovering) {
+                                prebuffer.add(packet)
+                            } else {
+                                lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
+                                if (!playbackStarted && !flushPrebuffer()) break
+                            }
+                            val underruns = try { track.underrunCount } catch (_: Throwable) { legacyUnderruns }
+                            val underrunDelta = (underruns - legacyUnderruns).coerceAtLeast(0)
+                            legacyUnderruns = underruns
+                            val played = try { readPlaybackPosition() } catch (_: Throwable) { 0L }
+                            val queuedSamples = (producedSamplesAtomic.get() - played).coerceAtLeast(0L)
+                            val queuedSec = queuedSamples.toDouble() / sampleRate.coerceAtLeast(1).toDouble()
+                            Log.i(
+                                PERF_TAG,
+                                String.format(
+                                    java.util.Locale.US,
+                                    "play mode=%s block=%d queuedSec=%.2f underruns=%d(+%d) screenOn=%b emotion=%b flashSr=%b",
+                                    perfModeTag, packet.blockIndex, queuedSec, underruns, underrunDelta,
+                                    isScreenInteractive(), perfEmotionOn, perfFlashSrOn,
+                                ),
+                            )
+                            if (TtsDiagnostics.ENABLED) sampleTrack(packet.blockIndex, prebuffer.frames)
                         }
                         is Packet.ChapterEnd -> {
-                            if (!playbackStarted) flushPrebuffer()
+                            if (!playbackStarted && !flushPrebuffer()) break
                             chapterEndedNaturally = true
                             break
                         }
@@ -661,18 +1427,24 @@ class TtsPlaybackController(context: Context) {
                     var stalledMs = 0
                     val targetEnd = (totalFramesWritten - (sampleRate / 25)).coerceAtLeast(0L)
                     while (isCurrent(gen, sessionCancel)) {
+                        if (handleSleepExpiry(sessionCancel)) {
+                            chapterEndedNaturally = false
+                            break
+                        }
                         while (pausedFlag.get() && isCurrent(gen, sessionCancel)) {
-                            synchronized(trackLock) {
-                                if (currentTrack === track && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                                    track.pause()
-                                }
+                            if (handleSleepExpiry(sessionCancel)) {
+                                chapterEndedNaturally = false
+                                break
                             }
-                            Thread.sleep(40)
+                            if (!awaitUnpaused(gen, sessionCancel)) {
+                                chapterEndedNaturally = false
+                                break
+                            }
                         }
                         if (!isCurrent(gen, sessionCancel)) break
-                        ensurePlaying()
+                        ensureTrackStarted()
                         val pos = synchronized(trackLock) {
-                            if (currentTrack !== track) -1L else (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
+                            if (currentTrack !== track) -1L else readPlaybackPosition()
                         }
                         if (pos < 0L || pos >= targetEnd) break
                         if (pos == lastPos) {
@@ -695,6 +1467,7 @@ class TtsPlaybackController(context: Context) {
                     )
                 }
             } finally {
+                onConsumerStopped?.invoke()
                 syncRunning.set(false)
                 sync.interrupt()
                 try { sync.join(120) } catch (_: Exception) {}
@@ -713,15 +1486,15 @@ class TtsPlaybackController(context: Context) {
                     playingFlag.set(false)
                     pausedFlag.set(false)
                     if (chapterEndedNaturally && !sessionCancel.get()) {
-                        if (sleepAtChapterEnd.getAndSet(false)) {
+                        val stopForSleep = sleepAtChapterEnd.getAndSet(false)
+                        if (stopForSleep) {
                             listener?.onPlaybackStateChanged(
                                 false,
                                 false,
                                 AppStrings.t(appContext, "Зупинено наприкінці розділу", "Stopped at end of chapter"),
                             )
-                        } else {
-                            listener?.onChapterFinished()
                         }
+                        listener?.onChapterFinished(stopForSleepTimer = stopForSleep)
                     } else {
                         listener?.onPlaybackStateChanged(
                             false,
@@ -733,7 +1506,10 @@ class TtsPlaybackController(context: Context) {
             }
         }, "HolosConsumer")
 
-        if (!isCurrent(gen, sessionCancel)) return
+        if (!isCurrent(gen, sessionCancel)) {
+            onProducerNotStarted?.invoke()
+            return
+        }
         producer.priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
         cons.priority = (Thread.MAX_PRIORITY - 1).coerceAtLeast(Thread.NORM_PRIORITY)
         producerThread = producer
@@ -750,7 +1526,7 @@ class TtsPlaybackController(context: Context) {
     ) {
         while (isCurrent(gen, sessionCancel)) {
             try {
-                if (queue.offer(packet, 100, TimeUnit.MILLISECONDS)) return
+                if (traceTts(TtsTraceStage.QUEUE_PUT) { queue.offer(packet, 100, TimeUnit.MILLISECONDS) }) return
             } catch (_: InterruptedException) {
                 return
             }
@@ -760,15 +1536,98 @@ class TtsPlaybackController(context: Context) {
     private fun isCurrent(gen: Long, sessionCancel: AtomicBoolean): Boolean =
         !sessionCancel.get() && sessionGen.get() == gen
 
-    fun togglePause(): Boolean {
+
+    private fun signalPauseWaiters() {
+        pauseLock.withLock { pauseChanged.signalAll() }
+    }
+
+    private fun shouldSmartRewind(): Boolean =
+        listeningPrefs.smartResumeEnabled && pausedAtElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() - pausedAtElapsedMs >= PlaybackGain.SMART_RESUME_MS
+
+    // Called under trackLock.
+    private fun beginEdgeRamp(to: Float, fade: Boolean) {
+        edgeFrom = if (fade) edgeGain else to
+        edgeTo = to
+        edgeStartedAt = SystemClock.elapsedRealtime()
+        if (!fade) edgeGain = to
+    }
+
+    private fun applyTrackVolume(track: AudioTrack) {
+        synchronized(trackLock) {
+            if (currentTrack !== track) return
+            val fade = listeningPrefs.audioEdgeFadeEnabled
+            edgeGain = if (fade) PlaybackGain.edge(edgeFrom, edgeTo, SystemClock.elapsedRealtime() - edgeStartedAt) else edgeTo
+            val sleepGain = PlaybackGain.sleepFade(
+                sleepTracker.hasActiveDeadline(), sleepTracker.remainingMs(), listeningPrefs.sleepFadeEnabled,
+            )
+            val gain = PlaybackGain.combined(edgeGain, sleepGain)
+            if (gain != lastAppliedGain) {
+                lastAppliedGain = gain
+                try { track.setVolume(gain) } catch (_: Exception) {}
+            }
+            if (pausedFlag.get() && edgeGain <= 0.02f && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                try { track.pause() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun awaitUnpaused(gen: Long, sessionCancel: AtomicBoolean): Boolean {
+        while (pausedFlag.get() && isCurrent(gen, sessionCancel)) {
+            if (handleSleepExpiry(sessionCancel)) return false
+            pauseLock.withLock {
+                if (pausedFlag.get() && isCurrent(gen, sessionCancel)) {
+                    try {
+                        pauseChanged.await(400, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        return false
+                    }
+                }
+            }
+        }
+        return isCurrent(gen, sessionCancel)
+    }
+
+    fun resumeIfPaused(): Boolean {
+        if (!playingFlag.get() || !pausedFlag.get()) return false
+        return !togglePause()
+    }
+
+    fun togglePause(immediate: Boolean = false): Boolean {
         if (!playingFlag.get()) return false
         val nowPaused = !pausedFlag.get()
-        pausedFlag.set(nowPaused)
-        synchronized(trackLock) {
-            try {
-                if (nowPaused) currentTrack?.pause() else currentTrack?.play()
-            } catch (_: Exception) {}
+        if (!nowPaused) internalPreviewAudio.bookPlaybackRequested()
+        if (!nowPaused && sleepTracker.consumeIfExpired()) {
+            activeCancel?.set(true)
+            stop()
+            listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
+            return true
         }
+        val rewindListener = listener
+        if (!nowPaused && rewindListener != null && shouldSmartRewind()) {
+            stop()
+            rewindListener.onLongResumeRewind(sessionGen.get())
+            return false
+        }
+        synchronized(trackLock) {
+            val fade = !immediate && listeningPrefs.audioEdgeFadeEnabled
+            pausedFlag.set(nowPaused)
+            pausedAtElapsedMs = if (nowPaused) SystemClock.elapsedRealtime() else 0L
+            beginEdgeRamp(if (nowPaused) 0f else 1f, fade)
+            val track = currentTrack
+            if (track != null) {
+                try {
+                    if (nowPaused && !fade) track.pause()
+                    applyTrackVolume(track)
+                    if (!nowPaused && trackHasPlayed && !trackWaitingForPcm &&
+                        focusGate.currentState(sessionGen.get()) == PlaybackFocusGate.State.GRANTED
+                    ) {
+                        track.play()
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        signalPauseWaiters()
         if (nowPaused) {
             listener?.onPlaybackStateChanged(true, true, AppStrings.t(appContext, "Пауза", "Paused"))
         } else {
@@ -777,18 +1636,41 @@ class TtsPlaybackController(context: Context) {
         return nowPaused
     }
 
-    fun pauseIfPlaying() {
-        if (playingFlag.get() && !pausedFlag.get()) {
-            togglePause()
+    fun pauseIfPlaying(immediate: Boolean = false) {
+        if (!playingFlag.get()) return
+        if (!pausedFlag.get()) {
+            togglePause(immediate)
+        } else if (immediate) {
+            synchronized(trackLock) {
+                beginEdgeRamp(0f, fade = false)
+                currentTrack?.let { applyTrackVolume(it) }
+            }
         }
+    }
+
+    override fun close() {
+        listener = null
+        stop()
+        sleepScheduler.shutdownNow()
     }
 
     /** Non-blocking stop: signals cancellation and interrupts worker threads without stalling the UI thread. */
     fun stop() {
+        val prevGen = sessionGen.get()
         sessionGen.incrementAndGet()
+        focusGate.cancel(prevGen)
+        cancelScheduledSleep()
         activeCancel?.set(true)
         activeCancel = null
+        activeRemote?.disconnect()
+        activeRemote = null
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
+            diagnosticSystemSession = 0L
+        }
         pausedFlag.set(false)
+        pausedAtElapsedMs = 0L
+        signalPauseWaiters()
         synchronized(trackLock) {
             try {
                 currentTrack?.pause()
@@ -807,8 +1689,30 @@ class TtsPlaybackController(context: Context) {
         playingFlag.set(false)
     }
 
+    private fun isScreenInteractive(): Boolean = try {
+        appContext.getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    } catch (_: Throwable) {
+        true
+    }
+
     companion object {
+        private val emotionWorker = ThreadPoolExecutor(
+            0, 1, 20L, TimeUnit.SECONDS, SynchronousQueue(),
+            { task ->
+                Thread({
+                    try {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                    } catch (_: SecurityException) {
+                        // Continue with the default priority if the device forbids changing it.
+                    }
+                    task.run()
+                }, "HolosLiveEmotion")
+            },
+        )
+
         private const val TAG = "TtsPlaybackController"
+
+        private const val PERF_TAG = "HolosPerf"
 
         fun offlineDir(context: Context): File =
             File(context.applicationContext.filesDir, "offline_chapters").apply { mkdirs() }
@@ -817,18 +1721,89 @@ class TtsPlaybackController(context: Context) {
          * Builds a deterministic offline chapter WAV filename incorporating voice, speed,
          * adaptive mode, and user stress overrides timestamp so stale renders are never played.
          */
-        fun offlineChapterFile(context: Context, bookId: String, chapterIndex: Int, prefs: ReaderPreferences): File {
-            val overridesMtime = HolosEngineHolder.getUserStressFile(context).lastModified()
-            val configSig = buildString {
-                append(prefs.selectedVoice ?: "default").append('|')
-                append(prefs.adaptiveVoicesEnabled).append('|')
-                append(prefs.systemVoice ?: "").append('|')
-                append(prefs.dialogueVoice ?: "").append('|')
-                append(String.format("%.2f", prefs.speechSpeed)).append('|')
-                append(overridesMtime)
+        fun addonRevisionFingerprint(context: Context, addonId: OnnxAddonId): String {
+            if (!OnnxAddonManager.isAddonReady(context, addonId)) return ""
+            val dir = OnnxAddonManager.getAddonDir(context, addonId)
+            return OnnxAddonCatalog.byId(addonId).requiredFiles.joinToString(",") { rel ->
+                val f = File(dir, rel)
+                "${rel}:${f.length()}:${f.lastModified()}"
             }
-            val hash = configSig.hashCode().toUInt().toString(16)
-            return File(offlineDir(context), "${bookId}_ch${chapterIndex}_$hash.wav")
+        }
+
+        internal fun resolveOfflineSnapshot(
+            context: Context,
+            prefs: ReaderPreferences,
+            effectiveModelOverride: TtsModelId? = null,
+            flashSrActiveOverride: Boolean? = null,
+            emotionActiveOverride: Boolean? = null,
+            contextualStressActiveOverride: Boolean? = null,
+            voicePlan: AdaptiveVoicePlan = AdaptiveVoicePlan.capture(context, prefs),
+            runtimeRevisionOverride: String? = null,
+        ): AudioCacheRecipe.ResolvedSynthesisSnapshot {
+            val appCtx = context.applicationContext
+            val requestedModel = prefs.selectedTtsModelId
+            val effectiveModel = effectiveModelOverride
+                ?: if (LiteRtBundle.canSelect(appCtx, prefs, requestedModel) || HolosModelManager.isModelReady(appCtx, requestedModel)) requestedModel
+                else HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: requestedModel
+
+            val isHolosFamily = effectiveModel != TtsModelId.SUPERTONIC_3 ||
+                voicePlan.assignments.values.any { it.model != TtsModelId.SUPERTONIC_3 }
+            val flashSrActive = flashSrActiveOverride
+                ?: (isHolosFamily && prefs.flashSrEnabled && OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.FLASH_SR))
+            val emotionActive = emotionActiveOverride
+                ?: (prefs.emotionPacingEnabled && OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.UK_EMOTION))
+            val contextualActive = contextualStressActiveOverride
+                ?: (prefs.contextualStressEnabled && OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.CONTEXTUAL_STRESS))
+
+            val stressFile = HolosEngineHolder.getUserStressFile(appCtx)
+            val customVoicesDir = HolosEngineHolder.getCustomVoicesDir(appCtx)
+            val voiceFp: (String?) -> String = { v ->
+                if (v != null && v.startsWith(CustomVoiceLoader.CUSTOM_PREFIX)) {
+                    val f = File(customVoicesDir, "${v.removePrefix(CustomVoiceLoader.CUSTOM_PREFIX)}.bin")
+                    if (f.isFile) "${f.length()}:${f.lastModified()}" else "missing"
+                } else ""
+            }
+            val snapshot = AudioCacheRecipe.resolve(
+                parserVersion = com.holos.reader.epub.EpubStreamingParser.PARSER_VERSION,
+                requestedModelId = requestedModel.id,
+                effectiveModelId = effectiveModel.id,
+                selectedVoice = voicePlan.narrator,
+                adaptiveVoicesEnabled = voicePlan.enabled,
+                systemVoice = voicePlan.system,
+                dialogueVoice = voicePlan.dialogue,
+                voiceFingerprintProvider = voiceFp,
+                speechSpeed = prefs.speechSpeed,
+                supertonicSteps = prefs.supertonicSteps,
+                supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                flashSrActive = flashSrActive,
+                flashSrRevision = if (flashSrActive) {
+                    "${com.holos.tts.FlashSrOnnx.PROCESSING_REVISION}:${addonRevisionFingerprint(appCtx, OnnxAddonId.FLASH_SR)}"
+                } else "",
+                emotionActive = emotionActive,
+                emotionRevision = if (emotionActive) addonRevisionFingerprint(appCtx, OnnxAddonId.UK_EMOTION) else "",
+                contextualStressActive = contextualActive,
+                contextualStressRevision = if (contextualActive) addonRevisionFingerprint(appCtx, OnnxAddonId.CONTEXTUAL_STRESS) else "",
+                stressOverridesMtime = stressFile.lastModified(),
+                stressOverridesSize = stressFile.length(),
+            )
+            val roleIdentity = voicePlan.assignments.entries.joinToString("|") { (role, assignment) ->
+                val voice = assignment.voice
+                "${role.name}:${assignment.model.id}:${voice.length}:$voice:${voiceFp(voice)}"
+            }
+            val runtime = runtimeRevisionOverride ?: LiteRtBundle.CACHE_REVISION.takeIf {
+                LiteRtBundle.canSelect(appCtx, prefs, effectiveModel) ||
+                    voicePlan.assignments.values.any { LiteRtBundle.canSelect(appCtx, prefs, it.model) }
+            }.orEmpty()
+            return snapshot.copy(recipe = snapshot.recipe.copy(adaptiveRoleAssignments = roleIdentity, runtimeRevision = runtime))
+        }
+
+        fun offlineChapterFile(context: Context, bookId: String, chapterIndex: Int, recipe: AudioCacheRecipe): File {
+            return File(offlineDir(context), "${bookId}_ch${chapterIndex}_${recipe.cacheKeyHex()}.wav")
+        }
+
+        fun offlineChapterFile(context: Context, bookId: String, chapterIndex: Int, prefs: ReaderPreferences): File {
+            val snapshot = resolveOfflineSnapshot(context, prefs)
+            return offlineChapterFile(context, bookId, chapterIndex, snapshot.recipe)
         }
 
         fun writeOfflineIndex(idxFile: File, entries: List<OfflineBlockIndex>) {

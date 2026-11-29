@@ -10,10 +10,29 @@ package com.holos.reader.g2p
  * - Tier 2: Bundled 1.17 MB ONNX neural accentor (`accentor-lite.onnx`) for OOV words & neutral homographs
  * - Tier 3: Prefix-stripping stem lookup + penultimate-syllable safety fallback
  */
+fun interface ContextualHomographResolver {
+    fun predictVowelOrdinal(
+        contextText: String,
+        wordStart: Int,
+        wordEnd: Int,
+        candidateVowelOrdinals: IntArray,
+    ): Int?
+}
+
+internal enum class StressOrigin { AUTHOR, PHRASE_OVERRIDE, EXACT_OVERRIDE, GENERATED, AMBIGUOUS_AUTOMATIC }
+
+internal data class StressTraceSpan(
+    val start: Int,
+    val end: Int,
+    val origin: StressOrigin,
+    val allowed: List<String> = emptyList(),
+)
+
 class UkrainianStressifier(
-    private val dict: UkrainianStressDict?,
+    private val dict: StressDictionaryLookup?,
     private val overrides: UserStressOverrides? = null,
     private val neuralAccentor: WordAccentor? = null,
+    @Volatile var contextualResolver: ContextualHomographResolver? = null,
 ) {
 
     companion object {
@@ -31,10 +50,11 @@ class UkrainianStressifier(
         private val WORD_REGEX = Regex("[А-ЩЬЮЯҐЄІЇа-щьюяґєії'’ʼ\\u0301\\u0300]+")
         private val APOSTROPHE_REGEX = Regex("[’`ʼ]")
 
+        // True monosyllabic clitics only; multi-syllable words (але́, пе́ред, че́рез, бі́ля, се́ред) carry real stress (H20)
         private val UNSTRESSED_WORDS = setOf(
             "в", "у", "з", "із", "зі", "до", "на", "по", "за", "під", "над", "при", "про",
-            "без", "від", "для", "між", "через", "перед", "біля", "крім", "серед",
-            "і", "й", "та", "а", "але", "бо", "що", "щоб", "як", "чи", "ні", "не", "би", "б", "же", "ж"
+            "без", "від", "для", "між", "крім",
+            "і", "й", "та", "а", "бо", "що", "щоб", "як", "чи", "ні", "не", "би", "б", "же", "ж"
         )
 
         private val GEN_PREPOSITIONS = setOf(
@@ -55,8 +75,24 @@ class UkrainianStressifier(
         )
     }
 
-    fun stressify(rawText: String): String {
-        val text = overrides?.applyPhraseOverrides(rawText) ?: rawText
+    internal fun withoutContextualResolver(preparedOverrides: UserStressOverrides.Snapshot? = overrides?.snapshot): UkrainianStressifier =
+        UkrainianStressifier(dict, preparedOverrides?.let { UserStressOverrides().frozenCopy(it) }, neuralAccentor)
+
+    fun stressify(rawText: String): String = stressify(rawText, trace = null)
+
+    internal fun stressifyWithProvenance(rawText: String): Pair<String, List<StressTraceSpan>> {
+        val spans = mutableListOf<StressTraceSpan>()
+        val text = stressify(rawText, spans::add)
+        return text to spans
+    }
+
+    private fun stressify(rawText: String, trace: ((StressTraceSpan) -> Unit)?): String {
+        // NFKC composes some Cyrillic vowel+grave pairs. Keep the mark in the same
+        // token so neither the suffix nor the author-marked word is guessed again.
+        val decomposed = UkrainianIpa.decomposeGrave(rawText)
+        val operationOverrides = overrides?.snapshot
+        val phraseTrace = if (trace != null) operationOverrides?.tracePhraseOverrides(decomposed) else null
+        val text = phraseTrace?.first ?: operationOverrides?.applyPhraseOverrides(decomposed) ?: decomposed
         val matches = WORD_REGEX.findAll(text).toList()
         if (matches.isEmpty()) return text
 
@@ -78,7 +114,27 @@ class UkrainianStressifier(
                 if (gap.any { it == '.' || it == '!' || it == '?' || it == '…' || it == '\n' }) null
                 else APOSTROPHE_REGEX.replace(nm.value.lowercase(), "'")
             }
-            sb.append(stressWord(word, normalized, recentTokens.toList(), nextLower))
+            val result = stressWord(word, normalized, recentTokens.toList(), nextLower, text, m.range.first, m.range.last + 1, operationOverrides)
+            if (trace != null) {
+                val base = normalized.filterNot { it == ACUTE || it == GRAVE }
+                val origin = when {
+                    operationOverrides?.lookup(base) != null -> StressOrigin.EXACT_OVERRIDE
+                    phraseTrace?.second?.any { it.first <= m.range.last && it.last >= m.range.first } == true -> StressOrigin.PHRASE_OVERRIDE
+                    word.any { it == ACUTE || it == GRAVE } -> StressOrigin.AUTHOR
+                    else -> StressOrigin.GENERATED
+                }
+                val known = if (origin == StressOrigin.GENERATED) dict?.lookup(normalized) as? StressLookupResult.Ambiguous else null
+                val allowed = known?.variants.orEmpty().mapNotNull { variant ->
+                    variant.positions.firstOrNull()?.takeIf { isAfterVowel(word, it) }?.let { insertStressMarks(word, intArrayOf(it)) }
+                }.distinct()
+                val eligible = allowed.size >= 2 && result in allowed
+                trace(StressTraceSpan(
+                    sb.length, sb.length + result.length,
+                    if (eligible) StressOrigin.AMBIGUOUS_AUTOMATIC else origin,
+                    if (eligible) allowed else emptyList(),
+                ))
+            }
+            sb.append(result)
 
             if (recentTokens.size >= 3) recentTokens.removeFirst()
             recentTokens.addLast(normalized)
@@ -93,12 +149,17 @@ class UkrainianStressifier(
         normalized: String,
         recentTokens: List<String>,
         nextLower: String?,
+        fullText: String = word,
+        wordStart: Int = 0,
+        wordEnd: Int = word.length,
+        operationOverrides: UserStressOverrides.Snapshot?,
     ): String {
-        if (word.indexOf(ACUTE) >= 0 || word.indexOf(GRAVE) >= 0) return word
-
-        // Tier 0: User-defined stress / pronunciation overrides
-        val userOverride = overrides?.lookup(normalized)
+        // Tier 0: User-defined stress / pronunciation overrides ALWAYS win over author marks (H20)
+        val baseNormalized = normalized.replace(ACUTE.toString(), "").replace(GRAVE.toString(), "")
+        val userOverride = operationOverrides?.lookup(baseNormalized)
         if (userOverride != null) return userOverride
+
+        if (word.indexOf(ACUTE) >= 0 || word.indexOf(GRAVE) >= 0) return word
 
         val vowelIndices = mutableListOf<Int>()
         for (i in word.indices) {
@@ -107,12 +168,6 @@ class UkrainianStressifier(
         if (vowelIndices.size <= 1) return word
         if (normalized in UNSTRESSED_WORDS) return word
 
-        PRONOUN_VOWEL_INDEX[normalized]?.let { vIdx ->
-            if (vIdx in vowelIndices.indices) {
-                return insertStressMarks(word, intArrayOf(vowelIndices[vIdx] + 1))
-            }
-        }
-
         // Tier 1: 2.88M-word binary dictionary lookup
         when (val res = dict?.lookup(normalized)) {
             is StressLookupResult.Unambiguous -> {
@@ -120,20 +175,21 @@ class UkrainianStressifier(
                 return insertStressMarks(word, single)
             }
             is StressLookupResult.Ambiguous -> {
-                val chosen = disambiguateHomograph(normalized, res.variants, recentTokens, nextLower)
+                val chosen = disambiguateHomograph(word, normalized, vowelIndices, res.variants, recentTokens, nextLower, fullText, wordStart, wordEnd)
                 val single = pickSingleStress(normalized, chosen)
                 return insertStressMarks(word, single)
             }
             null -> Unit
         }
 
-        // Tier 2: Bundled 1.17 MB ONNX neural accentor for OOV words
-        val neuralPos = neuralAccentor?.predictInsertPosition(normalized)
-        if (neuralPos != null && isAfterVowel(word, neuralPos)) {
-            return insertStressMarks(word, intArrayOf(neuralPos))
+        // Tier 1b: Dictionary-miss pronoun stress fallback (H20)
+        PRONOUN_VOWEL_INDEX[normalized]?.let { vIdx ->
+            if (vIdx in vowelIndices.indices) {
+                return insertStressMarks(word, intArrayOf(vowelIndices[vIdx] + 1))
+            }
         }
 
-        // Tier 3a: Prefix-stripping fallback for Ukrainian compounds
+        // Tier 2a: Safe prefix-stripping dictionary stem lookup before neural OOV guessing (H20)
         val prefixes = listOf(
             "не", "най", "пере", "проти", "над", "під", "роз", "без",
             "анти", "супер", "мега", "ультра", "архі"
@@ -152,6 +208,12 @@ class UkrainianStressifier(
             }
         }
 
+        // Tier 2b: Bundled 1.17 MB ONNX neural accentor for OOV words
+        val neuralPos = neuralAccentor?.predictInsertPosition(normalized)
+        if (neuralPos != null && isAfterVowel(word, neuralPos)) {
+            return insertStressMarks(word, intArrayOf(neuralPos))
+        }
+
         // Tier 3b: Penultimate-syllable heuristic fallback
         val fallbackInsertPos = vowelIndices[vowelIndices.size - 2] + 1
         return insertStressMarks(word, intArrayOf(fallbackInsertPos))
@@ -167,11 +229,37 @@ class UkrainianStressifier(
     }
 
     private fun disambiguateHomograph(
+        word: String,
         normalized: String,
+        vowelIndices: List<Int>,
         variants: List<StressVariant>,
         recentTokens: List<String>,
         nextLower: String?,
+        fullText: String,
+        wordStart: Int,
+        wordEnd: Int,
     ): IntArray {
+        // Tier 1.5: Optional sentence-level contextual ONNX homograph resolver (aloudreader)
+        val resolver = contextualResolver
+        if (resolver != null && variants.size > 1) {
+            val ordToVariant = LinkedHashMap<Int, StressVariant>()
+            for (v in variants) {
+                val p0 = v.positions.firstOrNull() ?: continue
+                val vOrd = vowelIndices.indexOf(p0 - 1)
+                if (vOrd >= 0 && vOrd !in ordToVariant) ordToVariant[vOrd] = v
+            }
+            if (ordToVariant.size > 1) {
+                val predictedOrd = try {
+                    resolver.predictVowelOrdinal(fullText, wordStart, wordEnd, ordToVariant.keys.toIntArray())
+                } catch (_: Throwable) {
+                    null
+                }
+                if (predictedOrd != null) {
+                    ordToVariant[predictedOrd]?.let { return it.positions }
+                }
+            }
+        }
+
         val prevLower = recentTokens.lastOrNull()
 
         // 0. Numeral disambiguation (e.g. "со́рок секунд", but NOT when followed by preposition/conjunction)
