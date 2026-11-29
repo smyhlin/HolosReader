@@ -110,6 +110,23 @@ object ReaderServerInstrumentedTests {
             check(settings.needsFlashSrChoice(endpoint) && settings.flashSrFor(endpoint) == null)
             check(settings.setFlashSr(endpoint, null) && !settings.needsFlashSrChoice(endpoint))
             check(settings.chooseRemoteVoicePlan(endpoint, roles) && settings.remoteVoicePlan(endpoint) == roles)
+
+            val wet = ReaderAdaptiveCatalog(
+                catalog.live.mapValues { (_, voice) -> voice.copy(recipe = "flash-" + voice.recipe, sampleRate = 48000) },
+                catalog.offline.mapValues { (_, voice) -> voice.copy(recipe = "flash-" + voice.recipe, sampleRate = 48000) },
+                "flash-aggregate",
+            )
+            val withFlash = caps.copy(flashSr = flash, adaptiveFlashSr = wet)
+            check(settings.saveTested(endpoint, withFlash, endpoint))
+            val approved = checkNotNull(settings.availableFlashSrFor(endpoint))
+            check(settings.setFlashSr(endpoint, approved))
+            val refreshed = wet.copy(offlineRecipe = "flash-aggregate-refreshed")
+            check(settings.saveTested(endpoint, withFlash.copy(adaptiveFlashSr = refreshed), endpoint))
+            check(settings.needsFlashSrChoice(endpoint) && settings.flashSrFor(endpoint) == null)
+            check(settings.compatibleRoleGroups(endpoint).single().toSet() == setOf("narrator", "alternate"))
+            check(!settings.chooseRemoteVoicePlan(ReaderServerSettings.Endpoint(origin, "another-token"), roles))
+            check(settings.chooseRemoteVoicePlan(endpoint, roles))
+            check(open().flashSrFor(endpoint)?.offlineRecipe == refreshed.offlineRecipe)
         }
     }
 

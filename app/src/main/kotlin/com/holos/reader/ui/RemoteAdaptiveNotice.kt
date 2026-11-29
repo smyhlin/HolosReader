@@ -12,6 +12,7 @@ import android.widget.Toast
 import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.tts.VoiceRole
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.tts.ReaderTheme
 
 internal fun showRemoteAdaptiveNotice(
@@ -68,7 +69,10 @@ internal fun showRemoteAdaptiveNotice(
         }
         actions += IconMenuItem(
             icon, tr("Адаптивні ролі", "Adaptive roles"),
-            tr("Оповідач, система й діалоги", "Narrator, system, and dialogue"),
+            if (canAssignRoles && settings.needsFlashSrChoice(endpoint)) tr(
+                "Застосування повторно підтвердить сумісний FlashSR.",
+                "Applying roles also confirms the compatible FlashSR profile.",
+            ) else tr("Оповідач, система й діалоги", "Narrator, system, and dialogue"),
             enabled = canAssignRoles,
             disabledExplanation = when {
                 canAssignRoles -> null

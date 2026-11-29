@@ -197,7 +197,8 @@ internal class ReaderServerSettings(context: Context) {
     fun canChooseVoiceWithFlashSr(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
         if (!isAllowed(expected)) return false
         if (!flashSrWasRequested(expected)) return true
-        return flashSrFor(expected) != null && profileFor(overview(), candidate) != null
+        // This checks a fresh manual choice. A previous recipe may already be stale.
+        return profileFor(overview(), candidate) != null
     }
 
     fun compatibleRoleGroups(expected: Endpoint): List<List<String>> {
@@ -205,7 +206,6 @@ internal class ReaderServerSettings(context: Context) {
         val current = overview() ?: return emptyList()
         val dry = current.voiceCatalog ?: return emptyList()
         val flash = if (flashSrWasRequested(expected)) {
-            if (flashSrFor(expected) == null) return emptyList()
             current.flashVoiceCatalog ?: return emptyList()
         } else null
         return dry.voices.filter { voice ->
