@@ -62,9 +62,11 @@ class ReaderChapterRenderTest {
         val cache = cache(directory)
         val original = ReaderChapterRender(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
         val corrupt = Fixture(wrongDigest = true)
-        assertThrows(ReaderApiException::class.java) {
+        val failure = assertThrows(ReaderSaveException::class.java) {
             ReaderChapterRender(corrupt.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
+        assertEquals(ReaderSaveStage.INDEX, failure.stage)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, failure.api?.problem)
         assertEquals(original, cache.find())
 
         val cancelled = Fixture()
@@ -103,9 +105,11 @@ class ReaderChapterRenderTest {
     @Test
     fun aVerifiedDownloadWithTheWrongBlockCoverageNeverBecomesReady() = temp { directory ->
         val fixture = Fixture(wrongBlock = true)
-        assertThrows(IllegalStateException::class.java) {
+        val failure = assertThrows(ReaderSaveException::class.java) {
             ReaderChapterRender(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
+        assertEquals(ReaderSaveStage.VALIDATE, failure.stage)
+        assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, failure.problem)
         assertEquals(1, fixture.wavRequests)
         assertEquals(1, fixture.deletes)
         assertNull(cache(directory).find())
@@ -115,17 +119,49 @@ class ReaderChapterRenderTest {
     @Test
     fun wrongChapterOrConsentRejectionStopsBeforeDownloading() = temp { directory ->
         val wrong = Fixture(wrongChapter = true)
-        assertThrows(ReaderApiException::class.java) {
+        val rejected = assertThrows(ReaderSaveException::class.java) {
             ReaderChapterRender(wrong.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
         }
+        assertEquals(ReaderSaveStage.POLL, rejected.stage)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, rejected.api?.problem)
         assertEquals(0, wrong.wavRequests)
         assertNull(cache(directory).find())
 
         val noConsent = Fixture()
-        assertThrows(IllegalStateException::class.java) {
+        val blocked = assertThrows(ReaderSaveException::class.java) {
             ReaderChapterRender(noConsent.client()).render(cache(directory), ReaderRequestCancellation(), { false }) { _, _, _ -> }
         }
+        assertEquals(ReaderSaveProblem.CONSENT, blocked.problem)
+        assertEquals(ReaderSaveStage.DISCOVER, blocked.stage)
+        assertEquals(0, noConsent.discoveryRequests)
         assertTrue(noConsent.puts.isEmpty())
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun advertisedLimitsAndHttpFailuresIdentifyTheExactSaveStep() = temp { directory ->
+        fun run(fixture: Fixture): ReaderSaveException = assertThrows(ReaderSaveException::class.java) {
+            ReaderChapterRender(fixture.client()).render(cache(directory), ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        val unsupported = Fixture(offlineAvailable = false)
+        val missing = run(unsupported)
+        assertEquals(ReaderSaveStage.DISCOVER, missing.stage)
+        assertEquals(ReaderSaveProblem.NOT_ADVERTISED, missing.problem)
+        assertTrue(unsupported.puts.isEmpty())
+
+        val limit = Fixture(blockLimit = 1)
+        val tooMany = run(limit)
+        assertEquals(ReaderSaveStage.PREPARE, tooMany.stage)
+        assertEquals(ReaderSaveProblem.BLOCK_LIMIT, tooMany.problem)
+        assertEquals(1, tooMany.limit)
+        assertTrue(limit.puts.isEmpty())
+
+        val denied = Fixture(submitStatus = 403)
+        val refused = run(denied)
+        assertEquals(ReaderSaveStage.SUBMIT, refused.stage)
+        assertEquals(ReaderApiProblem.AUTHENTICATION, refused.api?.problem)
+        assertEquals(403, refused.api?.httpStatus)
+        assertEquals(0, denied.wavRequests)
         assertTrue(directory.listFiles().orEmpty().isEmpty())
     }
 
@@ -172,14 +208,21 @@ class ReaderChapterRenderTest {
         val wrongChapter: Boolean = false,
         val wrongBlock: Boolean = false,
         voiceId: String = "fixture",
+        offlineAvailable: Boolean = true,
+        blockLimit: Int = 1024,
+        private val submitStatus: Int = 202,
     ) {
+        var discoveryRequests = 0
         var wavRequests = 0
         var deletes = 0
         val puts = mutableListOf<Pair<String, ByteArray>>()
         private var requestHash = ""
         private val descriptor = """{"voice":"$voiceId","recipe":"fixture-recipe","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le"}"""
+        private val offlineDescriptor = if (offlineAvailable)
+            """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16}"""
+        else "null"
         private val capabilities =
-            """{"apiVersion":1,"maxTextCodePoints":2000,"live":$descriptor,"offline":${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}}"""
+            """{"apiVersion":1,"maxTextCodePoints":2000,"live":$descriptor,"offline":$offlineDescriptor}"""
 
         fun client() = ReaderApiV1(origin, "synthetic-token") { url ->
             object : HttpsURLConnection(url.toURL()) {
@@ -195,6 +238,7 @@ class ReaderChapterRenderTest {
                     val path = url.path
                     if (path == "/v1/capabilities") {
                         assertEquals("GET", requestMethod)
+                        discoveryRequests++
                         response = capabilities.toByteArray()
                         return 200
                     }
@@ -207,7 +251,7 @@ class ReaderChapterRenderTest {
                         puts += path to request
                         requestHash = hash(request)
                         response = """{"id":"${path.substringAfterLast('/')}","recipe":"fixture-recipe","requestSha256":"$requestHash"}""".toByteArray()
-                        return if (busyFirstSubmit && puts.size == 1) 503 else 202
+                        return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus
                     }
                     if (requestMethod == "DELETE") {
                         deletes++

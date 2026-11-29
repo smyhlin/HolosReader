@@ -33,12 +33,14 @@ import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.ReaderBlock
-import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderChapterRender
 import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.ReaderSaveException
+import com.holos.reader.remote.ReaderSaveProblem
+import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
@@ -1903,12 +1905,53 @@ class AudioSheetController(
                 offlineSubTv.text = when {
                     result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
                     offlineRenderCancel.get() -> tr("Збереження скасовано", "Save cancelled")
-                    (result.exceptionOrNull() as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED ->
-                        tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
-                    else -> tr("Серверне аудіо не збережено. Натисніть, щоб повторити.", "Server audio was not saved. Tap to retry.")
+                    else -> remoteSaveError(result.exceptionOrNull() as? ReaderSaveException)
                 }
             }
         }
+    }
+
+    private fun remoteSaveError(failure: ReaderSaveException?): String = when (failure?.problem) {
+        ReaderSaveProblem.NOT_ADVERTISED ->
+            tr("Сервер не пропонує збереження аудіо. Перевірте токен і налаштування сервера.", "The server does not offer Save Audio. Check its access token and settings.")
+        ReaderSaveProblem.EMPTY ->
+            tr("У розділі немає тексту для озвучення.", "This chapter has no text to narrate.")
+        ReaderSaveProblem.BLOCK_LIMIT ->
+            tr("Забагато абзаців для сервера. Ліміт: ${failure.limit}.", "Too many paragraphs for the server. Limit: ${failure.limit}.")
+        ReaderSaveProblem.SEGMENT_LIMIT ->
+            tr("Абзац перевищує ліміт сервера: ${failure.limit} фрагментів.", "A paragraph exceeds the server limit of ${failure.limit} segments.")
+        ReaderSaveProblem.BYTE_LIMIT ->
+            tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
+        ReaderSaveProblem.CONSENT ->
+            tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
+        ReaderSaveProblem.TIMED_OUT, ReaderSaveProblem.JOB_STOPPED ->
+            tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        ReaderSaveProblem.INVALID_ARTIFACT ->
+            tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
+        ReaderSaveProblem.STORAGE ->
+            tr("Не вдалося записати аудіо. Перевірте вільне місце.", "Could not write the audio. Check free storage.")
+        ReaderSaveProblem.API -> when (failure.api?.problem) {
+            ReaderApiProblem.AUTHENTICATION ->
+                tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
+            ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
+                tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
+            ReaderApiProblem.RECIPE_CHANGED ->
+                tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+            ReaderApiProblem.BUSY ->
+                tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
+            ReaderApiProblem.NETWORK ->
+                tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
+            else -> when {
+                failure.api?.httpStatus == 413 ->
+                    tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
+                failure.stage in setOf(ReaderSaveStage.WAV, ReaderSaveStage.INDEX, ReaderSaveStage.READY) ->
+                    tr("Сервер не надав перевірені файли аудіо. Повторіть збереження.", "The server did not return verifiable audio files. Try saving again.")
+                else ->
+                    tr("Сервер відхилив запит на збереження. Перевірте сумісність Reader API.", "The server rejected Save Audio. Check Reader API compatibility.")
+            }
+        }
+        ReaderSaveProblem.INVALID_CHAPTER, null ->
+            tr("Не вдалося підготувати розділ до збереження.", "Could not prepare this chapter for saving.")
     }
 
     private fun buildWavHeader(pcmDataLen: Int, sampleRate: Int): ByteArray {

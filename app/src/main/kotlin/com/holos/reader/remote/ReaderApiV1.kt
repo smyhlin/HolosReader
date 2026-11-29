@@ -63,7 +63,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem { AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK }
 
-internal class ReaderApiException(val problem: ReaderApiProblem) : IOException(problem.name)
+internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
 
 internal class ReaderApiV1(
     private val origin: ReaderOrigin,
@@ -278,16 +278,17 @@ internal class ReaderApiV1(
                         it.write(body)
                     }
                 }
-                when (connection.responseCode) {
+                val status = connection.responseCode
+                when (status) {
                     successCode -> Unit
                     404 -> if (allowMissing) return read(connection, java.io.ByteArrayInputStream(byteArrayOf()))
-                        else throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
-                    in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT)
-                    401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION)
-                    405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
-                    412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-                    503 -> throw ReaderApiException(ReaderApiProblem.BUSY)
-                    else -> throw ReaderApiException(ReaderApiProblem.SERVER)
+                        else throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
+                    in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT, status)
+                    401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
+                    405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
+                    412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
+                    503 -> throw ReaderApiException(ReaderApiProblem.BUSY, status)
+                    else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }
                 cancel.check()
                 return connection.inputStream.use { read(connection, it) }

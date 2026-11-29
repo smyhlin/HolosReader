@@ -5,7 +5,10 @@ import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.tts.NarrationPlan
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.OfflineStorageManager
+import com.holos.reader.tts.TtsDiagnostics
 import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -18,6 +21,21 @@ internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes
 }
 
 internal data class ReaderJobProgress(val completed: Int, val ready: Boolean, val terminal: Boolean)
+
+internal enum class ReaderSaveStage { DISCOVER, PREPARE, SUBMIT, POLL, WAV, INDEX, READY, VALIDATE, PUBLISH }
+internal enum class ReaderSaveOutcome { START, READY, CANCELLED, FAILED }
+
+internal enum class ReaderSaveProblem {
+    NOT_ADVERTISED, EMPTY, BLOCK_LIMIT, SEGMENT_LIMIT, BYTE_LIMIT, CONSENT, TIMED_OUT,
+    JOB_STOPPED, INVALID_ARTIFACT, STORAGE, API, INVALID_CHAPTER,
+}
+
+internal class ReaderSaveException(
+    val stage: ReaderSaveStage,
+    val problem: ReaderSaveProblem,
+    val limit: Int = 0,
+    val api: ReaderApiException? = null,
+) : IOException(problem.name)
 
 internal class ReaderChapterJob(
     val chapterIndex: Int,
@@ -35,7 +53,11 @@ internal class ReaderChapterJob(
     val requestSha256: String
 
     init {
-        require(chapterIndex >= 0 && speed in .5f..2.5f && blocks.size in 1..offline.maxBlocksPerChapter)
+        fun reject(problem: ReaderSaveProblem, limit: Int = 0): Nothing =
+            throw ReaderSaveException(ReaderSaveStage.PREPARE, problem, limit)
+        require(chapterIndex >= 0 && speed in .5f..2.5f)
+        if (blocks.isEmpty()) reject(ReaderSaveProblem.EMPTY)
+        if (blocks.size > offline.maxBlocksPerChapter) reject(ReaderSaveProblem.BLOCK_LIMIT, offline.maxBlocksPerChapter)
         require(blockIds.first() >= 0 && blockIds.zipWithNext().all { it.first < it.second })
         body = buildString {
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed},"chapters":[{"id":$chapterIndex,"blocks":[""")
@@ -43,17 +65,18 @@ internal class ReaderChapterJob(
                 if (i != 0) append(',')
                 val stress = overrides.takeIf { offline.voice.acceptsStressOverrides }
                 val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stress)
-                require(segments.size in 1..offline.maxSegmentsPerBlock)
+                if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                 append("""{"id":${block.index},""")
                 if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
                 else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
                 append('}')
                 // UTF-8 uses at least one byte per UTF-16 code unit for valid text.
-                require(length <= offline.maxRequestBytes)
+                if (length > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
             }
             append("]}]}")
         }.toByteArray(Charsets.UTF_8)
-        require(body.size <= offline.maxRequestBytes)
+        if (body.size > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
         requestSha256 = sha256(body)
     }
 }
@@ -105,7 +128,7 @@ internal class ReaderChapterCache(
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
     }
 
-    fun publish(stagedWav: File, job: ReaderChapterJob, checkActive: () -> Unit): File {
+    fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
         require(validated.sampleRate == job.offline.voice.sampleRate)
@@ -116,6 +139,7 @@ internal class ReaderChapterCache(
             next = entry.startSample + entry.speechSamples + pause
         }
         require(validated.totalSamples == next)
+        onValidated()
         // A fresh path leaves the previous ready generation intact through any interruption.
         val generation = sha256((job.recipe + ":" + job.requestSha256 + ":" + job.id).toByteArray(Charsets.UTF_8)).take(40)
         val target = File(directory, "$prefix$generation.wav")
@@ -158,45 +182,90 @@ internal class ReaderChapterRender(
         maySendText: () -> Boolean,
         progress: (Phase, Int, Int) -> Unit,
     ): File {
-        val capabilities = api.discover(cancel)
-        val offline = capabilities.offline ?: error("The server did not advertise Save Audio")
-        val overrides = if (offline.voice.acceptsStressOverrides) loadOverrides?.invoke() else null
-        val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, overrides)
-        val stage = cache.stage()
-        var attempted = false
+        var stage = ReaderSaveStage.DISCOVER
+        var stagingDir: File? = null
+        var submitted: ReaderChapterJob? = null
+        val total = cache.spoken.size
+        fun trace(result: ReaderSaveOutcome, failure: ReaderSaveException? = null) {
+            if (TtsDiagnostics.ENABLED) {
+                TtsDiagnostics.readerSave(stage, result, failure?.problem, failure?.api?.problem,
+                    failure?.api?.httpStatus ?: 0, total, failure?.limit ?: 0)
+            }
+        }
+        fun enter(next: ReaderSaveStage) {
+            stage = next
+            trace(ReaderSaveOutcome.START)
+        }
+        fun checkActive() {
+            cancel.check()
+            if (!maySendText()) throw ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
+        }
         try {
-            check(maySendText())
-            attempted = true
+            trace(ReaderSaveOutcome.START)
+            checkActive()
+            val capabilities = api.discover(cancel)
+            val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
+            enter(ReaderSaveStage.PREPARE)
+            val overrides = if (offline.voice.acceptsStressOverrides) loadOverrides?.invoke() else null
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, overrides)
+            val directory = cache.stage()
+            stagingDir = directory
+            enter(ReaderSaveStage.SUBMIT)
+            checkActive()
+            submitted = job
             retryTransient(cancel) { api.submit(job, cancel, maySendText) }
+            enter(ReaderSaveStage.POLL)
             val deadline = System.nanoTime() + 30L * 60L * 1_000_000_000L
             var completed = 0
             while (true) {
-                cancel.check()
-                check(maySendText())
-                check(System.nanoTime() - deadline < 0) { "Server render timed out" }
+                checkActive()
+                if (System.nanoTime() - deadline >= 0) throw ReaderSaveException(stage, ReaderSaveProblem.TIMED_OUT)
                 val state = retryTransient(cancel) { api.chapterProgress(job, cancel) }
                 check(state.completed >= completed)
                 completed = state.completed
                 progress(Phase.RENDERING, completed, job.blockIds.size)
                 if (state.ready) break
-                check(!state.terminal) { "Server render stopped before the chapter was ready" }
+                if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED)
                 Thread.sleep(700)
             }
             for ((i, artifact) in ReaderChapterArtifact.entries.withIndex()) {
-                cancel.check()
-                check(maySendText())
+                enter(when (artifact) {
+                    ReaderChapterArtifact.WAV -> ReaderSaveStage.WAV
+                    ReaderChapterArtifact.INDEX -> ReaderSaveStage.INDEX
+                    ReaderChapterArtifact.READY -> ReaderSaveStage.READY
+                })
+                checkActive()
                 progress(Phase.DOWNLOADING, i, ReaderChapterArtifact.entries.size)
                 retryTransient(cancel) {
-                    api.downloadChapterArtifact(job, artifact, File(stage, artifact.nameOnServer), cancel)
+                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.nameOnServer), cancel)
                 }
             }
-            return cache.publish(File(stage, ReaderChapterArtifact.WAV.nameOnServer), job) {
-                cancel.check()
-                check(maySendText())
+            enter(ReaderSaveStage.VALIDATE)
+            return cache.publish(
+                File(directory, ReaderChapterArtifact.WAV.nameOnServer), job,
+                onValidated = { enter(ReaderSaveStage.PUBLISH) }, checkActive = ::checkActive,
+            ).also { trace(ReaderSaveOutcome.READY) }
+        } catch (cancelled: InterruptedIOException) {
+            trace(ReaderSaveOutcome.CANCELLED)
+            throw cancelled
+        } catch (cancelled: InterruptedException) {
+            trace(ReaderSaveOutcome.CANCELLED)
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException()
+        } catch (error: Exception) {
+            val failure = when {
+                error is ReaderSaveException -> error
+                !maySendText() -> ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
+                error is ReaderApiException -> ReaderSaveException(stage, ReaderSaveProblem.API, api = error)
+                stage == ReaderSaveStage.VALIDATE -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_ARTIFACT)
+                error is IOException || stage == ReaderSaveStage.PUBLISH -> ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
+                else -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_CHAPTER)
             }
+            trace(ReaderSaveOutcome.FAILED, failure)
+            throw failure
         } finally {
-            stage.deleteRecursively()
-            if (attempted) release(job, cancelled = runCatching { cancel.check() }.isFailure)
+            stagingDir?.deleteRecursively()
+            submitted?.let { release(it, cancelled = runCatching { cancel.check() }.isFailure) }
         }
     }
 
