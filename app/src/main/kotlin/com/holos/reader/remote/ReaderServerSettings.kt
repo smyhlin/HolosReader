@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /** Credentials are separate from the displayed origin and excluded from system backup. */
 internal class ReaderServerSettings(context: Context) {
@@ -12,11 +13,21 @@ internal class ReaderServerSettings(context: Context) {
         val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?,
         val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?, val emotion: ReaderEmotionProfile?,
         val emotionPrimary: String?, val contextualStress: ReaderContextualStressProfile?,
-        val mixedVoices: ReaderVerifiedVoiceCatalog?, val mixedFlashVoices: ReaderVerifiedVoiceCatalog?)
+        val mixedVoices: ReaderVerifiedVoiceCatalog?, val mixedFlashVoices: ReaderVerifiedVoiceCatalog?,
+        val voiceEnrollment: ReaderVoiceEnrollment?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
     fun matchesSavedEndpoint(expected: Endpoint?): Boolean = sameEndpoint(configured(), expected)
+
+    fun watchNarrationEndpoint(expected: Endpoint, onChange: () -> Unit): AutoCloseable {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            if (!isAllowed(expected)) onChange()
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        if (!isAllowed(expected)) onChange()
+        return AutoCloseable { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     fun overview(): Overview? {
         val snapshot = prefs.all
@@ -32,7 +43,8 @@ internal class ReaderServerSettings(context: Context) {
             snapshot["verified_emotion_primary"] as? String,
             ReaderContextualStressProfile.decode(snapshot["verified_contextual_stress"] as? String),
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_adaptive"] as? String),
-            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String))
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String),
+            ReaderVoiceEnrollment.decode(snapshot["verified_voice_enrollment"] as? String))
     }
 
     fun endpointForTest(
@@ -94,7 +106,8 @@ internal class ReaderServerSettings(context: Context) {
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
             runCatching { it.verify(capabilities) }.isSuccess
         }, combined, emotion, emotionPrimary, capabilities.contextualStress,
-            capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices())
+            capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
+            capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null })
         return true
     }
 
@@ -103,6 +116,7 @@ internal class ReaderServerSettings(context: Context) {
         adaptiveFlashSr: ReaderVerifiedVoiceCatalog?, emotion: ReaderEmotionProfile?, emotionPrimary: String?,
         contextualStress: ReaderContextualStressProfile?,
         mixedVoices: ReaderVerifiedVoiceCatalog? = null, mixedFlashVoices: ReaderVerifiedVoiceCatalog? = null,
+        voiceEnrollment: ReaderVoiceEnrollment? = null,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
@@ -119,6 +133,7 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_contextual_stress", contextualStress?.encode())
             .putString("verified_mixed_adaptive", mixedVoices?.encode())
             .putString("verified_mixed_flash", mixedFlashVoices?.encode())
+            .putString("verified_voice_enrollment", voiceEnrollment?.encode())
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -188,6 +203,23 @@ internal class ReaderServerSettings(context: Context) {
             }.apply()
         }
         return written
+    }
+
+    data class PrivateCacheSelection(
+        val plan: ReaderAdaptivePlan,
+        val flash: ReaderFlashSrProfile?,
+        val emotion: ReaderEmotionProfile?,
+        val stress: ReaderContextualStressProfile?,
+    )
+
+    /** An exact prior recipe can be used for cache lookup only, even after deletion. */
+    fun privateCacheSelection(expected: Endpoint?): PrivateCacheSelection? {
+        if (expected == null || !adaptiveVoiceWasRequested(expected)) return null
+        val plan = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
+        if (plan.voiceIds.none(::isPrivateServerVoice) || !isAllowed(expected)) return null
+        return PrivateCacheSelection(plan, approvedFlashSr(),
+            decodeEmotionProfile(prefs.getString("emotion_remote_approved", null)),
+            ReaderContextualStressProfile.decode(prefs.getString("contextual_stress_remote_approved", null)))
     }
 
     fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {

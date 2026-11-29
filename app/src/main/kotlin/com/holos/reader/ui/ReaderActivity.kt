@@ -407,6 +407,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onDestroy() {
+        if (::audioSheet.isInitialized) audioSheet.cancelPrivateVoiceTransfer()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             (backInvokedCallback as? OnBackInvokedCallback)?.let {
                 onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
@@ -635,6 +636,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                 }, REQ_IMPORT_VOICE)
+            }
+            override fun onPickPrivateVoiceSample() {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/wav", "audio/x-wav", "audio/wave", "application/octet-stream"))
+                }, REQ_PRIVATE_VOICE_SAMPLE)
             }
             override fun onSpeedCycle() = showSpeedDialog()
             override fun onSpeedChanged(speed: Float) {
@@ -2145,6 +2153,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     @Deprecated("Zero-AndroidX compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PRIVATE_VOICE_SAMPLE) {
+            audioSheet.onPrivateVoiceSample(data?.data.takeIf { resultCode == RESULT_OK })
+            return
+        }
         if (requestCode == REQ_IMPORT_VOICE && resultCode == RESULT_OK && data?.data != null) {
             val uri = data.data!!
             bgExecutor.execute {
@@ -2770,5 +2782,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val STATE_BLOCK_IDX = "state_block_idx"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
+        private const val REQ_PRIVATE_VOICE_SAMPLE = 2002
     }
 }

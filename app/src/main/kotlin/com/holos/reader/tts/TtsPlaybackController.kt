@@ -249,22 +249,24 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
         val startingEndpoint = startingSettings.forNarration()
-        if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
-            listener?.onError(contextualStressRemoteNotAvailable())
-            return 0L
-        }
-        if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
-            listener?.onError(flashRemoteNotAvailable())
-            return 0L
-        }
-        if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
-            startingSettings.emotionFor(startingEndpoint) == null) {
-            listener?.onError(emotionRemoteNotAvailable())
-            return 0L
-        }
-        if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
-            listener?.onError(adaptiveRemoteNotAvailable())
-            return 0L
+        if (remoteCacheBook == null || startingSettings.privateCacheSelection(startingEndpoint) == null) {
+            if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
+                listener?.onError(contextualStressRemoteNotAvailable())
+                return 0L
+            }
+            if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
+                listener?.onError(flashRemoteNotAvailable())
+                return 0L
+            }
+            if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
+                startingSettings.emotionFor(startingEndpoint) == null) {
+                listener?.onError(emotionRemoteNotAvailable())
+                return 0L
+            }
+            if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
+                listener?.onError(adaptiveRemoteNotAvailable())
+                return 0L
+            }
         }
         internalPreviewAudio.bookPlaybackRequested()
         stop()
@@ -322,16 +324,24 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val emotion = remote?.let(remoteSettings::emotionFor)
             val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
             val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
-            if (contextualStressBlocked || emotionBlocked || flashBlocked ||
-                remoteSettings.needsExplicitSingleVoice(remote)) {
+            val blocked = contextualStressBlocked || emotionBlocked || flashBlocked ||
+                remoteSettings.needsExplicitSingleVoice(remote)
+            val privateCache = remoteSettings.privateCacheSelection(remote).takeIf { blocked && remoteCacheBook != null }
+            val blockedMessage = {
+                when {
+                    privateCache != null -> AppStrings.t(appContext,
+                        "Власний голос або його рецепт недоступний. Виберіть голос у налаштуваннях озвучки.",
+                        "The private voice or its recipe is unavailable. Choose a voice in narration settings.")
+                    contextualStressBlocked -> contextualStressRemoteNotAvailable()
+                    emotionBlocked -> emotionRemoteNotAvailable()
+                    flashBlocked -> flashRemoteNotAvailable()
+                    else -> adaptiveRemoteNotAvailable()
+                }
+            }
+            if (blocked && privateCache == null) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
-                    listener?.onError(when {
-                        contextualStressBlocked -> contextualStressRemoteNotAvailable()
-                        emotionBlocked -> emotionRemoteNotAvailable()
-                        flashBlocked -> flashRemoteNotAvailable()
-                        else -> adaptiveRemoteNotAvailable()
-                    })
+                    listener?.onError(blockedMessage())
                 }
                 return@Thread
             }
@@ -349,15 +359,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                if (emotion != null && !emotion.paragraphPacing) ReaderEmotionCache(
+                val cachePlan = privateCache?.plan ?: adaptivePlan
+                val cacheFlash = privateCache?.flash ?: remoteFlashSr
+                val cacheEmotion = privateCache?.emotion ?: emotion
+                val cacheStress = privateCache?.stress ?: contextualStress
+                if (cacheEmotion != null && !cacheEmotion.paragraphPacing) ReaderEmotionCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
-                    emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary),
-                    contextualPronunciationRevision(pronunciations?.revision, contextualStress),
+                    emotionSpeedMilli(speed), blocks, cacheEmotion, cachePlan, checkNotNull(primary),
+                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
                 ).find() else ReaderChapterCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
-                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr,
-                    contextualPronunciationRevision(pronunciations?.revision, contextualStress),
-                    emotionPacing = emotion?.takeIf { it.paragraphPacing },
+                    cachePlan.takeIf { cacheFlash == null }, cacheFlash,
+                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
+                    emotionPacing = cacheEmotion?.takeIf { it.paragraphPacing },
                 ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -375,6 +389,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (!handedOff) readLease.close()
                     }
                 }
+            }
+
+            if (blocked) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(blockedMessage())
+                }
+                return@Thread
             }
 
             if (remote != null) {

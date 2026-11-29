@@ -354,6 +354,36 @@ class ReaderApiV1Test {
         200, "", mime = "audio/pcm", pcm = pcm, recipe = recipe, textMode = textMode,
     )
 
+    @Test
+    fun privateVoiceUploadUsesSeparateConsentExactBytesAndSameOrigin() {
+        val id = "holos-private-" + "4".repeat(32)
+        val key = "5".repeat(32)
+        val fixture = Reply(200, """{"id":"$id","model":"holos-tts"}""")
+        val sample = ByteArray(36_000) { (it % 127).toByte() }
+        val cap = ReaderVoiceEnrollment(50_000, 1, 15, 8_000, 96_000)
+        var connections = 0
+        val api = ReaderApiV1(origin, "fixture-token") { uri ->
+            connections++
+            assertEquals(URI("https://reader.example.test/v1/voice-enrollments/$key"), uri)
+            fixture
+        }
+        val progress = mutableListOf<Int>()
+        assertThrows(IllegalStateException::class.java) {
+            api.enrollVoice(key, sample, cap, ReaderRequestCancellation(), { false }) { _, _ -> }
+        }
+        assertEquals(0, connections)
+        val returned = api.enrollVoice(key, sample, cap, ReaderRequestCancellation(), { true }) { done, total ->
+            assertEquals(sample.size, total)
+            progress += done
+        }
+        assertEquals(id, returned)
+        assertEquals(listOf(16_384, 32_768, sample.size), progress)
+        assertEquals("PUT", fixture.requestMethod)
+        assertEquals("audio/wav", fixture.getRequestProperty("Content-Type"))
+        assertEquals("Bearer fixture-token", fixture.getRequestProperty("Authorization"))
+        assertTrue(sample.contentEquals(fixture.sent.toByteArray()))
+    }
+
     private fun capabilities(version: Int = 1, offline: String = "null") =
         """{"apiVersion":$version,"maxTextCodePoints":2000,"live":$live,"offline":$offline}"""
 
