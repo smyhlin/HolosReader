@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +18,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -257,8 +259,23 @@ object UiTheme {
     }
 
     fun showThemedDialog(builder: AlertDialog.Builder, theme: ReaderTheme): AlertDialog {
+        return showThemedDialog(builder.create(), theme)
+    }
+
+    internal fun modalDimAmount(theme: ReaderTheme): Float = if (palette(theme).isDark) 0.58f else 0.46f
+
+    /** Match the native modal dim for sheets drawn inside the reader, without tinting their content. */
+    internal fun modalScrimColor(theme: ReaderTheme): Int =
+        Color.argb((modalDimAmount(theme) * 255f + 0.5f).toInt(), 0, 0, 0)
+
+    fun showThemedDialog(dialog: AlertDialog, theme: ReaderTheme): AlertDialog {
         val p = palette(theme)
-        val dialog = builder.create()
+        // Let the WindowManager own the dim layer, including nested dialogs and Back/outside
+        // dismissal. A view in the dialog would tint the foreground and outlive nested windows.
+        dialog.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(modalDimAmount(theme))
+        }
         dialog.show()
         val dp = dialog.context.resources.displayMetrics.density
         dialog.window?.setBackgroundDrawable(

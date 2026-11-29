@@ -214,7 +214,6 @@ class AudioSheetController(
 
     init {
         overlayRoot = FrameLayout(activity).apply {
-            setBackgroundColor(0x88000000.toInt())
             visibility = View.GONE
             setOnClickListener { hide() }
         }
@@ -502,6 +501,7 @@ class AudioSheetController(
 
     fun applyPalette() {
         val p = UiTheme.palette(prefs.theme)
+        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
         sheetContainer.background = UiTheme.topRounded(p.sheetBg, d(28).toFloat())
         sheetContainer.findViewWithTag<View>("handle")?.background = UiTheme.rounded(p.handleColor, d(4).toFloat())
 

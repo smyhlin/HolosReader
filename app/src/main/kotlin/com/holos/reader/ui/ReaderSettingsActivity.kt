@@ -192,7 +192,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(0x66000000)
+                setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)

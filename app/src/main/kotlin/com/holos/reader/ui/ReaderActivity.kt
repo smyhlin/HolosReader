@@ -1472,7 +1472,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(chosen.spineIndex, scrollToBlock = 0, autoPlay = controller.isPlaying, targetFragment = frag)
             }
         }
-        dialog.show()
+        UiTheme.showThemedDialog(dialog, prefs.theme)
     }
 
     private fun toggleCurrentBookmark() {

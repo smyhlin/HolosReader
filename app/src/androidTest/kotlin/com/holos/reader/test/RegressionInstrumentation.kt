@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
+import com.holos.reader.ui.ReaderModalInstrumentedTests
 import java.io.PrintWriter
 import java.io.StringWriter
 
@@ -46,7 +47,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerInstrumentedTests.plaintextLanConsentDoesNotCarryAcrossOrigins(targetContext) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "discoversAndroidNsdAdvertisementWithoutConnecting",
-        ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this) }
+        ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this) } + Case(
+            ReaderModalInstrumentedTests::class.java.name,
+            "dimsBehindLightAndDarkDialogsAndRestoresNestedState",
+        ) { ReaderModalInstrumentedTests.dimsBehindLightAndDarkDialogsAndRestoresNestedState(this) }
         val cases = externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
