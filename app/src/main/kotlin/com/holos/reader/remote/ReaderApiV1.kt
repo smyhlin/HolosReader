@@ -89,7 +89,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -432,6 +432,24 @@ internal class ReaderApiV1(
                     401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
+                    422 -> {
+                        val problem = if (connection.hasMime("application/json")) {
+                            val code = try {
+                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
+                            } catch (_: IOException) {
+                                cancel.check()
+                                null
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                            when (code) {
+                                "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
+                                "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                                else -> ReaderApiProblem.SERVER
+                            }
+                        } else ReaderApiProblem.SERVER
+                        throw ReaderApiException(problem, status)
+                    }
                     503 -> throw ReaderApiException(ReaderApiProblem.BUSY, status)
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }
