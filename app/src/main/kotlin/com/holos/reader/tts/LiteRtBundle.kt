@@ -13,6 +13,7 @@ import java.security.MessageDigest
 
 internal object LiteRtBundle {
     const val REVISION = "holostts-litert-5d40fbaa-gpu-v1"
+    const val CACHE_REVISION = "$REVISION-hybrid-fp32"
     private val lock = Any()
 
     private data class Artifact(val name: String, val bytes: Long, val sha256: String)

@@ -378,7 +378,7 @@ object HolosEngineHolder {
                             loadedAccelPref = wantAccel
                             loadedRequestedModel = wantModel
                         }
-                        activeAccelerator = "LiteRT (GPU requested)"
+                        activeAccelerator = "LiteRT (CPU + GPU decoder)"
                     }
                     return@acquire lite
                 }

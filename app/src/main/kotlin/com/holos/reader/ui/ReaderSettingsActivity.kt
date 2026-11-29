@@ -928,7 +928,7 @@ class ReaderSettingsActivity : Activity() {
         val liteRtReady = LiteRtBundle.isInstalled(this)
         val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
         val accelLabels = mapOf(
-            HolosEngineHolder.EP_LITERT to tr("LiteRT (GPU)", "LiteRT (GPU)"),
+            HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)"),
             HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
             HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
             HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
@@ -979,7 +979,7 @@ class ReaderSettingsActivity : Activity() {
                     HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
                     HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
                     HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
-                ) + listOfNotNull((HolosEngineHolder.EP_LITERT to tr("LiteRT (GPU)", "LiteRT (GPU)")).takeIf { canChooseLiteRt }),
+                ) + listOfNotNull((HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)")).takeIf { canChooseLiteRt }),
                 onPicked = {
                     prefs.onnxAccelerator = it
                     HolosEngineHolder.resetEngine()

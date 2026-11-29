@@ -1445,7 +1445,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 val voice = assignment.voice
                 "${role.name}:${assignment.model.id}:${voice.length}:$voice:${voiceFp(voice)}"
             }
-            val runtime = runtimeRevisionOverride ?: LiteRtBundle.REVISION.takeIf {
+            val runtime = runtimeRevisionOverride ?: LiteRtBundle.CACHE_REVISION.takeIf {
                 LiteRtBundle.canSelect(appCtx, prefs, effectiveModel) ||
                     voicePlan.assignments.values.any { LiteRtBundle.canSelect(appCtx, prefs, it.model) }
             }.orEmpty()

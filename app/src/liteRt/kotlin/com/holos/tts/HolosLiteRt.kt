@@ -127,6 +127,9 @@ class HolosLiteRt @JvmOverloads constructor(
 
     private fun compile(bundle: File, stage: String, cache: File, fp16: Boolean): CompiledModel {
         val file = File(bundle, manifest.getJSONObject(stage).getString("file"))
+        // Some OpenCL drivers compile the duration graph but produce zero frames.
+        // Keep encoder/prosody on CPU and require GPU only for the waveform decoder.
+        if (stage != "decoder") return CompiledModel.create(file.absolutePath, CompiledModel.Options(Accelerator.CPU), environment)
         val options = CompiledModel.Options(Accelerator.GPU)
         val precision = if (fp16) CompiledModel.GpuOptions.Precision.FP16 else CompiledModel.GpuOptions.Precision.FP32
         // The signatures (buckets) of a stage share its weights on the GPU. The
