@@ -4,12 +4,14 @@ import android.content.Context
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.TtsPlaybackController
 import java.io.File
 import java.nio.file.Files
 
 /** Opt-in test of the same production transports, without using an actual book or saved preferences. */
 internal object ReaderExternalAdaptiveInstrumentedTest {
-    fun verify(context: Context, endpoint: String, legacyEndpoint: String?) {
+    fun verify(context: Context, endpoint: String, legacyEndpoint: String?, stageOffline: Boolean = false) {
         val origin = ReaderOrigin.parse(endpoint)
         val token = File(context.filesDir, ".adaptive-fixture-token").readText().trim()
         check(token.isNotEmpty())
@@ -54,6 +56,23 @@ internal object ReaderExternalAdaptiveInstrumentedTest {
                     samples += it.size
                 })
                 check(samples > 0)
+            }
+            if (stageOffline) {
+                // This local replay fixture does not persist the bearer credential. The submitted
+                // jobs above and below still use the real authenticated lab client.
+                ReaderExternalOfflineSeek.clear(context)
+                val lab = ReaderExternalOfflineSeek.isolated(context)
+                val settings = ReaderServerSettings(lab)
+                val saved = ReaderServerSettings.Endpoint(origin, null)
+                check(settings.saveTested(saved, caps, null) && settings.enableNarration(saved))
+                check(settings.chooseRemoteVoicePlan(saved, adaptive))
+                ReaderPreferences(lab).speechSpeed = ReaderExternalOfflineSeek.SPEED
+                val cache = ReaderChapterCache(
+                    TtsPlaybackController.offlineDir(lab), ReaderExternalOfflineSeek.BOOK_ID, ReaderExternalOfflineSeek.CHAPTER,
+                    origin, ReaderExternalOfflineSeek.SPEED, ReaderExternalOfflineSeek.blocks, adaptive,
+                )
+                ReaderChapterRender(client, collectDiagnostics = true) { it }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+                check(cache.find() != null)
             }
         } finally {
             directory.deleteRecursively()

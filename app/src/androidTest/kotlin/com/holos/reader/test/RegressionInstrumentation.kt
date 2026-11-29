@@ -7,6 +7,7 @@ import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
+import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
@@ -16,6 +17,8 @@ import java.io.StringWriter
 class RegressionInstrumentation : Instrumentation() {
     private var externalNsd: Pair<String, String>? = null
     private var externalAdaptive: Pair<String, String?>? = null
+    private var stageOffline: Boolean = false
+    private var verifyOffline: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -25,6 +28,8 @@ class RegressionInstrumentation : Instrumentation() {
         arguments?.getString("externalAdaptiveOrigin")?.takeIf { it.isNotBlank() }?.let {
             externalAdaptive = it to arguments?.getString("externalAdaptiveLegacyOrigin")
         }
+        stageOffline = arguments?.getString("stageOfflineSeek") == "yes"
+        verifyOffline = arguments?.getString("verifyOfflineSeek") == "yes"
         start()
     }
 
@@ -63,9 +68,11 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
-        val cases = externalAdaptive?.let { (origin, legacy) ->
+        val cases = if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
+            ReaderExternalOfflineSeek.verify(targetContext)
+        }) else externalAdaptive?.let { (origin, legacy) ->
             listOf(Case(ReaderExternalAdaptiveInstrumentedTest::class.java.name, "verifiesNativeAdaptivePlayAndSave") {
-                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy)
+                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy, stageOffline)
             })
         } ?: externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
