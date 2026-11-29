@@ -44,6 +44,7 @@ import com.holos.reader.remote.ReaderSaveException
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
 import com.holos.reader.tts.AdaptiveVoicePlan
@@ -388,8 +389,17 @@ class AudioSheetController(
 
         playCircleBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
         speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
-        voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
-        voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
+        voiceValTv.text = if (remote != null) (server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
+            else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        voiceSubTv.text = when {
+            adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            remote != null -> tr("Голос сервера", "Server voice")
+            prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
+            else -> tr("Диктор", "Narrator")
+        }
 
         val tl = if (cachedTimeline.blocks === blocks) cachedTimeline else com.holos.reader.tts.ChapterTimeline(blocks).also { cachedTimeline = it }
         val (elapsedSec, remainSec) = tl.estimateElapsedRemainingSec(idx, prefs.speechSpeed)
@@ -400,12 +410,19 @@ class AudioSheetController(
         scrubber.progress = idx
 
         if (!offlineRendering.get()) {
-            val wavFile = getChapterWavFile()
+            if (adaptiveBlocked) {
+                cachedOfflineKey = ""
+                cachedOfflineReady = false
+                offlineSubTv.text = tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
+                offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                return
+            }
+            val wavFile = if (remote == null) getChapterWavFile() else null
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
-            val remote = ReaderServerSettings(activity).forNarration()
             val renderSpeed = prefs.speechSpeed
-            val cacheKey = "$bookId:$chapter:${wavFile.name}:${wavFile.lastModified()}:${remote?.origin?.address}:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -416,7 +433,7 @@ class AudioSheetController(
                             TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks,
                         ).find() != null
                     }.getOrDefault(false)
-                    val ok = hasRemote || spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
+                    val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
                         activity.runOnUiThread {
@@ -1661,6 +1678,10 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         if (remote != null) {
+            if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+                showRemoteAdaptiveNotice(activity, prefs.theme, server, remote)
+                return
+            }
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val blocks = callbacks.getCurrentBlocks()
@@ -1674,6 +1695,7 @@ class AudioSheetController(
                     ))
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
+                        if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
                         if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
                             server.isAllowed(remote) && offlineRendering.compareAndSet(false, true)
                         ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed)
@@ -1865,7 +1887,6 @@ class AudioSheetController(
         speed: Float,
     ) {
         offlineRenderCancel.set(false)
-        val adaptiveRequested = prefs.adaptiveVoicesEnabled
         val request = ReaderRequestCancellation { offlineRenderCancel.get() }
         remoteRenderRequest = request
         offlineSubTv.text = tr("Підключення до сервера…", "Connecting to the server…")
@@ -1877,7 +1898,7 @@ class AudioSheetController(
 
         remoteRenderWorker.execute {
             val result = runCatching {
-                if (adaptiveRequested) throw ReaderSaveException(
+                if (settings.needsExplicitSingleVoice(endpoint, prefs.adaptiveVoicesEnabled)) throw ReaderSaveException(
                     ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )

@@ -1,5 +1,8 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -857,8 +860,33 @@ class ReaderSettingsActivity : Activity() {
     }
 
     // ==================== TAB 4: TTS ====================
+    private fun refreshNarrationRows(host: LinearLayout) {
+        val offset = rootScroll.scrollY
+        host.removeAllViews()
+        renderTtsTab(host)
+        rootScroll.post { rootScroll.scrollTo(0, offset) }
+    }
+
+    private fun remoteOptionStatus(title: String, detail: String, status: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(d(14), d(12), d(14), d(12))
+        isScreenReaderFocusable = true
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = "$title · $status"
+            textSize = 14f
+            setTextColor(p.primaryText)
+        })
+        addView(TextView(this@ReaderSettingsActivity).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(p.secondaryText)
+        })
+    }
+
     private fun renderTtsTab(host: LinearLayout) {
         val en = AppStrings.isEnglish(this)
+        val remoteSettings = ReaderServerSettings(this)
+        val remote = remoteSettings.forNarration()
         val activeModelId = prefs.selectedTtsModelId
         val activeSpec = TtsModelCatalog.byId(activeModelId)
         val modelReady = HolosModelManager.isModelReady(this, activeModelId)
@@ -926,7 +954,11 @@ class ReaderSettingsActivity : Activity() {
                 label = tr("Сервер озвучення", "Narration server"),
                 subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
                 trailing = tr("Налаштувати ›", "Configure ›"),
-                onClick = { ReaderServerDialog(this, prefs.theme).show() },
+                onClick = {
+                    ReaderServerDialog(this, prefs.theme).show {
+                        if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                    }
+                },
             ),
         )))
 
@@ -938,11 +970,20 @@ class ReaderSettingsActivity : Activity() {
             HolosEngineHolder.EP_CPU to "CPU",
         )
         host.addView(groupedCard(listOf(
-            toggleRow(
+            if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
                 initial = prefs.adaptiveVoicesEnabled,
                 onChanged = { prefs.adaptiveVoicesEnabled = it },
+            ) else if (remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
+                label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
+                subtitle = tr("Зараз доступний один голос. Локальний вибір збережено.", "One server voice is available. Your on-device choice is preserved."),
+                trailing = tr("Варіанти ›", "Options ›"),
+                onClick = { showRemoteAdaptiveNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+            ) else remoteOptionStatus(
+                tr("Голос сервера", "Server voice"),
+                tr("Озвучення одним голосом; локальні налаштування не змінено.", "Single-voice narration; your on-device settings are unchanged."),
+                tr("Один голос", "Single voice"),
             ),
             stepperRow(
                 label = tr("Швидкість озвучення", "Speech Speed"),
@@ -1013,6 +1054,18 @@ class ReaderSettingsActivity : Activity() {
 
         host.addView(sectionLabel(tr("Додаткові ONNX-модулі (Опціонально)", "Optional ONNX Add-ons")))
         val addonRows = ArrayList<View>()
+
+        if (remote != null) {
+            for (label in listOf(OnnxAddonCatalog.FLASH_SR.title(en), OnnxAddonCatalog.UK_EMOTION.title(en),
+                OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en))) {
+                addonRows += remoteOptionStatus(
+                    label,
+                    tr("Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
+                        "This connection does not support this add-on for both playback and Save Audio."),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+        } else {
 
         // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)
         val flashSrReady = OnnxAddonManager.isAddonReady(this, OnnxAddonId.FLASH_SR)
@@ -1126,6 +1179,7 @@ class ReaderSettingsActivity : Activity() {
                 )
             )
         }
+        } // On-device add-ons are never managed from remote playback settings.
         host.addView(groupedCard(addonRows))
 
         host.addView(sectionLabel(tr("Підсвічування TTS", "TTS Highlighting")))

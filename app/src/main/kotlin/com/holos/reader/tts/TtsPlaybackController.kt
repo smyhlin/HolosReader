@@ -16,6 +16,7 @@ import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.requirePreparedText
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.BionicTextHelper
@@ -231,6 +232,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         requireFocusGrant: Boolean = false,
         remoteCacheBook: Pair<String, Int>? = null,
     ): Long {
+        val startingSettings = ReaderServerSettings(appContext)
+        if (startingSettings.needsExplicitSingleVoice(startingSettings.forNarration(), ReaderPreferences(appContext).adaptiveVoicesEnabled)) {
+            listener?.onError(adaptiveRemoteNotAvailable())
+            return 0L
+        }
         internalPreviewAudio.bookPlaybackRequested()
         stop()
         if (blocks.isEmpty()) return 0L
@@ -283,10 +289,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val remoteSettings = ReaderServerSettings(appContext)
             val remote = remoteSettings.forNarration()
+            if (remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(adaptiveRemoteNotAvailable())
+                }
+                return@Thread
+            }
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
                 ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks).find()
             }.getOrNull() else null
-            for (cachedFile in listOfNotNull(remoteFile, offlineWavFile)) {
+            for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
                 if (readLease != null) {
                     var handedOff = false
@@ -306,7 +319,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession,
-                    adaptiveRequested = prefs.adaptiveVoicesEnabled,
                 )
                 return@Thread
             }
@@ -607,6 +619,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         return gen
     }
 
+    private fun adaptiveRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Для адаптивного озвучення оберіть локальні голоси або явно оберіть один голос сервера.",
+        "For adaptive narration, choose on-device voices or explicitly choose one server voice.",
+    )
+
     private fun startRemotePipeline(
         endpoint: ReaderServerSettings.Endpoint,
         settings: ReaderServerSettings,
@@ -617,7 +635,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         startIdx: Int,
         speed: Float,
         diagnosticSession: Long,
-        adaptiveRequested: Boolean,
     ) {
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
@@ -646,7 +663,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val api: ReaderApiV1
         val capabilities = try {
-            if (adaptiveRequested) throw ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
             api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
             api.discover(request).also { requirePreparedText(it.live) }
         } catch (error: Exception) {

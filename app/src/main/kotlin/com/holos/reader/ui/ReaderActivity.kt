@@ -1,5 +1,8 @@
 package com.holos.reader.ui
 
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.needsExplicitSingleVoice
+
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -1096,8 +1099,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun startPlaybackAt(blockIdx: Int) {
-        cancelDelayedChapterPlayback()
         if (currentBlocks.isEmpty()) return
+        val server = ReaderServerSettings(this)
+        val remote = server.forNarration()
+        if (remote != null && server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            showRemoteAdaptiveNotice(this, prefs.theme, server, remote)
+            return
+        }
+        cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {

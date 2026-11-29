@@ -69,6 +69,7 @@ internal class ReaderServerSettings(context: Context) {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
                     remove("narration_origin")
+                    remove("single_remote_voice")
                 }
             }
             .apply()
@@ -82,8 +83,23 @@ internal class ReaderServerSettings(context: Context) {
     }
 
     fun disableNarration() {
-        prefs.edit().remove("narration_origin").apply()
+        prefs.edit().remove("narration_origin").remove("single_remote_voice").apply()
     }
+
+    fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
+        if (!isAllowed(expected)) return false
+        disableNarration()
+        return true
+    }
+
+    fun chooseSingleVoice(expected: Endpoint): Boolean {
+        if (!isAllowed(expected)) return false
+        prefs.edit().putBoolean("single_remote_voice", true).apply()
+        return true
+    }
+
+    fun singleVoiceWasChosen(expected: Endpoint): Boolean =
+        isAllowed(expected) && prefs.getBoolean("single_remote_voice", false)
 
     fun remove() {
         prefs.edit().clear().apply()
