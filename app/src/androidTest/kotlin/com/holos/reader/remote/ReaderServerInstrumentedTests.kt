@@ -1,9 +1,15 @@
 package com.holos.reader.remote
 
+import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 object ReaderServerInstrumentedTests {
     fun reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken(context: Context) {
@@ -67,6 +73,74 @@ object ReaderServerInstrumentedTests {
             check(settings.configured()?.origin?.address == "https://fixture.test:9443")
             settings.remove()
             check(settings.configured() == null)
+        }
+    }
+
+    fun plaintextLanConsentDoesNotCarryAcrossOrigins(context: Context) {
+        withIsolatedSettings(context) { openSettings ->
+            val settings = openSettings()
+            val https = ReaderOrigin.parseUserAddress("192.168.1.60:8443")
+            val http = ReaderOrigin.parsePrivateLanAddress("192.168.1.60:8443")
+            val httpsEndpoint = ReaderServerSettings.Endpoint(https, "https-fixture-token")
+            settings.save(httpsEndpoint)
+            check(settings.enableNarration(httpsEndpoint))
+            check(runCatching { settings.endpointForTest(http, null, false) }.isFailure)
+            check(runCatching { settings.save(ReaderServerSettings.Endpoint(http, "unapproved")) }.isFailure)
+            check(settings.isAllowed(httpsEndpoint))
+            val candidate = settings.endpointForTest(http, null, false, confirmedPlainLan = true)
+            check(candidate.token == null)
+            val confirmed = settings.endpointForTest(http, "lan-fixture-token", false, confirmedPlainLan = true)
+            settings.save(confirmed)
+            check(settings.forNarration() == null)
+            check(!settings.isAllowed(httpsEndpoint))
+            check(settings.enableNarration(confirmed))
+            check(openSettings().forNarration()?.confirmedPlainLan == true)
+            check(openSettings().endpointForTest(https, null, false).token == null)
+            check(openSettings().endpointForTest(
+                ReaderOrigin.parsePrivateLanAddress("192.168.1.60:8444"), null, false, confirmedPlainLan = true,
+            ).token == null)
+        }
+    }
+
+    fun discoversAndroidNsdAdvertisementWithoutConnecting(instrumentation: Instrumentation) {
+        val context = instrumentation.targetContext
+        val manager = checkNotNull(context.getSystemService(NsdManager::class.java))
+        val ready = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val result = AtomicReference<List<ReaderLanCandidate>>()
+        val registered = AtomicReference<NsdServiceInfo>()
+        val name = "Holos fixture ${UUID.randomUUID().toString().take(8)}"
+        val service = NsdServiceInfo().apply {
+            serviceName = name
+            serviceType = READER_DNS_SD_TYPE
+            port = 38443
+            setAttribute("scheme", "https")
+            setAttribute("api", "1")
+            setAttribute("host", "reader-fixture.invalid")
+        }
+        val registration = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) { registered.set(info); ready.countDown() }
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) { ready.countDown() }
+            override fun onServiceUnregistered(info: NsdServiceInfo) {}
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+        }
+        var discovery: ReaderLanDiscovery? = null
+        try {
+            manager.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration)
+            check(ready.await(10, TimeUnit.SECONDS) && registered.get() != null) { "Android did not register fixture NSD service" }
+            instrumentation.runOnMainSync {
+                discovery = ReaderLanDiscovery(context) { candidates, error ->
+                    if (!error) result.set(candidates)
+                    returned.countDown()
+                }.also(ReaderLanDiscovery::start)
+            }
+            check(returned.await(15, TimeUnit.SECONDS)) { "Android fixture NSD discovery did not finish" }
+            check(result.get()?.any {
+                it.name == registered.get().serviceName && it.origin.address == "https://reader-fixture.invalid:38443"
+            } == true) { "Android did not resolve the advertised service type, HTTPS identity, and port" }
+        } finally {
+            instrumentation.runOnMainSync { discovery?.cancel() }
+            runCatching { manager.unregisterService(registration) }
         }
     }
 

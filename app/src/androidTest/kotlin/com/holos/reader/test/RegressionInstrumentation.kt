@@ -35,7 +35,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerInstrumentedTests.narrationConsentIsBoundToTheSavedOriginAndToken(targetContext) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken",
-        ) { ReaderServerInstrumentedTests.reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken(targetContext) }
+        ) { ReaderServerInstrumentedTests.reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken(targetContext) } + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "plaintextLanConsentDoesNotCarryAcrossOrigins",
+        ) { ReaderServerInstrumentedTests.plaintextLanConsentDoesNotCarryAcrossOrigins(targetContext) } + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "discoversAndroidNsdAdvertisementWithoutConnecting",
+        ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this) }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {
