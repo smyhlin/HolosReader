@@ -6,6 +6,8 @@ import android.app.Application
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -20,208 +22,382 @@ import com.holos.reader.remote.ReaderLanDiscovery
 import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderVoice
+import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class ReaderServerDialog(private val activity: Activity, private val theme: ReaderTheme) {
+internal class ReaderServerDialog(
+    private val activity: Activity,
+    private val theme: ReaderTheme,
+    private val settings: ReaderServerSettings = ReaderServerSettings(activity),
+    private val testServer: (ReaderServerSettings.Endpoint, ReaderRequestCancellation) -> ReaderVoice = { endpoint, cancel ->
+        ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan).discover(cancel).live
+    },
+) {
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
-    fun show(onDismiss: (() -> Unit)? = null) {
-        val settings = ReaderServerSettings(activity)
-        val saved = settings.configured()
+    private sealed interface State {
+        data object Overview : State
+        data class Editor(val replacing: ReaderServerSettings.Endpoint?, val phase: Phase = Phase.Ready) : State
+    }
+
+    private sealed interface Phase {
+        data object Ready : Phase
+        data object Discovered : Phase
+        data class Testing(val cancel: ReaderRequestCancellation, val stopped: AtomicBoolean) : Phase
+        data class Error(val text: String) : Phase
+    }
+
+    fun show(onDismiss: (() -> Unit)? = null): AlertDialog {
         val colors = UiTheme.palette(theme)
-        val savedDetails = TextView(activity).apply { setTextColor(colors.primaryText) }
+        fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
+        var state: State = if (settings.configured() != null) State.Overview else State.Editor(null)
+        var cancelBrowse: (() -> Unit)? = null
+        lateinit var dialog: AlertDialog
+
+        fun label(size: Float = 14f, muted: Boolean = false) = TextView(activity).apply {
+            textSize = size
+            setTextColor(if (muted) colors.secondaryText else colors.primaryText)
+        }
+
+        fun action(textValue: String) = Button(activity).apply {
+            text = textValue
+            minHeight = dp(48)
+        }
+
+        val originSummary = label(16f).apply { setTextIsSelectable(true) }
+        val voiceSummary = label(muted = true)
+        val modeSummary = label(16f).apply {
+            isAccessibilityHeading = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val credentialSummary = label(muted = true)
+        val overviewNotice = label(muted = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val narration = action("")
+        val overview = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(modeSummary)
+            addView(originSummary, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(voiceSummary)
+            addView(credentialSummary)
+            addView(overviewNotice)
+            addView(narration, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+
         val address = EditText(activity).apply {
-            hint = tr("Адреса сервера", "Server address")
+            id = View.generateViewId()
+            hint = "https://server.example"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true
-            setText(saved?.origin?.address.orEmpty())
+            isSaveEnabled = false
+        }
+        val addressLabel = label().apply {
+            text = tr("Адреса сервера", "Server address")
+            labelFor = address.id
         }
         val token = EditText(activity).apply {
-            hint = tr("Новий токен доступу (необов’язково)", "New access token (optional)")
+            id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             isSingleLine = true
             isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        val tokenLabel = label().apply {
+            text = tr("Токен доступу (необов’язково)", "Access token (optional)")
+            labelFor = token.id
         }
         val removeSavedToken = CheckBox(activity).apply {
-            text = tr("Видалити збережений токен", "Remove saved token")
+            text = tr("Не використовувати збережений токен", "Do not use the saved token")
             setTextColor(colors.primaryText)
-            minHeight = (48 * resources.displayMetrics.density).toInt()
-            setOnCheckedChangeListener { _, checked -> token.isEnabled = !checked }
+            minHeight = dp(48)
+            setOnCheckedChangeListener { _, checked -> token.isEnabled = !checked && (state as? State.Editor)?.phase !is Phase.Testing }
         }
         val plainLanMode = CheckBox(activity).apply {
             text = tr("Приватна мережа без HTTPS (без шифрування)", "Private LAN without HTTPS (unencrypted)")
             setTextColor(colors.primaryText)
-            minHeight = (48 * resources.displayMetrics.density).toInt()
-            isChecked = saved?.origin?.isPrivateLanHttp == true
+            minHeight = dp(48)
         }
-        val discover = Button(activity).apply {
-            text = tr("Знайти Holos Reader у локальній мережі", "Discover Holos Reader on LAN")
+        val discover = action(tr("Знайти у локальній мережі", "Discover on LAN"))
+        val remove = action(tr("Видалити сервер", "Remove server"))
+        val status = label(muted = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val editor = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(addressLabel)
+            addView(address)
+            addView(plainLanMode)
+            addView(discover)
+            addView(tokenLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(token)
+            addView(removeSavedToken)
+            addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(remove)
         }
-        val status = TextView(activity).apply {
-            text = tr(
-                "Щоб зберегти адресу, натисніть «Перевірити й зберегти». Перевірка не надсилає текст книги.",
-                "Use Test and save to store this address. The test sends no book text.",
-            )
-            setTextColor(colors.primaryText)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val scroll = ScrollView(activity).apply {
+            isFocusableInTouchMode = true
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), 0, dp(20), dp(8))
+                addView(overview)
+                addView(editor)
+            })
         }
-        val narration = Button(activity)
-        fun updateSavedConfiguration() {
-            val current = settings.configured()
-            val enabled = settings.forNarration() != null
-            val tokenSaved = current?.token != null
-            savedDetails.visibility = if (current == null) View.GONE else View.VISIBLE
-            savedDetails.text = current?.let {
-                val tokenStatus = if (tokenSaved) tr(
-                    "Токен збережено. Залиште поле нового токена порожнім, щоб використати його для цієї адреси.",
-                    "Access token saved. Leave the new token blank to keep it for this address.",
-                ) else tr("Токен доступу не збережено.", "No access token saved.")
-                (if (it.origin.isPrivateLanHttp) tr(
-                    "Збережена незашифрована адреса LAN\n${it.origin.address}",
-                    "Saved unencrypted LAN address\n${it.origin.address}",
-                ) else tr("Збережена HTTPS-адреса\n${it.origin.address}", "Saved HTTPS address\n${it.origin.address}")) + "\n" + tokenStatus
-            }.orEmpty()
-            removeSavedToken.visibility = if (tokenSaved) View.VISIBLE else View.GONE
-            narration.visibility = if (current == null) View.GONE else View.VISIBLE
-            narration.text = if (enabled) tr("Повернути локальне озвучення", "Use local narration")
-                else tr("Увімкнути віддалене озвучення", "Enable remote narration")
+
+        fun cancelActiveTest() {
+            val test = (state as? State.Editor)?.phase as? Phase.Testing ?: return
+            test.stopped.set(true)
+            test.cancel.disconnect()
         }
+
+        fun hideKeyboard() {
+            val keyboard = activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            dialog.window?.decorView?.windowToken?.let { keyboard?.hideSoftInputFromWindow(it, 0) }
+            address.clearFocus()
+            token.clearFocus()
+        }
+
+        fun render() {
+            val editing = state as? State.Editor
+            val testing = editing?.phase is Phase.Testing
+            val saved = settings.overview()
+            overview.visibility = if (editing == null) View.VISIBLE else View.GONE
+            editor.visibility = if (editing != null) View.VISIBLE else View.GONE
+
+            val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            dialog.setTitle(when {
+                editing == null -> tr("Сервер озвучення", "Narration server")
+                editing.replacing == null -> tr("Підключити сервер озвучення", "Connect a narration server")
+                else -> tr("Змінити сервер озвучення", "Edit narration server")
+            })
+            positive.text = if (editing == null) tr("Змінити", "Edit") else tr("Перевірити й зберегти", "Test and save")
+            positive.isEnabled = !testing
+            negative.text = if (editing == null) tr("Закрити", "Close") else tr("Скасувати", "Cancel")
+
+            if (editing == null && saved != null) {
+                originSummary.text = saved.endpoint.origin.address
+                voiceSummary.text = saved.voice?.let { voice ->
+                    tr("Голос: ${voice.name} · ${voice.sampleRate} Гц", "Voice: ${voice.name} · ${voice.sampleRate} Hz")
+                } ?: tr("Голос з’явиться після повторної перевірки.", "Voice will appear after the next connection test.")
+                modeSummary.text = if (saved.isActive) tr("Віддалене озвучення активне", "Remote narration active")
+                    else tr("Сервер збережено · озвучення на пристрої", "Server saved · on-device narration")
+                credentialSummary.text = listOfNotNull(
+                    tr("Токен доступу збережено", "Access token saved").takeIf { saved.endpoint.token != null },
+                    tr("Приватна мережа без шифрування", "Unencrypted private LAN").takeIf { saved.endpoint.origin.isPrivateLanHttp },
+                ).joinToString(" · ")
+                credentialSummary.visibility = if (credentialSummary.text.isBlank()) View.GONE else View.VISIBLE
+                narration.text = if (saved.isActive) tr("Озвучувати на пристрої", "Use on-device narration")
+                    else tr("Увімкнути віддалене озвучення", "Enable remote narration")
+                overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
+            } else if (editing != null) {
+                address.isEnabled = !testing
+                token.isEnabled = !testing && !removeSavedToken.isChecked
+                plainLanMode.isEnabled = !testing
+                discover.isEnabled = !testing
+                removeSavedToken.isEnabled = !testing
+                removeSavedToken.visibility = if (editing.replacing?.token != null) View.VISIBLE else View.GONE
+                remove.isEnabled = !testing
+                remove.visibility = if (editing.replacing != null) View.VISIBLE else View.GONE
+                status.text = when (val phase = editing.phase) {
+                    Phase.Ready -> tr("Перевірка не надсилає текст книги.", "The connection test sends no book text.")
+                    Phase.Discovered -> tr(
+                        "Сервер знайдено. Перевірте адресу, перш ніж зберігати.",
+                        "Server discovered. Review the address before testing and saving.",
+                    )
+                    is Phase.Testing -> tr("Перевірка підключення…", "Testing connection…")
+                    is Phase.Error -> phase.text
+                }
+            }
+        }
+
+        fun clearDraft() {
+            cancelActiveTest()
+            cancelBrowse?.invoke()
+            cancelBrowse = null
+            hideKeyboard()
+            token.text.clear()
+            token.error = null
+            address.error = null
+            removeSavedToken.isChecked = false
+        }
+
+        fun enterEditor(saved: ReaderServerSettings.Endpoint?) {
+            state = State.Editor(saved)
+            overviewNotice.text = ""
+            address.setText(saved?.origin?.address.orEmpty())
+            plainLanMode.isChecked = saved?.origin?.isPrivateLanHttp == true
+            token.hint = if (saved?.token != null) tr("Порожнє поле залишить токен для цієї адреси", "Leave blank to keep the token for this address")
+                else tr("За потреби", "If required")
+            scroll.fullScroll(View.FOCUS_UP)
+            render()
+        }
+
+        fun leaveEditor() {
+            clearDraft()
+            if (settings.configured() == null) {
+                dialog.dismiss()
+            } else {
+                state = State.Overview
+                render()
+                scroll.fullScroll(View.FOCUS_UP)
+            }
+        }
+
+        val built = UiTheme.dialogBuilder(activity, theme)
+            .setTitle(tr("Сервер озвучення", "Narration server"))
+            .setView(scroll)
+            .setPositiveButton(tr("Змінити", "Edit"), null)
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .create()
+        built.window?.setSoftInputMode(
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+        )
+        dialog = UiTheme.showThemedDialog(built, theme)
+        dialog.setOnDismissListener {
+            clearDraft()
+            onDismiss?.invoke()
+        }
+        dialog.setOnKeyListener { _, key, event ->
+            if (key != android.view.KeyEvent.KEYCODE_BACK || event.action != android.view.KeyEvent.ACTION_UP ||
+                state !is State.Editor || settings.configured() == null) {
+                false
+            } else {
+                leaveEditor()
+                true
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            if (state is State.Editor) leaveEditor() else dialog.dismiss()
+        }
+
         narration.setOnClickListener {
-            if (settings.forNarration() != null) {
+            val current = settings.overview() ?: return@setOnClickListener
+            if (current.isActive) {
                 settings.disableNarration()
-                updateSavedConfiguration()
+                render()
                 return@setOnClickListener
             }
-            val current = settings.configured() ?: return@setOnClickListener
             UiTheme.showThemedDialog(
                 UiTheme.dialogBuilder(activity, theme)
                     .setTitle(tr("Дозволити надсилання тексту?", "Allow sending book text?"))
                     .setMessage(tr(
-                        "Під час віддаленого озвучення вибрані уривки надсилатимуться на ${current.origin.address}.",
-                        "During remote narration, selected passages will be sent to ${current.origin.address}.",
+                        "Під час віддаленого озвучення вибрані уривки надсилатимуться на ${current.endpoint.origin.address}.",
+                        "During remote narration, selected passages will be sent to ${current.endpoint.origin.address}.",
                     ))
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     .setPositiveButton(tr("Дозволити", "Allow")) { _, _ ->
-                        settings.enableNarration(current)
-                        updateSavedConfiguration()
+                        if (dialog.isShowing && state == State.Overview) {
+                            if (!settings.enableNarration(current.endpoint)) overviewNotice.text = tr(
+                                "Налаштування сервера змінилися. Перевірте адресу знову.",
+                                "Server settings changed. Review the address again.",
+                            )
+                            if (settings.configured() == null) enterEditor(null) else render()
+                        }
                     },
                 theme,
             )
         }
-        updateSavedConfiguration()
-        val form = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = (20 * resources.displayMetrics.density).toInt()
-            setPadding(padding, 0, padding, 0)
-            addView(savedDetails)
-            addView(address)
-            addView(plainLanMode)
-            addView(discover)
-            addView(token)
-            addView(removeSavedToken)
-            addView(status)
-            addView(narration)
+
+        remove.setOnClickListener {
+            val editing = state as? State.Editor ?: return@setOnClickListener
+            val expected = editing.replacing ?: return@setOnClickListener
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(activity, theme)
+                    .setTitle(tr("Видалити сервер озвучення?", "Remove narration server?"))
+                    .setMessage(tr(
+                        "Збережені адресу й токен буде видалено. Озвучення повернеться на пристрій.",
+                        "The saved address and token will be removed. Narration will return to this device.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Видалити", "Remove")) { _, _ ->
+                        if (!dialog.isShowing || state !== editing) return@setPositiveButton
+                        if (settings.removeExpected(expected)) {
+                            clearDraft()
+                            enterEditor(null)
+                        } else {
+                            state = editing.copy(phase = Phase.Error(tr(
+                                "Збережені налаштування змінилися. Скасуйте й відкрийте редагування знову.",
+                                "The saved settings changed. Cancel and reopen editing.",
+                            )))
+                            render()
+                        }
+                    },
+                theme,
+            )
         }
-        var cancelTest: (() -> Unit)? = null
-        var cancelBrowse: (() -> Unit)? = null
-        val dialog = UiTheme.showThemedDialog(
-            UiTheme.dialogBuilder(activity, theme)
-                .setTitle(tr("Сервер озвучення", "Narration server"))
-                .setView(ScrollView(activity).apply { addView(form) })
-                .setPositiveButton(tr("Перевірити й зберегти", "Test and save"), null)
-                .setNeutralButton(tr("Видалити сервер", "Remove server")) { _, _ -> settings.remove() }
-                .setNegativeButton(tr("Закрити", "Close"), null),
-            theme,
-        )
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = saved != null
-        dialog.setOnDismissListener {
-            cancelTest?.invoke()
-            cancelBrowse?.invoke()
-            onDismiss?.invoke()
-        }
+
         discover.setOnClickListener {
+            val editing = state as? State.Editor ?: return@setOnClickListener
+            hideKeyboard()
             cancelBrowse?.invoke()
             cancelBrowse = browse(dialog) { candidate ->
+                if (state !== editing) return@browse
                 address.setText(candidate.address)
                 plainLanMode.isChecked = candidate.isPrivateLanHttp
                 token.text.clear()
                 removeSavedToken.isChecked = false
-                status.text = tr(
-                    "Сервер знайдено, але не перевірено. Перевірте адресу й натисніть «Перевірити й зберегти».",
-                    "Discovered, not verified. Review the address and tap Test and save.",
-                )
+                state = editing.copy(phase = Phase.Discovered)
+                render()
             }
         }
 
-        fun startTest(origin: ReaderOrigin, confirmedPlainLan: Boolean) {
-            address.error = null
-            val candidate = settings.endpointForTest(
-                origin,
-                replacementToken = token.text.toString().trim().ifEmpty { null },
-                removeSavedToken = removeSavedToken.isChecked,
-                confirmedPlainLan = confirmedPlainLan,
+        fun startTest(editing: State.Editor, origin: ReaderOrigin, replacement: String?, dropToken: Boolean, confirmed: Boolean) {
+            if (!dialog.isShowing || state !== editing) return
+            val changed = tr(
+                "Збережені налаштування змінилися. Скасуйте й відкрийте редагування знову.",
+                "The saved settings changed. Cancel and reopen editing.",
             )
-            val api = try {
-                ReaderApiV1(origin, candidate.token, activity.applicationContext, candidate.confirmedPlainLan)
-            } catch (_: IllegalArgumentException) {
-                token.error = tr("Перевірте токен доступу", "Check the access token")
+            if (!settings.matchesSavedEndpoint(editing.replacing)) {
+                state = editing.copy(phase = Phase.Error(changed))
+                render()
                 return
             }
-            token.error = null
-            val test = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-            narration.isEnabled = false
-            test.isEnabled = false
-            remove.isEnabled = false
-            address.isEnabled = false
-            token.isEnabled = false
-            removeSavedToken.isEnabled = false
-            plainLanMode.isEnabled = false
-            discover.isEnabled = false
-            status.text = tr("Перевіряю підключення…", "Testing connection…")
-            val stopped = AtomicBoolean(false)
-            val cancellation = ReaderRequestCancellation(stopped::get)
-            cancelTest = {
-                stopped.set(true)
-                cancellation.disconnect()
+            val candidate = settings.endpointForTest(origin, replacement, dropToken, confirmed)
+            if (!validReaderToken(candidate.token)) {
+                token.error = tr("Перевірте токен доступу", "Check the access token")
+                token.requestFocus()
+                return
             }
+            hideKeyboard()
+            token.error = null
+            address.error = null
+            val stopped = AtomicBoolean(false)
+            val phase = Phase.Testing(ReaderRequestCancellation(stopped::get), stopped)
+            val inFlight = editing.copy(phase = phase)
+            state = inFlight
+            render()
             Thread({
-                val result = runCatching { api.discover(cancellation) }
+                val result = runCatching { testServer(candidate, phase.cancel) }
                 activity.runOnUiThread {
-                    if (stopped.get() || !dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                    cancelTest = null
-                    result.fold(
-                        onSuccess = { caps ->
-                            settings.save(candidate)
-                            address.setText(origin.address)
+                    if (state !== inFlight || stopped.get() || !dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                    val voice = result.getOrNull()
+                    when {
+                        voice == null -> state = editing.copy(phase = Phase.Error(message((result.exceptionOrNull() as? ReaderApiException)?.problem)))
+                        !voice.acceptsPreparedText -> state = editing.copy(phase = Phase.Error(tr(
+                            "Сервер не підтримує підготовлений текст Reader. Налаштування не змінено.",
+                            "The server does not support prepared Reader text. Settings were not changed.",
+                        )))
+                        !settings.saveTested(candidate, voice, editing.replacing) -> state = editing.copy(phase = Phase.Error(changed))
+                        else -> {
                             token.text.clear()
-                            removeSavedToken.isChecked = false
-                            status.text = if (caps.live.acceptsPreparedText) tr(
-                                "Сервер збережено. Голос ${caps.live.voice}, ${caps.live.sampleRate} Гц.",
-                                "Server saved. Voice ${caps.live.voice}, ${caps.live.sampleRate} Hz.",
-                            ) else tr(
-                                "Сервер збережено. Цей голос не підтримує підготовлений текст Reader.",
-                                "Server saved. This voice does not support prepared Reader text.",
-                            )
-                        },
-                        onFailure = { status.text = message((it as? ReaderApiException)?.problem) },
-                    )
-                    updateSavedConfiguration()
-                    narration.isEnabled = true
-                    test.isEnabled = true
-                    remove.isEnabled = settings.configured() != null
-                    address.isEnabled = true
-                    token.isEnabled = !removeSavedToken.isChecked
-                    removeSavedToken.isEnabled = true
-                    plainLanMode.isEnabled = true
-                    discover.isEnabled = true
+                            state = State.Overview
+                            overviewNotice.text = tr("Сервер перевірено й збережено.", "Connection tested and saved.")
+                            scroll.fullScroll(View.FOCUS_UP)
+                        }
+                    }
+                    render()
                 }
-            }, "ReaderServerDiscovery").apply { start() }
+            }, "ReaderServerDiscovery").start()
         }
 
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val editing = state as? State.Editor
+            if (editing == null) {
+                enterEditor(settings.configured())
+                return@setOnClickListener
+            }
+            if (editing.phase is Phase.Testing) return@setOnClickListener
             val origin = try {
                 if (plainLanMode.isChecked) ReaderOrigin.parsePrivateLanAddress(address.text.toString())
                 else ReaderOrigin.parseUserAddress(address.text.toString())
@@ -233,11 +409,13 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                     "Введіть HTTPS-адресу або ім’я хоста з портом, без шляху й облікових даних.",
                     "Enter an HTTPS address or host and optional port, without a path or credentials.",
                 )
+                address.requestFocus()
                 return@setOnClickListener
             }
-            if (!origin.isPrivateLanHttp) {
-                startTest(origin, false)
-            } else {
+            val replacement = token.text.toString().trim().ifEmpty { null }
+            val dropToken = removeSavedToken.isChecked
+            if (!origin.isPrivateLanHttp) startTest(editing, origin, replacement, dropToken, false) else {
+                hideKeyboard()
                 UiTheme.showThemedDialog(
                     UiTheme.dialogBuilder(activity, theme)
                         .setTitle(tr("Дозволити незашифроване підключення?", "Allow an unencrypted connection?"))
@@ -247,12 +425,15 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                         ))
                         .setNegativeButton(tr("Скасувати", "Cancel"), null)
                         .setPositiveButton(tr("Перевірити без HTTPS", "Test without HTTPS")) { _, _ ->
-                            if (dialog.isShowing) startTest(origin, true)
+                            startTest(editing, origin, replacement, dropToken, true)
                         },
                     theme,
                 )
             }
         }
+        if (state is State.Editor) enterEditor(null) else render()
+        scroll.requestFocus()
+        return dialog
     }
 
     private fun browse(parent: AlertDialog, onSelected: (ReaderOrigin) -> Unit): () -> Unit {

@@ -7,8 +7,21 @@ internal class ReaderServerSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
+    data class VerifiedVoice(val name: String, val sampleRate: Int)
+    class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
+
+    fun matchesSavedEndpoint(expected: Endpoint?): Boolean = sameEndpoint(configured(), expected)
+
+    fun overview(): Overview? {
+        val snapshot = prefs.all
+        val endpoint = endpoint(snapshot) ?: return null
+        val voice = (snapshot["verified_voice"] as? String)?.let { name ->
+            (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
+        }
+        return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice)
+    }
 
     fun endpointForTest(
         origin: ReaderOrigin, replacementToken: String?, removeSavedToken: Boolean, confirmedPlainLan: Boolean = false,
@@ -35,14 +48,25 @@ internal class ReaderServerSettings(context: Context) {
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) {
+    fun save(endpoint: Endpoint) = save(endpoint, null)
+
+    /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
+    fun saveTested(endpoint: Endpoint, voice: ReaderVoice, replacing: Endpoint?): Boolean {
+        if (!voice.acceptsPreparedText || !matchesSavedEndpoint(replacing)) return false
+        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate))
+        return true
+    }
+
+    private fun save(endpoint: Endpoint, voice: VerifiedVoice?) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
         prefs.edit()
             .putString("origin", endpoint.origin.address)
             .putString("token", endpoint.token)
             .putString("plaintext_lan_origin", endpoint.origin.address.takeIf { endpoint.confirmedPlainLan && endpoint.origin.isPrivateLanHttp })
+            .putString("verified_voice", voice?.name)
             .apply {
+                if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
                     remove("narration_origin")
                 }
@@ -52,7 +76,7 @@ internal class ReaderServerSettings(context: Context) {
 
     fun enableNarration(expected: Endpoint): Boolean {
         val current = configured() ?: return false
-        if (current.origin.address != expected.origin.address || current.token != expected.token) return false
+        if (!sameEndpoint(current, expected)) return false
         prefs.edit().putString("narration_origin", current.origin.address).apply()
         return true
     }
@@ -63,6 +87,22 @@ internal class ReaderServerSettings(context: Context) {
 
     fun remove() {
         prefs.edit().clear().apply()
+    }
+
+    fun removeExpected(expected: Endpoint): Boolean {
+        if (!sameEndpoint(configured(), expected)) return false
+        remove()
+        return true
+    }
+
+    private fun sameEndpoint(first: Endpoint?, second: Endpoint?): Boolean =
+        first?.origin?.address == second?.origin?.address && first?.token == second?.token &&
+            first?.confirmedPlainLan == second?.confirmedPlainLan
+
+    private fun verifiedVoice(name: String, sampleRate: Int): VerifiedVoice? {
+        val clean = name.filter { !Character.isISOControl(it) && Character.getType(it) != Character.FORMAT.toInt() }
+            .trim().take(80)
+        return if (clean.isBlank() || sampleRate !in 8_000..96_000) null else VerifiedVoice(clean, sampleRate)
     }
 
     private fun endpoint(snapshot: Map<String, *>): Endpoint? {

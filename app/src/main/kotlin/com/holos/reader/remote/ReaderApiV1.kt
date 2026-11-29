@@ -86,6 +86,9 @@ internal enum class ReaderApiProblem {
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
 
+internal fun validReaderToken(token: String?): Boolean =
+    token == null || token.length in 1..2048 && token.all { it in '!'..'~' }
+
 internal class ReaderApiV1(
     private val origin: ReaderOrigin,
     private val token: String?,
@@ -95,7 +98,7 @@ internal class ReaderApiV1(
 ) {
     init {
         require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
-        require(token == null || token.isNotEmpty() && token.length <= 2048 && token.all { it in '!'..'~' }) {
+        require(validReaderToken(token)) {
             "Invalid bearer token"
         }
     }
