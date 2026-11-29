@@ -434,7 +434,8 @@ class AudioSheetController(
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val renderSpeed = prefs.speechSpeed
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:$renderSpeed:${System.identityHashCode(blocks)}"
+            val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -443,7 +444,7 @@ class AudioSheetController(
                     val hasRemote = remote != null && runCatching {
                         ReaderChapterCache(
                             TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks,
-                            adaptivePlan.takeIf { flashSr == null }, flashSr,
+                            adaptivePlan.takeIf { flashSr == null }, flashSr, HolosEngineHolder.getRemotePronunciations(activity).revision,
                         ).find() != null
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1945,11 +1946,12 @@ class AudioSheetController(
                     ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )
+                val pronunciations = HolosEngineHolder.getRemotePronunciations(activity)
                 val cache = ReaderChapterCache(
                     TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
-                    adaptivePlan.takeIf { flashSr == null }, flashSr,
+                    adaptivePlan.takeIf { flashSr == null }, flashSr, pronunciations.revision,
                 )
-                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity) }
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity, pronunciations) }
                 ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan), collectDiagnostics = true) {
                     stressifier.stressify(it)
                 }.render(

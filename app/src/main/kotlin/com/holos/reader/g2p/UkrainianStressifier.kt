@@ -66,8 +66,8 @@ class UkrainianStressifier(
         )
     }
 
-    internal fun withoutContextualResolver(): UkrainianStressifier =
-        UkrainianStressifier(dict, overrides?.frozenCopy(), neuralAccentor)
+    internal fun withoutContextualResolver(preparedOverrides: UserStressOverrides.Snapshot? = overrides?.snapshot): UkrainianStressifier =
+        UkrainianStressifier(dict, preparedOverrides?.let { UserStressOverrides().frozenCopy(it) }, neuralAccentor)
 
     fun stressify(rawText: String): String {
         // NFKC composes some Cyrillic vowel+grave pairs. Keep the mark in the same

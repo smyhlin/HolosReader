@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
@@ -308,9 +309,18 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
+            val pronunciations = if (remote == null) null else try {
+                HolosEngineHolder.getRemotePronunciations(appContext)
+            } catch (_: Exception) {
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(AppStrings.t(appContext, "Не вдалося прочитати словник наголосів.", "Could not read the pronunciation dictionary."))
+                }
+                return@Thread
+            }
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
                 ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
-                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr).find()
+                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr, pronunciations?.revision).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
@@ -332,6 +342,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
+                    checkNotNull(pronunciations),
                 )
                 return@Thread
             }
@@ -654,6 +665,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         diagnosticSession: Long,
         adaptivePlan: ReaderAdaptivePlan?,
         flashSr: ReaderFlashSrProfile?,
+        pronunciations: UserStressOverrides.Snapshot,
     ) {
         fun consentStillCurrent(): Boolean =
             settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
@@ -713,7 +725,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     fail(IllegalStateException("Audio focus unavailable"))
                     return@Thread
                 }
-                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext) }
+                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext, pronunciations) }
                 var i = startIdx
                 while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                     val block = blocks[i]

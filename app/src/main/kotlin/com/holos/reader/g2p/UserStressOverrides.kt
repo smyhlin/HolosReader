@@ -1,6 +1,8 @@
 package com.holos.reader.g2p
 
 import java.io.File
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 /**
  * User-editable pronunciation & stress overrides (`stress_user.txt`), ideal for light novel /
@@ -25,13 +27,34 @@ class UserStressOverrides {
             re.replace(current, Regex.escapeReplacement(replacement))
         }
         fun size(): Int = words.size + phrases.size
+
+        /** Local only, based on effective rules, not comments, path, timestamps or secrets. */
+        val revision: String? by lazy {
+            if (size() == 0) null else {
+                val digest = MessageDigest.getInstance("SHA-256")
+                fun add(value: String) {
+                    val bytes = value.toByteArray(Charsets.UTF_8)
+                    digest.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                    digest.update(bytes)
+                }
+                add("reader-custom-pronunciation-v1")
+                add("word")
+                add(words.size.toString())
+                for ((key, replacement) in words.toSortedMap()) { add(key); add(replacement) }
+                add("phrase")
+                add(phrases.size.toString())
+                for ((pattern, replacement) in phrases) { add(pattern.pattern); add(replacement) }
+                digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            }
+        }
     }
 
     @Volatile
     internal var snapshot = Snapshot(emptyMap(), emptyList(), DEFAULT_TEMPLATE)
         private set
 
-    internal fun frozenCopy(): UserStressOverrides = UserStressOverrides().also { it.snapshot = snapshot }
+    internal fun frozenCopy(from: Snapshot = snapshot): UserStressOverrides =
+        UserStressOverrides().also { it.snapshot = from }
 
     fun loadFromFile(file: File) {
         if (!file.exists()) {

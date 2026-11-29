@@ -290,6 +290,45 @@ class ReaderChapterRenderTest {
         assertArrayEquals(fixture.puts[0].second, fixture.puts[1].second)
     }
 
+
+    @Test fun pronunciationRevisionPinsRetryAndCacheWithoutDeletingPriorDownloads() = temp { directory ->
+        fun cacheFor(revision: String?) = ReaderChapterCache(directory, "fixture_book", 5, origin, 1f, blocks,
+            pronunciationRevision = revision)
+        val defaultCache = cacheFor(null)
+        val defaultWav = testRenderer(Fixture().client()).render(defaultCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        val overrides = UserStressOverrides().apply { loadFromText("абзац=а́бзац\nперший=пе́рший") }
+        val firstRevision = checkNotNull(overrides.snapshot.revision)
+        val firstPrepared = UkrainianStressifier(null, overrides).withoutContextualResolver()
+        val firstCache = cacheFor(firstRevision)
+        assertNull(firstCache.find())
+        val fixture = Fixture(busyFirstSubmit = true, onFirstPut = {
+            overrides.loadFromText("перший=пе́рший\nабзац=абза́ц")
+        })
+        val firstWav = ReaderChapterRender(fixture.client(), stressify = firstPrepared::stressify)
+            .render(firstCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(2, fixture.puts.size)
+        assertEquals(fixture.puts[0].first, fixture.puts[1].first)
+        assertArrayEquals(fixture.puts[0].second, fixture.puts[1].second)
+        assertTrue(fixture.puts[0].second.decodeToString().contains("а́бзац"))
+        assertFalse(fixture.puts[0].second.decodeToString().contains(firstRevision))
+        val secondRevision = checkNotNull(overrides.snapshot.revision)
+        assertNotEquals(firstRevision, secondRevision)
+        val secondCache = cacheFor(secondRevision)
+        assertNull(secondCache.find())
+        val secondPrepared = UkrainianStressifier(null, overrides).withoutContextualResolver()
+        val secondWav = ReaderChapterRender(Fixture().client(), stressify = secondPrepared::stressify)
+            .render(secondCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(secondWav, secondCache.find())
+        assertEquals(firstWav, firstCache.find())
+        assertEquals(defaultWav, defaultCache.find())
+        assertEquals(3, setOf(defaultWav, firstWav, secondWav).size)
+        overrides.loadFromText("# harmless comment\nабзац=абза́ц\n\nперший=пе́рший")
+        assertEquals(secondRevision, overrides.snapshot.revision)
+        overrides.loadFromText("# no effective rules")
+        assertNull(overrides.snapshot.revision)
+        assertEquals(defaultWav, cacheFor(overrides.snapshot.revision).find())
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 
@@ -314,6 +353,7 @@ class ReaderChapterRenderTest {
         private val echoSpeed: String = "1.0",
         private val adaptiveReceipts: Boolean = false,
         private val corruptAdaptivePoll: Boolean = false,
+        private val onFirstPut: () -> Unit = {},
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
@@ -371,6 +411,7 @@ class ReaderChapterRenderTest {
                         if (adaptiveReceipts) assertTrue(text.contains(""""voice":"alt","recipe":"alt-recipe""""))
                         assertTrue(text.contains(""""textMode":"$READER_PREPARED_TEXT_MODE""""))
                         puts += path to request
+                        if (puts.size == 1) onFirstPut()
                         requestHash = hash(request)
                         response = """{"id":"${path.substringAfterLast('/')}","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho${voiceEcho(false)}}""".toByteArray()
                         return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus

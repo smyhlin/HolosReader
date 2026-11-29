@@ -131,6 +131,7 @@ internal class ReaderChapterCache(
     blocks: List<ReaderBlock>,
     val adaptivePlan: ReaderAdaptivePlan? = null,
     val flashSr: ReaderFlashSrProfile? = null,
+    private val pronunciationRevision: String? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -139,6 +140,7 @@ internal class ReaderChapterCache(
 
     init {
         require(adaptivePlan == null || flashSr == null)
+        require(pronunciationRevision == null || pronunciationRevision.matches(Regex("[0-9a-f]{64}")))
         require(bookId.matches(Regex("[A-Za-z0-9_-]{1,128}")) && chapterIndex >= 0)
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
@@ -154,6 +156,7 @@ internal class ReaderChapterCache(
             if (prepared) {
                 add(READER_PREPARED_TEXT_MODE)
                 add(READER_PREPARATION_REVISION)
+                pronunciationRevision?.let { add("pronunciation"); add(it) }
                 adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
                 flashSr?.let { add("flashsr-v1"); add(it.encode()) }
             }
@@ -178,7 +181,7 @@ internal class ReaderChapterCache(
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null) findWithPrefix(legacyPrefix) else null
+        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
