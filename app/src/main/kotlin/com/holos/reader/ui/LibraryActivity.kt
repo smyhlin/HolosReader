@@ -336,6 +336,7 @@ class LibraryActivity : Activity() {
     override fun onDestroy() {
         opdsDialog?.close()
         importErrorDialog?.dismiss()
+        articleDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
