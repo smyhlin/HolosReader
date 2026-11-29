@@ -47,6 +47,7 @@ import com.holos.reader.remote.ReaderSaveException
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.isPrivateServerVoice
 import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.ReaderEmotionCache
@@ -101,6 +102,7 @@ class AudioSheetController(
         fun onJumpChapter(delta: Int)
         fun onVoiceSelected(voice: String)
         fun onImportCustomVoice()
+        fun onPickPrivateVoiceSample()
         fun onSpeedCycle()
         fun onSpeedChanged(speed: Float)
         fun onSleepTimerClick()
@@ -418,10 +420,15 @@ class AudioSheetController(
         val contextualStressBlocked = server.needsContextualStressChoice(remote)
         val adaptiveBlocked = server.needsExplicitSingleVoice(remote)
         val flashBlocked = server.needsFlashSrChoice(remote)
-        voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name)
-            ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
-            else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        val privateVoiceBlocked = adaptiveBlocked && server.privateCacheSelection(remote) != null
+        voiceValTv.text = when {
+            privateVoiceBlocked -> tr("Вибрати голос", "Choose voice")
+            remote != null -> (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name)
+                ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
+            else -> HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        }
         voiceSubTv.text = when {
+            privateVoiceBlocked -> tr("Власний голос недоступний", "Private voice unavailable")
             contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
             emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
             adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
@@ -1435,6 +1442,7 @@ class AudioSheetController(
     }
 
     private fun localVoiceName(id: String): String = when {
+        isPrivateServerVoice(id) -> privateVoiceName(id)
         id == "holos-uk" -> "Speaker_84"
         id == "holos-uk-haska" -> "Гаська Шиян"
         id.startsWith("holos-uk-speaker") -> "Speaker_" + id.removePrefix("holos-uk-speaker")
@@ -1468,6 +1476,22 @@ class AudioSheetController(
         renderVoiceList()
         callbacks.onVoiceSelected(ids.first())
     }
+
+    private val privateVoiceUi by lazy {
+        ReaderPrivateVoiceUi(activity, prefs, callbacks::onPickPrivateVoiceSample) {
+            refreshServerControls()
+            if (voicePage.visibility == View.VISIBLE) {
+                styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                renderVoiceList()
+            }
+        }
+    }
+
+    fun onPrivateVoiceSample(uri: android.net.Uri?) = privateVoiceUi.picked(uri)
+
+    fun cancelPrivateVoiceTransfer() = privateVoiceUi.close()
+
+    private fun privateVoiceName(id: String): String = tr("Власний голос ${id.takeLast(8)}", "My voice ${id.takeLast(8)}")
 
     private fun renderVoiceList() {
         voiceListContainer.removeAllViews()
@@ -1528,6 +1552,12 @@ class AudioSheetController(
         if (supportsCustom) {
             voiceListContainer.addView(importBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         }
+        if (remote != null && overview?.voiceEnrollment != null && model == TtsModelId.HOLOS_FP32) {
+            val capability = overview.voiceEnrollment
+            importBtn.text = tr("Додати власний голос із WAV", "Add my voice from WAV")
+            importBtn.setOnClickListener { privateVoiceUi.pick(remote, capability) }
+            voiceListContainer.addView(importBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+        }
         val customVoices = if (supportsCustom) CustomVoiceLoader.listCustomVoices(HolosEngineHolder.getCustomVoicesDir(activity)) else emptyList()
         val presetVoices = if (remote != null) remoteVoices.filter { serverVoiceModel(it) == model } else if (downloaded.isEmpty()) emptyList()
         else HolosEngineHolder.peekVoicesOrEmpty(model).ifEmpty { HolosVoiceCatalog.defaultVoicesFor(model) }
@@ -1545,8 +1575,10 @@ class AudioSheetController(
         }
 
         val filtered = if (remote == null) HolosVoiceCatalog.sortAndFilter(voices, voiceFilter) else {
-            val byName = voices.associateBy(::localVoiceName)
-            HolosVoiceCatalog.sortAndFilter(byName.keys.toList(), voiceFilter).mapNotNull(byName::get)
+            val privateVoices = voices.filter(::isPrivateServerVoice)
+            val byName = voices.filterNot(::isPrivateServerVoice).associateBy(::localVoiceName)
+            privateVoices.takeIf { voiceFilter == "ALL" }.orEmpty() +
+                HolosVoiceCatalog.sortAndFilter(byName.keys.toList(), voiceFilter).mapNotNull(byName::get)
         }
         val adaptiveEnabled = if (remote == null) prefs.adaptiveVoicesEnabled else remotePlan?.isSingle == false
         val activeRole = if (adaptiveEnabled) editingRole else VoiceRole.NARRATOR
@@ -1602,7 +1634,7 @@ class AudioSheetController(
                 setPadding(d(12), 0, d(8), 0)
                 val vInfo = HolosVoiceCatalog.info(if (remote == null) voice else localVoiceName(voice))
                 addView(TextView(activity).apply {
-                    text = vInfo.displayName
+                    text = if (isPrivateServerVoice(voice)) privateVoiceName(voice) else vInfo.displayName
                     textSize = 15f
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(p.primaryText)
@@ -1621,7 +1653,9 @@ class AudioSheetController(
                         prefs.flashSrEnabled && com.holos.reader.tts.OnnxAddonManager.isAddonReady(activity, com.holos.reader.tts.OnnxAddonId.FLASH_SR) -> tr("48 кГц (FlashSR)", "48 kHz (FlashSR)")
                         else -> tr("24 кГц офлайн", "24 kHz offline")
                     }
-                    text = if (voice.startsWith(CustomVoiceLoader.CUSTOM_PREFIX)) {
+                    text = if (isPrivateServerVoice(voice)) {
+                        tr("Власний голос на сервері · $rateLabel", "Private server voice · $rateLabel")
+                    } else if (voice.startsWith(CustomVoiceLoader.CUSTOM_PREFIX)) {
                         tr("Клонований голос (.pt/.npy · $rateLabel)", "Cloned voice (.pt/.npy · $rateLabel)")
                     } else {
                         "${vInfo.gender.label(en)} · ${vInfo.timbre(en)} · $rateLabel"
@@ -1641,6 +1675,17 @@ class AudioSheetController(
             row.addView(previewBtn, LinearLayout.LayoutParams(d(36), d(36)))
             row.addView(infoCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(checkIv, LinearLayout.LayoutParams(d(22), d(22)))
+            if (remote != null && overview?.voiceEnrollment != null && isPrivateServerVoice(voice)) {
+                row.addView(ImageView(activity).apply {
+                    setImageResource(android.R.drawable.ic_menu_delete)
+                    setColorFilter(p.secondaryText)
+                    setPadding(d(12), d(12), d(12), d(12))
+                    contentDescription = tr("Видалити ${privateVoiceName(voice)}", "Delete ${privateVoiceName(voice)}")
+                    setOnClickListener {
+                        privateVoiceUi.delete(remote, voice, privateVoiceName(voice), voice in remotePlan?.voiceIds.orEmpty())
+                    }
+                }, LinearLayout.LayoutParams(d(48), d(48)))
+            }
 
             voiceListContainer.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 bottomMargin = d(8)

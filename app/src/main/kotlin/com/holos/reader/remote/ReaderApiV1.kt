@@ -85,6 +85,7 @@ internal data class ReaderCapabilities(
     val contextualStress: ReaderContextualStressProfile? = null,
     val mixedVoices: ReaderAdaptiveCatalog? = null,
     val mixedFlashVoices: ReaderAdaptiveCatalog? = null,
+    val voiceEnrollment: ReaderVoiceEnrollment? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -377,6 +378,33 @@ internal class ReaderApiV1(
         if (mode != READER_PREPARED_TEXT_MODE) throw ReaderApiException(ReaderApiProblem.PREPARED_UNAVAILABLE)
     }
 
+    fun enrollVoice(
+        key: String,
+        wav: ByteArray,
+        capability: ReaderVoiceEnrollment,
+        cancel: ReaderRequestCancellation,
+        maySendSample: () -> Boolean,
+        progress: (Int, Int) -> Unit,
+    ): String {
+        require(!origin.isPrivateLanHttp && token != null)
+        require(key.length == 32 && key.all { it in '0'..'9' || it in 'a'..'f' })
+        require(wav.size in 44..capability.maxBytes)
+        return request("/v1/voice-enrollments/$key", "application/json", wav, cancel, maySendSample,
+            method = "PUT", contentType = "audio/wav", readTimeoutMillis = 60_000, uploadProgress = progress) { connection, input ->
+            val receipt = readJobJson(connection, input)
+            val id = receipt["id"] as? String
+            validJob(id != null && isPrivateServerVoice(id) && receipt["model"] == "holos-tts")
+            requireNotNull(id)
+        }
+    }
+
+    fun deletePrivateVoice(id: String, cancel: ReaderRequestCancellation) {
+        require(!origin.isPrivateLanHttp && token != null && isPrivateServerVoice(id))
+        request("/v1/private-voices/$id", "application/json", null, cancel, method = "DELETE") { connection, input ->
+            validJob(readJobJson(connection, input)["deleted"] == true)
+        }
+    }
+
     internal fun <T> request(
         path: String,
         accept: String,
@@ -387,6 +415,8 @@ internal class ReaderApiV1(
         successCode: Int = 200,
         allowMissing: Boolean = false,
         readTimeoutMillis: Int? = null,
+        contentType: String = "application/json; charset=utf-8",
+        uploadProgress: ((Int, Int) -> Unit)? = null,
         read: (HttpURLConnection, InputStream) -> T,
     ): T {
         try {
@@ -410,17 +440,30 @@ internal class ReaderApiV1(
                 connection.requestMethod = method
                 connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
-                if (path == "/v1/capabilities") connection.setRequestProperty("X-Holos-Voice-Catalog", "mixed-pcm-v1")
+                if (path == "/v1/capabilities") {
+                    connection.setRequestProperty("X-Holos-Voice-Catalog", "mixed-pcm-v1")
+                    if (!origin.isPrivateLanHttp && token != null) connection.setRequestProperty("X-Holos-Voice-Enrollment", "1")
+                }
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
                 cancel.check()
                 if (body != null) {
                     connection.doOutput = true
-                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    connection.setRequestProperty("Content-Type", contentType)
                     connection.setFixedLengthStreamingMode(body.size)
                     connection.outputStream.use {
                         cancel.check()
                         check(maySendText()) { "Remote narration consent is required" }
-                        it.write(body)
+                        if (uploadProgress == null) it.write(body) else {
+                            var sent = 0
+                            while (sent < body.size) {
+                                cancel.check()
+                                check(maySendText()) { "Voice sample consent is no longer current" }
+                                val count = minOf(16 * 1024, body.size - sent)
+                                it.write(body, sent, count)
+                                sent += count
+                                uploadProgress(sent, body.size)
+                            }
+                        }
                     }
                 }
                 val status = connection.responseCode
@@ -524,8 +567,18 @@ internal class ReaderApiV1(
                         (catalog.live.values + catalog.offline.values).all { it.sampleRate == READER_FLASH_SR_RATE }
                 }
             }.getOrNull()
+            val enrollment = if (!origin.isPrivateLanHttp && token != null && adaptive != null && offline != null) runCatching {
+                val fields = data.obj("voiceEnrollment")
+                require(fields.int("version", 1..1) == 1 &&
+                    fields["ownerScope"] == "deployment-owner-v1" && fields["mediaType"] == "audio/wav" &&
+                    fields["encoding"] == "pcm_s16le" && fields.int("channels", 1..1) == 1 &&
+                    (fields["operations"] as? List<*>)?.toSet() == setOf("enroll", "list", "delete"))
+                ReaderVoiceEnrollment(fields.int("maxBytes", 44..(16 * 1024 * 1024)),
+                    fields.int("minSeconds", 1..60), fields.int("maxSeconds", 1..60),
+                    fields.int("minSampleRate", 8000..192000), fields.int("maxSampleRate", 8000..192000))
+            }.getOrNull() else null
             return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash,
-                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"))
+                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {
