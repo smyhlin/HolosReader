@@ -482,7 +482,7 @@ class ReaderSettingsActivity : Activity() {
                 options = fontOptions,
                 selectedKey = ::currentFontKey,
                 itemIcon = { R.drawable.ic_font },
-                itemSample = tr("Плавне читання щодня", "Clear reading every day"),
+                itemSample = tr("Плавне читання щодня · Ґґ Єє Іі Її", "Clear reading every day · Ґґ Єє Іі Її"),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
                 currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
@@ -2142,13 +2142,15 @@ class ReaderSettingsActivity : Activity() {
                         prefs.theme,
                         label,
                         options.map { (key, title) ->
+                            val rowTypeface = itemTypeface?.invoke(key)
                             IconMenuItem(
                                 iconRes = itemIcon?.invoke(key) ?: R.drawable.ic_settings,
                                 tintIcon = tintItemIcon(key),
                                 title = title,
                                 subtitle = itemSample,
                                 checked = selected?.let { it == key },
-                                subtitleTypeface = itemTypeface?.invoke(key),
+                                titleTypeface = rowTypeface,
+                                subtitleTypeface = rowTypeface,
                             ) { pick(key) }
                         } + unavailableItems.map { it.copy(enabled = false) },
                         cancelLabel = tr("Скасувати", "Cancel"),

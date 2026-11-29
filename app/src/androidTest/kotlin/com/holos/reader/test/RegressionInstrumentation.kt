@@ -75,10 +75,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerInstrumentedTests.plaintextLanConsentDoesNotCarryAcrossOrigins(targetContext) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "discoversAndroidNsdAdvertisementWithoutConnecting",
-        ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this) } + Case(
+        ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this)         } + Case(
             ReaderModalInstrumentedTests::class.java.name,
             "dimsBehindLightAndDarkDialogsAndRestoresNestedState",
         ) { ReaderModalInstrumentedTests.dimsBehindLightAndDarkDialogsAndRestoresNestedState(this) } + Case(
+            ReaderModalInstrumentedTests::class.java.name,
+            "rendersFontNamesInTheirOwnTypefacesAndPreservesSelection",
+        ) { ReaderModalInstrumentedTests.rendersFontNamesInTheirOwnTypefacesAndPreservesSelection(this) } + Case(
             ReaderServerDialogInstrumentedTests::class.java.name,
             "preservesSavedNarrationAcrossEditorTransitions",
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
