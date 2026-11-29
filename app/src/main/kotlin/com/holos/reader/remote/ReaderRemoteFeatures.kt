@@ -15,3 +15,6 @@ internal fun ReaderServerSettings.needsExplicitSingleVoice(
     localAdaptiveRequested = localAdaptiveRequested || endpoint != null && adaptiveVoiceWasRequested(endpoint),
     explicitlyUseSingle = endpoint != null && singleVoiceWasChosen(endpoint),
 )
+
+internal fun ReaderServerSettings.needsFlashSrChoice(endpoint: ReaderServerSettings.Endpoint?): Boolean =
+    endpoint != null && flashSrWasRequested(endpoint) && flashSrFor(endpoint) == null

@@ -55,11 +55,13 @@ internal class ReaderChapterJob(
     capabilities: ReaderCapabilities,
     val offline: ReaderOfflineVoice,
     val adaptivePlan: ReaderAdaptivePlan? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
-    val recipe get() = adaptivePlan?.offlineRecipe ?: offline.voice.recipe
+    val recipe get() = adaptivePlan?.offlineRecipe ?: flashSr?.offlineRecipe ?: offline.voice.recipe
+    val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else offline.voice.sampleRate
     val blockIds = blocks.map { it.index }
     val body: ByteArray
     val requestSha256: String
@@ -73,7 +75,9 @@ internal class ReaderChapterJob(
         if (blocks.size > offline.maxBlocksPerChapter) reject(ReaderSaveProblem.BLOCK_LIMIT, offline.maxBlocksPerChapter)
         require(blockIds.first() >= 0 && blockIds.zipWithNext().all { it.first < it.second })
         requirePreparedText(offline.voice)
+        require(adaptivePlan == null || flashSr == null)
         adaptivePlan?.verify(capabilities, offline = true)
+        flashSr?.verify(capabilities)
         val adaptiveBlocks = adaptivePlan?.let { plan ->
             blocks.map { block ->
                 val segments = plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
@@ -84,7 +88,11 @@ internal class ReaderChapterJob(
         }
         voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
         body = buildString {
-            val mode = if (adaptiveBlocks != null) ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""" else ""
+            val mode = when {
+                adaptiveBlocks != null -> ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION"""
+                flashSr != null -> ""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]"""
+                else -> ""
+            }
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
                 if (i != 0) append(',')
@@ -123,6 +131,7 @@ internal class ReaderChapterCache(
     val speed: Float,
     blocks: List<ReaderBlock>,
     val adaptivePlan: ReaderAdaptivePlan? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -130,6 +139,7 @@ internal class ReaderChapterCache(
     private val ids: List<Int>
 
     init {
+        require(adaptivePlan == null || flashSr == null)
         require(bookId.matches(Regex("[A-Za-z0-9_-]{1,128}")) && chapterIndex >= 0)
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
@@ -146,6 +156,7 @@ internal class ReaderChapterCache(
                 add(READER_PREPARED_TEXT_MODE)
                 add(READER_PREPARATION_REVISION)
                 adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
+                flashSr?.let { add("flashsr-v1"); add(it.encode()) }
             }
             add(origin.address)
             add(speed.toString())
@@ -168,13 +179,14 @@ internal class ReaderChapterCache(
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix) ?: if (adaptivePlan == null) findWithPrefix(legacyPrefix) else null
+        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
-        require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed && job.adaptivePlan == adaptivePlan)
+        require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
+            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
-        require(validated.sampleRate == job.offline.voice.sampleRate)
+        require(validated.sampleRate == job.outputSampleRate)
         val pause = validated.sampleRate.toLong() * job.offline.pauseMs / 1000L
         var next = 0L
         for (entry in validated.entries) {
@@ -250,7 +262,7 @@ internal class ReaderChapterRender(
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
             enter(ReaderSaveStage.PREPARE)
-            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, cache.adaptivePlan, stressify)
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, cache.adaptivePlan, cache.flashSr, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)

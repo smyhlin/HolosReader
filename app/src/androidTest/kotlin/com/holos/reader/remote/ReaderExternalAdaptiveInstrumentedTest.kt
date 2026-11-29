@@ -11,24 +11,42 @@ import java.nio.file.Files
 
 /** Opt-in test of the same production transports, without using an actual book or saved preferences. */
 internal object ReaderExternalAdaptiveInstrumentedTest {
-    fun verify(context: Context, endpoint: String, legacyEndpoint: String?, stageOffline: Boolean = false) {
+    fun verify(context: Context, endpoint: String, legacyEndpoint: String?, stageOffline: Boolean = false, expectFlash: Boolean = false) {
         val origin = ReaderOrigin.parse(endpoint)
         val token = File(context.filesDir, ".adaptive-fixture-token").readText().trim()
         check(token.isNotEmpty())
         val client = ReaderApiV1(origin, token, context)
         val caps = client.discover()
-        val catalog = checkNotNull(caps.adaptive).choices() ?: error("External adaptive voice catalog missing")
+        val catalog = caps.adaptive?.choices()
+        if (!expectFlash) checkNotNull(catalog) { "External adaptive voice catalog missing" }
         val narrator = caps.live.voice
-        val other = catalog.voices.first { it.id != narrator }.id
-        val single = checkNotNull(catalog.plan(List(3) { other }))
-        val adaptive = checkNotNull(catalog.plan(listOf(other, narrator, other)))
+        val other = catalog?.voices?.first { it.id != narrator }?.id
+        val single = other?.let { key -> catalog?.plan(List(3) { key }) }
+        val adaptive = other?.let { key -> catalog?.plan(listOf(key, narrator, key)) }
+        if (!expectFlash) check(single != null && adaptive != null)
+        val flash = caps.flashSr
+        if (expectFlash) checkNotNull(flash) { "Verified FlashSR profile missing from the native fixture" }
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "reader-external-adaptive-").toFile()
         val blocks = listOf(
             ReaderBlock(2, BlockType.PARAGRAPH, "Оповідач підняв руку. [СИСТЕМА] Вдалий тест."),
             ReaderBlock(7, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода 3."),
         )
         try {
-            for ((label, plan) in listOf("alternate" to single, "roles" to adaptive)) {
+            if (flash != null && expectFlash) {
+                var frames = 0
+                for (block in ReaderExternalOfflineSeek.blocks.filter { it.isSpeakable }) {
+                    check(client.streamBlock(caps, block.text, 1.15f, ReaderRequestCancellation(),
+                        { it }, { true }, { true }, flashSr = flash) { frames += it.size })
+                }
+                check(frames > READER_FLASH_SR_RATE / 4)
+                val cache = ReaderChapterCache(directory, "flash_fixture", 3, origin, 1.15f,
+                    ReaderExternalOfflineSeek.blocks, flashSr = flash)
+                val audio = ReaderChapterRender(client, collectDiagnostics = true) { it }.render(
+                    cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+                check(cache.find() == audio)
+                check(OfflineAudioCache.validate(audio, listOf(0, 2))?.sampleRate == READER_FLASH_SR_RATE)
+            }
+            for ((label, plan) in listOfNotNull(single?.let { "alternate" to it }, adaptive?.let { "roles" to it })) {
                 var frames = 0
                 for (block in blocks) check(client.streamBlock(caps, block.text, 1.15f, ReaderRequestCancellation(),
                     { it }, { true }, { true }, plan) { frames += it.size })
@@ -46,11 +64,14 @@ internal object ReaderExternalAdaptiveInstrumentedTest {
             if (legacyEndpoint != null) {
                 val legacyApi = ReaderApiV1(ReaderOrigin.parse(legacyEndpoint), token, context)
                 val legacy = legacyApi.discover()
-                check(legacy.adaptive == null && legacy.live.acceptsPreparedText)
-                val problem = runCatching {
-                    legacyApi.streamBlock(legacy, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }, single) {}
-                }.exceptionOrNull() as? ReaderApiException
-                check(problem?.problem == ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
+                check(legacy.adaptive == null && legacy.flashSr == null && legacy.live.acceptsPreparedText)
+                if (single != null || flash != null) {
+                    val problem = runCatching {
+                        legacyApi.streamBlock(legacy, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true },
+                            adaptivePlan = single.takeIf { flash == null }, flashSr = flash) {}
+                    }.exceptionOrNull() as? ReaderApiException
+                    check(problem?.problem == if (flash == null) ReaderApiProblem.ADAPTIVE_UNAVAILABLE else ReaderApiProblem.RECIPE_CHANGED)
+                }
                 var samples = 0
                 check(legacyApi.streamBlock(legacy, "Тест старої версії.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {
                     samples += it.size
@@ -65,11 +86,16 @@ internal object ReaderExternalAdaptiveInstrumentedTest {
                 val settings = ReaderServerSettings(lab)
                 val saved = ReaderServerSettings.Endpoint(origin, null)
                 check(settings.saveTested(saved, caps, null) && settings.enableNarration(saved))
-                check(settings.chooseRemoteVoicePlan(saved, adaptive))
+                if (expectFlash && flash != null) {
+                    check(settings.setFlashSr(saved, flash))
+                } else {
+                    check(settings.chooseRemoteVoicePlan(saved, checkNotNull(adaptive)))
+                }
                 ReaderPreferences(lab).speechSpeed = ReaderExternalOfflineSeek.SPEED
                 val cache = ReaderChapterCache(
                     TtsPlaybackController.offlineDir(lab), ReaderExternalOfflineSeek.BOOK_ID, ReaderExternalOfflineSeek.CHAPTER,
-                    origin, ReaderExternalOfflineSeek.SPEED, ReaderExternalOfflineSeek.blocks, adaptive,
+                    origin, ReaderExternalOfflineSeek.SPEED, ReaderExternalOfflineSeek.blocks,
+                    adaptive.takeUnless { expectFlash && flash != null }, flash.takeIf { expectFlash },
                 )
                 ReaderChapterRender(client, collectDiagnostics = true) { it }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
                 check(cache.find() != null)

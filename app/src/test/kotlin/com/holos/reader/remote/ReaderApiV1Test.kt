@@ -132,6 +132,33 @@ class ReaderApiV1Test {
         assertEquals(260, result.offline?.pauseMs)
     }
 
+    @Test fun flashRequiresMatchedPlayAndSaveCatalogsAndExactResponseMetadata() {
+        val offline = live.dropLast(1) +
+            ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
+        val plus = live.dropLast(1).replace("24000", "48000").replace("holos-fp32-speaker84-r1", "flash-live") +
+            ""","model":"holos","addons":["flashsr"]}"""
+        val save = plus.replace("flash-live", "flash-offline")
+        fun body(offlineAddons: String) = capabilities(offline = offline).dropLast(1) +
+            ""","audioAddons":{"version":1,"live":[$plus],"offline":$offlineAddons}}"""
+        val caps = ReaderApiV1(origin, null) { Reply(200, body("[$save]")) }.discover()
+        val flash = checkNotNull(caps.flashSr)
+        assertEquals("flash-offline", flash.offlineRecipe)
+        assertNull(ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover().flashSr)
+        val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
+            textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
+        assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, flashSr = flash) {})
+        val body = reply.sent.toString("UTF-8")
+        assertTrue(body.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"flash-live""""))
+        assertFalse(body.contains("Було 12."))
+        val missing = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
+            textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { missing }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, flashSr = flash) { error("Unexpected fallback") }
+        }.problem)
+    }
+
     @Test
     fun adaptiveSingleAlternateUsesExplicitVoiceAndRecipeAndNeverFallsBackOnBadEcho() {
         val base = ReaderVoice("holos-uk", "base-r1", "ort-cpu", 24000, true)
@@ -297,6 +324,8 @@ class ReaderApiV1Test {
         private val recipe: String? = null,
         private val textMode: String? = null,
         private val voice: String? = null,
+        private val pcmRate: Int = 24000,
+        private val addons: String? = null,
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
@@ -310,11 +339,12 @@ class ReaderApiV1Test {
             "Content-Type" -> mime
             "Location" -> location
             "X-Holos-Audio-Format" -> "pcm_s16le"
-            "X-Holos-Sample-Rate" -> "24000"
+            "X-Holos-Sample-Rate" -> pcmRate.toString()
             "X-Holos-Channels" -> "1"
             "X-Holos-Recipe" -> recipe
             "X-Holos-Text-Mode" -> textMode
             "X-Holos-Voice" -> voice
+            "X-Holos-Audio-Addons" -> addons
             else -> null
         }
         override fun connect() = Unit

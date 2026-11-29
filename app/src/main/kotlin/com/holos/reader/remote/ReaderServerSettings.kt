@@ -8,7 +8,8 @@ internal class ReaderServerSettings(context: Context) {
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
     data class VerifiedVoice(val name: String, val sampleRate: Int)
-    class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?, val voiceCatalog: ReaderVerifiedVoiceCatalog?)
+    class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?,
+        val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -21,7 +22,8 @@ internal class ReaderServerSettings(context: Context) {
             (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
         }
         return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice,
-            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive"] as? String))
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive"] as? String),
+            ReaderFlashSrProfile.decode(snapshot["verified_flashsr"] as? String))
     }
 
     fun endpointForTest(
@@ -49,7 +51,7 @@ internal class ReaderServerSettings(context: Context) {
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) = save(endpoint, null, null)
+    fun save(endpoint: Endpoint) = save(endpoint, null, null, null)
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
     fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
@@ -63,11 +65,13 @@ internal class ReaderServerSettings(context: Context) {
                 }.isSuccess
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
-        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive)
+        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
+            runCatching { it.verify(capabilities) }.isSuccess
+        })
         return true
     }
 
-    private fun save(endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?) {
+    private fun save(endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?, flashSr: ReaderFlashSrProfile?) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
         prefs.edit()
@@ -76,6 +80,7 @@ internal class ReaderServerSettings(context: Context) {
             .putString("plaintext_lan_origin", endpoint.origin.address.takeIf { endpoint.confirmedPlainLan && endpoint.origin.isPrivateLanHttp })
             .putString("verified_voice", voice?.name)
             .putString("verified_adaptive", adaptive?.encode())
+            .putString("verified_flashsr", flashSr?.encode())
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -83,6 +88,7 @@ internal class ReaderServerSettings(context: Context) {
                     remove("single_remote_voice")
                     remove("adaptive_remote_requested")
                     remove("adaptive_remote_approved_plan")
+                    remove("flashsr_remote_approved")
                 }
             }
             .apply()
@@ -97,7 +103,7 @@ internal class ReaderServerSettings(context: Context) {
 
     fun disableNarration() {
         prefs.edit().remove("narration_origin").remove("single_remote_voice")
-            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").apply()
+            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved").apply()
     }
 
     fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
@@ -120,7 +126,8 @@ internal class ReaderServerSettings(context: Context) {
         isAllowed(expected) && prefs.getBoolean("adaptive_remote_requested", false)
 
     fun chooseRemoteVoicePlan(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
-        if (!isAllowed(expected) || overview()?.voiceCatalog?.plan(candidate.voiceIds) != candidate) return false
+        if (!isAllowed(expected) || overview()?.voiceCatalog?.plan(candidate.voiceIds) != candidate ||
+            !canChooseVoiceWithFlashSr(expected, candidate)) return false
         prefs.edit().remove("single_remote_voice").putBoolean("adaptive_remote_requested", true)
             .putString("adaptive_remote_approved_plan", candidate.encode()).apply()
         return true
@@ -130,6 +137,35 @@ internal class ReaderServerSettings(context: Context) {
         if (!adaptiveVoiceWasRequested(expected)) return null
         val approved = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
         return approved.takeIf { overview()?.voiceCatalog?.plan(it.voiceIds) == it }
+    }
+
+    private fun approvedFlashSr(): ReaderFlashSrProfile? =
+        ReaderFlashSrProfile.decode(prefs.getString("flashsr_remote_approved", null))
+
+    fun flashSrWasRequested(expected: Endpoint): Boolean = isAllowed(expected) && approvedFlashSr() != null
+
+    fun canChooseVoiceWithFlashSr(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
+        if (!isAllowed(expected)) return false
+        val flash = approvedFlashSr() ?: return true
+        return readerFlashCompatible(candidate, flash)
+    }
+
+    fun availableFlashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
+        if (!isAllowed(expected)) return null
+        val selected = remoteVoicePlan(expected)
+        if (selected == null && adaptiveVoiceWasRequested(expected)) return null
+        return overview()?.flashSr?.takeIf { readerFlashCompatible(selected, it) }
+    }
+
+    fun flashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
+        val approved = approvedFlashSr() ?: return null
+        return availableFlashSrFor(expected)?.takeIf { it == approved }
+    }
+
+    fun setFlashSr(expected: Endpoint, profile: ReaderFlashSrProfile?): Boolean {
+        if (!isAllowed(expected) || profile != null && availableFlashSrFor(expected) != profile) return false
+        prefs.edit().putString("flashsr_remote_approved", profile?.encode()).apply()
+        return true
     }
 
     fun remove() {

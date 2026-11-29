@@ -19,6 +19,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalAdaptive: Pair<String, String?>? = null
     private var stageOffline: Boolean = false
     private var verifyOffline: Boolean = false
+    private var expectFlash: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -30,6 +31,7 @@ class RegressionInstrumentation : Instrumentation() {
         }
         stageOffline = arguments?.getString("stageOfflineSeek") == "yes"
         verifyOffline = arguments?.getString("verifyOfflineSeek") == "yes"
+        expectFlash = arguments?.getString("expectFlashSr") == "yes"
         start()
     }
 
@@ -72,7 +74,7 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderExternalOfflineSeek.verify(targetContext)
         }) else externalAdaptive?.let { (origin, legacy) ->
             listOf(Case(ReaderExternalAdaptiveInstrumentedTest::class.java.name, "verifiesNativeAdaptivePlayAndSave") {
-                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy, stageOffline)
+                ReaderExternalAdaptiveInstrumentedTest.verify(targetContext, origin, legacy, stageOffline, expectFlash)
             })
         } ?: externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {

@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -1102,6 +1103,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (currentBlocks.isEmpty()) return
         val server = ReaderServerSettings(this)
         val remote = server.forNarration()
+        if (remote != null && server.needsFlashSrChoice(remote)) {
+            showRemoteFlashSrNotice(this, prefs.theme, server, remote)
+            return
+        }
         if (remote != null && server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
             showRemoteAdaptiveNotice(this, prefs.theme, server, remote)
             return

@@ -14,6 +14,9 @@ import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderAdaptivePlan
+import com.holos.reader.remote.ReaderFlashSrProfile
+import com.holos.reader.remote.READER_FLASH_SR_RATE
+import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
@@ -234,7 +237,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         remoteCacheBook: Pair<String, Int>? = null,
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
-        if (startingSettings.needsExplicitSingleVoice(startingSettings.forNarration(), ReaderPreferences(appContext).adaptiveVoicesEnabled)) {
+        val startingEndpoint = startingSettings.forNarration()
+        if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
+            listener?.onError(flashRemoteNotAvailable())
+            return 0L
+        }
+        if (startingSettings.needsExplicitSingleVoice(startingEndpoint, ReaderPreferences(appContext).adaptiveVoicesEnabled)) {
             listener?.onError(adaptiveRemoteNotAvailable())
             return 0L
         }
@@ -290,16 +298,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             val remoteSettings = ReaderServerSettings(appContext)
             val remote = remoteSettings.forNarration()
-            if (remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            val flashBlocked = remoteSettings.needsFlashSrChoice(remote)
+            if (flashBlocked || remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
-                    listener?.onError(adaptiveRemoteNotAvailable())
+                    listener?.onError(if (flashBlocked) flashRemoteNotAvailable() else adaptiveRemoteNotAvailable())
                 }
                 return@Thread
             }
             val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
+            val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks, adaptivePlan).find()
+                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
+                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
@@ -320,7 +331,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
             if (remote != null) {
                 startRemotePipeline(
-                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan,
+                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
                 )
                 return@Thread
             }
@@ -627,6 +638,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         "For adaptive narration, choose on-device voices or explicitly choose one server voice.",
     )
 
+    private fun flashRemoteNotAvailable() = AppStrings.t(appContext,
+        "Серверний FlashSR змінився. Перевірте сервер або явно вимкніть FlashSR.",
+        "Server FlashSR changed. Test the server again or explicitly turn off FlashSR.")
+
     private fun startRemotePipeline(
         endpoint: ReaderServerSettings.Endpoint,
         settings: ReaderServerSettings,
@@ -638,9 +653,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         speed: Float,
         diagnosticSession: Long,
         adaptivePlan: ReaderAdaptivePlan?,
+        flashSr: ReaderFlashSrProfile?,
     ) {
         fun consentStillCurrent(): Boolean =
-            settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan
+            settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
+                settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint)
 
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
@@ -659,8 +676,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
                     ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
                     ReaderApiProblem.RECIPE_CHANGED -> AppStrings.t(appContext,
-                        "Голос або рецепт сервера змінився. Перевірте сервер та оберіть голос знову.",
-                        "The server voice or recipe changed. Test the connection and choose the voice again.")
+                        "Голос або рецепт сервера змінився. Перевірте сервер та налаштування голосу й модулів.",
+                        "The server voice or recipe changed. Test the connection and review voice and add-on settings.")
                     ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
                     ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
@@ -675,7 +692,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
             api.discover(request).also {
                 requirePreparedText(it.live)
-                adaptivePlan?.verify(it, offline = false)
+                if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
             }
         } catch (error: Exception) {
             fail(error)
@@ -685,10 +702,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
-        val rate = adaptivePlan?.liveRate ?: capabilities.live.sampleRate
+        val rate = if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
         perfModeTag = "REMOTE"
         perfEmotionOn = false
-        perfFlashSrOn = false
+        perfFlashSrOn = flashSr != null
         val producer = Thread({
             try {
                 // Do not send book text until this playback generation has audio focus.
@@ -706,7 +723,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                             awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
                             maySendText = ::consentStillCurrent,
-                            adaptivePlan = adaptivePlan,
+                            adaptivePlan = adaptivePlan.takeIf { flashSr == null },
+                            flashSr = flashSr,
                         ) { pcm ->
                             request.check()
                             check(consentStillCurrent())

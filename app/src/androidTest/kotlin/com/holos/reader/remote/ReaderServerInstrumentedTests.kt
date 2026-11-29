@@ -40,6 +40,16 @@ object ReaderServerInstrumentedTests {
             check(settings.chooseRemoteVoicePlan(endpoint, single) && open().remoteVoicePlan(endpoint) == single)
             check(settings.saveTested(endpoint, caps.copy(adaptive = null), endpoint))
             check(settings.remoteVoicePlan(endpoint) == null && settings.needsExplicitSingleVoice(endpoint, false))
+
+            val flash = ReaderFlashSrProfile("narrator", "flash-live", "flash-save")
+            check(settings.chooseSingleVoice(endpoint))
+            check(settings.saveTested(endpoint, caps.copy(flashSr = flash), endpoint))
+            check(settings.setFlashSr(endpoint, flash) && open().flashSrFor(endpoint) == flash)
+            check(!settings.chooseRemoteVoicePlan(endpoint, roles))
+            check(settings.saveTested(endpoint, caps, endpoint))
+            check(settings.needsFlashSrChoice(endpoint) && settings.flashSrFor(endpoint) == null)
+            check(settings.setFlashSr(endpoint, null) && !settings.needsFlashSrChoice(endpoint))
+            check(settings.chooseRemoteVoicePlan(endpoint, roles) && settings.remoteVoicePlan(endpoint) == roles)
         }
     }
 

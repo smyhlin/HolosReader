@@ -45,7 +45,9 @@ import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.ReaderAdaptivePlan
+import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
 import com.holos.reader.tts.AdaptiveVoicePlan
@@ -393,11 +395,14 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         val adaptivePlan = remote?.let(server::remoteVoicePlan)
+        val flashSr = remote?.let(server::flashSrFor)
         val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
+        val flashBlocked = server.needsFlashSrChoice(remote)
         voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
             else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
         voiceSubTv.text = when {
             adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            flashSr != null -> "FlashSR · 48 kHz"
             adaptivePlan?.isSingle == false -> tr("Адаптивні голоси сервера", "Adaptive server voices")
             remote != null -> tr("Голос сервера", "Server voice")
             prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
@@ -413,10 +418,11 @@ class AudioSheetController(
         scrubber.progress = idx
 
         if (!offlineRendering.get()) {
-            if (adaptiveBlocked) {
+            if (adaptiveBlocked || flashBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
-                offlineSubTv.text = tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
+                offlineSubTv.text = if (flashBlocked) tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    else tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
                 offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
                 return
@@ -425,7 +431,7 @@ class AudioSheetController(
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val renderSpeed = prefs.speechSpeed
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:${adaptivePlan?.cacheFingerprint}:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -433,7 +439,8 @@ class AudioSheetController(
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
                     val hasRemote = remote != null && runCatching {
                         ReaderChapterCache(
-                            TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks, adaptivePlan,
+                            TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks,
+                            adaptivePlan.takeIf { flashSr == null }, flashSr,
                         ).find() != null
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1221,6 +1228,10 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         if (remote != null) {
+            if (server.needsFlashSrChoice(remote)) {
+                showRemoteFlashSrNotice(activity, prefs.theme, server, remote)
+                return
+            }
             showRemoteAdaptiveNotice(activity, prefs.theme, server, remote) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
@@ -1699,6 +1710,7 @@ class AudioSheetController(
             val blocks = callbacks.getCurrentBlocks()
             val speed = prefs.speechSpeed
             val adaptivePlan = server.remoteVoicePlan(remote)
+            val flashSr = server.flashSrFor(remote)
             UiTheme.showThemedDialog(
                 UiTheme.dialogBuilder(activity, prefs.theme)
                     .setTitle(tr("Зберегти аудіо з сервера?", "Save audio from the server?"))
@@ -1708,11 +1720,12 @@ class AudioSheetController(
                     ))
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
-                        if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
+                        if (server.needsFlashSrChoice(remote) || server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
                         if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
                             server.isAllowed(remote) && server.remoteVoicePlan(remote) == adaptivePlan &&
+                            server.flashSrFor(remote) == flashSr &&
                             offlineRendering.compareAndSet(false, true)
-                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan)
+                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr)
                     },
                 prefs.theme,
             )
@@ -1900,6 +1913,7 @@ class AudioSheetController(
         blocks: List<ReaderBlock>,
         speed: Float,
         adaptivePlan: ReaderAdaptivePlan?,
+        flashSr: ReaderFlashSrProfile?,
     ) {
         offlineRenderCancel.set(false)
         val request = ReaderRequestCancellation { offlineRenderCancel.get() }
@@ -1913,18 +1927,24 @@ class AudioSheetController(
 
         remoteRenderWorker.execute {
             val result = runCatching {
+                if (settings.needsFlashSrChoice(endpoint)) throw ReaderSaveException(
+                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
+                    api = ReaderApiException(ReaderApiProblem.RECIPE_CHANGED),
+                )
                 if (settings.needsExplicitSingleVoice(endpoint, prefs.adaptiveVoicesEnabled)) throw ReaderSaveException(
                     ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )
                 val cache = ReaderChapterCache(
-                    TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks, adaptivePlan,
+                    TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
+                    adaptivePlan.takeIf { flashSr == null }, flashSr,
                 )
                 val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity) }
                 ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan), collectDiagnostics = true) {
                     stressifier.stressify(it)
                 }.render(
-                    cache, request, { settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan },
+                    cache, request, { settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
+                        settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) },
                 ) { phase, done, total ->
                     activity.runOnUiThread {
                         if (remoteRenderRequest !== request || offlineRenderCancel.get() || !onCurrentChapter()) return@runOnUiThread

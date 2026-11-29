@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.needsExplicitSingleVoice
+import com.holos.reader.remote.needsFlashSrChoice
 
 import android.app.Activity
 import android.content.Context
@@ -1072,8 +1073,38 @@ class ReaderSettingsActivity : Activity() {
         val addonRows = ArrayList<View>()
 
         if (remote != null) {
-            for (label in listOf(OnnxAddonCatalog.FLASH_SR.title(en), OnnxAddonCatalog.UK_EMOTION.title(en),
-                OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en))) {
+            val flashLabel = OnnxAddonCatalog.FLASH_SR.title(en)
+            val flash = remoteSettings.availableFlashSrFor(remote)
+            addonRows += when {
+                remoteSettings.needsFlashSrChoice(remote) -> actionRow(
+                    label = flashLabel,
+                    subtitle = tr("Збережений серверний режим змінився. Не перемикається автоматично.",
+                        "The saved server profile changed. Reader will not switch automatically."),
+                    trailing = tr("Недоступно · варіанти ›", "Unavailable · options ›"),
+                    onClick = { showRemoteFlashSrNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+                flash != null && !remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) -> toggleRow(
+                    label = flashLabel,
+                    subtitle = tr("48 кГц на сервері для відтворення й збереження; один основний голос.",
+                        "48 kHz on the server for Play and Save; one primary voice."),
+                    initial = remoteSettings.flashSrFor(remote) != null,
+                    onChanged = { on ->
+                        remoteSettings.setFlashSr(remote, flash.takeIf { on })
+                        refreshNarrationRows(host)
+                    },
+                )
+                else -> remoteOptionStatus(
+                    flashLabel,
+                    if (remoteSettings.overview()?.flashSr != null) tr(
+                        "Серверний FlashSR потребує одного основного голосу.", "Server FlashSR requires the primary single voice.",
+                    ) else tr(
+                        "Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
+                        "This connection does not support this add-on for both playback and Save Audio.",
+                    ),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
+            for (label in listOf(OnnxAddonCatalog.UK_EMOTION.title(en), OnnxAddonCatalog.CONTEXTUAL_STRESS.title(en))) {
                 addonRows += remoteOptionStatus(
                     label,
                     tr("Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",

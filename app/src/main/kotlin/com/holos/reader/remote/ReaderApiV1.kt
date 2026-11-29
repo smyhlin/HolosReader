@@ -78,6 +78,7 @@ internal data class ReaderCapabilities(
     val live: ReaderVoice,
     val offline: ReaderOfflineVoice?,
     val adaptive: ReaderAdaptiveCatalog? = null,
+    val flashSr: ReaderFlashSrProfile? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -121,10 +122,20 @@ internal class ReaderApiV1(
         awaitPlayback: () -> Boolean,
         maySendText: () -> Boolean,
         adaptivePlan: ReaderAdaptivePlan? = null,
+        flashSr: ReaderFlashSrProfile? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
         requirePreparedText(capabilities.live)
+        require(adaptivePlan == null || flashSr == null)
+        if (flashSr != null) {
+            flashSr.verify(capabilities)
+            for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
+                if (!awaitPlayback()) return false
+                stream(capabilities, segment, speed, cancel, maySendText, onPcm, flashSr.liveDescriptor(), adaptive = false, flash = true)
+            }
+            return true
+        }
         if (adaptivePlan != null) {
             adaptivePlan.verify(capabilities, offline = false)
             val voices = checkNotNull(capabilities.adaptive).live
@@ -148,10 +159,15 @@ internal class ReaderApiV1(
         onPcm: (FloatArray) -> Unit,
         voice: ReaderVoice,
         adaptive: Boolean,
+        flash: Boolean = false,
     ) {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
-        val extension = if (adaptive) ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION,"recipe":${readerJsonQuote(voice.recipe)}""" else ""
+        val extension = when {
+            adaptive -> ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION,"recipe":${readerJsonQuote(voice.recipe)}"""
+            flash -> ""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"],"recipe":${readerJsonQuote(voice.recipe)}"""
+            else -> ""
+        }
         val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
         request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
@@ -161,7 +177,8 @@ internal class ReaderApiV1(
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
                 connection.getHeaderField("X-Holos-Channels") != "1" ||
                 connection.getHeaderField("X-Holos-Recipe") != voice.recipe ||
-                (adaptive && connection.getHeaderField("X-Holos-Voice") != voice.voice)
+                ((adaptive || flash) && connection.getHeaderField("X-Holos-Voice") != voice.voice) ||
+                (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             var trailing = 0
             var frames = 0L
@@ -285,7 +302,10 @@ internal class ReaderApiV1(
     private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
         data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe &&
             (job.voicePlanSha256 == null || data["voicePlanSha256"] == job.voicePlanSha256 &&
-                (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0)
+                (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0) &&
+            (job.flashSr == null || data["audioAddons"] == listOf(READER_FLASH_SR) &&
+                (data["audioAddonVersion"] as? BigDecimal)?.compareTo(READER_AUDIO_ADDON_VERSION.toBigDecimal()) == 0 &&
+                (data["sampleRate"] as? BigDecimal)?.compareTo(READER_FLASH_SR_RATE.toBigDecimal()) == 0)
 
     private fun validJob(valid: Boolean) {
         if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
@@ -387,8 +407,11 @@ internal class ReaderApiV1(
                     descriptor.int("maxBlocksPerChapter", 1..1024), descriptor.int("maxSegmentsPerBlock", 1..16),
                 )
             }
+            val live = data.obj("live").voice()
             val adaptive = data["adaptiveVoices"]?.let { runCatching { readAdaptiveCatalog(data.obj("adaptiveVoices")) }.getOrNull() }
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), data.obj("live").voice(), offline, adaptive)
+            val flash = data["audioAddons"]?.takeIf { offline != null && offline.voice.voice == live.voice && offline.voice.acceptsPreparedText }
+                ?.let { runCatching { readFlashProfile(data.obj("audioAddons"), live.voice) }.getOrNull() }
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {
@@ -422,6 +445,23 @@ internal class ReaderApiV1(
         val recipe = value["offlineRecipe"]?.let { value.text("offlineRecipe") }
         require(offline.isEmpty() == (recipe == null))
         return ReaderAdaptiveCatalog(live, offline, recipe)
+    }
+
+    private fun readFlashProfile(value: Map<*, *>, primary: String): ReaderFlashSrProfile? {
+        require(value.int("version", 1..1) == READER_AUDIO_ADDON_VERSION)
+        fun find(key: String): ReaderVoice? {
+            val array = value[key] as? List<*> ?: return null
+            require(array.size <= 32)
+            return array.mapNotNull { item ->
+                val entry = item as? Map<*, *> ?: return@mapNotNull null
+                if (entry["addons"] != listOf(READER_FLASH_SR) || entry["voice"] != primary) return@mapNotNull null
+                entry.text("model")
+                entry.voice().takeIf { it.sampleRate == READER_FLASH_SR_RATE && it.acceptsPreparedText }
+            }.singleOrNull()
+        }
+        val live = find("live") ?: return null
+        val offline = find("offline") ?: return null
+        return ReaderFlashSrProfile(primary, live.recipe, offline.recipe)
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =

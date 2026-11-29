@@ -26,6 +26,7 @@ internal fun showRemoteAdaptiveNotice(
     if (catalog != null) {
         val current = settings.remoteVoicePlan(endpoint)
         val ids = catalog.voices.map { it.id }
+        val flashSelected = settings.flashSrWasRequested(endpoint)
         val canAssignRoles = catalog.voices.groupBy { it.liveRate to it.offlineRate }.values.any { it.size > 1 }
         val actions = mutableListOf<IconMenuItem>()
         val icon = com.holos.reader.R.drawable.ic_headphones
@@ -41,10 +42,16 @@ internal fun showRemoteAdaptiveNotice(
         ) {
             UiTheme.showIconMenuDialog(
                 activity, theme, tr("Оберіть голос сервера", "Choose a server voice"),
-                ids.map { id -> IconMenuItem(icon, id, checked = current?.isSingle == true && current.voiceIds.first() == id) {
-                    val picked = catalog.plan(List(3) { id })
-                    if (picked != null && settings.chooseRemoteVoicePlan(endpoint, picked)) onChoice()
-                } },
+                ids.map { id ->
+                    val picked = checkNotNull(catalog.plan(List(3) { id }))
+                    val allowed = settings.canChooseVoiceWithFlashSr(endpoint, picked)
+                    IconMenuItem(icon, id, checked = current?.isSingle == true && current.voiceIds.first() == id,
+                        enabled = allowed,
+                        disabledExplanation = if (allowed) null else tr(
+                            "Спершу вимкніть серверний FlashSR.", "Turn off server FlashSR first.",
+                        ),
+                    ) { if (settings.chooseRemoteVoicePlan(endpoint, picked)) onChoice() }
+                },
                 cancelLabel = tr("Скасувати", "Cancel"),
                 singleChoice = true,
             )
@@ -52,10 +59,12 @@ internal fun showRemoteAdaptiveNotice(
         actions += IconMenuItem(
             icon, tr("Адаптивні ролі", "Adaptive roles"),
             tr("Оповідач, система й діалоги", "Narrator, system, and dialogue"),
-            enabled = canAssignRoles,
-            disabledExplanation = if (canAssignRoles) null else tr(
-                "Для ролей потрібні два сумісні голоси сервера.", "Roles require two compatible server voices.",
-            ),
+            enabled = canAssignRoles && !flashSelected,
+            disabledExplanation = when {
+                flashSelected -> tr("Спершу вимкніть серверний FlashSR.", "Turn off server FlashSR first.")
+                canAssignRoles -> null
+                else -> tr("Для ролей потрібні два сумісні голоси сервера.", "Roles require two compatible server voices.")
+            },
         ) {
             chooseRoles(activity, theme, catalog, current) { plan ->
                 if (settings.chooseRemoteVoicePlan(endpoint, plan)) onChoice()

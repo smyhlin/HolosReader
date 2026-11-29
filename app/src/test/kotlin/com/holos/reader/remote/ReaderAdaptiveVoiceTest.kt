@@ -62,4 +62,26 @@ class ReaderAdaptiveVoiceTest {
         assertEquals(MessageDigest.getInstance("SHA-256").digest(exact.toByteArray()).readerHex(), job.voicePlanSha256)
         assertNotEquals(job.requestSha256, job.voicePlanSha256)
     }
+
+    @Test fun flashJobPinsThePrimaryRecipeAnd48kWithoutChangingTheRoleProtocol() {
+        val flash = ReaderFlashSrProfile("a", "flash-live", "flash-save")
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Було 12 яблук."))
+        val job = ReaderChapterJob(5, blocks, 1.15f, caps.copy(flashSr = flash), offline, flashSr = flash) { it }
+        val wire = job.body.decodeToString()
+        assertEquals(48000, job.outputSampleRate)
+        assertNull(job.voicePlanSha256)
+        assertEquals("flash-save", job.recipe)
+        assertTrue(wire.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"]"""))
+        assertFalse(wire.contains(""""voice":"""))
+        assertFalse(wire.contains("Було 12 яблук."))
+        val primary = checkNotNull(catalog.choices()?.plan(listOf("a", "a", "a")))
+        val roles = checkNotNull(catalog.choices()?.plan(listOf("a", "b", "b")))
+        val alternate = checkNotNull(catalog.choices()?.plan(listOf("b", "b", "b")))
+        assertTrue(readerFlashCompatible(primary, flash))
+        assertFalse(readerFlashCompatible(roles, flash))
+        assertFalse(readerFlashCompatible(alternate, flash))
+        assertThrows(IllegalArgumentException::class.java) {
+            ReaderChapterJob(5, blocks, 1f, caps.copy(flashSr = flash), offline, roles, flash) { it }
+        }
+    }
 }

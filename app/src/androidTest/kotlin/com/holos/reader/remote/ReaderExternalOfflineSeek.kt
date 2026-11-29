@@ -50,8 +50,9 @@ internal object ReaderExternalOfflineSeek {
         val settings = ReaderServerSettings(lab)
         val endpoint = checkNotNull(settings.forNarration())
         val plan = settings.remoteVoicePlan(endpoint)
+        val flash = settings.flashSrFor(endpoint)
         val stored = ReaderChapterCache(TtsPlaybackController.offlineDir(lab), BOOK_ID, CHAPTER, endpoint.origin,
-            SPEED, blocks, plan).find()
+            SPEED, blocks, plan.takeIf { flash == null }, flash).find()
         val validated = checkNotNull(stored?.let { OfflineAudioCache.validate(it, listOf(0, 2)) })
         check(validated.entries[1].blockIndex == 2 && validated.entries[1].startSample > 0)
         val sawOffline = AtomicBoolean()
