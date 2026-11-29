@@ -56,6 +56,11 @@ object ReaderServerDialogInstrumentedTests {
             }
         }
         var opened: AlertDialog? = null
+        fun onMain(action: () -> Unit) {
+            var failure: Throwable? = null
+            instrumentation.runOnMainSync { failure = runCatching(action).exceptionOrNull() }
+            failure?.let { throw it }
+        }
         fun dialog() = checkNotNull(opened)
         fun nodes(): List<View> = descendants(checkNotNull(dialog().window).decorView).filter { it.isShown }.toList()
         fun positive() = dialog().getButton(AlertDialog.BUTTON_POSITIVE)
@@ -66,7 +71,7 @@ object ReaderServerDialogInstrumentedTests {
         fun waitUntil(reached: () -> Boolean) {
             repeat(65) {
                 var readyNow = false
-                instrumentation.runOnMainSync { readyNow = reached() }
+                onMain { readyNow = reached() }
                 if (readyNow) return
                 SystemClock.sleep(35)
             }
@@ -84,7 +89,7 @@ object ReaderServerDialogInstrumentedTests {
             error("The confirmation action was not accessible")
         }
         try {
-            instrumentation.runOnMainSync {
+            onMain {
                 opened = tts.show()
                 val inputs = nodes().filterIsInstance<EditText>()
                 check(inputs.size == 2)
@@ -98,19 +103,19 @@ object ReaderServerDialogInstrumentedTests {
                 check(nodes().any { it.accessibilityLiveRegion == View.ACCESSIBILITY_LIVE_REGION_POLITE })
             }
             check(slowStarted.await(2, TimeUnit.SECONDS))
-            instrumentation.runOnMainSync { negative().performClick() }
+            onMain { negative().performClick() }
             release.countDown()
             instrumentation.waitForIdleSync()
             check(settings.configured() == null) { "A canceled in-flight setup saved its draft" }
 
-            instrumentation.runOnMainSync {
+            onMain {
                 opened = tts.show()
                 setAddress("first.invalid")
                 nodes().filterIsInstance<EditText>()[1].setText("fixture-secret")
                 positive().performClick()
             }
             waitUntil { overviewContains("fixture-voice") }
-            instrumentation.runOnMainSync {
+            onMain {
                 check(settings.overview()?.isActive == false)
                 check(nodes().none { it is EditText })
                 check(!overviewContains("fixture-secret"))
@@ -120,12 +125,12 @@ object ReaderServerDialogInstrumentedTests {
             }
             clickSupportDialog(lang("Скасувати", "Cancel"))
             check(settings.overview()?.isActive == false)
-            instrumentation.runOnMainSync {
+            onMain {
                 innerButton(lang("Увімкнути віддалене озвучення", "Enable remote narration")).performClick()
             }
             clickSupportDialog(lang("Дозволити", "Allow"))
             waitUntil { settings.overview()?.isActive == true }
-            instrumentation.runOnMainSync {
+            onMain {
                 positive().performClick()
                 setAddress("old.invalid")
                 positive().performClick()
@@ -135,14 +140,14 @@ object ReaderServerDialogInstrumentedTests {
             check(settings.configured()?.origin?.uri?.host == "first.invalid")
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             waitUntil { dialog().isShowing && nodes().none { it is EditText } }
-            instrumentation.runOnMainSync {
+            onMain {
                 check(settings.overview()?.isActive == true)
                 positive().performClick()
                 innerButton(lang("Видалити сервер", "Remove server")).performClick()
             }
             clickSupportDialog(lang("Скасувати", "Cancel"))
             check(settings.overview()?.isActive == true)
-            instrumentation.runOnMainSync {
+            onMain {
                 setAddress("second.invalid")
                 positive().performClick()
             }
@@ -150,10 +155,10 @@ object ReaderServerDialogInstrumentedTests {
             check(settings.overview()?.isActive == false)
             check(settings.configured()?.token == null)
             check(calls.get() == 4)
-            instrumentation.runOnMainSync { dialog().dismiss() }
+            onMain { dialog().dismiss() }
 
             // Reopen the compact saved card in a different palette; fields stay out of TalkBack.
-            instrumentation.runOnMainSync {
+            onMain {
                 opened = ReaderServerDialog(activity, ReaderTheme.DARK, settings).show()
                 check(overviewContains("fixture-voice") && nodes().none { it is EditText })
                 check(dialog().window!!.attributes.dimAmount == UiTheme.modalDimAmount(ReaderTheme.DARK))
@@ -166,7 +171,7 @@ object ReaderServerDialogInstrumentedTests {
             check(settings.forNarration() == null)
         } finally {
             release.countDown()
-            instrumentation.runOnMainSync {
+            onMain {
                 opened?.dismiss()
                 activity.finish()
             }
