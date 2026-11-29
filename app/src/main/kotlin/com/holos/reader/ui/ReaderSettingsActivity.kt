@@ -83,8 +83,7 @@ class ReaderSettingsActivity : Activity() {
     private lateinit var downloadQueue: DownloadQueueView
     private val addonDownloadRows = mutableMapOf<OnnxAddonId, () -> Unit>()
     private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = {
-        downloadQueue.render(it)
-        if (ReaderServerSettings(this).forNarration() != null) downloadQueue.visibility = View.GONE
+        downloadQueue.render(if (ReaderServerSettings(this).forNarration() == null) it else emptyList())
         addonDownloadRows.values.forEach { render -> render() }
     }
     private var downloadPopup: android.app.AlertDialog? = null
@@ -901,7 +900,13 @@ class ReaderSettingsActivity : Activity() {
                 val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
                 val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
                 fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
-                    voices.groupBy { it.model ?: it.backend }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
+                    voices.groupBy { voice ->
+                        voice.model ?: when {
+                            voice.voice.startsWith("holos-uk") -> "holos-tts"
+                            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
+                            else -> voice.backend
+                        }
+                    }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
                         val name = when (model) {
                             "holos-tts" -> "Holos FP32"
                             "supertonic-3" -> "Supertonic 3"
@@ -927,7 +932,8 @@ class ReaderSettingsActivity : Activity() {
     private fun refreshNarrationRows(host: LinearLayout) {
         val offset = rootScroll.scrollY
         renderDownloadStatus(ModelDownloadService.status)
-        downloadQueue.visibility = if (ReaderServerSettings(this).forNarration() == null) View.VISIBLE else View.GONE
+        queueObserver(ModelDownloadService.queuedDownloads)
+        if (ReaderServerSettings(this).forNarration() != null) downloadPopup?.dismiss()
         host.removeAllViews()
         renderTtsTab(host)
         rootScroll.post { rootScroll.scrollTo(0, offset) }
@@ -1680,9 +1686,11 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun renderDownloadStatus(status: ModelDownloadService.Status?) {
-        val show = status != null && ReaderServerSettings(this).forNarration() == null
-        downloadStrip.visibility = if (show) View.VISIBLE else View.GONE
-        if (!show || status == null) return
+        if (status == null || ReaderServerSettings(this).forNarration() != null) {
+            downloadStrip.visibility = View.GONE
+            return
+        }
+        downloadStrip.visibility = View.VISIBLE
         val detail = if (status.cancelling) status.message
             else status.percent?.let { "${status.message} · $it%" } ?: status.message
         downloadStrip.text = "${status.title}\n$detail"
