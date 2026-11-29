@@ -262,7 +262,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             listener?.onError(emotionRemoteNotAvailable())
             return 0L
         }
-        if (startingSettings.needsExplicitSingleVoice(startingEndpoint, ReaderPreferences(appContext).adaptiveVoicesEnabled)) {
+        if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
             listener?.onError(adaptiveRemoteNotAvailable())
             return 0L
         }
@@ -323,7 +323,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
             val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
             if (contextualStressBlocked || emotionBlocked || flashBlocked ||
-                remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+                remoteSettings.needsExplicitSingleVoice(remote)) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
                     listener?.onError(when {

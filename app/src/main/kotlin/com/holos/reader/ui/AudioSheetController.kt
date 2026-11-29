@@ -416,9 +416,10 @@ class AudioSheetController(
         val emotionBlocked = remote != null && server.emotionWasRequested(remote) && emotion == null
         val contextualStress = remote?.let(server::contextualStressFor)
         val contextualStressBlocked = server.needsContextualStressChoice(remote)
-        val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
+        val adaptiveBlocked = server.needsExplicitSingleVoice(remote)
         val flashBlocked = server.needsFlashSrChoice(remote)
-        voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
+        voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name)
+            ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
             else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
         voiceSubTv.text = when {
             contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
@@ -620,7 +621,10 @@ class AudioSheetController(
     }
 
     private fun styleAdaptiveCard(p: UiPalette) {
-        val enabled = prefs.adaptiveVoicesEnabled
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val remotePlan = remote?.let(server::remoteVoicePlan)
+        val enabled = if (remote == null) prefs.adaptiveVoicesEnabled else remotePlan?.isSingle == false
         adaptiveCard.background = UiTheme.rounded(
             p.cardBg,
             d(14).toFloat(),
@@ -654,7 +658,10 @@ class AudioSheetController(
             val resolved = if (assigned != null) prefs.roleVoice(role)
             else AdaptiveVoiceRouter.resolveVoice(role, prefs, available)
             val shortName = resolved?.let { HolosVoiceCatalog.info(it).ukrainianName } ?: tr("Авто", "Auto")
-            voiceV.text = if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
+            voiceV.text = if (remote != null) {
+                remotePlan?.voiceIds?.get(role.ordinal)?.let { HolosVoiceCatalog.info(localVoiceName(it)).ukrainianName }
+                    ?: tr("Авто", "Auto")
+            } else if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
             voiceV.setTextColor(p.secondaryText)
         }
     }
@@ -1072,6 +1079,25 @@ class AudioSheetController(
             addView(adaptiveTextCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = d(8) })
             addView(adaptiveTogglePill)
             setOnClickListener {
+                val server = ReaderServerSettings(activity)
+                val remote = server.forNarration()
+                if (remote != null) {
+                    val plan = server.remoteVoicePlan(remote)
+                    val narrator = plan?.voiceIds?.first()
+                    val ids = if (plan?.isSingle == false) List(3) { plan.voiceIds.first() } else {
+                        val groups = server.compatibleRoleGroups(remote)
+                        val group = groups.firstOrNull { narrator in it } ?: groups.firstOrNull()
+                        if (group == null) {
+                            voiceChoiceError(tr("Для ролей потрібні два сумісні голоси.", "Adaptive roles need two compatible voices."))
+                            return@setOnClickListener
+                        }
+                        val selected = narrator?.takeIf { it in group } ?: group.first()
+                        val alternate = group.first { it != selected }
+                        listOf(selected, alternate, alternate)
+                    }
+                    saveServerVoices(server, remote, ids)
+                    return@setOnClickListener
+                }
                 prefs.adaptiveVoicesEnabled = !prefs.adaptiveVoicesEnabled
                 if (!prefs.adaptiveVoicesEnabled) editingRole = VoiceRole.NARRATOR
                 stopPreview()
@@ -1262,28 +1288,33 @@ class AudioSheetController(
     }
 
     private fun openVoicePage() {
-        val server = ReaderServerSettings(activity)
-        val remote = server.forNarration()
-        if (remote != null) {
-            if (server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
-                showRemoteEmotionNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
-                return
-            }
-            if (server.needsFlashSrChoice(remote)) {
-                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
-                return
-            }
-            showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
-            return
-        }
         playerPage.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.GONE
         voicePage.visibility = View.VISIBLE
-        if (!prefs.adaptiveVoicesEnabled) editingRole = VoiceRole.NARRATOR
-        pickerModel = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(editingRole) else null
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val adaptive = if (remote == null) prefs.adaptiveVoicesEnabled else server.remoteVoicePlan(remote)?.isSingle == false
+        if (!adaptive) editingRole = VoiceRole.NARRATOR
+        pickerModel = if (remote == null && adaptive) prefs.roleModel(editingRole) else null
         applyPalette()
         renderVoiceList()
+        if (remote != null) {
+            previewWorker.execute {
+                val fresh = runCatching {
+                    ReaderApiV1(remote.origin, remote.token, activity.applicationContext, remote.confirmedPlainLan).discover()
+                }.getOrNull() ?: return@execute
+                activity.runOnUiThread {
+                    if (server.isAllowed(remote) && server.saveTested(remote, fresh, remote)) {
+                        refreshServerControls()
+                        if (voicePage.visibility == View.VISIBLE) {
+                            styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                            renderVoiceList()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     internal fun refreshServerControls() {
@@ -1402,13 +1433,47 @@ class AudioSheetController(
         TtsModelId.SUPERTONIC_3 -> "Supertonic 3"
     }
 
+    private fun localVoiceName(id: String): String = when {
+        id == "holos-uk" -> "Speaker_84"
+        id == "holos-uk-haska" -> "Гаська Шиян"
+        id.startsWith("holos-uk-speaker") -> "Speaker_" + id.removePrefix("holos-uk-speaker")
+        else -> id
+    }
+
+    private fun voiceChoiceError(message: String) {
+        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveServerVoices(server: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint, ids: List<String>) {
+        val plan = server.overview()?.voiceCatalog?.plan(ids)
+        if (plan == null || !server.chooseRemoteVoicePlan(endpoint, plan)) {
+            voiceChoiceError(tr("Виберіть сумісні голоси або перевірте сервер у налаштуваннях.",
+                "Choose compatible voices or check the server in Settings."))
+            return
+        }
+        stopPreview()
+        if (plan.isSingle) editingRole = VoiceRole.NARRATOR
+        refreshServerControls()
+        styleAdaptiveCard(UiTheme.palette(prefs.theme))
+        renderVoiceList()
+        callbacks.onVoiceSelected(ids.first())
+    }
+
     private fun renderVoiceList() {
         voiceListContainer.removeAllViews()
         previewRowViews.clear()
         val p = UiTheme.palette(prefs.theme)
 
-        val downloaded = HolosModelManager.downloadedModels(activity)
-        val defaultModel = pickerDefaultModel(downloaded)
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val overview = remote?.let { server.overview() }
+        val remoteCatalog = overview?.voiceCatalog
+        val remotePlan = remote?.let(server::remoteVoicePlan)
+        val remoteVoices = remoteCatalog?.voices?.map { it.id }.orEmpty()
+            .ifEmpty { listOfNotNull(overview?.voice?.name) }
+        val remoteModel = if (overview?.voice?.sampleRate == 44100) TtsModelId.SUPERTONIC_3 else TtsModelId.HOLOS_FP32
+        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity) else listOf(remoteModel)
+        val defaultModel = if (remote == null) pickerDefaultModel(downloaded) else remoteModel
         val model = pickerModel?.takeIf { it in downloaded } ?: defaultModel
         voiceModelRow.removeAllViews()
         voiceModelRow.visibility = if (downloaded.size > 1) View.VISIBLE else View.GONE
@@ -1448,12 +1513,12 @@ class AudioSheetController(
             setPadding(d(12), d(10), d(12), d(10))
             setOnClickListener { callbacks.onImportCustomVoice() }
         }
-        val supportsCustom = TtsModelCatalog.byId(model).supportsCustomVoices
+        val supportsCustom = remote == null && TtsModelCatalog.byId(model).supportsCustomVoices
         if (supportsCustom) {
             voiceListContainer.addView(importBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         }
         val customVoices = if (supportsCustom) CustomVoiceLoader.listCustomVoices(HolosEngineHolder.getCustomVoicesDir(activity)) else emptyList()
-        val presetVoices = if (downloaded.isEmpty()) emptyList()
+        val presetVoices = if (remote != null) remoteVoices else if (downloaded.isEmpty()) emptyList()
         else HolosEngineHolder.peekVoicesOrEmpty(model).ifEmpty { HolosVoiceCatalog.defaultVoicesFor(model) }
         val voices = customVoices + presetVoices
         if (voices.isEmpty()) {
@@ -1465,10 +1530,16 @@ class AudioSheetController(
             return
         }
 
-        val filtered = HolosVoiceCatalog.sortAndFilter(voices, voiceFilter)
-        val activeRole = if (prefs.adaptiveVoicesEnabled) editingRole else VoiceRole.NARRATOR
+        val filtered = if (remote == null) HolosVoiceCatalog.sortAndFilter(voices, voiceFilter) else {
+            val byName = voices.associateBy(::localVoiceName)
+            HolosVoiceCatalog.sortAndFilter(byName.keys.toList(), voiceFilter).mapNotNull(byName::get)
+        }
+        val adaptiveEnabled = if (remote == null) prefs.adaptiveVoicesEnabled else remotePlan?.isSingle == false
+        val activeRole = if (adaptiveEnabled) editingRole else VoiceRole.NARRATOR
         val assigned = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(activeRole)?.takeIf { it in downloaded } else null
         val currentForRole = when {
+            remote != null -> remotePlan?.voiceIds?.get(activeRole.ordinal)
+                ?: overview?.voice?.name?.takeUnless { server.adaptiveVoiceWasRequested(remote) }
             assigned == model -> prefs.roleVoice(activeRole)
             assigned == null && model == defaultModel -> AdaptiveVoiceRouter.resolveVoice(activeRole, prefs, presetVoices)
             else -> null
@@ -1485,7 +1556,16 @@ class AudioSheetController(
                     UiTheme.rounded(p.cardBg, d(14).toFloat())
                 }
                 setPadding(d(12), d(10), d(14), d(10))
-                setOnClickListener { onVoiceRowClicked(model, voice, activeRole) }
+                setOnClickListener {
+                    if (remote == null) onVoiceRowClicked(model, voice, activeRole)
+                    else if (remoteCatalog == null) {
+                        if (server.chooseSingleVoice(remote)) refreshServerControls()
+                    } else {
+                        val ids = if (!adaptiveEnabled || remotePlan == null) List(3) { voice }
+                            else remotePlan.voiceIds.toMutableList().apply { this[activeRole.ordinal] = voice }
+                        saveServerVoices(server, remote, ids)
+                    }
+                }
             }
 
             val previewBtn = ImageView(activity).apply {
@@ -1494,14 +1574,14 @@ class AudioSheetController(
                 setPadding(d(9), d(9), d(9), d(9))
                 background = UiTheme.circle(if (isPreviewing) p.accentBlue else p.inlineHighlightBg)
                 setColorFilter(if (isPreviewing) Color.WHITE else p.primaryText)
-                setOnClickListener { toggleVoicePreview(model, voice) }
+                setOnClickListener { toggleVoicePreview(model, voice, remote) }
             }
             previewRowViews[voice] = row to previewBtn
 
             val infoCol = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(d(12), 0, d(8), 0)
-                val vInfo = HolosVoiceCatalog.info(voice)
+                val vInfo = HolosVoiceCatalog.info(if (remote == null) voice else localVoiceName(voice))
                 addView(TextView(activity).apply {
                     text = vInfo.displayName
                     textSize = 15f
@@ -1511,6 +1591,11 @@ class AudioSheetController(
                 addView(TextView(activity).apply {
                     val en = AppStrings.isEnglish(activity)
                     val rateLabel = when {
+                        remote != null -> {
+                            val rate = if (server.flashSrFor(remote) != null) 48000
+                                else remoteCatalog?.voices?.firstOrNull { it.id == voice }?.liveRate ?: overview?.voice?.sampleRate ?: 24000
+                            tr("${rate / 1000.0} кГц", "${rate / 1000.0} kHz")
+                        }
                         model == TtsModelId.SUPERTONIC_3 -> tr("44,1 кГц офлайн", "44.1 kHz offline")
                         prefs.flashSrEnabled && com.holos.reader.tts.OnnxAddonManager.isAddonReady(activity, com.holos.reader.tts.OnnxAddonId.FLASH_SR) -> tr("48 кГц (FlashSR)", "48 kHz (FlashSR)")
                         else -> tr("24 кГц офлайн", "24 kHz offline")
@@ -1591,12 +1676,88 @@ class AudioSheetController(
         updatePreviewVisuals()
     }
 
-    private fun toggleVoicePreview(model: TtsModelId, voice: String) {
+    private fun playVoicePreview(request: PreviewAudioRequests.Request, outputRate: Int,
+                                 produce: ((FloatArray) -> Unit) -> Unit) {
+        val minBuf = AudioTrack.getMinBufferSize(
+            outputRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_FLOAT,
+        ).coerceAtLeast(outputRate * 4 / 4)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setSampleRate(outputRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minBuf, outputRate * 4))
+            .build()
+        var totalFramesWritten = 0L
+        try {
+            // Start before writing so a full Supertonic chunk can drain.
+            if (!request.startAudio(track::play) { runCatching { track.pause(); track.flush() } }) return
+            fun writeChunkSafe(samples: FloatArray) {
+                var off = 0
+                while (off < samples.size && !request.cancelled.get()) {
+                    val slice = minOf(4096, samples.size - off)
+                    val written = track.write(samples, off, slice, AudioTrack.WRITE_BLOCKING)
+                    if (written < 0) {
+                        internalPreviewAudio.cancel(request)
+                        return
+                    }
+                    if (written == 0) {
+                        Thread.sleep(10)
+                    } else {
+                        off += written
+                        totalFramesWritten += written.toLong()
+                    }
+                }
+            }
+
+            produce(::writeChunkSafe)
+
+            // Drain buffered audio to the final frame so speech NEVER cuts off mid-sentence
+            if (!request.cancelled.get() && totalFramesWritten > 0L) {
+                val tailPad = FloatArray((outputRate * 80) / 1000)
+                writeChunkSafe(tailPad)
+                val startDrainMs = android.os.SystemClock.elapsedRealtime()
+                val maxWaitMs = ((totalFramesWritten * 1000L) / outputRate).coerceAtLeast(1000L) + 2500L
+                while (!request.cancelled.get()) {
+                    val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    if (played >= totalFramesWritten) break
+                    if (android.os.SystemClock.elapsedRealtime() - startDrainMs > maxWaitMs) break
+                    Thread.sleep(25)
+                }
+            }
+            try {
+                if (request.cancelled.get()) {
+                    track.pause()
+                    track.flush()
+                } else {
+                    track.stop()
+                }
+            } catch (_: Exception) {}
+        } finally {
+            request.releaseAudio { runCatching { track.release() } }
+        }
+    }
+
+    private fun toggleVoicePreview(model: TtsModelId, voice: String, endpoint: ReaderServerSettings.Endpoint? = null) {
         if (previewingVoice == voice) {
             stopPreview()
             return
         }
+        val previewTransport = java.util.concurrent.atomic.AtomicReference<ReaderRequestCancellation?>()
         val request = internalPreviewAudio.begin { stopped ->
+            previewTransport.getAndSet(null)?.disconnect()
             activity.runOnUiThread { clearVoicePreview(stopped) }
         }
         voicePreview = request
@@ -1616,6 +1777,29 @@ class AudioSheetController(
         previewWorker.execute {
             try {
                 if (request.cancelled.get()) return@execute
+                if (endpoint != null) {
+                    val server = ReaderServerSettings(activity)
+                    val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
+                    val cancel = ReaderRequestCancellation { request.cancelled.get() }
+                    previewTransport.set(cancel)
+                    val caps = api.discover(cancel)
+                    val plan = caps.adaptive?.choices()?.plan(List(3) { voice })
+                    val flash = if (server.flashSrWasRequested(endpoint)) {
+                        caps.adaptiveFlashSr?.choices()?.plan(List(3) { voice })?.let(ReaderFlashSrProfile::fromCombined)
+                            ?: caps.flashSr?.takeIf { it.voice == voice }
+                            ?: throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    } else null
+                    if (plan == null && caps.live.voice != voice) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    val selectedRate = if (flash != null) 48000 else plan?.liveRate ?: caps.live.sampleRate
+                    val stressifier = HolosEngineHolder.getRemoteStressifier(activity, HolosEngineHolder.getRemotePronunciations(activity))
+                    playVoicePreview(request, selectedRate) { emit ->
+                        api.streamBlock(caps, (editingRole.takeIf { server.remoteVoicePlan(endpoint)?.isSingle == false }
+                            ?: VoiceRole.NARRATOR).previewTextUk, prefs.speechSpeed, cancel, stressifier::stressify,
+                            { !request.cancelled.get() }, { server.isAllowed(endpoint) && !request.cancelled.get() },
+                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash, onPcm = emit)
+                    }
+                    return@execute
+                }
                 val lease = HolosEngineHolder.acquireEngineLease(activity, model) ?: run {
                     activity.runOnUiThread {
                         if (voicePreview === request && !request.cancelled.get()) {
@@ -1631,50 +1815,7 @@ class AudioSheetController(
                 try {
                 val flashSr = flashSrLease?.engine
                 val outputRate = if (flashSr != null) FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
-                val minBuf = AudioTrack.getMinBufferSize(
-                    outputRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_FLOAT,
-                ).coerceAtLeast(outputRate * 4 / 4)
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .setSampleRate(outputRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(maxOf(minBuf, outputRate * 4))
-                    .build()
-                var totalFramesWritten = 0L
-                try {
-                    // Start before writing so a full Supertonic chunk can drain.
-                    if (!request.startAudio(track::play) { runCatching { track.pause(); track.flush() } }) return@execute
-                    fun writeChunkSafe(samples: FloatArray) {
-                        var off = 0
-                        while (off < samples.size && !request.cancelled.get()) {
-                            val slice = minOf(4096, samples.size - off)
-                            val written = track.write(samples, off, slice, AudioTrack.WRITE_BLOCKING)
-                            if (written < 0) {
-                                internalPreviewAudio.cancel(request)
-                                return
-                            }
-                            if (written == 0) {
-                                Thread.sleep(10)
-                            } else {
-                                off += written
-                                totalFramesWritten += written.toLong()
-                            }
-                        }
-                    }
-
+                playVoicePreview(request, outputRate) { writeChunk ->
                     HolosSafeSynthesizer.synthesizeParagraphStreaming(
                         engine = engine,
                         stressifier = stressifier,
@@ -1687,32 +1828,9 @@ class AudioSheetController(
                         supertonicSteps = prefs.supertonicSteps,
                         flashSr = flashSr,
                     ) { chunk ->
-                        writeChunkSafe(chunk)
+                        writeChunk(chunk)
                     }
 
-                    // Drain buffered audio to the final frame so speech NEVER cuts off mid-sentence
-                    if (!request.cancelled.get() && totalFramesWritten > 0L) {
-                        val tailPad = FloatArray((outputRate * 80) / 1000)
-                        writeChunkSafe(tailPad)
-                        val startDrainMs = android.os.SystemClock.elapsedRealtime()
-                        val maxWaitMs = ((totalFramesWritten * 1000L) / outputRate).coerceAtLeast(1000L) + 2500L
-                        while (!request.cancelled.get()) {
-                            val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                            if (played >= totalFramesWritten) break
-                            if (android.os.SystemClock.elapsedRealtime() - startDrainMs > maxWaitMs) break
-                            Thread.sleep(25)
-                        }
-                    }
-                    try {
-                        if (request.cancelled.get()) {
-                            track.pause()
-                            track.flush()
-                        } else {
-                            track.stop()
-                        }
-                    } catch (_: Exception) {}
-                } finally {
-                    request.releaseAudio { runCatching { track.release() } }
                 }
                 } finally {
                     flashSrLease?.close()
@@ -1745,20 +1863,13 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         if (remote != null) {
-            if (server.emotionWasRequested(remote) && server.emotionFor(remote) == null) {
-                showRemoteEmotionNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+            if (server.needsExplicitSingleVoice(remote)) {
+                openVoicePage()
                 return
             }
-            if (server.needsFlashSrChoice(remote)) {
-                showRemoteFlashSrNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
-                return
-            }
-            if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
-                showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
-                return
-            }
-            if (server.needsContextualStressChoice(remote)) {
-                showRemoteContextualStressNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+            if (server.needsFlashSrChoice(remote) || server.needsContextualStressChoice(remote) ||
+                server.needsEmotionChoice(remote)) {
+                voiceChoiceError(tr("Перевірте модулі озвучення в налаштуваннях.", "Review narration add-ons in Settings."))
                 return
             }
             val bookId = callbacks.getBookId()
@@ -1770,28 +1881,9 @@ class AudioSheetController(
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
             val primary = server.overview()?.voice?.name
-            UiTheme.showThemedDialog(
-                UiTheme.dialogBuilder(activity, prefs.theme)
-                    .setTitle(tr("Зберегти аудіо з сервера?", "Save audio from the server?"))
-                    .setMessage(tr(
-                        "Reader надішле підготовлений текст цього розділу на ${remote.origin.address}. Готове аудіо збережеться на пристрої.",
-                        "Reader will send the prepared text of this chapter to ${remote.origin.address}. The finished audio will be saved on this device.",
-                    ))
-                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
-                    .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
-                        if (server.needsFlashSrChoice(remote) || server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
-                        if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
-                            server.isAllowed(remote) && server.remoteVoicePlan(remote) == adaptivePlan &&
-                            server.flashSrFor(remote) == flashSr &&
-                            server.emotionWasRequested(remote) == (emotion != null) && server.emotionFor(remote) == emotion &&
-                            server.contextualStressMatches(remote, contextualStress) &&
-                            (emotion == null || server.overview()?.voice?.name == primary &&
-                                callbacks.getCurrentBlocks() == blocks && prefs.speechSpeed == speed) &&
-                            offlineRendering.compareAndSet(false, true)
-                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary, contextualStress)
-                    },
-                prefs.theme,
-            )
+            if (server.isAllowed(remote) && offlineRendering.compareAndSet(false, true)) {
+                renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary, contextualStress)
+            }
             return
         }
         val allBlocks = callbacks.getCurrentBlocks()
@@ -2006,7 +2098,7 @@ class AudioSheetController(
                     ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
                     api = ReaderApiException(ReaderApiProblem.RECIPE_CHANGED),
                 )
-                if (settings.needsExplicitSingleVoice(endpoint, prefs.adaptiveVoicesEnabled)) throw ReaderSaveException(
+                if (settings.needsExplicitSingleVoice(endpoint)) throw ReaderSaveException(
                     ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )

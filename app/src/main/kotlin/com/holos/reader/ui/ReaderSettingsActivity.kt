@@ -984,9 +984,9 @@ class ReaderSettingsActivity : Activity() {
                 initial = prefs.adaptiveVoicesEnabled,
                 onChanged = { prefs.adaptiveVoicesEnabled = it },
             ) else if (remoteSettings.overview()?.voiceCatalog != null ||
-                remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
-                label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
-                subtitle = when {
+                remoteSettings.needsExplicitSingleVoice(remote)) remoteOptionStatus(
+                tr("Адаптивні голоси сервера", "Adaptive server voices"),
+                when {
                     remoteSettings.adaptiveVoiceWasRequested(remote) &&
                         (savedVoicePlan == null || remoteSettings.needsFlashSrChoice(remote) ||
                             !remoteSettings.canChooseVoiceWithEmotion(remote, savedVoicePlan)) -> tr(
@@ -1013,8 +1013,7 @@ class ReaderSettingsActivity : Activity() {
                         "Roles require two voices compatible with the current options.",
                     )
                 },
-                trailing = tr("Варіанти ›", "Options ›"),
-                onClick = { showRemoteAdaptiveNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                tr("У програвачі", "In player"),
             ) else remoteOptionStatus(
                 tr("Голос сервера", "Server voice"),
                 tr("Озвучення одним голосом; локальні налаштування не змінено.", "Single-voice narration; your on-device settings are unchanged."),
@@ -1115,7 +1114,7 @@ class ReaderSettingsActivity : Activity() {
                     trailing = tr("Недоступно · варіанти ›", "Unavailable · options ›"),
                     onClick = { showRemoteFlashSrNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
                 )
-                flash != null && !remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) -> toggleRow(
+                flash != null && !remoteSettings.needsExplicitSingleVoice(remote) -> toggleRow(
                     label = flashLabel,
                     subtitle = tr("48 кГц на сервері для відтворення й збереження з вибраними голосами.",
                         "48 kHz on the server for Play and Save with the selected voices."),
@@ -1142,7 +1141,7 @@ class ReaderSettingsActivity : Activity() {
             val emotionRequested = remoteSettings.emotionWasRequested(remote)
             val emotionActive = remoteSettings.emotionFor(remote) != null
             val emotion = remoteSettings.availableEmotionFor(remote)
-                ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) }
+                ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote) }
             addonRows += when {
                 emotionRequested -> actionRow(
                     label = emotionLabel,
@@ -1183,15 +1182,15 @@ class ReaderSettingsActivity : Activity() {
             val stress = remoteSettings.availableContextualStressFor(remote)
             val stressActive = remoteSettings.contextualStressFor(remote) != null
             val stressBlocked = remoteSettings.needsContextualStressChoice(remote)
-            addonRows += if (stress != null || stressBlocked) actionRow(
+            addonRows += if (stress != null || stressBlocked) toggleRow(
                 label = stressTitle,
                 subtitle = tr("Контекстні наголоси для озвучення й збереження аудіо.", "Contextual stress for Play and Save Audio."),
-                trailing = when {
-                    stressBlocked -> tr("Недоступно · варіанти ›", "Unavailable · options ›")
-                    stressActive -> tr("Увімкнено ›", "On ›")
-                    else -> tr("Вимкнено ›", "Off ›")
+                initial = stressActive,
+                onChanged = { enabled ->
+                    val selected = remoteSettings.availableContextualStressFor(remote)
+                    if (!enabled || selected != null) remoteSettings.setContextualStress(remote, selected.takeIf { enabled })
+                    refreshNarrationRows(host)
                 },
-                onClick = { showRemoteContextualStressNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
             ) else remoteOptionStatus(
                 stressTitle,
                 tr("Сервер не підтримує цей модуль для озвучення й збереження аудіо.",
