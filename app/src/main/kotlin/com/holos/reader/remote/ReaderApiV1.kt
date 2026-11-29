@@ -21,10 +21,15 @@ internal class ReaderOrigin private constructor(val uri: URI) {
     val address: String get() = uri.toASCIIString()
 
     companion object {
+        fun parseUserAddress(text: String): ReaderOrigin {
+            val address = text.trim()
+            return parse(if ("://" in address) address else "https://$address")
+        }
+
         fun parse(text: String): ReaderOrigin {
             val url = runCatching { URI(text.trim()) }.getOrNull()
             require(url != null && url.scheme.equals("https", ignoreCase = true) && url.host != null &&
-                url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null &&
+                !url.rawAuthority.endsWith(':') && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null &&
                 (url.rawPath.isEmpty() || url.rawPath == "/") && (url.port == -1 || url.port in 1..65535)
             ) { "Expected a trusted HTTPS origin" }
             return ReaderOrigin(URI("https", null, url.host.lowercase(Locale.ROOT), url.port.takeUnless { it == 443 } ?: -1, null, null, null))

@@ -23,7 +23,7 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         val settings = ReaderServerSettings(activity)
         val saved = settings.configured()
         val address = EditText(activity).apply {
-            hint = tr("HTTPS-адреса сервера", "HTTPS server address")
+            hint = tr("Адреса сервера", "Server address")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true
             setText(saved?.origin?.address.orEmpty())
@@ -101,11 +101,15 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val origin = try {
-                ReaderOrigin.parse(address.text.toString())
+                ReaderOrigin.parseUserAddress(address.text.toString())
             } catch (_: IllegalArgumentException) {
-                address.error = tr("Введіть HTTPS-адресу без шляху чи облікових даних", "Enter an HTTPS origin without a path or credentials")
+                address.error = tr(
+                    "Введіть ім’я хоста й порт, наприклад reader.example:8443, або HTTPS-адресу без шляху й облікових даних.",
+                    "Enter a host and optional port, such as reader.example:8443, or an HTTPS address without a path or credentials.",
+                )
                 return@setOnClickListener
             }
+            address.error = null
             val accessToken = token.text.toString().trim().ifEmpty { null }
             val api = try {
                 ReaderApiV1(origin, accessToken)
@@ -129,6 +133,7 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                     result.fold(
                         onSuccess = { caps ->
                             settings.save(ReaderServerSettings.Endpoint(origin, accessToken))
+                            address.setText(origin.address)
                             status.text = tr(
                                 "Сервер збережено. Голос ${caps.live.voice}, ${caps.live.sampleRate} Гц.",
                                 "Server saved. Voice ${caps.live.voice}, ${caps.live.sampleRate} Hz.",
@@ -149,7 +154,10 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
 
     private fun message(problem: ReaderApiProblem?): String = when (problem) {
         ReaderApiProblem.AUTHENTICATION -> tr("Сервер відхилив токен доступу.", "The server rejected the access token.")
-        ReaderApiProblem.TLS -> tr("Не вдалося перевірити сертифікат HTTPS.", "The HTTPS certificate could not be verified.")
+        ReaderApiProblem.TLS -> tr(
+            "Не вдалося перевірити сертифікат HTTPS. Введіть ім’я сервера із сертифіката. IP-адреса працює, якщо її вказано в довіреному сертифікаті.",
+            "HTTPS certificate verification failed. Use the hostname in the certificate. An IP address works if it is listed in the trusted certificate.",
+        )
         ReaderApiProblem.INCOMPATIBLE -> tr("Сервер має підтримувати Reader API v1.", "The server must support Reader API v1.")
         ReaderApiProblem.REDIRECT -> tr("Введіть кінцеву HTTPS-адресу сервера.", "Enter the final HTTPS server address.")
         ReaderApiProblem.BUSY -> tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")

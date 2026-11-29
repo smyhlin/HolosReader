@@ -33,6 +33,34 @@ class ReaderApiV1Test {
     }
 
     @Test
+    fun serverAddressShorthandPreservesTheExactHttpsOrigin() {
+        for ((input, expected) in mapOf(
+            "  Reader.example.test  " to "https://reader.example.test",
+            "reader.example.test:9443" to "https://reader.example.test:9443",
+            "reader:9443/" to "https://reader:9443",
+            "192.0.2.12:8443" to "https://192.0.2.12:8443",
+            "[2001:DB8::12]" to "https://[2001:db8::12]",
+            "[2001:db8::12]:8443" to "https://[2001:db8::12]:8443",
+            "HTTPS://Reader.example.test:443/" to "https://reader.example.test",
+        )) {
+            assertEquals(input, expected, ReaderOrigin.parseUserAddress(input).address)
+        }
+        assertThrows(IllegalArgumentException::class.java) { ReaderOrigin.parse("reader.example.test:9443") }
+    }
+
+    @Test
+    fun shorthandRejectsCleartextCredentialsAndNonOriginComponents() {
+        for (invalid in listOf(
+            "", "//reader.example.test", "http://reader.example.test:8443", "ftp://reader.example.test",
+            "token@reader.example.test:443", "reader.example.test/path", "reader.example.test/?token=x",
+            "reader.example.test/#fragment", "reader.example.test:", "reader.example.test:65536",
+            "https://reader.example.test:/", "2001:db8::12", "[2001:db8::12]:0",
+        )) {
+            assertThrows(invalid, IllegalArgumentException::class.java) { ReaderOrigin.parseUserAddress(invalid) }
+        }
+    }
+
+    @Test
     fun discoverySendsExactlyOneTextFreeGetToConfiguredOrigin() {
         val fixture = Reply(200, capabilities())
         val result = ReaderApiV1(origin, "fixture-token") { uri ->
