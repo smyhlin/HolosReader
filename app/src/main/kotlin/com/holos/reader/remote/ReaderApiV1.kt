@@ -81,11 +81,12 @@ internal data class ReaderCapabilities(
     val flashSr: ReaderFlashSrProfile? = null,
     val adaptiveFlashSr: ReaderAdaptiveCatalog? = null,
     val emotion: ReaderEmotionProfile? = null,
+    val contextualStress: ReaderContextualStressProfile? = null,
 )
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -125,12 +126,26 @@ internal class ReaderApiV1(
         maySendText: () -> Boolean,
         adaptivePlan: ReaderAdaptivePlan? = null,
         flashSr: ReaderFlashSrProfile? = null,
+        contextualSegments: List<PreparedStressOutputSegment>? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
         requirePreparedText(capabilities.live)
         require(adaptivePlan == null || flashSr == null)
         flashSr?.verify(capabilities)
+        if (contextualSegments != null) {
+            val plan = flashSr?.combinedPlan ?: adaptivePlan
+            plan?.verify(capabilities, offline = false, flash = flashSr != null)
+            val voices = if (flashSr != null) capabilities.adaptiveFlashSr?.live else capabilities.adaptive?.live
+            for (segment in contextualSegments) {
+                val voice = if (plan == null) flashSr?.liveDescriptor() ?: capabilities.live
+                    else checkNotNull(voices).getValue(plan.voiceIds[segment.role.ordinal])
+                if (!awaitPlayback()) return false
+                stream(capabilities, segment.text, speed, cancel, maySendText, onPcm,
+                    voice, adaptive = plan != null, flash = flashSr != null)
+            }
+            return true
+        }
         if (flashSr != null && flashSr.combinedPlan == null) {
             for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
                 if (!awaitPlayback()) return false
@@ -152,6 +167,25 @@ internal class ReaderApiV1(
         }
         return true
     }
+
+    fun resolveStress(
+        exchange: ReaderStressExchange,
+        profile: ReaderContextualStressProfile,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): List<PreparedStressOutputSegment> =
+        request("/v1/contextual-stress-prepared", "application/json", exchange.body(), cancel, maySendText) { connection, input ->
+            try {
+                require(connection.hasMime("application/json") &&
+                    connection.contentLengthLong <= MAX_STRESS_RESPONSE_BYTES &&
+                    connection.getHeaderField("X-Holos-Stress-Recipe") == profile.recipe)
+                exchange.accept(input.readLimited(MAX_STRESS_RESPONSE_BYTES))
+            } catch (error: Exception) {
+                cancel.check()
+                if (error is ReaderApiException) throw error
+                throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+            }
+        }
 
     private fun stream(
         capabilities: ReaderCapabilities,
@@ -439,7 +473,15 @@ internal class ReaderApiV1(
                     it.voices[live.voice] == live.recipe && it.voices[offline.voice.voice] == offline.voice.recipe
                 }
             }.getOrNull() else null
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash, combined, emotion)
+            val stress = if (com.holos.reader.tts.TtsDiagnostics.ENABLED && !origin.isPrivateLanHttp &&
+                token != null && offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText
+            ) runCatching {
+                val fields = data.obj("contextualStressPrepared")
+                require(fields.keys == setOf("version", "profile", "textMode", "recipe"))
+                require(fields.int("version", 1..1) == 1 && fields["textMode"] == READER_PREPARED_TEXT_MODE)
+                ReaderContextualStressProfile(fields.text("profile"), fields.text("recipe"))
+            }.getOrNull() else null
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash, combined, emotion, stress)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {

@@ -19,6 +19,9 @@ import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.READER_FLASH_SR_RATE
 import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderContextualStressProfile
+import com.holos.reader.remote.ReaderContextualStressSession
+import com.holos.reader.remote.contextualPronunciationRevision
 import com.holos.reader.remote.ReaderEmotionBlock
 import com.holos.reader.remote.ReaderEmotionCache
 import com.holos.reader.remote.ReaderEmotionClient
@@ -245,6 +248,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
         val startingEndpoint = startingSettings.forNarration()
+        if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
+            listener?.onError(contextualStressRemoteNotAvailable())
+            return 0L
+        }
         if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
             listener?.onError(flashRemoteNotAvailable())
             return 0L
@@ -313,10 +320,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val flashBlocked = remoteSettings.needsFlashSrChoice(remote)
             val emotion = remote?.let(remoteSettings::emotionFor)
             val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
-            if (emotionBlocked || flashBlocked || remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
+            val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
+            if (contextualStressBlocked || emotionBlocked || flashBlocked ||
+                remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
                     listener?.onError(when {
+                        contextualStressBlocked -> contextualStressRemoteNotAvailable()
                         emotionBlocked -> emotionRemoteNotAvailable()
                         flashBlocked -> flashRemoteNotAvailable()
                         else -> adaptiveRemoteNotAvailable()
@@ -324,6 +334,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return@Thread
             }
+            val contextualStress = remote?.let(remoteSettings::contextualStressFor)
             val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
             val pronunciations = if (remote == null) null else try {
@@ -342,7 +353,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary), pronunciations?.revision,
                 ).find() else ReaderChapterCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
-                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr, pronunciations?.revision,
+                    adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr,
+                    contextualPronunciationRevision(pronunciations?.revision, contextualStress),
                 ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -365,7 +377,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             if (remote != null) {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
-                    checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary,
+                    checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary, contextualStress,
                 )
                 return@Thread
             }
@@ -682,6 +694,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         "Server Emotion Pacing is unavailable. Test the server again or explicitly turn it off.",
     )
 
+    private fun contextualStressRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Серверні контекстні наголоси недоступні. Перевірте сервер або вимкніть цей режим.",
+        "Server Contextual Stress is unavailable. Test the connection or turn it off in settings.",
+    )
+
     private fun startRemotePipeline(
         endpoint: ReaderServerSettings.Endpoint,
         settings: ReaderServerSettings,
@@ -698,11 +716,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         emotion: ReaderEmotionProfile?,
         chapter: Int?,
         primary: String?,
+        contextualStress: ReaderContextualStressProfile?,
     ) {
         fun consentStillCurrent(): Boolean =
             settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
                 settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
                 settings.emotionFor(endpoint) == emotion && settings.emotionWasRequested(endpoint) == (emotion != null) &&
+                settings.contextualStressMatches(endpoint, contextualStress) &&
                 (emotion == null || settings.overview()?.voice?.name == primary)
 
         fun fail(error: Exception) {
@@ -731,6 +751,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         "The server voice or recipe changed. Test the connection and review voice and add-on settings.")
                     ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
                     ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+                    ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE -> contextualStressRemoteNotAvailable()
+                    ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED -> AppStrings.t(appContext,
+                        "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
+                        "Could not verify Contextual Stress. Retry or turn it off in settings.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
                     else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
                 }
@@ -748,6 +772,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             }
             (paced?.discoverOrdinary(request) ?: api.discover(request)).also {
                 requirePreparedText(it.live)
+                contextualStress?.verify(it)
                 if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
                 if (emotion != null && (primary != it.live.voice || !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
@@ -776,6 +801,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     return@Thread
                 }
                 val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext, pronunciations) }
+                val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
                 var i = startIdx
                 while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                     val block = blocks[i]
@@ -799,12 +825,18 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 })
                             }
                         } else {
+                            val contextualSegments = contextualSession?.let {
+                                if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                                it.resolve(block.index, block.text, capabilities.maxTextCodePoints,
+                                    flashSr?.combinedPlan ?: adaptivePlan, request, ::consentStillCurrent)
+                            }
                             val delivered = api.streamBlock(
                                 capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                                 awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
                                 maySendText = ::consentStillCurrent,
                                 adaptivePlan = adaptivePlan.takeIf { flashSr == null },
                                 flashSr = flashSr,
+                                contextualSegments = contextualSegments,
                                 onPcm = ::feed,
                             )
                             if (!delivered) return@Thread

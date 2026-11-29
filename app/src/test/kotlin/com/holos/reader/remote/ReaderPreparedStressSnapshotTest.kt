@@ -259,11 +259,47 @@ class ReaderPreparedStressSnapshotTest {
         assertEquals("7b3406287501f23e9e75d2ee815d35bfbd10f3e945ef473237c9e876f496c422", body.labSha())
         assertEquals("812fcf57193f2b6e116c1f11272e592ba7a4d4bdda8e2f769e005cd35e44f4ec", native.labSha())
         val independentlyReplayed = verifyNativeFixture(frozen, body, native)
+        val wire = checkNotNull(ReaderStressExchange.create(frozen, CONTEXTUAL_STRESS_FIXTURE_PROFILE))
+        assertArrayEquals(body, wire.body())
+        assertEquals(result.segments, wire.accept(native))
+        assertThrows(IllegalArgumentException::class.java) {
+            wire.accept(native.decodeToString().replaceFirst("Замо́к", "мука́").encodeToByteArray())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            wire.accept(native.decodeToString().replaceFirst(frozen.digest, "1".repeat(64)).encodeToByteArray())
+        }
         assertEquals(result.segments, independentlyReplayed.segments)
         assertEquals(result.partRoles, independentlyReplayed.partRoles)
         assertThrows(IllegalArgumentException::class.java) { verifyNativeFixture(frozen, body + 10.toByte(), native) }
         val substituted = native.decodeToString().replaceFirst("Замо́к", "мука́").encodeToByteArray()
         assertThrows(IllegalArgumentException::class.java) { verifyNativeFixture(frozen, body, substituted) }
+    }
+
+    @Test fun unqualifiedContextLeavesAllTheAmbiguousWordsAtTheirPreparedStress() {
+        val frozen = snapshot(listOf(
+            PreparedStressPart(VoiceRole.NARRATOR, "На пагорбі стояв старий замок. Замок на дверях заїло. Мука."),
+            PreparedStressPart(VoiceRole.DIALOGUE, "За́мок був порожній. Назавжди."),
+        ), rules = "назавжди → назавжди́")
+        val before = frozen.segments.map { it.text }
+        assertTrue(frozen.eligibleSlots.size >= 3)
+        assertTrue(frozen.eligibleSlots.all { it.segment == 0 })
+        val choices = frozen.eligibleSlots.map { PreparedStressBatchChoice(it, null) }
+        val accepted = frozen.validateBatch(frozen.digest, choices) as PreparedStressBatchResult.Accepted
+        assertEquals(before, accepted.segments.map { it.text })
+        assertEquals(0, accepted.changes)
+        assertNull(ReaderStressExchange.create(snapshot(listOf(PreparedStressPart(VoiceRole.NARRATOR,
+            "У за́мку залишився замо́к."))), CONTEXTUAL_STRESS_FIXTURE_PROFILE))
+    }
+
+    @Test fun stressCacheIdentityChangesWithFixtureAndOverrideRevision() {
+        val profile = ReaderContextualStressProfile(CONTEXTUAL_STRESS_FIXTURE_PROFILE, "a".repeat(64))
+        assertEquals("1".repeat(64), contextualPronunciationRevision("1".repeat(64), null))
+        val enabled = contextualPronunciationRevision("1".repeat(64), profile)
+        assertNotEquals("1".repeat(64), enabled)
+        assertNotEquals(enabled, contextualPronunciationRevision("2".repeat(64), profile))
+        assertNotEquals(enabled, contextualPronunciationRevision("1".repeat(64), profile.copy(recipe = "b".repeat(64))))
+        assertNull(ReaderContextualStressProfile.decode("unknown:" + "a".repeat(64)))
+        assertEquals(profile, ReaderContextualStressProfile.decode(profile.encode()))
     }
 
     private fun fixture(name: String): ByteArray =

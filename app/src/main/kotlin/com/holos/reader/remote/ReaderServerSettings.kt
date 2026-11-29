@@ -11,7 +11,7 @@ internal class ReaderServerSettings(context: Context) {
     class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?,
         val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?,
         val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?, val emotion: ReaderEmotionProfile?,
-        val emotionPrimary: String?)
+        val emotionPrimary: String?, val contextualStress: ReaderContextualStressProfile?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -28,7 +28,8 @@ internal class ReaderServerSettings(context: Context) {
             ReaderFlashSrProfile.decode(snapshot["verified_flashsr"] as? String),
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive_flashsr"] as? String),
             decodeEmotionProfile(snapshot["verified_emotion"] as? String),
-            snapshot["verified_emotion_primary"] as? String)
+            snapshot["verified_emotion_primary"] as? String,
+            ReaderContextualStressProfile.decode(snapshot["verified_contextual_stress"] as? String))
     }
 
     fun endpointForTest(
@@ -56,7 +57,7 @@ internal class ReaderServerSettings(context: Context) {
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) = save(endpoint, null, null, null, null, null, null)
+    fun save(endpoint: Endpoint) = save(endpoint, null, null, null, null, null, null, null)
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
     fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
@@ -89,13 +90,14 @@ internal class ReaderServerSettings(context: Context) {
         }
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
             runCatching { it.verify(capabilities) }.isSuccess
-        }, combined, emotion, emotionPrimary)
+        }, combined, emotion, emotionPrimary, capabilities.contextualStress)
         return true
     }
 
     private fun save(
         endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?, flashSr: ReaderFlashSrProfile?,
         adaptiveFlashSr: ReaderVerifiedVoiceCatalog?, emotion: ReaderEmotionProfile?, emotionPrimary: String?,
+        contextualStress: ReaderContextualStressProfile?,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
@@ -109,6 +111,7 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_adaptive_flashsr", adaptiveFlashSr?.encode())
             .putString("verified_emotion", emotion?.approvalIdentity())
             .putString("verified_emotion_primary", emotionPrimary)
+            .putString("verified_contextual_stress", contextualStress?.encode())
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -118,6 +121,7 @@ internal class ReaderServerSettings(context: Context) {
                     remove("adaptive_remote_approved_plan")
                     remove("flashsr_remote_approved")
                     remove("emotion_remote_approved")
+                    remove("contextual_stress_remote_approved")
                 }
             }
             .apply()
@@ -133,7 +137,7 @@ internal class ReaderServerSettings(context: Context) {
     fun disableNarration() {
         prefs.edit().remove("narration_origin").remove("single_remote_voice")
             .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved")
-            .remove("emotion_remote_approved").apply()
+            .remove("emotion_remote_approved").remove("contextual_stress_remote_approved").apply()
     }
 
     fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
@@ -213,7 +217,7 @@ internal class ReaderServerSettings(context: Context) {
 
     fun availableEmotionFor(expected: Endpoint): ReaderEmotionProfile? {
         if (!isAllowed(expected) || expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank() ||
-            flashSrWasRequested(expected)) return null
+            flashSrWasRequested(expected) || contextualStressWasRequested(expected)) return null
         val current = overview() ?: return null
         val profile = current.emotion ?: return null
         val selected = remoteVoicePlan(expected)
@@ -245,6 +249,32 @@ internal class ReaderServerSettings(context: Context) {
         val identity = profile?.approvalIdentity()
         if (identity != null && availableEmotionFor(expected)?.approvalIdentity() != identity) return false
         prefs.edit().putString("emotion_remote_approved", identity).apply()
+        return true
+    }
+
+    private fun contextualStressWasRequested(expected: Endpoint): Boolean =
+        isAllowed(expected) && prefs.contains("contextual_stress_remote_approved")
+
+    fun availableContextualStressFor(expected: Endpoint): ReaderContextualStressProfile? =
+        overview()?.contextualStress?.takeIf {
+            com.holos.reader.tts.TtsDiagnostics.ENABLED && isAllowed(expected) &&
+                !expected.origin.isPrivateLanHttp && !expected.token.isNullOrBlank() && !emotionWasRequested(expected)
+        }
+
+    fun contextualStressFor(expected: Endpoint): ReaderContextualStressProfile? =
+        availableContextualStressFor(expected)?.takeIf {
+            it.encode() == prefs.getString("contextual_stress_remote_approved", null)
+        }
+
+    fun needsContextualStressChoice(expected: Endpoint?): Boolean =
+        expected != null && contextualStressWasRequested(expected) && contextualStressFor(expected) == null
+
+    fun contextualStressMatches(expected: Endpoint, selected: ReaderContextualStressProfile?): Boolean =
+        contextualStressWasRequested(expected) == (selected != null) && contextualStressFor(expected) == selected
+
+    fun setContextualStress(expected: Endpoint, selected: ReaderContextualStressProfile?): Boolean {
+        if (!isAllowed(expected) || selected != null && availableContextualStressFor(expected) != selected) return false
+        prefs.edit().putString("contextual_stress_remote_approved", selected?.encode()).apply()
         return true
     }
 
