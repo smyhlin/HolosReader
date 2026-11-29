@@ -5,6 +5,7 @@ import com.holos.reader.tts.VoiceRole
 import java.security.MessageDigest
 
 internal const val READER_ADAPTIVE_VOICE_VERSION = 1
+internal const val READER_MAX_CATALOG_VOICES = 48
 
 private fun adaptiveId(value: String): Boolean = value.length in 1..256 && value.all { it in '!'..'~' }
 
@@ -34,7 +35,7 @@ internal data class ReaderServerVoiceChoice(val id: String, val liveRecipe: Stri
 
 internal data class ReaderVerifiedVoiceCatalog(val voices: List<ReaderServerVoiceChoice>, val offlineRecipe: String) {
     init {
-        require(voices.size in 1..32 && voices.map(ReaderServerVoiceChoice::id).toSet().size == voices.size)
+        require(voices.size in 1..READER_MAX_CATALOG_VOICES && voices.map(ReaderServerVoiceChoice::id).toSet().size == voices.size)
         require(adaptiveId(offlineRecipe))
     }
 
@@ -55,7 +56,7 @@ internal data class ReaderVerifiedVoiceCatalog(val voices: List<ReaderServerVoic
     companion object {
         fun decode(text: String?): ReaderVerifiedVoiceCatalog? = runCatching {
             val all = requireNotNull(text).split('\t')
-            require(all.size in 6..161 && (all.size - 1) % 5 == 0)
+            require(all.size in 6..(1 + 5 * READER_MAX_CATALOG_VOICES) && (all.size - 1) % 5 == 0)
             ReaderVerifiedVoiceCatalog(all.drop(1).chunked(5).map {
                 ReaderServerVoiceChoice(it[0], it[1], it[2], it[3].toInt(), it[4].toInt())
             }, all[0])
@@ -91,7 +92,7 @@ internal data class ReaderAdaptivePlan(
         val recipes = if (offline) offlineRecipes else liveRecipes
         val rate = if (offline) offlineRate else liveRate
         if (offline && (catalog.offlineRecipe != offlineRecipe ||
-                (if (flash) rate != READER_FLASH_SR_RATE else caps.offline?.voice?.sampleRate != rate)) ||
+                (caps.offline == null || flash && rate != READER_FLASH_SR_RATE)) ||
             voiceIds.indices.any { i ->
                 val voice = entries[voiceIds[i]]
                 voice == null || !voice.acceptsPreparedText || voice.recipe != recipes[i] || voice.sampleRate != rate

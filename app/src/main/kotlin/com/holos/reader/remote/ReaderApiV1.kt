@@ -448,7 +448,9 @@ internal class ReaderApiV1(
                 )
             }
             val live = data.obj("live").voice()
-            val adaptive = data["adaptiveVoices"]?.let { runCatching { readAdaptiveCatalog(data.obj("adaptiveVoices")) }.getOrNull() }
+            val adaptive = listOf("preparedVoiceCatalog", "adaptiveVoices").firstNotNullOfOrNull { key ->
+                data[key]?.let { runCatching { readAdaptiveCatalog(data.obj(key)) }.getOrNull() }
+            }
             val flash = data["audioAddons"]?.takeIf { offline != null && offline.voice.voice == live.voice && offline.voice.acceptsPreparedText }
                 ?.let { runCatching { readFlashProfile(data.obj("audioAddons"), live.voice) }.getOrNull() }
             val combined = if (offline != null && adaptive != null && live.acceptsPreparedText && offline.voice.acceptsPreparedText) {
@@ -501,7 +503,7 @@ internal class ReaderApiV1(
         if (!nested) require(value.int("version", 1..1) == READER_ADAPTIVE_VOICE_VERSION)
         fun voices(key: String): Map<String, ReaderVoice> {
             val entries = value[key] as? List<*> ?: throw IllegalArgumentException()
-            require(entries.size <= 32)
+            require(entries.size <= READER_MAX_CATALOG_VOICES)
             val parsed = entries.map {
                 val descriptor = it as? Map<*, *> ?: throw IllegalArgumentException()
                 descriptor.text("model")

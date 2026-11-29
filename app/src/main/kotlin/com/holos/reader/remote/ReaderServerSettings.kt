@@ -186,7 +186,10 @@ internal class ReaderServerSettings(context: Context) {
     fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {
         if (!adaptiveVoiceWasRequested(expected)) return null
         val approved = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
-        return approved.takeIf { overview()?.voiceCatalog?.plan(it.voiceIds) == it }
+        val current = overview()?.voiceCatalog?.plan(approved.voiceIds) ?: return null
+        // An endpoint can add a model family without changing any selected voice
+        // recipe. Only the aggregate catalog identity changes in that case.
+        return current.takeIf { it.copy(offlineRecipe = approved.offlineRecipe) == approved }
     }
 
     private fun approvedFlashSr(): ReaderFlashSrProfile? =
