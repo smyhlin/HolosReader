@@ -193,7 +193,10 @@ internal class ReaderApiV1(
             verifyPreparedMode(data["textMode"])
             validJob(matchesJob(data, job))
             val speed = data["speed"] as? BigDecimal
-            validJob(speed?.compareTo(job.speed.toString().toBigDecimal()) == 0)
+            // Some native v1 servers retain speed as float and then serialize its widened double.
+            // Require the exact requested float, not textual equality with its shortest decimal.
+            validJob(speed != null && speed >= BigDecimal("0.5") && speed <= BigDecimal("2.5") &&
+                speed.toFloat() == job.speed)
             val chapters = data["chapters"] as? List<*>
             val chapter = chapters?.singleOrNull() as? Map<*, *>
             validJob((chapter?.get("id") as? BigDecimal)?.compareTo(job.chapterIndex.toBigDecimal()) == 0)

@@ -238,6 +238,23 @@ class ReaderChapterRenderTest {
         assertNull(cache(directory).find())
     }
 
+    @Test
+    fun acceptsNativeFloatEchoForFractionalSpeedButRejectsDifferentSpeed() = temp { directory ->
+        val fractionalCache = cache(directory, speed = 1.1f)
+        val wrong = Fixture(echoSpeed = "1.1001")
+        val failure = assertThrows(ReaderSaveException::class.java) {
+            testRenderer(wrong.client()).render(fractionalCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.POLL, failure.stage)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, failure.api?.problem)
+        assertNull(fractionalCache.find())
+
+        val native = Fixture(echoSpeed = "1.100000023841858")
+        val audio = testRenderer(native.client()).render(fractionalCache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(audio, fractionalCache.find())
+        assertTrue(native.puts.single().second.decodeToString().contains("\"speed\":1.1"))
+    }
+
     private fun testRenderer(client: ReaderApiV1) = ReaderChapterRender(client) { it }
 
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
@@ -261,6 +278,7 @@ class ReaderChapterRenderTest {
         offlinePrepared: Boolean = true,
         private val preparedEcho: Boolean = true,
         private val failureCode: String? = null,
+        private val echoSpeed: String = "1.0",
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
@@ -317,7 +335,7 @@ class ReaderChapterRenderTest {
                         val state = if (ready) "ready" else "failed"
                         val completed = if (ready) 2 else 0
                         val failureField = failureCode?.let { ""","failureCode":"$it"""" }.orEmpty()
-                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":1.0,"recipe":"fixture-recipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField}""".toByteArray()
+                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":$echoSpeed,"recipe":"fixture-recipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField}""".toByteArray()
                         return 200
                     }
                     assertTrue(path.contains("/chapters/5/"))
