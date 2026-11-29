@@ -62,7 +62,7 @@ internal class ReaderChapterJob(
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
     val recipe get() = flashSr?.offlineRecipe ?: adaptivePlan?.offlineRecipe ?: offline.voice.recipe
-    val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else offline.voice.sampleRate
+    val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.offlineRate ?: offline.voice.sampleRate
     val blockIds = blocks.map { it.index }
     val body: ByteArray
     val requestSha256: String

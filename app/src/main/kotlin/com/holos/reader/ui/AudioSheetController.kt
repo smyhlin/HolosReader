@@ -1437,8 +1437,12 @@ class AudioSheetController(
         id == "holos-uk" -> "Speaker_84"
         id == "holos-uk-haska" -> "Гаська Шиян"
         id.startsWith("holos-uk-speaker") -> "Speaker_" + id.removePrefix("holos-uk-speaker")
+        id.startsWith("supertonic-3-") -> id.removePrefix("supertonic-3-").uppercase(java.util.Locale.ROOT)
         else -> id
     }
+
+    private fun serverVoiceModel(id: String?): TtsModelId =
+        if (id?.startsWith("supertonic-3-") == true) TtsModelId.SUPERTONIC_3 else TtsModelId.HOLOS_FP32
 
     private fun voiceChoiceError(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
@@ -1446,6 +1450,11 @@ class AudioSheetController(
 
     private fun saveServerVoices(server: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint, ids: List<String>) {
         val plan = server.overview()?.voiceCatalog?.plan(ids)
+        if (plan != null && !server.canChooseVoiceWithFlashSr(endpoint, plan)) {
+            voiceChoiceError(tr("Вимкніть FlashSR у налаштуваннях озвучки, щоб вибрати цей голос.",
+                "Turn off FlashSR in narration settings to select this voice."))
+            return
+        }
         if (plan == null || !server.chooseRemoteVoicePlan(endpoint, plan)) {
             voiceChoiceError(tr("Виберіть сумісні голоси або перевірте сервер у налаштуваннях.",
                 "Choose compatible voices or check the server in Settings."))
@@ -1471,9 +1480,10 @@ class AudioSheetController(
         val remotePlan = remote?.let(server::remoteVoicePlan)
         val remoteVoices = remoteCatalog?.voices?.map { it.id }.orEmpty()
             .ifEmpty { listOfNotNull(overview?.voice?.name) }
-        val remoteModel = if (overview?.voice?.sampleRate == 44100) TtsModelId.SUPERTONIC_3 else TtsModelId.HOLOS_FP32
-        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity) else listOf(remoteModel)
-        val defaultModel = if (remote == null) pickerDefaultModel(downloaded) else remoteModel
+        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity)
+            else remoteVoices.map(::serverVoiceModel).distinct()
+        val defaultModel = if (remote == null) pickerDefaultModel(downloaded)
+            else serverVoiceModel(remotePlan?.voiceIds?.get(editingRole.ordinal) ?: overview?.voice?.name)
         val model = pickerModel?.takeIf { it in downloaded } ?: defaultModel
         voiceModelRow.removeAllViews()
         voiceModelRow.visibility = if (downloaded.size > 1) View.VISIBLE else View.GONE
@@ -1518,12 +1528,15 @@ class AudioSheetController(
             voiceListContainer.addView(importBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         }
         val customVoices = if (supportsCustom) CustomVoiceLoader.listCustomVoices(HolosEngineHolder.getCustomVoicesDir(activity)) else emptyList()
-        val presetVoices = if (remote != null) remoteVoices else if (downloaded.isEmpty()) emptyList()
+        val presetVoices = if (remote != null) remoteVoices.filter { serverVoiceModel(it) == model } else if (downloaded.isEmpty()) emptyList()
         else HolosEngineHolder.peekVoicesOrEmpty(model).ifEmpty { HolosVoiceCatalog.defaultVoicesFor(model) }
         val voices = customVoices + presetVoices
         if (voices.isEmpty()) {
             voiceListContainer.addView(TextView(activity).apply {
-                text = tr("Модель HolosTTS ще не завантажена. Завантажте її на головному екрані.", "HolosTTS model is not downloaded yet. Download it from the home screen.")
+                text = if (remote != null) tr("Сервер ще не надав список голосів. Перевірте підключення.",
+                    "The server has not supplied a voice list. Check the connection.")
+                else tr("Модель HolosTTS ще не завантажена. Завантажте її на головному екрані.",
+                    "HolosTTS model is not downloaded yet. Download it from the home screen.")
                 setTextColor(p.secondaryText)
                 setPadding(d(8), d(16), d(8), d(16))
             })
@@ -1562,7 +1575,27 @@ class AudioSheetController(
                         if (server.chooseSingleVoice(remote)) refreshServerControls()
                     } else {
                         val ids = if (!adaptiveEnabled || remotePlan == null) List(3) { voice }
-                            else remotePlan.voiceIds.toMutableList().apply { this[activeRole.ordinal] = voice }
+                            else if (serverVoiceModel(remotePlan.voiceIds[activeRole.ordinal]) == model)
+                                remotePlan.voiceIds.toMutableList().apply { this[activeRole.ordinal] = voice }
+                            else {
+                                val group = server.compatibleRoleGroups(remote).firstOrNull { voice in it }
+                                if (group == null) {
+                                    val request = if (server.flashSrWasRequested(remote))
+                                        tr("Вимкніть FlashSR у налаштуваннях озвучки, щоб вибрати цю модель.",
+                                            "Turn off FlashSR in narration settings to select this model.")
+                                    else tr("Для цієї моделі потрібні два сумісні голоси.",
+                                        "This model needs two compatible voices.")
+                                    voiceChoiceError(request)
+                                    return@setOnClickListener
+                                }
+                                val alternate = group.first { it != voice }
+                                List(3) { if (it == activeRole.ordinal) voice else alternate }
+                            }
+                        if (adaptiveEnabled && ids.distinct().size < 2) {
+                            voiceChoiceError(tr("Для адаптивної озвучки виберіть щонайменше два голоси.",
+                                "Assign at least two different voices for adaptive narration."))
+                            return@setOnClickListener
+                        }
                         saveServerVoices(server, remote, ids)
                     }
                 }
@@ -1592,7 +1625,7 @@ class AudioSheetController(
                     val en = AppStrings.isEnglish(activity)
                     val rateLabel = when {
                         remote != null -> {
-                            val rate = if (server.flashSrFor(remote) != null) 48000
+                            val rate = if (model == TtsModelId.HOLOS_FP32 && server.flashSrFor(remote) != null) 48000
                                 else remoteCatalog?.voices?.firstOrNull { it.id == voice }?.liveRate ?: overview?.voice?.sampleRate ?: 24000
                             tr("${rate / 1000.0} кГц", "${rate / 1000.0} kHz")
                         }

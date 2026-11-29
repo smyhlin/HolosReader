@@ -1107,12 +1107,15 @@ class ReaderSettingsActivity : Activity() {
             val flashLabel = OnnxAddonCatalog.FLASH_SR.title(en)
             val flash = remoteSettings.availableFlashSrFor(remote)
             addonRows += when {
-                remoteSettings.needsFlashSrChoice(remote) -> actionRow(
+                remoteSettings.needsFlashSrChoice(remote) -> toggleRow(
                     label = flashLabel,
-                    subtitle = tr("Збережений серверний режим змінився. Не перемикається автоматично.",
-                        "The saved server profile changed. Reader will not switch automatically."),
-                    trailing = tr("Недоступно · варіанти ›", "Unavailable · options ›"),
-                    onClick = { showRemoteFlashSrNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                    subtitle = tr("Збережений профіль змінився. Вимкніть FlashSR або повторно виберіть сумісний голос.",
+                        "The saved profile changed. Turn off FlashSR or reselect a compatible voice."),
+                    initial = true,
+                    onChanged = { on ->
+                        if (!on) remoteSettings.setFlashSr(remote, null)
+                        refreshNarrationRows(host)
+                    },
                 )
                 flash != null && !remoteSettings.needsExplicitSingleVoice(remote) -> toggleRow(
                     label = flashLabel,
