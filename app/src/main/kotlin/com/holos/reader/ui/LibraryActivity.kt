@@ -1205,12 +1205,13 @@ class LibraryActivity : Activity() {
         val context = UiTheme.dialogBuilder(this, prefs.theme).context
         val colors = UiTheme.palette(prefs.theme)
         val input = EditText(context).apply {
-            hint = "https://"
-            contentDescription = tr("URL вебсторінки", "Web page URL")
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            hint = tr("До 5 HTTPS-посилань, по одному на рядок", "Up to 5 HTTPS URLs, one per line")
+            contentDescription = hint
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 5
             setTextColor(colors.primaryText)
             setHintTextColor(colors.mutedText)
-            filters = arrayOf(android.text.InputFilter.LengthFilter(4096))
+            filters = arrayOf(android.text.InputFilter.LengthFilter(20484))
         }
         val box = LinearLayout(context).apply {
             setPadding(d(16), d(8), d(16), 0)
@@ -1223,11 +1224,11 @@ class LibraryActivity : Activity() {
             .setPositiveButton(tr("Переглянути", "Preview"), null)
             .showThemed()
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val url = try { webImportUrl(input.text.toString()) } catch (error: WebImportException) {
+            val urls = try { com.holos.reader.web.WebArticles.pageUrls(input.text.toString()) } catch (error: WebImportException) {
                 input.error = webErrorText(error)
                 return@setOnClickListener
             }
-            if (importSession.fetchArticle(url)) {
+            if (importSession.fetchArticle(urls)) {
                 autoOpenedOnce = true
                 dialog.dismiss()
             } else showImportBusy()

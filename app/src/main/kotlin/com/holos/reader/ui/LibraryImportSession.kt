@@ -103,11 +103,11 @@ internal class LibraryImportSession(context: Context) {
         Outcome(book = db.importFromPastedText(title, body))
     }
 
-    fun fetchArticle(url: URI): Boolean {
+    fun fetchArticle(urls: List<URI>): Boolean {
         val request = OpdsRequest()
-        return start(request, retry = { fetchArticle(url) }) {
-            progress(Progress(0, null, url.host))
-            Outcome(article = WebArticles.fetch(url, request))
+        return start(request, retry = { fetchArticle(urls) }) {
+            progress(Progress(0, null, urls.first().host))
+            Outcome(article = WebArticles.fetchPages(urls, request))
         }
     }
 

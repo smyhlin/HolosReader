@@ -53,7 +53,10 @@ internal fun showWebArticleReview(
         setPadding(dp(16), dp(4), dp(16), dp(12))
         addView(title)
         addView(TextView(context).apply {
-            text = tr("Джерело: ${draft.article.source}", "Source: ${draft.article.source}")
+            text = draft.article.sources.mapIndexed { index, uri ->
+                val prefix = if (draft.article.sources.size == 1) tr("Джерело", "Source") else tr("Сторінка ${index + 1}", "Page ${index + 1}")
+                "$prefix: $uri"
+            }.joinToString("\n")
             setTextColor(colors.mutedText)
         })
         addView(TextView(context).apply {
