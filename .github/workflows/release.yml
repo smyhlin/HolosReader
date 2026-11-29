@@ -101,7 +101,7 @@ jobs:
             | `SHA256SUMS` | Checksum verification | ${{ steps.stage.outputs.sum_size }} B | Release SHA-256 manifest |
 
             **Commit:** `${{ github.sha }}` · **Full Changelog:** https://github.com/${{ github.repository }}/commits/v${{ steps.version.outputs.name }}
-          make_latest: true
+          draft: true
           files: |
             HolosReader-v${{ steps.version.outputs.name }}-arm64-v8a.apk
             HolosReader-v${{ steps.version.outputs.name }}-universal.apk
