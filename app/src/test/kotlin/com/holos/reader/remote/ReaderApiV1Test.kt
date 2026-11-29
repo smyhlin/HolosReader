@@ -1,0 +1,399 @@
+package com.holos.reader.remote
+
+import com.holos.reader.g2p.UkrainianStressifier
+import com.holos.reader.g2p.UserStressOverrides
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
+import java.net.URI
+import java.security.cert.Certificate
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLHandshakeException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReaderApiV1Test {
+    private val origin = ReaderOrigin.parse("https://Reader.example.test:443/")
+    private val live = """{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r1","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}"""
+
+    @Test
+    fun onlyRootHttpsOriginsAreAcceptedAndDefaultPortIsCanonical() {
+        assertEquals("https://reader.example.test", origin.address)
+        assertEquals("https://reader.example.test:9443", ReaderOrigin.parse("https://reader.example.test:9443").address)
+        assertEquals("https://[::1]:9443", ReaderOrigin.parse("https://[::1]:9443/").address)
+        for (invalid in listOf(
+            "http://reader.example.test", "https://token@reader.example.test", "https://reader.example.test/v1",
+            "https://reader.example.test/?token=secret", "https://reader.example.test/#secret",
+            "https://reader.example.test:0", "//reader.example.test",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { ReaderOrigin.parse(invalid) }
+        }
+    }
+
+    @Test
+    fun serverAddressShorthandPreservesTheExactHttpsOrigin() {
+        for ((input, expected) in mapOf(
+            "  Reader.example.test  " to "https://reader.example.test",
+            "reader.example.test:9443" to "https://reader.example.test:9443",
+            "reader:9443/" to "https://reader:9443",
+            "192.0.2.12:8443" to "https://192.0.2.12:8443",
+            "[2001:DB8::12]" to "https://[2001:db8::12]",
+            "[2001:db8::12]:8443" to "https://[2001:db8::12]:8443",
+            "HTTPS://Reader.example.test:443/" to "https://reader.example.test",
+        )) {
+            assertEquals(input, expected, ReaderOrigin.parseUserAddress(input).address)
+        }
+        assertThrows(IllegalArgumentException::class.java) { ReaderOrigin.parse("reader.example.test:9443") }
+    }
+
+    @Test
+    fun shorthandRejectsCleartextCredentialsAndNonOriginComponents() {
+        for (invalid in listOf(
+            "", "//reader.example.test", "http://reader.example.test:8443", "ftp://reader.example.test",
+            "token@reader.example.test:443", "reader.example.test/path", "reader.example.test/?token=x",
+            "reader.example.test/#fragment", "reader.example.test:", "reader.example.test:65536",
+            "https://reader.example.test:/", "2001:db8::12", "[2001:db8::12]:0",
+        )) {
+            assertThrows(invalid, IllegalArgumentException::class.java) { ReaderOrigin.parseUserAddress(invalid) }
+        }
+    }
+
+    @Test
+    fun discoverySendsExactlyOneTextFreeGetToConfiguredOrigin() {
+        val fixture = Reply(200, capabilities())
+        val result = ReaderApiV1(origin, "fixture-token") { uri ->
+            assertEquals(URI("https://reader.example.test/v1/capabilities"), uri)
+            fixture
+        }.discover()
+        assertEquals("GET", fixture.requestMethod)
+        assertFalse(fixture.doOutput)
+        assertFalse(fixture.instanceFollowRedirects)
+        assertEquals("Bearer fixture-token", fixture.getRequestProperty("Authorization"))
+        assertEquals("application/json", fixture.getRequestProperty("Accept"))
+        assertEquals("holos-uk", result.live.voice)
+        assertEquals(24_000, result.live.sampleRate)
+        assertTrue(result.live.acceptsPreparedText)
+        assertNull(result.offline)
+        assertTrue(fixture.closed)
+    }
+
+    @Test
+    fun rejectsCrossOriginAndSameOriginRedirectsWithoutSendingAnotherRequest() {
+        for (destination in listOf("https://other.test", "https://reader.example.test/another", "http://reader.example.test")) {
+            var attempts = 0
+            val reply = Reply(307, "", location = destination)
+            val error = assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, "fixture-token") {
+                    attempts++
+                    reply
+                }.discover()
+            }
+            assertEquals(ReaderApiProblem.REDIRECT, error.problem)
+            assertEquals(1, attempts)
+            assertTrue(reply.closed)
+        }
+    }
+
+    @Test
+    fun distinguishesTrustAuthenticationAndProtocolFailures() {
+        val invalidCert = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { throw SSLHandshakeException("fixture") }.discover()
+        }
+        assertEquals(ReaderApiProblem.TLS, invalidCert.problem)
+        val auth = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { Reply(401, "") }.discover()
+        }
+        assertEquals(ReaderApiProblem.AUTHENTICATION, auth.problem)
+        for (response in listOf(
+            Reply(404, ""), Reply(200, capabilities(version = 2)),
+            Reply(200, capabilities(), mime = "text/html"), Reply(200, " ".repeat(65_537)),
+            Reply(200, capabilities().replace("pcm_s16le", "float")),
+            Reply(200, capabilities().replace("\"apiVersion\":1", "\"apiVersion\":1,\"apiVersion\":1")),
+        )) {
+            val wrong = assertThrows(ReaderApiException::class.java) { ReaderApiV1(origin, null) { response }.discover() }
+            assertEquals(ReaderApiProblem.INCOMPATIBLE, wrong.problem)
+            assertTrue(response.closed)
+        }
+        assertThrows(IllegalArgumentException::class.java) { ReaderApiV1(origin, "token\r\ninjected") }
+    }
+
+    @Test
+    fun offlineCapabilitiesRetainSeparateRecipeAndExactLimits() {
+        val offline = live.dropLast(1).replace("holos-fp32-speaker84-r1", "offline-recipe") +
+            ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
+        val result = ReaderApiV1(origin, "fixture-token") { Reply(200, capabilities(offline = offline)) }.discover()
+        assertEquals("offline-recipe", result.offline?.voice?.recipe)
+        assertEquals(16, result.offline?.maxSegmentsPerBlock)
+        assertEquals(2, result.offline?.cacheVersion)
+        assertEquals(260, result.offline?.pauseMs)
+    }
+
+    @Test fun flashRequiresMatchedPlayAndSaveCatalogsAndExactResponseMetadata() {
+        val offline = live.dropLast(1) +
+            ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
+        val plus = live.dropLast(1).replace("24000", "48000").replace("holos-fp32-speaker84-r1", "flash-live") +
+            ""","model":"holos","addons":["flashsr"]}"""
+        val save = plus.replace("flash-live", "flash-offline")
+        fun body(offlineAddons: String) = capabilities(offline = offline).dropLast(1) +
+            ""","audioAddons":{"version":1,"live":[$plus],"offline":$offlineAddons}}"""
+        val caps = ReaderApiV1(origin, null) { Reply(200, body("[$save]")) }.discover()
+        val flash = checkNotNull(caps.flashSr)
+        assertEquals("flash-offline", flash.offlineRecipe)
+        assertNull(ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover().flashSr)
+        val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
+            textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
+        assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, flashSr = flash) {})
+        val body = reply.sent.toString("UTF-8")
+        assertTrue(body.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"flash-live""""))
+        assertFalse(body.contains("Було 12."))
+        val missing = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
+            textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { missing }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, flashSr = flash) { error("Unexpected fallback") }
+        }.problem)
+    }
+
+    @Test fun jointFlashLiveRequiresVersionedVoiceRecipeAnd48kFromBothDirectories() {
+        val offline = live.dropLast(1) +
+            ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
+        val dry = live.dropLast(1).replace("holos-fp32-speaker84-r1", "dry-live") + ""","model":"holos"}"""
+        val wet = dry.replace("24000", "48000").replace("dry-live", "wet-live")
+        val dryAlt = dry.replace("holos-uk", "alt").replace("dry-live", "alt-dry")
+        val wetAlt = wet.replace("holos-uk", "alt").replace("wet-live", "alt-wet")
+        fun response(combined: String) = capabilities(offline = offline).dropLast(1) +
+            ""","adaptiveVoices":{"version":1,"live":[$dry,$dryAlt],"offline":[$dry,$dryAlt],"offlineRecipe":"dry-save","audioAddons":$combined}}"""
+        val profile = """{"addons":["flashsr"],"live":[$wet,$wetAlt],"offline":[$wet,$wetAlt],"offlineRecipe":"wet-save"}"""
+        val caps = ReaderApiV1(origin, null) { Reply(200, response("[$profile]")) }.discover()
+        val combo = ReaderFlashSrProfile.fromCombined(checkNotNull(caps.adaptiveFlashSr?.choices()?.plan(List(3) { "alt" })))
+        assertNull(caps.flashSr)
+        val pcm = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "alt-wet",
+            textMode = READER_PREPARED_TEXT_MODE, voice = "alt", pcmRate = 48000, addons = "flashsr")
+        assertTrue(ReaderApiV1(origin, null) { pcm }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, flashSr = combo) {})
+        val wire = pcm.sent.toString("UTF-8")
+        assertTrue(wire.contains(""""adaptiveVoiceVersion":1,"audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"alt-wet""""))
+        assertTrue(wire.contains(""""voice":"alt""""))
+        assertFalse(wire.contains("Було 12."))
+        for ((rate, voice, addons) in listOf(Triple(24000, "alt", "flashsr"), Triple(48000, "holos-uk", "flashsr"),
+            Triple(48000, "alt", ""))) {
+            val wrong = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "alt-wet",
+                textMode = READER_PREPARED_TEXT_MODE, voice = voice, pcmRate = rate, addons = addons)
+            assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { wrong }.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(),
+                    { it }, { true }, { true }, flashSr = combo) { error("Unexpected PCM") }
+            }.problem)
+        }
+        for (invalid in listOf("[$profile,$profile]", "[${profile.replace("48000", "24000")}]")) {
+            val noJoint = ReaderApiV1(origin, null) { Reply(200, response(invalid)) }.discover()
+            assertNotNull(noJoint.adaptive)
+            assertNull(noJoint.adaptiveFlashSr)
+            assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { error("Unexpected request with unverified combination") }.streamBlock(
+                    noJoint, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }, flashSr = combo) {}
+            }
+        }
+    }
+
+    @Test
+    fun adaptiveSingleAlternateUsesExplicitVoiceAndRecipeAndNeverFallsBackOnBadEcho() {
+        val base = ReaderVoice("holos-uk", "base-r1", "ort-cpu", 24000, true)
+        val alt = ReaderVoice("alt", "alt-r1", "ort-cpu", 24000, true)
+        val voices = listOf(base, alt).associateBy(ReaderVoice::voice)
+        val catalog = ReaderAdaptiveCatalog(voices, voices, "offline-r1")
+        val caps = ReaderCapabilities(2000, base, null, catalog)
+        val plan = checkNotNull(catalog.choices()?.plan(List(3) { "alt" }))
+        val response = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = alt.recipe,
+            textMode = READER_PREPARED_TEXT_MODE, voice = alt.voice)
+        var requests = 0
+        val client = ReaderApiV1(origin, null) { requests++; response }
+        assertTrue(client.streamBlock(caps, "Оповідач 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, plan) {})
+        val wire = response.sent.toString("UTF-8")
+        assertTrue(wire.contains("\"voice\":\"alt\""))
+        assertTrue(wire.contains("\"recipe\":\"alt-r1\""))
+        assertTrue(wire.contains("\"adaptiveVoiceVersion\":1"))
+        assertFalse(wire.contains("Оповідач 12."))
+        val mismatched = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = alt.recipe,
+            textMode = READER_PREPARED_TEXT_MODE, voice = base.voice)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { mismatched }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, plan) { error("No mismatched PCM") }
+        }.problem)
+        assertEquals(ReaderApiProblem.ADAPTIVE_UNAVAILABLE, assertThrows(ReaderApiException::class.java) {
+            client.streamBlock(caps.copy(adaptive = null), "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, plan) { error("No legacy fallback") }
+        }.problem)
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun postsOnlyWithConsentAndKeepsPcmOrderAcrossOddReadBoundaries() {
+        val reply = pcmReply(byteArrayOf(0, -128, 0, 0, -1, 127))
+        val voice = ReaderVoice("fixture", "recipe", "cpu", 24_000, acceptsPreparedText = true)
+        val caps = ReaderCapabilities(2000, voice, null)
+        var calls = 0
+        val api = ReaderApiV1(origin, "fixture-token") { url ->
+            assertEquals("/v1/synthesize", url.path)
+            calls++
+            reply
+        }
+        val samples = mutableListOf<Float>()
+        assertThrows(IllegalStateException::class.java) {
+            api.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { false }) { error("Unexpected PCM") }
+        }
+        assertEquals(0, calls)
+        api.streamBlock(caps, "Рядок \"цитата\".", 1.25f, ReaderRequestCancellation(), { it }, { true }, { true }) { samples.addAll(it.toList()) }
+        assertEquals("POST", reply.requestMethod)
+        assertFalse(reply.instanceFollowRedirects)
+        assertEquals(listOf(-1f, 0f, 32767 / 32768f), samples)
+        assertEquals("""{"text":"Рядок цитата.","voice":"fixture","speed":1.25,"textMode":"$READER_PREPARED_TEXT_MODE"}""", reply.sent.toString("UTF-8"))
+    }
+
+    @Test
+    fun liveBlockSendsUkrainianNumbersDatesRanksAndLocalStress() {
+        val reply = pcmReply(byteArrayOf(1, 2))
+        val caps = ReaderCapabilities(2000, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
+        val overrides = UserStressOverrides().apply { loadFromText("замок=Замо+к") }
+        val stressifier = UkrainianStressifier(null, overrides)
+        val api = ReaderApiV1(origin, null) { reply }
+        var samples = 0
+        assertTrue(api.streamBlock(
+            caps, "ранг IV, ранг FF. 11% — 21:00. 22.08.2025. За+мок.", 1f,
+            ReaderRequestCancellation(), stressifier::stressify, { true }, { true },
+        ) { samples += it.size })
+        assertEquals(1, samples)
+        val normalized = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
+            "двадцять другого серпня дві тисячі двадцять п'ятого року. За́мок."
+        val expected = stressifier.stressify(normalized)
+        assertTrue(expected.contains("Замо́к."))
+        assertEquals(
+            """{"text":${readerJsonQuote(expected)},"voice":"holos-uk","speed":1.0,"textMode":"$READER_PREPARED_TEXT_MODE"}""",
+            reply.sent.toString("UTF-8"),
+        )
+    }
+
+    @Test
+    fun liveBlockSplitsAfterNormalizationAndStopsBeforeNextRequest() {
+        val caps = ReaderCapabilities(32, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
+        val replies = mutableListOf<Reply>()
+        val api = ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2)).also(replies::add) }
+        assertFalse(api.streamBlock(
+            caps, "22.08.2025. Наступне речення.", 1f, ReaderRequestCancellation(), { it },
+            { replies.isEmpty() }, { true },
+        ) {})
+        assertEquals(1, replies.size)
+        assertTrue(replies.single().sent.toString("UTF-8").contains("двадцять другого серпня"))
+        assertTrue(api.streamBlock(caps, "* * *", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {})
+        assertEquals(1, replies.size)
+    }
+
+    @Test
+    fun neverPostsOnMissingPreparedCapabilityOrFailedPreparation() {
+        val voice = ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true)
+        val api = ReaderApiV1(origin, null) { throw AssertionError("No connection expected") }
+        fun invoke(mode: Boolean, stressify: (String) -> String) =
+            assertThrows(ReaderApiException::class.java) {
+                api.streamBlock(
+                    ReaderCapabilities(2000, voice.copy(acceptsPreparedText = mode), null),
+                    "Ранг A.", 1f, ReaderRequestCancellation(), stressify, { true }, { true },
+                ) {}
+            }
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, invoke(false) {
+            throw AssertionError("Do not prepare unsupported input")
+        }.problem)
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, invoke(true) { error("Dictionary failure") }.problem)
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, invoke(true) { "Лишилася цифра ٢." }.problem)
+    }
+
+    @Test
+    fun liveReplyWithoutPreparedEchoDeliversNoAudioAndDoesNotRetry() {
+        val caps = ReaderCapabilities(2000, ReaderVoice("holos-uk", "recipe", "cpu", 24_000, true), null)
+        var requests = 0
+        val api = ReaderApiV1(origin, null) { requests++; pcmReply(byteArrayOf(1, 2), textMode = null) }
+        val error = assertThrows(ReaderApiException::class.java) {
+            api.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {
+                throw AssertionError("No playback before verifying the mode")
+            }
+        }
+        assertEquals(ReaderApiProblem.PREPARED_UNAVAILABLE, error.problem)
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun truncatedOrIncompatiblePcmCannotCompleteAndCancelledStreamsStopDelivering() {
+        val caps = ReaderCapabilities(2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, acceptsPreparedText = true), null)
+        val truncated = pcmReply(byteArrayOf(1, 2, 3))
+        val incompatible = pcmReply(byteArrayOf(1, 2), recipe = "different")
+        for (reply in listOf(truncated, incompatible)) {
+            val error = assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Абзац.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }) {}
+            }
+            assertEquals(ReaderApiProblem.INCOMPATIBLE, error.problem)
+        }
+        var cancel = false
+        var chunks = 0
+        assertThrows(InterruptedIOException::class.java) {
+            ReaderApiV1(origin, null) { pcmReply(byteArrayOf(1, 2, 3, 4, 5, 6)) }.streamBlock(
+                caps, "Абзац.", 1f, ReaderRequestCancellation { cancel }, { it }, { true }, { true },
+            ) {
+                chunks++
+                cancel = true
+            }
+        }
+        assertEquals(1, chunks)
+    }
+
+    private fun pcmReply(pcm: ByteArray, recipe: String = "recipe", textMode: String? = READER_PREPARED_TEXT_MODE) = Reply(
+        200, "", mime = "audio/pcm", pcm = pcm, recipe = recipe, textMode = textMode,
+    )
+
+    private fun capabilities(version: Int = 1, offline: String = "null") =
+        """{"apiVersion":$version,"maxTextCodePoints":2000,"live":$live,"offline":$offline}"""
+
+    private class Reply(
+        private val status: Int,
+        private val body: String,
+        private val mime: String = "application/json; charset=utf-8",
+        private val location: String? = null,
+        private val pcm: ByteArray? = null,
+        private val recipe: String? = null,
+        private val textMode: String? = null,
+        private val voice: String? = null,
+        private val pcmRate: Int = 24000,
+        private val addons: String? = null,
+    ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
+        var closed = false
+        override fun getResponseCode() = status
+        val sent = ByteArrayOutputStream()
+        override fun getOutputStream() = sent
+        override fun getInputStream() = object : ByteArrayInputStream(pcm ?: body.toByteArray()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int =
+                super.read(b, off, if (pcm == null) len else minOf(3, len))
+        }
+        override fun getHeaderField(name: String) = when (name) {
+            "Content-Type" -> mime
+            "Location" -> location
+            "X-Holos-Audio-Format" -> "pcm_s16le"
+            "X-Holos-Sample-Rate" -> pcmRate.toString()
+            "X-Holos-Channels" -> "1"
+            "X-Holos-Recipe" -> recipe
+            "X-Holos-Text-Mode" -> textMode
+            "X-Holos-Voice" -> voice
+            "X-Holos-Audio-Addons" -> addons
+            else -> null
+        }
+        override fun connect() = Unit
+        override fun disconnect() { closed = true }
+        override fun usingProxy() = false
+        override fun getCipherSuite() = "fixture"
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate>? = null
+    }
+}

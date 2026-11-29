@@ -79,4 +79,30 @@ class ContextualStressHookTest {
         assertTrue(invoked)
         assertTrue(out.contains("за́мок"))
     }
+
+    @Test
+    fun composedGraveDoesNotTurnTheRemainderIntoASeparateWordOrLoseUserOverride() {
+        val dictionary = StressDictionaryLookup { error("An author-marked word must bypass automatic stress: $it") }
+        val raw = "Ве\u0300ликого при\u0300годи."
+        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC)
+        assertTrue(normalized.contains('ѐ') || normalized.contains('ѝ') || normalized.contains('Ѐ'))
+        assertEquals(raw, UkrainianStressifier(dictionary).stressify(normalized))
+        val overrides = UserStressOverrides().apply { loadFromText("великого=велико́го\nпригоди=приго́ди") }
+        assertEquals("велико́го приго́ди.", UkrainianStressifier(dictionary, overrides).stressify(normalized))
+    }
+
+    @Test
+    fun onePreparedOperationRetainsPhraseAndWordOverridesAfterEditing() {
+        val overrides = UserStressOverrides().apply {
+            loadFromText("замок=замо́к\nстарий сад=ста́рий са́д")
+        }
+        val original = UkrainianStressifier(homographDict, overrides)
+        val beforeEdit = original.withoutContextualResolver()
+        val line = "замок. старий сад."
+        val expectedBefore = beforeEdit.stressify(line)
+        assertEquals("замо́к. ста́рий са́д.", expectedBefore)
+        overrides.loadFromText("замок=за́мок\nстарий сад=стари́й са́д")
+        assertEquals(expectedBefore, beforeEdit.stressify(line))
+        assertEquals("за́мок. стари́й са́д.", original.withoutContextualResolver().stressify(line))
+    }
 }

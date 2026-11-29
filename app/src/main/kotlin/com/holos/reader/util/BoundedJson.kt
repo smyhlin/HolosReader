@@ -1,24 +1,24 @@
-package com.holos.reader.opds
+package com.holos.reader.util
 
 import java.math.BigDecimal
 
-/** Small, bounded JSON reader shared by the OPDS parser on Android and the JVM.
+/** Small, bounded JSON reader usable on Android and the JVM.
  * No permissive JavaScript syntax, duplicate keys, or platform org.json stubs.
  */
-internal class OpdsJson(private val text: String) {
+internal class BoundedJson(private val text: String) {
     private var offset = 0
     private var values = 0
 
     fun read(): Map<String, Any?> {
         val value = value(0)
         whitespace()
-        require(offset == text.length) { "Trailing OPDS JSON content" }
+        require(offset == text.length) { "Trailing JSON content" }
         @Suppress("UNCHECKED_CAST")
-        return value as? Map<String, Any?> ?: throw IllegalArgumentException("Expected an OPDS JSON object")
+        return value as? Map<String, Any?> ?: throw IllegalArgumentException("Expected an JSON object")
     }
 
     private fun value(depth: Int): Any? {
-        require(depth <= 32 && ++values <= 20_000) { "OPDS JSON exceeds structural limits" }
+        require(depth <= 32 && ++values <= 20_000) { "JSON exceeds structural limits" }
         whitespace()
         return when (peek()) {
             '{' -> {
@@ -29,13 +29,13 @@ internal class OpdsJson(private val text: String) {
                     do {
                         whitespace()
                         val key = string()
-                        require(!result.containsKey(key)) { "Duplicate OPDS JSON property" }
+                        require(!result.containsKey(key)) { "Duplicate JSON property" }
                         whitespace()
                         require(take(':')) { "Expected a JSON property value" }
                         result[key] = value(depth + 1)
                         whitespace()
                     } while (take(','))
-                    require(take('}')) { "Unclosed OPDS JSON object" }
+                    require(take('}')) { "Unclosed JSON object" }
                 }
                 result
             }
@@ -48,7 +48,7 @@ internal class OpdsJson(private val text: String) {
                         result += value(depth + 1)
                         whitespace()
                     } while (take(','))
-                    require(take(']')) { "Unclosed OPDS JSON array" }
+                    require(take(']')) { "Unclosed JSON array" }
                 }
                 result
             }
@@ -57,7 +57,7 @@ internal class OpdsJson(private val text: String) {
             'f' -> literal("false", false)
             'n' -> literal("null", null)
             '-', in '0'..'9' -> number()
-            else -> throw IllegalArgumentException("Invalid OPDS JSON value")
+            else -> throw IllegalArgumentException("Invalid JSON value")
         }
     }
 
@@ -103,7 +103,7 @@ internal class OpdsJson(private val text: String) {
                 }
             }
         }
-        throw IllegalArgumentException("Unclosed OPDS JSON string")
+        throw IllegalArgumentException("Unclosed JSON string")
     }
 
     private fun number(): BigDecimal {
@@ -122,7 +122,7 @@ internal class OpdsJson(private val text: String) {
             require(peek() in '0'..'9') { "Invalid JSON exponent" }
             while (peek() in '0'..'9') offset++
         }
-        require(offset - start <= 128) { "OPDS JSON number is too long" }
+        require(offset - start <= 128) { "JSON number is too long" }
         return text.substring(start, offset).toBigDecimal()
     }
 

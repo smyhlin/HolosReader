@@ -67,7 +67,8 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("model_download_notification_permission_asked", false)
         set(value) = prefs.edit().putBoolean("model_download_notification_permission_asked", value).apply()
 
-    var firstLaunchModelPromptShown: Boolean
+    // Reuse the old model-prompt key so upgrades do not repeat onboarding.
+    var firstLaunchNarrationChoiceHandled: Boolean
         get() = prefs.getBoolean("first_launch_model_prompt_shown", false)
         set(v) = prefs.edit().putBoolean("first_launch_model_prompt_shown", v).apply()
 

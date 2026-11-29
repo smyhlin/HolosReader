@@ -7,6 +7,7 @@
         <exclude domain="file" path="offline_chapters/" />
         <exclude domain="file" path="uk_stress_v2.bin" />
         <exclude domain="file" path="accentor-lite.onnx" />
+        <exclude domain="sharedpref" path="reader_server.xml" />
         <exclude domain="external" path="." />
     </cloud-backup>
     <device-transfer>
@@ -14,6 +15,7 @@
         <exclude domain="file" path="offline_chapters/" />
         <exclude domain="file" path="uk_stress_v2.bin" />
         <exclude domain="file" path="accentor-lite.onnx" />
+        <exclude domain="sharedpref" path="reader_server.xml" />
         <exclude domain="external" path="." />
     </device-transfer>
 </data-extraction-rules>
