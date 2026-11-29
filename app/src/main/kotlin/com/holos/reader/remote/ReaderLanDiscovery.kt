@@ -14,6 +14,13 @@ import java.nio.charset.CodingErrorAction
 
 internal const val READER_DNS_SD_TYPE = "_holosreader._tcp."
 
+// Legacy Android returns "._holosreader._tcp" for resolved records; API revisions may
+// retain the trailing dot or local DNS-SD domain. Accept only this specific service.
+internal fun isReaderDnsSdType(type: String): Boolean {
+    val service = type.trimEnd('.').removePrefix(".").removeSuffix(".local")
+    return service.equals(READER_DNS_SD_TYPE.removeSuffix("."), ignoreCase = true)
+}
+
 internal data class ReaderLanCandidate(val name: String, val origin: ReaderOrigin)
 
 private fun Map<String, ByteArray>.text(key: String): String? = this[key]?.let { bytes ->
@@ -30,7 +37,7 @@ internal fun readerLanCandidates(
     attributes: Map<String, ByteArray>,
     addresses: List<InetAddress>,
 ): List<ReaderLanCandidate> {
-    if (type.trimEnd('.') != READER_DNS_SD_TYPE.trimEnd('.') || port !in 1..65535 ||
+    if (!isReaderDnsSdType(type) || port !in 1..65535 ||
         attributes.text("api") != "1") return emptyList()
     val label = name.filter { c -> !Character.isISOControl(c) && Character.getType(c) != Character.FORMAT.toInt() }
         .trim().take(64).ifEmpty { "Holos Reader" }
@@ -80,7 +87,7 @@ internal class ReaderLanDiscovery(
         override fun onServiceLost(service: NsdServiceInfo) { }
         override fun onServiceFound(service: NsdServiceInfo) {
             main.post {
-                if (stopped || service.serviceType.trimEnd('.') != READER_DNS_SD_TYPE.trimEnd('.') ||
+                if (stopped || !isReaderDnsSdType(service.serviceType) ||
                     names.size >= 32 || !names.add(service.serviceName)
                 ) return@post
                 queue.addLast(service)
