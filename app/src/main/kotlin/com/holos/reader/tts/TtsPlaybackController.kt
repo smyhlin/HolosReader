@@ -1059,18 +1059,23 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             var firstWrite = true
             var lastTrackSample = 0L
             var emptySince = 0L
+            val framePosition = AudioTrackFramePosition()
+
+            fun readPlaybackPosition(): Long = synchronized(trackLock) {
+                framePosition.update(track.playbackHeadPosition)
+            }
 
             fun sampleTrack(blockIndex: Int, consumerPendingFrames: Int): Long {
                 if (!TtsDiagnostics.ENABLED) return -1L
                 val now = TtsDiagnostics.now()
                 if (lastTrackSample != 0L && now - lastTrackSample < 250_000_000L) return -1L
                 lastTrackSample = now
-                val played = try { track.playbackHeadPosition } catch (_: Exception) { null }
-                val queued = played?.let { audioTrackQueuedFramesEstimate(totalFramesWritten, it) } ?: -1L
+                val played = try { readPlaybackPosition() } catch (_: Exception) { null }
+                val queued = played?.let { audioTrackQueuedFramesEstimate(totalFramesWritten, it.toInt()) } ?: -1L
                 val packets = queue.toTypedArray()
                 val queuedPcm = packets.sumOf { if (it is Packet.Audio) it.samples.size.toLong() else 0L }
                 TtsDiagnostics.trackSample(
-                    blockIndex, sampleRate, totalFramesWritten, played?.toLong()?.and(0xFFFF_FFFFL) ?: -1L,
+                    blockIndex, sampleRate, totalFramesWritten, played ?: -1L,
                     queued, packets.size, queuedPcm, consumerPendingFrames,
                 )
                 val count = try { track.underrunCount } catch (_: Exception) { lastLoggedUnderruns }
@@ -1094,7 +1099,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     synchronized(trackLock) {
                         if (currentTrack === track) {
                             playedFrames = try {
-                                track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                readPlaybackPosition()
                             } catch (_: Exception) {
                                 -1L
                             }
@@ -1159,7 +1164,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     track.playState != AudioTrack.PLAYSTATE_PLAYING
                 ) return@synchronized false
                 val played = try {
-                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    readPlaybackPosition()
                 } catch (_: Exception) {
                     return@synchronized false
                 }
@@ -1349,7 +1354,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             val underruns = try { track.underrunCount } catch (_: Throwable) { legacyUnderruns }
                             val underrunDelta = (underruns - legacyUnderruns).coerceAtLeast(0)
                             legacyUnderruns = underruns
-                            val played = try { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Throwable) { 0L }
+                            val played = try { readPlaybackPosition() } catch (_: Throwable) { 0L }
                             val queuedSamples = (producedSamplesAtomic.get() - played).coerceAtLeast(0L)
                             val queuedSec = queuedSamples.toDouble() / sampleRate.coerceAtLeast(1).toDouble()
                             Log.i(
@@ -1394,7 +1399,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (!isCurrent(gen, sessionCancel)) break
                         ensureTrackStarted()
                         val pos = synchronized(trackLock) {
-                            if (currentTrack !== track) -1L else (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
+                            if (currentTrack !== track) -1L else readPlaybackPosition()
                         }
                         if (pos < 0L || pos >= targetEnd) break
                         if (pos == lastPos) {
