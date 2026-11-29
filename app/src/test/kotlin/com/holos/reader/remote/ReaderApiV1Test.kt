@@ -159,6 +159,47 @@ class ReaderApiV1Test {
         }.problem)
     }
 
+    @Test fun jointFlashLiveRequiresVersionedVoiceRecipeAnd48kFromBothDirectories() {
+        val offline = live.dropLast(1) +
+            ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
+        val dry = live.dropLast(1).replace("holos-fp32-speaker84-r1", "dry-live") + ""","model":"holos"}"""
+        val wet = dry.replace("24000", "48000").replace("dry-live", "wet-live")
+        val dryAlt = dry.replace("holos-uk", "alt").replace("dry-live", "alt-dry")
+        val wetAlt = wet.replace("holos-uk", "alt").replace("wet-live", "alt-wet")
+        fun response(combined: String) = capabilities(offline = offline).dropLast(1) +
+            ""","adaptiveVoices":{"version":1,"live":[$dry,$dryAlt],"offline":[$dry,$dryAlt],"offlineRecipe":"dry-save","audioAddons":$combined}}"""
+        val profile = """{"addons":["flashsr"],"live":[$wet,$wetAlt],"offline":[$wet,$wetAlt],"offlineRecipe":"wet-save"}"""
+        val caps = ReaderApiV1(origin, null) { Reply(200, response("[$profile]")) }.discover()
+        val combo = ReaderFlashSrProfile.fromCombined(checkNotNull(caps.adaptiveFlashSr?.choices()?.plan(List(3) { "alt" })))
+        assertNull(caps.flashSr)
+        val pcm = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "alt-wet",
+            textMode = READER_PREPARED_TEXT_MODE, voice = "alt", pcmRate = 48000, addons = "flashsr")
+        assertTrue(ReaderApiV1(origin, null) { pcm }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, flashSr = combo) {})
+        val wire = pcm.sent.toString("UTF-8")
+        assertTrue(wire.contains(""""adaptiveVoiceVersion":1,"audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"alt-wet""""))
+        assertTrue(wire.contains(""""voice":"alt""""))
+        assertFalse(wire.contains("Було 12."))
+        for ((rate, voice, addons) in listOf(Triple(24000, "alt", "flashsr"), Triple(48000, "holos-uk", "flashsr"),
+            Triple(48000, "alt", ""))) {
+            val wrong = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "alt-wet",
+                textMode = READER_PREPARED_TEXT_MODE, voice = voice, pcmRate = rate, addons = addons)
+            assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { wrong }.streamBlock(caps, "Тест.", 1f, ReaderRequestCancellation(),
+                    { it }, { true }, { true }, flashSr = combo) { error("Unexpected PCM") }
+            }.problem)
+        }
+        for (invalid in listOf("[$profile,$profile]", "[${profile.replace("48000", "24000")}]")) {
+            val noJoint = ReaderApiV1(origin, null) { Reply(200, response(invalid)) }.discover()
+            assertNotNull(noJoint.adaptive)
+            assertNull(noJoint.adaptiveFlashSr)
+            assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, null) { error("Unexpected request with unverified combination") }.streamBlock(
+                    noJoint, "Тест.", 1f, ReaderRequestCancellation(), { it }, { true }, { true }, flashSr = combo) {}
+            }
+        }
+    }
+
     @Test
     fun adaptiveSingleAlternateUsesExplicitVoiceAndRecipeAndNeverFallsBackOnBadEcho() {
         val base = ReaderVoice("holos-uk", "base-r1", "ort-cpu", 24000, true)

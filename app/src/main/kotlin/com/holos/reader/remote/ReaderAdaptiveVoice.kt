@@ -85,12 +85,13 @@ internal data class ReaderAdaptivePlan(
 
     val cacheFingerprint: String get() = MessageDigest.getInstance("SHA-256").digest(encode().toByteArray(Charsets.US_ASCII)).readerHex()
 
-    fun verify(caps: ReaderCapabilities, offline: Boolean) {
-        val catalog = caps.adaptive ?: throw ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
+    fun verify(caps: ReaderCapabilities, offline: Boolean, flash: Boolean = false) {
+        val catalog = (if (flash) caps.adaptiveFlashSr else caps.adaptive) ?: throw ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
         val entries = if (offline) catalog.offline else catalog.live
         val recipes = if (offline) offlineRecipes else liveRecipes
         val rate = if (offline) offlineRate else liveRate
-        if (offline && (catalog.offlineRecipe != offlineRecipe || caps.offline?.voice?.sampleRate != rate) ||
+        if (offline && (catalog.offlineRecipe != offlineRecipe ||
+                (if (flash) rate != READER_FLASH_SR_RATE else caps.offline?.voice?.sampleRate != rate)) ||
             voiceIds.indices.any { i ->
                 val voice = entries[voiceIds[i]]
                 voice == null || !voice.acceptsPreparedText || voice.recipe != recipes[i] || voice.sampleRate != rate

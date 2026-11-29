@@ -1085,8 +1085,8 @@ class ReaderSettingsActivity : Activity() {
                 )
                 flash != null && !remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled) -> toggleRow(
                     label = flashLabel,
-                    subtitle = tr("48 кГц на сервері для відтворення й збереження; один основний голос.",
-                        "48 kHz on the server for Play and Save; one primary voice."),
+                    subtitle = tr("48 кГц на сервері для відтворення й збереження з вибраними голосами.",
+                        "48 kHz on the server for Play and Save with the selected voices."),
                     initial = remoteSettings.flashSrFor(remote) != null,
                     onChanged = { on ->
                         remoteSettings.setFlashSr(remote, flash.takeIf { on })
@@ -1095,8 +1095,8 @@ class ReaderSettingsActivity : Activity() {
                 )
                 else -> remoteOptionStatus(
                     flashLabel,
-                    if (remoteSettings.overview()?.flashSr != null) tr(
-                        "Серверний FlashSR потребує одного основного голосу.", "Server FlashSR requires the primary single voice.",
+                    if (remoteSettings.overview()?.let { it.flashSr != null || it.flashVoiceCatalog != null } == true) tr(
+                        "Серверний FlashSR недоступний для вибраних голосів.", "Server FlashSR is unavailable with the selected voices.",
                     ) else tr(
                         "Поточне підключення не підтримує цей модуль для озвучення й збереження аудіо.",
                         "This connection does not support this add-on for both playback and Save Audio.",

@@ -2,6 +2,7 @@ package com.holos.reader.remote
 
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.util.BoundedJson
 import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Test
@@ -83,5 +84,38 @@ class ReaderAdaptiveVoiceTest {
         assertThrows(IllegalArgumentException::class.java) {
             ReaderChapterJob(5, blocks, 1f, caps.copy(flashSr = flash), offline, roles, flash) { it }
         }
+    }
+
+    @Test fun combinedSaveUses48kPerVoiceRecipesAndBothImmutableReceipts() {
+        fun wireVoice(base: ReaderVoice) = base.copy(recipe = "flash-" + base.recipe, sampleRate = 48000)
+        val joint = ReaderAdaptiveCatalog(catalog.live.mapValues { wireVoice(it.value) },
+            catalog.offline.mapValues { wireVoice(it.value) }, "combined-save-r1")
+        val selected = checkNotNull(joint.choices()?.plan(listOf("b", "a", "b")))
+        val profile = ReaderFlashSrProfile.fromCombined(selected)
+        assertEquals(profile, ReaderFlashSrProfile.decode(profile.encode()))
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Оповідач 12."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "[СИСТЕМА] Нагорода 3."),
+        )
+        val supported = caps.copy(adaptiveFlashSr = joint)
+        val job = ReaderChapterJob(5, blocks, 1.15f, supported, offline, flashSr = profile) { it }
+        val config = (BoundedJson(job.body.decodeToString()).read()["config"] as Map<*, *>)
+        assertEquals("combined-save-r1", config["recipe"])
+        assertEquals("1", config["adaptiveVoiceVersion"].toString())
+        assertEquals("1", config["audioAddonVersion"].toString())
+        assertEquals(listOf("flashsr"), config["audioAddons"])
+        assertEquals(48000, job.outputSampleRate)
+        assertFalse(job.body.decodeToString().contains("Оповідач 12."))
+        val exact = "holos-adaptive-voice-plan-v1\n5\t0\t0\tb\tflash-save-b\n5\t2\t0\ta\tflash-save-a\n"
+        assertEquals(MessageDigest.getInstance("SHA-256").digest(exact.toByteArray()).readerHex(), job.voicePlanSha256)
+        assertNotEquals(job.requestSha256, job.voicePlanSha256)
+        val alternate = ReaderFlashSrProfile.fromCombined(checkNotNull(joint.choices()?.plan(listOf("b", "b", "b"))))
+        val alternateJob = ReaderChapterJob(5, blocks, 1.15f, supported, offline, flashSr = alternate) { it }
+        assertNotEquals(job.voicePlanSha256, alternateJob.voicePlanSha256)
+        assertNotEquals(profile.encode(), alternate.encode())
+        assertThrows(ReaderApiException::class.java) { profile.verify(caps) }
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")))
+        }.problem)
     }
 }

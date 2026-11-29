@@ -60,7 +60,7 @@ internal class ReaderChapterJob(
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
-    val recipe get() = adaptivePlan?.offlineRecipe ?: flashSr?.offlineRecipe ?: offline.voice.recipe
+    val recipe get() = flashSr?.offlineRecipe ?: adaptivePlan?.offlineRecipe ?: offline.voice.recipe
     val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else offline.voice.sampleRate
     val blockIds = blocks.map { it.index }
     val body: ByteArray
@@ -78,7 +78,7 @@ internal class ReaderChapterJob(
         require(adaptivePlan == null || flashSr == null)
         adaptivePlan?.verify(capabilities, offline = true)
         flashSr?.verify(capabilities)
-        val adaptiveBlocks = adaptivePlan?.let { plan ->
+        val adaptiveBlocks = (flashSr?.combinedPlan ?: adaptivePlan)?.let { plan ->
             blocks.map { block ->
                 val segments = plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
@@ -88,10 +88,9 @@ internal class ReaderChapterJob(
         }
         voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
         body = buildString {
-            val mode = when {
-                adaptiveBlocks != null -> ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION"""
-                flashSr != null -> ""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]"""
-                else -> ""
+            val mode = buildString {
+                if (adaptiveBlocks != null) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
+                if (flashSr != null) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
             }
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
