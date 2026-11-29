@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
@@ -18,7 +19,7 @@ import com.holos.reader.tts.ReaderTheme
 internal class ReaderServerDialog(private val activity: Activity, private val theme: ReaderTheme) {
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
-    fun show() {
+    fun show(onDismiss: (() -> Unit)? = null) {
         val settings = ReaderServerSettings(activity)
         val saved = settings.configured()
         val address = EditText(activity).apply {
@@ -87,14 +88,17 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         val dialog = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(activity, theme)
                 .setTitle(tr("Сервер озвучення", "Narration server"))
-                .setView(form)
+                .setView(ScrollView(activity).apply { addView(form) })
                 .setPositiveButton(tr("Перевірити й зберегти", "Test and save"), null)
                 .setNeutralButton(tr("Видалити", "Remove")) { _, _ -> settings.remove() }
                 .setNegativeButton(tr("Закрити", "Close"), null),
             theme,
         )
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = saved != null
-        dialog.setOnDismissListener { worker?.interrupt() }
+        dialog.setOnDismissListener {
+            worker?.interrupt()
+            onDismiss?.invoke()
+        }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val origin = try {
                 ReaderOrigin.parse(address.text.toString())
