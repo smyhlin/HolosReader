@@ -520,6 +520,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             val blockSynthStartMs = SystemClock.elapsedRealtime()
                             if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(i)
                             val pacing = liveEmotion?.readyEmotion(block.text)
+                            if (TtsDiagnostics.ENABLED && liveEmotion != null) {
+                                val decision = pacing?.id?.toLong() ?: if (liveEmotion.isUnavailable()) -2L else -1L
+                                val effectiveSpeed = HolosSafeSynthesizer.paceSpeed(speed, pacing)
+                                TtsDiagnostics.event(TtsTraceStage.EMOTION_PACING, i, a = decision,
+                                    b = (effectiveSpeed * 1000).toLong(),
+                                    c = (pacing?.pauseMs ?: HolosSafeSynthesizer.INTER_SENTENCE_PAUSE_MS).toLong())
+                            }
                             if (liveEmotion != null && !roleEngines.hasHolos) {
                                 val loopStart = abLoopStart
                                 val loopEnd = abLoopEnd

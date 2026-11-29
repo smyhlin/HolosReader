@@ -143,9 +143,8 @@ class ModelDownloadService : Service() {
                     task.cancellation.complete {
                         when (addon) {
                             OnnxAddonId.FLASH_SR -> prefs.flashSrEnabled = true
-                            OnnxAddonId.UK_EMOTION -> prefs.emotionPacingEnabled = true
                             OnnxAddonId.CONTEXTUAL_STRESS -> prefs.contextualStressEnabled = true
-                            OnnxAddonId.VOICE_ENCODER -> Unit
+                            OnnxAddonId.UK_EMOTION, OnnxAddonId.VOICE_ENCODER -> Unit
                         }
                         HolosEngineHolder.resetAddons()
                     }

@@ -23,6 +23,8 @@ internal class LiveEmotionPacing(
             if (closed.get() || cancelled()) null else cache[text]
         }
 
+    fun isUnavailable(): Boolean = unavailable.get()
+
     fun prefetchNext(
         blocks: List<ReaderBlock>,
         currentIndex: Int,
