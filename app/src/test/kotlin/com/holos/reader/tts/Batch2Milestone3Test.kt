@@ -21,7 +21,7 @@ class Batch2Milestone3Test {
         val blocks = EpubStreamingParser.parseHtmlToRichBlocks(html)
         assertEquals(listOf(0, 2), NarrationPlan.spokenBlockIds(blocks))
 
-        val dir = createTempDir("holos_b2m3_")
+        val dir = java.nio.file.Files.createTempDirectory("holos_b2m3_").toFile()
         try {
             val wav = File(dir, "ch.wav")
             val tmp = File(dir, "ch.wav.part")

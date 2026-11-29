@@ -1688,11 +1688,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             emotionActiveOverride: Boolean? = null,
             contextualStressActiveOverride: Boolean? = null,
             voicePlan: AdaptiveVoicePlan = AdaptiveVoicePlan.capture(context, prefs),
+            runtimeRevisionOverride: String? = null,
         ): AudioCacheRecipe.ResolvedSynthesisSnapshot {
             val appCtx = context.applicationContext
             val requestedModel = prefs.selectedTtsModelId
             val effectiveModel = effectiveModelOverride
-                ?: if (HolosModelManager.isModelReady(appCtx, requestedModel)) requestedModel
+                ?: if (LiteRtBundle.canSelect(appCtx, prefs, requestedModel) || HolosModelManager.isModelReady(appCtx, requestedModel)) requestedModel
                 else HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: requestedModel
 
             val isHolosFamily = effectiveModel != TtsModelId.SUPERTONIC_3 ||
@@ -1739,7 +1740,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 val voice = assignment.voice
                 "${role.name}:${assignment.model.id}:${voice.length}:$voice:${voiceFp(voice)}"
             }
-            return snapshot.copy(recipe = snapshot.recipe.copy(adaptiveRoleAssignments = roleIdentity))
+            val runtime = runtimeRevisionOverride ?: LiteRtBundle.CACHE_REVISION.takeIf {
+                LiteRtBundle.canSelect(appCtx, prefs, effectiveModel) ||
+                    voicePlan.assignments.values.any { LiteRtBundle.canSelect(appCtx, prefs, it.model) }
+            }.orEmpty()
+            return snapshot.copy(recipe = snapshot.recipe.copy(adaptiveRoleAssignments = roleIdentity, runtimeRevision = runtime))
         }
 
         fun offlineChapterFile(context: Context, bookId: String, chapterIndex: Int, recipe: AudioCacheRecipe): File {

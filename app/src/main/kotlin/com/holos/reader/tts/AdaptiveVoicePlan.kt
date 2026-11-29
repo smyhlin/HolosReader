@@ -37,6 +37,10 @@ internal class AdaptiveEngineSet private constructor(
     val hasHolos: Boolean = primary is HolosTtsEngine.Holos ||
         alternates.values.any { it.engine is HolosTtsEngine.Holos }
 
+    val runtimeRevision: String = VoiceRole.entries.mapNotNull { role ->
+        (route(role).engine as? HolosTtsEngine.Holos)?.runtime?.cacheRevision?.takeIf(String::isNotEmpty)
+    }.distinct().joinToString(",")
+
     fun outputRate(flashActive: Boolean): Int =
         if (flashActive || alternates.values.any { it.engine.sampleRate != primary.sampleRate }) FlashSrOnnx.OUTPUT_RATE
         else primary.sampleRate

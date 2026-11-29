@@ -12,7 +12,7 @@ import java.util.zip.ZipOutputStream
 class Batch2Milestone1Test {
 
     private fun writeEpub(entries: Map<String, String>): File {
-        val f = createTempFile("holos_b2m1_", ".epub")
+        val f = java.io.File.createTempFile("holos_b2m1_", ".epub")
         ZipOutputStream(f.outputStream()).use { zos ->
             zos.putNextEntry(ZipEntry("META-INF/container.xml"))
             zos.write("""<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="Book/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray())

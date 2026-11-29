@@ -4,7 +4,6 @@ import com.holos.reader.g2p.SentenceSplitter
 import com.holos.reader.g2p.UkrainianIpa
 import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UkrainianTextNormalizer
-import com.holos.tts.HolosOnnx
 import com.holos.tts.FlashSrOnnx
 import com.holos.tts.SupertonicOnnx
 import com.holos.tts.UkrainianEmotion
@@ -49,7 +48,7 @@ object HolosSafeSynthesizer {
         val outputRate = if (flashSr != null && engine is HolosTtsEngine.Holos) FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
         when (engine) {
             is HolosTtsEngine.Holos -> synthesizeHolos(
-                engine = engine.onnx,
+                engine = engine.runtime,
                 stressifier = stressifier,
                 rawParagraph = rawParagraph,
                 voice = voice,
@@ -131,7 +130,7 @@ object HolosSafeSynthesizer {
     }
 
     private fun synthesizeHolos(
-        engine: HolosOnnx,
+        engine: HolosSpeechRuntime,
         stressifier: UkrainianStressifier,
         rawParagraph: String,
         voice: String?,
@@ -169,7 +168,7 @@ object HolosSafeSynthesizer {
     }
 
     private fun synthesizeSafeUtterance(
-        engine: HolosOnnx,
+        engine: HolosSpeechRuntime,
         stressifier: UkrainianStressifier,
         text: String,
         voiceName: String?,
@@ -191,10 +190,10 @@ object HolosSafeSynthesizer {
         val encoded = try {
             traceTts(TtsTraceStage.CORE_ENCODE) {
                 if (customVector != null) {
-                    engine.encode(phonemes, customVector, speed = speed)
+                    engine.encode(phonemes, null, customVector, speed)
                 } else {
                     val safeName = voiceName?.takeIf { it in engine.voices } ?: engine.voices.firstOrNull()
-                    engine.encode(phonemes, voice = safeName, speed = speed)
+                    engine.encode(phonemes, safeName, null, speed)
                 }
             }
         } catch (e: IllegalArgumentException) {
@@ -237,11 +236,7 @@ object HolosSafeSynthesizer {
         val streamStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
         var callbackNs = 0L
         try {
-            engine.stream(
-                encoded = encoded,
-                trimSilence = true,
-                isCancelled = { cancelled.get() },
-            ) { audio ->
+            encoded.stream(cancelled::get) { audio ->
                 if (cancelled.get()) return@stream
                 val callbackStarted = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
                 try {

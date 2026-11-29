@@ -40,6 +40,7 @@ object HolosEngineHolder {
     const val EP_NNAPI = "NNAPI"
     const val EP_XNNPACK = "XNNPACK"
     const val EP_CPU = "CPU"
+    const val EP_LITERT = "LiteRT"
 
     private val engineLock = Any()
     private val stressLock = Any()
@@ -366,7 +367,8 @@ object HolosEngineHolder {
         val wantThreads = prefs.cpuThreads
         val wantAccel = prefs.onnxAccelerator
         val wantModel = modelOverride ?: prefs.selectedTtsModelId
-        val effectiveModel = if (HolosModelManager.isModelReady(appCtx, wantModel)) wantModel
+        val useLiteRt = LiteRtBundle.canSelect(appCtx, prefs, wantModel)
+        val effectiveModel = if (useLiteRt || HolosModelManager.isModelReady(appCtx, wantModel)) wantModel
         else if (modelOverride != null) return null
         else HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: return null
         val leaseKey = "${effectiveModel.id}|$wantAccel|$wantThreads"
@@ -374,6 +376,30 @@ object HolosEngineHolder {
         val isAlternate = modelOverride != null && modelOverride != prefs.selectedTtsModelId
         val pool = if (isAlternate) alternateEnginePool else enginePool
         return pool.acquire(leaseKey) {
+            if (useLiteRt) {
+                val lite = runCatching {
+                    HolosTtsEngine.Holos(effectiveModel, LiteRtRuntime.open(appCtx))
+                }.getOrElse { error ->
+                    Log.w(TAG, "LiteRT could not initialize its GPU profile", error)
+                    null
+                }
+                if (lite != null) {
+                    if (!isAlternate) {
+                        synchronized(engineLock) {
+                            engine = lite
+                            loadedThreads = wantThreads
+                            loadedAccelPref = wantAccel
+                            loadedRequestedModel = wantModel
+                        }
+                        activeAccelerator = "LiteRT (CPU + GPU decoder)"
+                    }
+                    return@acquire lite
+                }
+                if (!HolosModelManager.isModelReady(appCtx, effectiveModel)) {
+                    if (!isAlternate) activeAccelerator = "LiteRT unavailable"
+                    return@acquire null
+                }
+            }
             val bundleDir = HolosModelManager.getBundleDir(appCtx, effectiveModel)
             val candidates: List<String> = when (wantAccel) {
                 EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
@@ -394,6 +420,7 @@ object HolosEngineHolder {
                         loadedRequestedModel = wantModel
                     }
                     activeAccelerator = when {
+                        wantAccel == EP_LITERT -> "$ep (LiteRT fallback)"
                         ep == EP_NNAPI -> "NNAPI"
                         ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
                         ep == EP_XNNPACK -> "XNNPACK (SIMD)"

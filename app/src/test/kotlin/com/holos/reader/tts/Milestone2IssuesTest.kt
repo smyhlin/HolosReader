@@ -79,7 +79,7 @@ class Milestone2IssuesTest {
     // Issue #17: Custom voice import derives canonical ID from saved file and avoids silent collision overwrite
     @Test
     fun customVoiceSaveSanitizesHandlesCollisionsAndLoadsBack() {
-        val dir = createTempDir(prefix = "holos_voices_")
+        val dir = java.nio.file.Files.createTempDirectory("holos_voices_").toFile()
         try {
             val vec1 = FloatArray(CustomVoiceLoader.VOICE_DIM) { 0.1f }
             val vec2 = FloatArray(CustomVoiceLoader.VOICE_DIM) { 0.2f }
@@ -109,7 +109,7 @@ class Milestone2IssuesTest {
     // Issue #20: Strict offline WAV + index + manifest validator rejects corrupt/truncated/incomplete caches
     @Test
     fun offlineAudioCacheValidatesGoodAndRejectsCorruptFixtures() {
-        val dir = createTempDir(prefix = "holos_cache_")
+        val dir = java.nio.file.Files.createTempDirectory("holos_cache_").toFile()
         try {
             val wav = File(dir, "ch0.wav")
             val tmp = File(dir, "ch0.wav.part")
