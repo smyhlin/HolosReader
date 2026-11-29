@@ -11,10 +11,11 @@ class PlaybackPrefillTest {
         for (rate in listOf(24_000, 44_100, 48_000)) {
             val buffer = PlaybackPrefill<String>(rate, 1200)
             val written = 2L * rate
-            assertFalse(buffer.trackNearEmpty(written, written - rate / 10))
-            assertTrue(buffer.trackNearEmpty(written, written - rate / 20))
-            assertTrue(buffer.trackNearEmpty(written, written))
-            assertFalse(buffer.trackNearEmpty(written, written + 1))
+            assertFalse(buffer.trackDrained(written, written - rate / 10))
+            assertFalse(buffer.trackDrained(written, written - rate / 20))
+            assertFalse(buffer.trackDrained(written, written - 1))
+            assertTrue(buffer.trackDrained(written, written))
+            assertFalse(buffer.trackDrained(written, written + 1))
 
             buffer.add("short", rate / 2)
             assertFalse(buffer.ready)
