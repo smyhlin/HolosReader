@@ -766,7 +766,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 playingFlag.set(false)
                 pausedFlag.set(false)
                 val e = error as? ReaderApiException
-                val detail = if (emotion != null && (e?.httpStatus == 422 || e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
+                val detail = if (emotion != null && ((e?.httpStatus == 422 && e.problem == ReaderApiProblem.SERVER) ||
+                    e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
                     AppStrings.t(appContext,
                         "Ритм емоцій підтримує лише короткі підготовлені блоки. Озвучення не перемкнулося автоматично.",
                         "Emotion Pacing supports only short prepared blocks. Narration did not switch automatically.")
@@ -784,6 +785,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
                     ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
                     ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE -> contextualStressRemoteNotAvailable()
+                    ReaderApiProblem.EMOTION_UNAVAILABLE -> AppStrings.t(appContext,
+                        "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
+                        "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.")
                     ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED -> AppStrings.t(appContext,
                         "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
                         "Could not verify Contextual Stress. Retry or turn it off in settings.")

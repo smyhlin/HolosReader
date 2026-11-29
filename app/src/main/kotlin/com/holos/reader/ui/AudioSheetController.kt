@@ -2298,6 +2298,9 @@ class AudioSheetController(
             ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
                 tr("Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
                     "Could not verify Contextual Stress. Test the connection or turn it off in settings.")
+            ReaderApiProblem.EMOTION_UNAVAILABLE ->
+                tr("Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
+                    "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.")
             ReaderApiProblem.RECIPE_CHANGED ->
                 tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
             ReaderApiProblem.BUSY ->
