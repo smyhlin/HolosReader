@@ -62,14 +62,14 @@ internal class OpdsClient(
     fun feed(url: URI, request: OpdsRequest = OpdsRequest()): OpdsFeed = get(
         url, "application/opds+json, application/atom+xml;q=0.9, application/opds-publication+json;q=0.8, application/xml;q=0.5, text/xml;q=0.5",
         2L * 1024 * 1024, 45, request,
-    ) { input, effective -> OpdsCatalog.feed(input, effective) }
+    ) { input, effective, _ -> OpdsCatalog.feed(input, effective) }
 
     fun search(link: OpdsSearch, query: String, request: OpdsRequest = OpdsRequest()): OpdsFeed {
         require(query.isNotBlank() && query.length <= 1024) { "Invalid OPDS search query" }
         val url = when (link) {
             is OpdsSearch.Description -> get(
                 link.url, "application/opensearchdescription+xml, application/xml, text/xml", 128L * 1024, 45, request,
-            ) { input, effective -> OpdsCatalog.search(input, effective, query) }
+            ) { input, effective, _ -> OpdsCatalog.search(input, effective, query) }
             is OpdsSearch.Template -> OpdsCatalog.searchUrl(link.base, link.href, query)
                 ?: throw IOException("Unsupported OPDS search URL")
             is OpdsSearch.UriTemplate -> OpdsJsonCatalog.searchUrl(link.base, link.href, query)
@@ -79,7 +79,10 @@ internal class OpdsClient(
     }
 
     fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
-        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _ -> consume(input) }
+        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
+
+    fun <T> document(url: URI, accept: String, request: OpdsRequest, consume: (InputStream, URI, String?) -> T): T =
+        get(url, accept, 2L * 1024 * 1024, 45, request, consume)
 
     private fun <T> get(
         start: URI,
@@ -87,7 +90,7 @@ internal class OpdsClient(
         maxBytes: Long,
         maxSeconds: Long,
         request: OpdsRequest,
-        consume: (InputStream, URI) -> T,
+        consume: (InputStream, URI, String?) -> T,
     ): T {
         var url = requireHttps(start)
         val deadline = System.nanoTime() + maxSeconds * 1_000_000_000L
@@ -112,7 +115,8 @@ internal class OpdsClient(
                     if (status != 200) throw OpdsHttpException(status)
                     if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
                     connection.inputStream.use {
-                        return consume(BoundedInput(it, maxBytes, deadline, request), url)
+                        val mime = connection.contentType?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
+                        return consume(BoundedInput(it, maxBytes, deadline, request), url, mime)
                     }
                 }
             } finally {
