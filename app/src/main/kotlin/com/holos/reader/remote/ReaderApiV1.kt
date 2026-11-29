@@ -61,6 +61,7 @@ internal data class ReaderVoice(
     val backend: String,
     val sampleRate: Int,
     val acceptsPreparedText: Boolean = false,
+    val model: String? = null,
 )
 
 internal data class ReaderOfflineVoice(
@@ -537,7 +538,7 @@ internal class ReaderApiV1(
     private fun Map<*, *>.voice(): ReaderVoice {
         require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
         val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
-        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode)
+        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode, this["model"]?.let { text("model") })
     }
 
     private fun readAdaptiveCatalog(value: Map<*, *>, nested: Boolean = false): ReaderAdaptiveCatalog {

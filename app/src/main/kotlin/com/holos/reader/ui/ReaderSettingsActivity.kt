@@ -84,6 +84,7 @@ class ReaderSettingsActivity : Activity() {
     private val addonDownloadRows = mutableMapOf<OnnxAddonId, () -> Unit>()
     private val queueObserver: (List<ModelDownloadService.QueuedDownload>) -> Unit = {
         downloadQueue.render(it)
+        if (ReaderServerSettings(this).forNarration() != null) downloadQueue.visibility = View.GONE
         addonDownloadRows.values.forEach { render -> render() }
     }
     private var downloadPopup: android.app.AlertDialog? = null
@@ -142,7 +143,7 @@ class ReaderSettingsActivity : Activity() {
                 refreshSpeechDownloadUi()
             },
             showSuccess = { result ->
-                if (canShowDownloadSuccess && !isFinishing) {
+                if (canShowDownloadSuccess && !isFinishing && ReaderServerSettings(this).forNarration() == null) {
                     Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
                     true
                 } else false
@@ -882,8 +883,51 @@ class ReaderSettingsActivity : Activity() {
         }, "ReaderNarrationSettingsDiscovery").start()
     }
 
+    private fun showServerModelInventory(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint) {
+        val request = com.holos.reader.remote.ReaderRequestCancellation()
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Моделі сервера", "Server Models"))
+            .setMessage(tr("Отримуємо список моделей…", "Fetching the model list…"))
+            .setPositiveButton(tr("Закрити", "Close"), null)
+            .create()
+        var closed = false
+        dialog.setOnDismissListener { closed = true; request.disconnect() }
+        UiTheme.showThemedDialog(dialog, prefs.theme)
+        Thread({
+            val result = runCatching {
+                val caps = ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan)
+                    .discover(request)
+                val catalog = caps.adaptive
+                val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
+                val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
+                fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
+                    voices.groupBy { it.model ?: it.backend }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
+                        val name = when (model) {
+                            "holos-tts" -> "Holos FP32"
+                            "supertonic-3" -> "Supertonic 3"
+                            else -> model
+                        }
+                        val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
+                        "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
+                    }
+                tr("Відтворення", "Play") + "\n" + describe(live) + "\n\n" + tr("Зберегти аудіо", "Save Audio") +
+                    "\n" + describe(offline).ifEmpty { tr("Недоступно", "Unavailable") }
+            }
+            runOnUiThread {
+                if (!closed && !isFinishing && !isDestroyed && settings.isAllowed(endpoint)) {
+                    dialog.setMessage(result.getOrElse {
+                        tr("Не вдалося отримати список. Перевірте підключення в налаштуваннях сервера.",
+                            "Could not fetch the model list. Check the connection in server settings.")
+                    })
+                }
+            }
+        }, "ReaderServerModels").start()
+    }
+
     private fun refreshNarrationRows(host: LinearLayout) {
         val offset = rootScroll.scrollY
+        renderDownloadStatus(ModelDownloadService.status)
+        downloadQueue.visibility = if (ReaderServerSettings(this).forNarration() == null) View.VISIBLE else View.GONE
         host.removeAllViews()
         renderTtsTab(host)
         rootScroll.post { rootScroll.scrollTo(0, offset) }
@@ -910,66 +954,68 @@ class ReaderSettingsActivity : Activity() {
         val remoteSettings = ReaderServerSettings(this)
         val remote = remoteSettings.forNarration()
         val activeModelId = prefs.selectedTtsModelId
-        val activeSpec = TtsModelCatalog.byId(activeModelId)
-        val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
+        if (remote == null) {
+            val activeSpec = TtsModelCatalog.byId(activeModelId)
+            val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
 
-        host.addView(sectionLabel(tr("Модель озвучення", "TTS Voice Model")))
-        val modelRows = ArrayList<View>()
-        modelRows.add(
-            actionRow(
-                label = tr("Активна модель TTS", "Active TTS Model"),
-                subtitle = "${activeSpec.displayName(en)} · ${activeSpec.qualityBadge}" +
-                    if (modelReady) "" else tr(" (не завантажено)", " (not downloaded)"),
-                trailing = tr("Змінити ›", "Change ›"),
-                onClick = {
-                    ModelSelectorDialog.show(this, prefs, isFirstLaunch = false) { chosenId ->
-                        if (HolosModelManager.isModelReady(this, chosenId)) {
-                            prefs.selectedTtsModelId = chosenId
-                            HolosEngineHolder.resetEngine()
-                            val chosenSpec = TtsModelCatalog.byId(chosenId)
-                            Toast.makeText(
-                                this,
-                                tr("Обрано ${chosenSpec.displayName(false)}", "Switched to ${chosenSpec.displayName(true)}"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            rebuildFullUi()
-                        } else {
-                            downloadModelFromSettings(chosenId)
+            host.addView(sectionLabel(tr("Модель озвучення", "TTS Voice Model")))
+            val modelRows = ArrayList<View>()
+            modelRows.add(
+                actionRow(
+                    label = tr("Активна модель TTS", "Active TTS Model"),
+                    subtitle = "${activeSpec.displayName(en)} · ${activeSpec.qualityBadge}" +
+                        if (modelReady) "" else tr(" (не завантажено)", " (not downloaded)"),
+                    trailing = tr("Змінити ›", "Change ›"),
+                    onClick = {
+                        ModelSelectorDialog.show(this, prefs, isFirstLaunch = false) { chosenId ->
+                            if (HolosModelManager.isModelReady(this, chosenId)) {
+                                prefs.selectedTtsModelId = chosenId
+                                HolosEngineHolder.resetEngine()
+                                val chosenSpec = TtsModelCatalog.byId(chosenId)
+                                Toast.makeText(
+                                    this,
+                                    tr("Обрано ${chosenSpec.displayName(false)}", "Switched to ${chosenSpec.displayName(true)}"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                rebuildFullUi()
+                            } else {
+                                downloadModelFromSettings(chosenId)
+                            }
                         }
-                    }
-                },
+                    },
+                )
             )
-        )
-        modelRows.add(
-            toggleRow(
-                label = tr("Попапи завантаження", "Download pop-ups"),
-                subtitle = tr("Прогрес завжди доступний у налаштуваннях", "Progress is always available in settings"),
-                initial = prefs.showModelDownloadPopup,
-                onChanged = { prefs.showModelDownloadPopup = it },
-            )
-        )
-        if (activeModelId == TtsModelId.SUPERTONIC_3) {
             modelRows.add(
                 toggleRow(
-                    label = tr("Вимова англійських слів (Експериментально)", "English Words Pronunciation (Experimental)"),
-                    subtitle = tr(
-                        "Озвучувати вбудовані англійські слова й терміни нативною англійською у Supertonic 3",
-                        "Speak embedded English words & phrases natively via Supertonic 3 <en> mode",
-                    ),
-                    initial = prefs.supertonicEnglishPronunciation,
-                    onChanged = { prefs.supertonicEnglishPronunciation = it },
+                    label = tr("Попапи завантаження", "Download pop-ups"),
+                    subtitle = tr("Прогрес завжди доступний у налаштуваннях", "Progress is always available in settings"),
+                    initial = prefs.showModelDownloadPopup,
+                    onChanged = { prefs.showModelDownloadPopup = it },
                 )
             )
-            modelRows.add(
-                stepperRow(
-                    label = tr("Кроки якості Supertonic 3", "Supertonic 3 Quality Steps"),
-                    valueText = { prefs.supertonicSteps.toString() },
-                    onMinus = { prefs.supertonicSteps = prefs.supertonicSteps - 1 },
-                    onPlus = { prefs.supertonicSteps = prefs.supertonicSteps + 1 },
+            if (activeModelId == TtsModelId.SUPERTONIC_3) {
+                modelRows.add(
+                    toggleRow(
+                        label = tr("Вимова англійських слів (Експериментально)", "English Words Pronunciation (Experimental)"),
+                        subtitle = tr(
+                            "Озвучувати вбудовані англійські слова й терміни нативною англійською у Supertonic 3",
+                            "Speak embedded English words & phrases natively via Supertonic 3 <en> mode",
+                        ),
+                        initial = prefs.supertonicEnglishPronunciation,
+                        onChanged = { prefs.supertonicEnglishPronunciation = it },
+                    )
                 )
-            )
+                modelRows.add(
+                    stepperRow(
+                        label = tr("Кроки якості Supertonic 3", "Supertonic 3 Quality Steps"),
+                        valueText = { prefs.supertonicSteps.toString() },
+                        onMinus = { prefs.supertonicSteps = prefs.supertonicSteps - 1 },
+                        onPlus = { prefs.supertonicSteps = prefs.supertonicSteps + 1 },
+                    )
+                )
+            }
+            host.addView(groupedCard(modelRows))
         }
-        host.addView(groupedCard(modelRows))
 
         host.addView(groupedCard(listOf(
             actionRow(
@@ -984,8 +1030,9 @@ class ReaderSettingsActivity : Activity() {
             ),
         )))
 
-        host.addView(sectionLabel(tr("Голос та рушій ONNX", "Voice & ONNX Engine")))
-        val liteRtReady = LiteRtBundle.isInstalled(this)
+        host.addView(sectionLabel(if (remote == null) tr("Голос та рушій ONNX", "Voice & ONNX Engine")
+            else tr("Серверне озвучення", "Server Narration")))
+        val liteRtReady = remote == null && LiteRtBundle.isInstalled(this)
         val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
         val accelLabels = mapOf(
             HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)"),
@@ -995,7 +1042,7 @@ class ReaderSettingsActivity : Activity() {
             HolosEngineHolder.EP_CPU to "CPU",
         )
         val savedVoicePlan = remote?.let(remoteSettings::remoteVoicePlan)
-        host.addView(groupedCard(listOf(
+        host.addView(groupedCard(listOfNotNull(
             if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
@@ -1043,7 +1090,7 @@ class ReaderSettingsActivity : Activity() {
                 onMinus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() - 1) / 20f },
                 onPlus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() + 1) / 20f },
             ),
-            pickerRow(
+            if (remote == null) pickerRow(
                 label = tr("Прискорення озвучення", "Speech acceleration"),
                 subtitle = tr(
                     "Активний рушій: ${HolosEngineHolder.activeAccelerator}",
@@ -1085,8 +1132,8 @@ class ReaderSettingsActivity : Activity() {
                         Toast.LENGTH_SHORT,
                     ).show()
                 },
-            ),
-            stepperRow(
+            ) else null,
+            if (remote == null) stepperRow(
                 label = tr("Потоки CPU (ONNX)", "CPU Threads (ONNX)"),
                 valueText = { prefs.cpuThreads.toString() },
                 onMinus = {
@@ -1097,7 +1144,7 @@ class ReaderSettingsActivity : Activity() {
                     prefs.cpuThreads += 1
                     HolosEngineHolder.resetEngine()
                 },
-            ),
+            ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
                 subtitle = tr(
@@ -1109,7 +1156,7 @@ class ReaderSettingsActivity : Activity() {
             ),
         )))
 
-        if (LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady) {
+        if (remote == null && LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady) {
             host.addView(groupedCard(listOf(actionRow(
                 label = tr("Імпортувати комплект LiteRT", "Import LiteRT bundle"),
                 subtitle = tr("Виберіть папку з моделлю HolosTTS LiteRT", "Choose the folder containing the HolosTTS LiteRT bundle"),
@@ -1380,31 +1427,42 @@ class ReaderSettingsActivity : Activity() {
             quickColorRow(),
         )))
 
-        host.addView(sectionLabel(tr("Завантаження та цілісність моделей", "Downloads & Model Integrity")))
-        host.addView(groupedCard(listOf(
-            pickerRow(
-                label = tr("Потоки завантаження (Range)", "Parallel Download Connections"),
-                currentLabel = { "${prefs.downloadConcurrency}×" },
-                options = listOf(
-                    "1" to tr("1 потік (послідовно)", "1 connection (sequential)"),
-                    "2" to tr("2 потоки", "2 connections"),
-                    "4" to tr("4 потоки", "4 connections"),
-                    "6" to tr("6 потоків", "6 connections"),
-                    "8" to tr("8 потоків ★ Рекомендовано", "8 connections ★ Recommended"),
-                    "16" to tr("16 потоків (експериментально)", "16 connections (experimental)"),
+        if (remote == null) {
+            host.addView(sectionLabel(tr("Завантаження та цілісність моделей", "Downloads & Model Integrity")))
+            host.addView(groupedCard(listOf(
+                pickerRow(
+                    label = tr("Потоки завантаження (Range)", "Parallel Download Connections"),
+                    currentLabel = { "${prefs.downloadConcurrency}×" },
+                    options = listOf(
+                        "1" to tr("1 потік (послідовно)", "1 connection (sequential)"),
+                        "2" to tr("2 потоки", "2 connections"),
+                        "4" to tr("4 потоки", "4 connections"),
+                        "6" to tr("6 потоків", "6 connections"),
+                        "8" to tr("8 потоків ★ Рекомендовано", "8 connections ★ Recommended"),
+                        "16" to tr("16 потоків (експериментально)", "16 connections (experimental)"),
+                    ),
+                    onPicked = { v -> prefs.downloadConcurrency = v.toIntOrNull() ?: com.holos.reader.tts.VerifiedHttpDownloader.DEFAULT_CONCURRENCY },
                 ),
-                onPicked = { v -> prefs.downloadConcurrency = v.toIntOrNull() ?: com.holos.reader.tts.VerifiedHttpDownloader.DEFAULT_CONCURRENCY },
-            ),
-            actionRow(
-                label = tr("Перевірити / Відновити моделі", "Verify / Repair Models & Add-ons"),
-                subtitle = tr(
-                    "Перевірка SHA-256 і заголовків ONNX та вибіркове відновлення пошкоджених файлів",
-                    "Verify SHA-256 & ONNX headers and selectively re-download corrupt or mismatched files",
-                ),
-                trailing = tr("Перевірити ›", "Verify ›"),
-                onClick = { showModelIntegrityDialog() },
-            )
-        )))
+                actionRow(
+                    label = tr("Перевірити / Відновити моделі", "Verify / Repair Models & Add-ons"),
+                    subtitle = tr(
+                        "Перевірка SHA-256 і заголовків ONNX та вибіркове відновлення пошкоджених файлів",
+                        "Verify SHA-256 & ONNX headers and selectively re-download corrupt or mismatched files",
+                    ),
+                    trailing = tr("Перевірити ›", "Verify ›"),
+                    onClick = { showModelIntegrityDialog() },
+                )
+            )))
+        } else {
+            host.addView(sectionLabel(tr("Моделі сервера", "Server Models")))
+            host.addView(groupedCard(listOf(actionRow(
+                label = tr("Перевірити моделі сервера", "Check Server Models"),
+                subtitle = tr("Показати доступні моделі, голоси й частоти для Play і Save Audio.",
+                    "Show available models, voices, and sample rates for Play and Save Audio."),
+                trailing = tr("Перевірити ›", "Check ›"),
+                onClick = { showServerModelInventory(remoteSettings, remote) },
+            ))))
+        }
 
         host.addView(sectionLabel(tr("Кеш офлайн-аудіо", "Offline Audio Cache")))
         val persistentDir = File(filesDir, "offline_chapters")
@@ -1622,8 +1680,9 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun renderDownloadStatus(status: ModelDownloadService.Status?) {
-        downloadStrip.visibility = if (status == null) View.GONE else View.VISIBLE
-        if (status == null) return
+        val show = status != null && ReaderServerSettings(this).forNarration() == null
+        downloadStrip.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show || status == null) return
         val detail = if (status.cancelling) status.message
             else status.percent?.let { "${status.message} · $it%" } ?: status.message
         downloadStrip.text = "${status.title}\n$detail"
