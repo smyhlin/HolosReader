@@ -15,4 +15,15 @@ class AudioTrackQueuedFramesEstimateTest {
         assertEquals(24L, audioTrackQueuedFramesEstimate(0x1_0000_0010L, -8))
         assertEquals(12L, audioTrackQueuedFramesEstimate(0x1_0000_0010L, 4))
     }
+
+    @org.junit.Test
+    fun trackPositionStaysMonotonicAcrossUnsignedWrap() {
+        val position = AudioTrackFramePosition()
+        assertEquals(0x7FFF_FFFFL, position.update(Int.MAX_VALUE))
+        assertEquals(0x8000_0000L, position.update(Int.MIN_VALUE))
+        assertEquals(0xFFFF_FFFFL, position.update(-1))
+        assertEquals(0x1_0000_0002L, position.update(2))
+        assertEquals(0x1_0000_0002L, position.update(1))
+        assertEquals(0x1_0000_0004L, position.update(4))
+    }
 }
