@@ -56,6 +56,7 @@ internal class ReaderChapterJob(
     val offline: ReaderOfflineVoice,
     val adaptivePlan: ReaderAdaptivePlan? = null,
     val flashSr: ReaderFlashSrProfile? = null,
+    contextualBlocks: Map<Int, List<PreparedStressOutputSegment>>? = null,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
@@ -80,7 +81,10 @@ internal class ReaderChapterJob(
         flashSr?.verify(capabilities)
         val adaptiveBlocks = (flashSr?.combinedPlan ?: adaptivePlan)?.let { plan ->
             blocks.map { block ->
-                val segments = plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
+                val segments = contextualBlocks?.getValue(block.index)?.map { segment ->
+                    val role = segment.role.ordinal
+                    ReaderAdaptiveSegment(segment.text, plan.voiceIds[role], plan.offlineRecipes[role])
+                } ?: plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                 if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                 block.index to segments
@@ -101,7 +105,8 @@ internal class ReaderChapterJob(
                         """{"text":${readerJsonQuote(it.text)},"voice":${readerJsonQuote(it.voice)},"recipe":${readerJsonQuote(it.recipe)}}"""
                     }
                 } else {
-                    val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+                    val segments = contextualBlocks?.getValue(block.index)?.map { it.text }
+                        ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
                     if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                     if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                     if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
@@ -230,6 +235,7 @@ internal class ReaderChapterCache(
 internal class ReaderChapterRender(
     private val api: ReaderApiV1,
     private val collectDiagnostics: Boolean = false,
+    private val contextualStress: ReaderContextualStressSession? = null,
     private val stressify: (String) -> String,
 ) {
     enum class Phase { RENDERING, DOWNLOADING }
@@ -264,7 +270,24 @@ internal class ReaderChapterRender(
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
             enter(ReaderSaveStage.PREPARE)
-            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, cache.adaptivePlan, cache.flashSr, stressify)
+            contextualStress?.verify(capabilities)
+            // Resolve the whole chapter before creating a job. A failed block submits no partial chapter.
+            val contextualBlocks = contextualStress?.let { session ->
+                requirePreparedText(offline.voice)
+                if (cache.spoken.isEmpty()) throw ReaderSaveException(stage, ReaderSaveProblem.EMPTY)
+                if (cache.spoken.size > offline.maxBlocksPerChapter) throw ReaderSaveException(
+                    stage, ReaderSaveProblem.BLOCK_LIMIT, limit = offline.maxBlocksPerChapter,
+                )
+                cache.flashSr?.verify(capabilities)
+                cache.adaptivePlan?.verify(capabilities, offline = true)
+                cache.spoken.associate { block ->
+                    checkActive()
+                    block.index to session.resolve(block.index, block.text, capabilities.maxTextCodePoints,
+                        cache.flashSr?.combinedPlan ?: cache.adaptivePlan, cancel, maySendText)
+                }
+            }
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
+                cache.adaptivePlan, cache.flashSr, contextualBlocks, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)

@@ -37,6 +37,9 @@ import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderContextualStressProfile
+import com.holos.reader.remote.ReaderContextualStressSession
+import com.holos.reader.remote.contextualPronunciationRevision
 import com.holos.reader.remote.ReaderChapterRender
 import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderRequestCancellation
@@ -411,11 +414,14 @@ class AudioSheetController(
         val flashSr = remote?.let(server::flashSrFor)
         val emotion = remote?.let(server::emotionFor)
         val emotionBlocked = remote != null && server.emotionWasRequested(remote) && emotion == null
+        val contextualStress = remote?.let(server::contextualStressFor)
+        val contextualStressBlocked = server.needsContextualStressChoice(remote)
         val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
         val flashBlocked = server.needsFlashSrChoice(remote)
         voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
             else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
         voiceSubTv.text = when {
+            contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
             emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
             adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
             emotion != null -> tr("Модуляція темпу · сервер", "Emotion Pacing · server")
@@ -435,10 +441,11 @@ class AudioSheetController(
         scrubber.progress = idx
 
         if (!offlineRendering.get()) {
-            if (adaptiveBlocked || flashBlocked || emotionBlocked) {
+            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
                 offlineSubTv.text = when {
+                    contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
                     flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
@@ -453,7 +460,7 @@ class AudioSheetController(
             val renderSpeed = prefs.speechSpeed
             val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
             val primary = server.overview()?.voice?.name
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -467,7 +474,8 @@ class AudioSheetController(
                                 emotion, adaptivePlan, requireNotNull(primary), revision).find() != null
                         } else {
                             ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
-                                adaptivePlan.takeIf { flashSr == null }, flashSr, revision).find() != null
+                                adaptivePlan.takeIf { flashSr == null }, flashSr,
+                                contextualPronunciationRevision(revision, contextualStress)).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1748,6 +1756,10 @@ class AudioSheetController(
                 showRemoteAdaptiveNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
                 return
             }
+            if (server.needsContextualStressChoice(remote)) {
+                showRemoteContextualStressNotice(activity, prefs.theme, server, remote, ::refreshServerControls)
+                return
+            }
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val blocks = callbacks.getCurrentBlocks().toList()
@@ -1755,6 +1767,7 @@ class AudioSheetController(
             val adaptivePlan = server.remoteVoicePlan(remote)
             val flashSr = server.flashSrFor(remote)
             val emotion = server.emotionFor(remote)
+            val contextualStress = server.contextualStressFor(remote)
             val primary = server.overview()?.voice?.name
             UiTheme.showThemedDialog(
                 UiTheme.dialogBuilder(activity, prefs.theme)
@@ -1770,10 +1783,11 @@ class AudioSheetController(
                             server.isAllowed(remote) && server.remoteVoicePlan(remote) == adaptivePlan &&
                             server.flashSrFor(remote) == flashSr &&
                             server.emotionWasRequested(remote) == (emotion != null) && server.emotionFor(remote) == emotion &&
+                            server.contextualStressMatches(remote, contextualStress) &&
                             (emotion == null || server.overview()?.voice?.name == primary &&
                                 callbacks.getCurrentBlocks() == blocks && prefs.speechSpeed == speed) &&
                             offlineRendering.compareAndSet(false, true)
-                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary)
+                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary, contextualStress)
                     },
                 prefs.theme,
             )
@@ -1964,6 +1978,7 @@ class AudioSheetController(
         flashSr: ReaderFlashSrProfile?,
         emotion: ReaderEmotionProfile?,
         primary: String?,
+        contextualStress: ReaderContextualStressProfile?,
     ) {
         offlineRenderCancel.set(false)
         val request = ReaderRequestCancellation { offlineRenderCancel.get() }
@@ -1988,6 +2003,7 @@ class AudioSheetController(
                 fun stillAllowed(): Boolean = settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
                     settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
                     settings.emotionWasRequested(endpoint) == (emotion != null) && settings.emotionFor(endpoint) == emotion &&
+                    settings.contextualStressMatches(endpoint, contextualStress) &&
                     (emotion == null || settings.overview()?.voice?.name == primary)
                 if (!stillAllowed()) throw ReaderSaveException(ReaderSaveStage.DISCOVER, ReaderSaveProblem.CONSENT)
                 val pronunciations = HolosEngineHolder.getRemotePronunciations(activity)
@@ -2018,8 +2034,11 @@ class AudioSheetController(
                     }
                 } else {
                     val cache = ReaderChapterCache(directory, bookId, chapter, endpoint.origin, speed, blocks,
-                        adaptivePlan.takeIf { flashSr == null }, flashSr, pronunciations.revision)
-                    ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan), collectDiagnostics = true) {
+                        adaptivePlan.takeIf { flashSr == null }, flashSr,
+                        contextualPronunciationRevision(pronunciations.revision, contextualStress))
+                    val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
+                    val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
+                    ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                         stressifier.stressify(it)
                     }.render(cache, request, ::stillAllowed, progress)
                 }
@@ -2103,6 +2122,9 @@ class AudioSheetController(
                 tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
             ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
                 tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
+            ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
+                tr("Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
+                    "Could not verify Contextual Stress. Test the connection or turn it off in settings.")
             ReaderApiProblem.RECIPE_CHANGED ->
                 tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
             ReaderApiProblem.BUSY ->

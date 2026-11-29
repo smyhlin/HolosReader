@@ -26,6 +26,37 @@ class UserStressOverrides {
         fun applyPhraseOverrides(text: String): String = phrases.fold(text) { current, (re, replacement) ->
             re.replace(current, Regex.escapeReplacement(replacement))
         }
+        /** Isolated trace of the same ordered substitutions as applyPhraseOverrides. */
+        internal fun tracePhraseOverrides(text: String): Pair<String, List<IntRange>> {
+            var current = text
+            var protected = emptyList<IntRange>()
+            for ((pattern, replacement) in phrases) {
+                val next = StringBuilder(current.length)
+                val nextProtected = mutableListOf<IntRange>()
+                fun copy(start: Int, end: Int) {
+                    val offset = next.length - start
+                    next.append(current, start, end)
+                    for (span in protected) {
+                        val left = maxOf(start, span.first)
+                        val right = minOf(end, span.last + 1)
+                        if (left < right) nextProtected += (left + offset) until (right + offset)
+                    }
+                }
+                var cursor = 0
+                for (match in pattern.findAll(current)) {
+                    copy(cursor, match.range.first)
+                    val start = next.length
+                    next.append(replacement)
+                    nextProtected += start until next.length
+                    cursor = match.range.last + 1
+                }
+                copy(cursor, current.length)
+                current = next.toString()
+                protected = nextProtected
+            }
+            return current to protected
+        }
+
         fun size(): Int = words.size + phrases.size
 
         /** Local only, based on effective rules, not comments, path, timestamps or secrets. */
