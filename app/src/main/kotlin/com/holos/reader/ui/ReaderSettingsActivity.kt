@@ -1241,8 +1241,8 @@ class ReaderSettingsActivity : Activity() {
                 toggleRow(
                     label = tr("Емоційна динаміка (7 емоцій)", "Ukrainian Emotion Pacing (7 Emotions)"),
                     subtitle = tr(
-                        "Регулює темп і паузи. Під час читання Holos аналізує текст наперед, коли встигає.",
-                        "Adjusts speed and pauses. During Holos playback, analyzes upcoming text when it can.",
+                        "Коригує темп і паузи за готовим результатом аналізу наступного абзацу. Класифікатор може помилятися.",
+                        "Adjusts speed and pauses when an analysis of the upcoming paragraph is ready. The classifier can misread emotions.",
                     ),
                     initial = prefs.emotionPacingEnabled,
                     onChanged = {

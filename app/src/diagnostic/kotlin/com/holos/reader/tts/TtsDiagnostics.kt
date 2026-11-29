@@ -22,6 +22,7 @@ internal object TtsDiagnostics {
         "text", "stress", "contextual", "core_encode", "core_stream", "flashsr", "emotion_classify",
         "emotion_async", "queue_put", "queue_take", "track_init", "track_write",
         "track_sample", "track_underrun", "queue_empty", "first_write", "first_buffer", "run_config", "block", "engine_config", "system_sample", "track_refill",
+        "emotion_pacing",
     )
 
     private class Trace(val session: Long, val job: Long) {
@@ -136,6 +137,14 @@ internal object TtsDiagnostics {
             TtsTraceStage.RUN_CONFIG -> " mode=$a flags=$b sample_rate=$c"
             TtsTraceStage.ENGINE_CONFIG -> " model=$a provider=$b configured_threads=$c"
             TtsTraceStage.TRACK_REFILL -> " waiting=$a frames_written=$b sample_rate=$c"
+            TtsTraceStage.EMOTION_PACING -> {
+                val decision = when (a) {
+                    -2L -> "unavailable"
+                    -1L -> "pending"
+                    else -> a.toString()
+                }
+                " decision=$decision speed_milli=$b sentence_pause_ms=$c"
+            }
             else -> " a=$a b=$b c=$c"
         }
         log(trace, stage, block, end, fields)

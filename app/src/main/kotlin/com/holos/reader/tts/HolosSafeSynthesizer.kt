@@ -19,8 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object HolosSafeSynthesizer {
 
-    private const val INTER_SENTENCE_PAUSE_MS = 180
+    internal const val INTER_SENTENCE_PAUSE_MS = 180
     private const val LANG_SWITCH_PAUSE_MS = 55
+
+    internal fun paceSpeed(speed: Float, emotion: UkrainianEmotion?): Float =
+        if (emotion == null) speed else (speed * emotion.speedMultiplier).coerceIn(0.5f, 2.5f)
 
     fun synthesizeParagraphStreaming(
         engine: HolosTtsEngine,
@@ -43,7 +46,7 @@ object HolosSafeSynthesizer {
         } catch (_: Throwable) {
             null
         }
-        val effectiveSpeed = if (emotion != null) (speed * emotion.speedMultiplier).coerceIn(0.5f, 2.5f) else speed
+        val effectiveSpeed = paceSpeed(speed, emotion)
         val pauseMs = emotion?.pauseMs ?: INTER_SENTENCE_PAUSE_MS
         val outputRate = if (flashSr != null && engine is HolosTtsEngine.Holos) FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
         when (engine) {
