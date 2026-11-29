@@ -130,7 +130,7 @@ object EpubStreamingParser {
                 }
             }
             if (toc.isEmpty()) {
-                toc = spine.map { TocEntry("Розділ ${it.index + 1}", it.href, it.index, 0) }
+                toc = spine.map { TocEntry("Розділ ${it.index + 1}", it.href, it.index, generatedTitle = true) }
             }
 
             return ParsedEpubMeta(

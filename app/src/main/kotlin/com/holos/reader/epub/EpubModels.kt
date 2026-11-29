@@ -65,6 +65,7 @@ data class TocEntry(
     val spineIndex: Int,
     val depth: Int = 0,
     val fragment: String? = null,
+    val generatedTitle: Boolean = false,
 ) {
     fun effectiveFragment(): String? = fragment?.takeIf { it.isNotBlank() }
 }
