@@ -30,3 +30,9 @@ Record raw-model target, selected model variant/checksum, the dictionary-only an
 ## Exact bundled dictionary baseline, without bundled neural accentor
 
 Ran the actual Kotlin dictionary and stressifier against the APK's packaged v2 dictionary: castle passes, lock incorrectly gets `за́мок`; torment passes, flour incorrectly gets `му́ка`. Both candidate pairs exist in the binary, and both senses have nominative noun tags, so these examples cannot be repaired by choosing a fixed dictionary default. The explicit acute, exact user override, and phrase override controls pass. This is **not** model QA and not a test of the bundled neural accentor. Its input is a single lowercased word, so in these position-equivalent baseline examples it cannot introduce sentence-semantic evidence; do not infer its chosen default from the dictionary-only run.
+
+## Upstream references
+
+- The [source token-classifier card](https://huggingface.co/aloudreader/uk-stress-token-classifier) describes sentence-window, target-character span and candidate-vowel inputs. This supports deliberately keeping context-window analysis before final prepared text; its upstream accuracy is not qualification of Reader's exported graph.
+- The [upstream cross-encoder card](https://huggingface.co/aloudreader/uk-stress-crossencoder) explicitly identifies the castle/lock vocabulary pair and uses separately supplied candidate glosses. It is a distinct classifier, not interchangeable with the current Android graph. Neither the first-choice dictionary nor pretending to decode semantic meaning from acutes alone is a replacement.
+- The [Ukrainian Emotion ONNX publisher](https://huggingface.co/speed-brain-ai/speedbrain-emotion-uk-onnx) describes a dynamic INT8 turn classifier, not an expressive synthesis model. Treat actual C++ ONNX tensor signature, frozen ordered labels, and output timing/pauses as separate qualification gates; do not identify the quantized graph as a genuine FP32 asset.
