@@ -34,7 +34,7 @@ internal fun privateReaderIp(host: String): InetAddress? {
     val second = ip.address[1].toInt() and 0xff
     return when (ip) {
         is Inet4Address -> ip.takeIf { first == 10 || first == 172 && second in 16..31 || first == 192 && second == 168 }
-        is Inet6Address -> ip.takeIf { first in 0xfc..0xfd }
+        is Inet6Address -> ip.takeIf { first == 0xfd } // Locally assigned ULA, not reserved fc00::/8.
         else -> null
     }
 }

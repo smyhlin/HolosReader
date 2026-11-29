@@ -21,7 +21,7 @@ class ReaderPrivateLanTest {
         }
         for (bad in listOf("localhost:8443", "example.test:8443", "127.0.0.1:8443", "0.0.0.0",
             "8.8.8.8", "172.32.0.1", "100.64.1.2", "224.0.0.1", "[::1]:8443", "[fe80::1]",
-            "[::ffff:c0a8:0101]", "192.168.001.42", "https://192.168.1.42:8443",
+            "[fc01::2]:8443", "[::ffff:c0a8:0101]", "192.168.001.42", "https://192.168.1.42:8443",
             "http://alice@192.168.1.42", "http://192.168.1.42/path", "http://192.168.1.42?a=1",
             "http://192.168.1.42#fragment", "http://192.168.1.42:65536")
         ) assertThrows(bad, IllegalArgumentException::class.java) { ReaderOrigin.parsePrivateLanAddress(bad) }
@@ -48,6 +48,9 @@ class ReaderPrivateLanTest {
             readerLanCandidates("Reader", type, 7443, fields, ips).map { it.origin.address }
         assertEquals(listOf("https://books.example:7443"), discover(READER_DNS_SD_TYPE, attrs("https", "Books.Example")))
         assertEquals(listOf("https://10.0.2.3:7443"), discover(READER_DNS_SD_TYPE, attrs("https", "10.0.2.3")))
+        assertEquals(listOf("https://books.example:7443"), discover("._holosreader._tcp", attrs("https", "books.example")))
+        assertEquals(listOf("http://10.0.2.3:7443"), discover("_holosreader._tcp.local.", attrs("http")))
+        assertTrue(discover("_holosreader._tcp.example.", attrs("http")).isEmpty())
         assertTrue(discover(READER_DNS_SD_TYPE, attrs("https")).isEmpty())
         assertTrue(discover(READER_DNS_SD_TYPE, attrs("https", "10.0.2.4")).isEmpty())
         assertTrue(discover(READER_DNS_SD_TYPE, attrs("https", "books.example/other")).isEmpty())
