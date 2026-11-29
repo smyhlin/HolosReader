@@ -264,6 +264,32 @@ class ReaderChapterRenderTest {
 
     private fun testRenderer(client: ReaderApiV1) = ReaderChapterRender(client) { it }
 
+    @Test fun alternateSingleSaveRetryKeepsReceiptsAndDoesNotReuseLegacyCache() = temp { directory ->
+        val regular = cache(directory)
+        val legacyOutput = testRenderer(Fixture().client()).render(regular, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        val alternate = voice.copy(voice = "alt", recipe = "alt-recipe")
+        val discovered = ReaderAdaptiveCatalog(mapOf("fixture" to voice, "alt" to alternate),
+            mapOf("fixture" to voice, "alt" to alternate), "adaptive-aggregate")
+        val plan = checkNotNull(discovered.choices()?.plan(List(3) { "alt" }))
+        val selected = ReaderChapterCache(directory, "fixture_book", 5, origin, 1f, blocks, plan)
+        assertNull(selected.find())
+        val missing = Fixture(adaptiveReceipts = true, corruptAdaptivePoll = true)
+        val wrong = assertThrows(ReaderSaveException::class.java) {
+            testRenderer(missing.client()).render(selected, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.POLL, wrong.stage)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, wrong.api?.problem)
+        assertNull(selected.find())
+        val fixture = Fixture(adaptiveReceipts = true, busyFirstSubmit = true)
+        val adaptiveOutput = testRenderer(fixture.client()).render(selected, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(adaptiveOutput, selected.find())
+        assertEquals(legacyOutput, regular.find())
+        assertNotEquals(legacyOutput, adaptiveOutput)
+        assertEquals(2, fixture.puts.size)
+        assertEquals(fixture.puts[0].first, fixture.puts[1].first)
+        assertArrayEquals(fixture.puts[0].second, fixture.puts[1].second)
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 
@@ -286,6 +312,8 @@ class ReaderChapterRenderTest {
         private val preparedEcho: Boolean = true,
         private val failureCode: String? = null,
         private val echoSpeed: String = "1.0",
+        private val adaptiveReceipts: Boolean = false,
+        private val corruptAdaptivePoll: Boolean = false,
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
@@ -299,8 +327,21 @@ class ReaderChapterRenderTest {
         private val modeField = ""","textModes":["$READER_PREPARED_TEXT_MODE"]"""
         private val modeEcho = if (preparedEcho) ""","textMode":"$READER_PREPARED_TEXT_MODE"""" else ""
         private val offlineMode = if (offlinePrepared && offlineAvailable) "${offlineDescriptor.dropLast(1)}$modeField}" else offlineDescriptor
+        private val capsVoiceA = """${descriptor.dropLast(1)},"model":"fixture"$modeField}"""
+        private val capsVoiceB = capsVoiceA.replace(""""voice":"fixture"""", """"voice":"alt"""")
+            .replace("fixture-recipe", "alt-recipe")
+        private val capsAdaptive = if (adaptiveReceipts)
+            ""","adaptiveVoices":{"version":1,"live":[$capsVoiceA,$capsVoiceB],"offline":[$capsVoiceA,$capsVoiceB],"offlineRecipe":"adaptive-aggregate"}"""
+            else ""
         private val capabilities =
-            """{"apiVersion":1,"maxTextCodePoints":2000,"live":${descriptor.dropLast(1)}$modeField},"offline":$offlineMode}"""
+            """{"apiVersion":1,"maxTextCodePoints":2000,"live":${descriptor.dropLast(1)}$modeField},"offline":$offlineMode$capsAdaptive}"""
+        private val serverRecipe = if (adaptiveReceipts) "adaptive-aggregate" else "fixture-recipe"
+        private fun voiceEcho(poll: Boolean): String {
+            if (!adaptiveReceipts) return ""
+            val canonical = "holos-adaptive-voice-plan-v1\n5\t0\t0\talt\talt-recipe\n5\t2\t0\talt\talt-recipe\n"
+            val value = if (poll && corruptAdaptivePoll) "0".repeat(64) else hash(canonical.toByteArray())
+            return ""","adaptiveVoiceVersion":1,"voicePlanSha256":"$value""""
+        }
 
         fun client() = ReaderApiV1(origin, "synthetic-token") { url ->
             object : HttpsURLConnection(url.toURL()) {
@@ -324,12 +365,14 @@ class ReaderChapterRenderTest {
                         assertTrue(path.matches(Regex("/v1/jobs/[0-9a-f]{32}")))
                         val request = sent.toByteArray()
                         val text = request.toString(Charsets.UTF_8)
-                        assertTrue(text.contains("""{"id":5,"blocks":[{"id":0,"text":"""))
-                        assertTrue(text.contains(",{\"id\":2,\"text\":"))
+                        val field = if (adaptiveReceipts) "segments" else "text"
+                        assertTrue(text.contains("""{"id":5,"blocks":[{"id":0,"$field":"""))
+                        assertTrue(text.contains(""",{"id":2,"$field":"""))
+                        if (adaptiveReceipts) assertTrue(text.contains(""""voice":"alt","recipe":"alt-recipe""""))
                         assertTrue(text.contains(""""textMode":"$READER_PREPARED_TEXT_MODE""""))
                         puts += path to request
                         requestHash = hash(request)
-                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"fixture-recipe","requestSha256":"$requestHash"$modeEcho}""".toByteArray()
+                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho${voiceEcho(false)}}""".toByteArray()
                         return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus
                     }
                     if (requestMethod == "DELETE") {
@@ -342,7 +385,7 @@ class ReaderChapterRenderTest {
                         val state = if (ready) "ready" else "failed"
                         val completed = if (ready) 2 else 0
                         val failureField = failureCode?.let { ""","failureCode":"$it"""" }.orEmpty()
-                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":$echoSpeed,"recipe":"fixture-recipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField}""".toByteArray()
+                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":$echoSpeed,"recipe":"$serverRecipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField${voiceEcho(true)}}""".toByteArray()
                         return 200
                     }
                     assertTrue(path.contains("/chapters/5/"))

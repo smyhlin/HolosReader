@@ -133,6 +133,38 @@ class ReaderApiV1Test {
     }
 
     @Test
+    fun adaptiveSingleAlternateUsesExplicitVoiceAndRecipeAndNeverFallsBackOnBadEcho() {
+        val base = ReaderVoice("holos-uk", "base-r1", "ort-cpu", 24000, true)
+        val alt = ReaderVoice("alt", "alt-r1", "ort-cpu", 24000, true)
+        val voices = listOf(base, alt).associateBy(ReaderVoice::voice)
+        val catalog = ReaderAdaptiveCatalog(voices, voices, "offline-r1")
+        val caps = ReaderCapabilities(2000, base, null, catalog)
+        val plan = checkNotNull(catalog.choices()?.plan(List(3) { "alt" }))
+        val response = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = alt.recipe,
+            textMode = READER_PREPARED_TEXT_MODE, voice = alt.voice)
+        var requests = 0
+        val client = ReaderApiV1(origin, null) { requests++; response }
+        assertTrue(client.streamBlock(caps, "Оповідач 12.", 1f, ReaderRequestCancellation(),
+            { it }, { true }, { true }, plan) {})
+        val wire = response.sent.toString("UTF-8")
+        assertTrue(wire.contains("\"voice\":\"alt\""))
+        assertTrue(wire.contains("\"recipe\":\"alt-r1\""))
+        assertTrue(wire.contains("\"adaptiveVoiceVersion\":1"))
+        assertFalse(wire.contains("Оповідач 12."))
+        val mismatched = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = alt.recipe,
+            textMode = READER_PREPARED_TEXT_MODE, voice = base.voice)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { mismatched }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, plan) { error("No mismatched PCM") }
+        }.problem)
+        assertEquals(ReaderApiProblem.ADAPTIVE_UNAVAILABLE, assertThrows(ReaderApiException::class.java) {
+            client.streamBlock(caps.copy(adaptive = null), "Текст.", 1f, ReaderRequestCancellation(),
+                { it }, { true }, { true }, plan) { error("No legacy fallback") }
+        }.problem)
+        assertEquals(1, requests)
+    }
+
+    @Test
     fun postsOnlyWithConsentAndKeepsPcmOrderAcrossOddReadBoundaries() {
         val reply = pcmReply(byteArrayOf(0, -128, 0, 0, -1, 127))
         val voice = ReaderVoice("fixture", "recipe", "cpu", 24_000, acceptsPreparedText = true)
@@ -264,6 +296,7 @@ class ReaderApiV1Test {
         private val pcm: ByteArray? = null,
         private val recipe: String? = null,
         private val textMode: String? = null,
+        private val voice: String? = null,
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
@@ -281,6 +314,7 @@ class ReaderApiV1Test {
             "X-Holos-Channels" -> "1"
             "X-Holos-Recipe" -> recipe
             "X-Holos-Text-Mode" -> textMode
+            "X-Holos-Voice" -> voice
             else -> null
         }
         override fun connect() = Unit

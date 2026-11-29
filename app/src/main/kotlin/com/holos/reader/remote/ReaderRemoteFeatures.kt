@@ -11,7 +11,7 @@ internal fun ReaderServerSettings.needsExplicitSingleVoice(
     endpoint: ReaderServerSettings.Endpoint?,
     localAdaptiveRequested: Boolean,
 ): Boolean = blocksRemotePlaybackForAdaptive(
-    remoteActive = endpoint != null,
-    localAdaptiveRequested = localAdaptiveRequested,
+    remoteActive = endpoint != null && remoteVoicePlan(endpoint) == null,
+    localAdaptiveRequested = localAdaptiveRequested || endpoint != null && adaptiveVoiceWasRequested(endpoint),
     explicitlyUseSingle = endpoint != null && singleVoiceWasChosen(endpoint),
 )

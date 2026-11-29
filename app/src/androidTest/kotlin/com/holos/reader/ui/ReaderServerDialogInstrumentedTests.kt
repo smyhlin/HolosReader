@@ -16,6 +16,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderCapabilities
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.ReaderVoice
 import com.holos.reader.tts.ReaderTheme
@@ -45,7 +46,7 @@ object ReaderServerDialogInstrumentedTests {
         val ready = ReaderVoice("fixture-voice", "recipe", "CPU", 24_000, acceptsPreparedText = true)
         val tts = ReaderServerDialog(activity, ReaderTheme.LIGHT, settings) { endpoint, _ ->
             calls.incrementAndGet()
-            when (endpoint.origin.uri.host) {
+            val voice = when (endpoint.origin.uri.host) {
                 "slow.invalid" -> {
                     slowStarted.countDown()
                     check(release.await(6, TimeUnit.SECONDS))
@@ -54,6 +55,7 @@ object ReaderServerDialogInstrumentedTests {
                 "old.invalid" -> ready.copy(acceptsPreparedText = false)
                 else -> ready
             }
+            ReaderCapabilities(1000, voice, null)
         }
         var opened: AlertDialog? = null
         fun onMain(action: () -> Unit) {

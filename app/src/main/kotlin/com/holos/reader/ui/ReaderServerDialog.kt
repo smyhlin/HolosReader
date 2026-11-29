@@ -18,12 +18,12 @@ import android.widget.TextView
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderCapabilities
 import com.holos.reader.remote.ReaderOrigin
 import com.holos.reader.remote.ReaderLanDiscovery
 import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
-import com.holos.reader.remote.ReaderVoice
 import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,8 +32,8 @@ internal class ReaderServerDialog(
     private val activity: Activity,
     private val theme: ReaderTheme,
     private val settings: ReaderServerSettings = ReaderServerSettings(activity),
-    private val testServer: (ReaderServerSettings.Endpoint, ReaderRequestCancellation) -> ReaderVoice = { endpoint, cancel ->
-        ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan).discover(cancel).live
+    private val testServer: (ReaderServerSettings.Endpoint, ReaderRequestCancellation) -> ReaderCapabilities = { endpoint, cancel ->
+        ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan).discover(cancel)
     },
 ) {
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
@@ -381,14 +381,14 @@ internal class ReaderServerDialog(
                 val result = runCatching { testServer(candidate, phase.cancel) }
                 activity.runOnUiThread {
                     if (state !== inFlight || stopped.get() || !dialog.isShowing || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                    val voice = result.getOrNull()
+                    val caps = result.getOrNull()
                     when {
-                        voice == null -> state = editing.copy(phase = Phase.Error(message((result.exceptionOrNull() as? ReaderApiException)?.problem)))
-                        !voice.acceptsPreparedText -> state = editing.copy(phase = Phase.Error(tr(
+                        caps == null -> state = editing.copy(phase = Phase.Error(message((result.exceptionOrNull() as? ReaderApiException)?.problem)))
+                        !caps.live.acceptsPreparedText -> state = editing.copy(phase = Phase.Error(tr(
                             "Сервер не підтримує підготовлений текст Reader. Налаштування не змінено.",
                             "The server does not support prepared Reader text. Settings were not changed.",
                         )))
-                        !settings.saveTested(candidate, voice, editing.replacing) -> state = editing.copy(phase = Phase.Error(changed))
+                        !settings.saveTested(candidate, caps, editing.replacing) -> state = editing.copy(phase = Phase.Error(changed))
                         else -> {
                             token.text.clear()
                             state = State.Overview

@@ -8,7 +8,7 @@ internal class ReaderServerSettings(context: Context) {
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
     data class VerifiedVoice(val name: String, val sampleRate: Int)
-    class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?)
+    class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?, val voiceCatalog: ReaderVerifiedVoiceCatalog?)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -20,7 +20,8 @@ internal class ReaderServerSettings(context: Context) {
         val voice = (snapshot["verified_voice"] as? String)?.let { name ->
             (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
         }
-        return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice)
+        return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice,
+            ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive"] as? String))
     }
 
     fun endpointForTest(
@@ -48,16 +49,25 @@ internal class ReaderServerSettings(context: Context) {
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) = save(endpoint, null)
+    fun save(endpoint: Endpoint) = save(endpoint, null, null)
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
-    fun saveTested(endpoint: Endpoint, voice: ReaderVoice, replacing: Endpoint?): Boolean {
+    fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
+        val voice = capabilities.live
         if (!voice.acceptsPreparedText || !matchesSavedEndpoint(replacing)) return false
-        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate))
+        val adaptive = capabilities.adaptive?.choices()?.let { catalog ->
+            catalog.voices.filter { entry ->
+                val sample = catalog.plan(List(3) { entry.id })
+                sample != null && runCatching {
+                    sample.verify(capabilities, offline = false); sample.verify(capabilities, offline = true)
+                }.isSuccess
+            }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
+        }
+        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive)
         return true
     }
 
-    private fun save(endpoint: Endpoint, voice: VerifiedVoice?) {
+    private fun save(endpoint: Endpoint, voice: VerifiedVoice?, adaptive: ReaderVerifiedVoiceCatalog?) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
         prefs.edit()
@@ -65,11 +75,14 @@ internal class ReaderServerSettings(context: Context) {
             .putString("token", endpoint.token)
             .putString("plaintext_lan_origin", endpoint.origin.address.takeIf { endpoint.confirmedPlainLan && endpoint.origin.isPrivateLanHttp })
             .putString("verified_voice", voice?.name)
+            .putString("verified_adaptive", adaptive?.encode())
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
                     remove("narration_origin")
                     remove("single_remote_voice")
+                    remove("adaptive_remote_requested")
+                    remove("adaptive_remote_approved_plan")
                 }
             }
             .apply()
@@ -83,7 +96,8 @@ internal class ReaderServerSettings(context: Context) {
     }
 
     fun disableNarration() {
-        prefs.edit().remove("narration_origin").remove("single_remote_voice").apply()
+        prefs.edit().remove("narration_origin").remove("single_remote_voice")
+            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").apply()
     }
 
     fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
@@ -94,12 +108,29 @@ internal class ReaderServerSettings(context: Context) {
 
     fun chooseSingleVoice(expected: Endpoint): Boolean {
         if (!isAllowed(expected)) return false
-        prefs.edit().putBoolean("single_remote_voice", true).apply()
+        prefs.edit().putBoolean("single_remote_voice", true)
+            .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").apply()
         return true
     }
 
     fun singleVoiceWasChosen(expected: Endpoint): Boolean =
         isAllowed(expected) && prefs.getBoolean("single_remote_voice", false)
+
+    fun adaptiveVoiceWasRequested(expected: Endpoint): Boolean =
+        isAllowed(expected) && prefs.getBoolean("adaptive_remote_requested", false)
+
+    fun chooseRemoteVoicePlan(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
+        if (!isAllowed(expected) || overview()?.voiceCatalog?.plan(candidate.voiceIds) != candidate) return false
+        prefs.edit().remove("single_remote_voice").putBoolean("adaptive_remote_requested", true)
+            .putString("adaptive_remote_approved_plan", candidate.encode()).apply()
+        return true
+    }
+
+    fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {
+        if (!adaptiveVoiceWasRequested(expected)) return null
+        val approved = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
+        return approved.takeIf { overview()?.voiceCatalog?.plan(it.voiceIds) == it }
+    }
 
     fun remove() {
         prefs.edit().clear().apply()

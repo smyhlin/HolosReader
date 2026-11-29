@@ -12,6 +12,37 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 object ReaderServerInstrumentedTests {
+    fun verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(context: Context) {
+        withIsolatedSettings(context) { open ->
+            val settings = open()
+            val origin = ReaderOrigin.parse("https://voice-fixture.invalid")
+            val endpoint = ReaderServerSettings.Endpoint(origin, "voice-fixture-token")
+            val narrator = ReaderVoice("narrator", "live-n", "cpu", 24_000, true)
+            val alternate = ReaderVoice("alternate", "live-a", "cpu", 24_000, true)
+            val offline = ReaderOfflineVoice(narrator.copy(recipe = "offline-n"), 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
+            val catalog = ReaderAdaptiveCatalog(
+                listOf(narrator, alternate).associateBy(ReaderVoice::voice),
+                listOf(offline.voice, alternate.copy(recipe = "offline-a")).associateBy(ReaderVoice::voice),
+                "aggregate",
+            )
+            val caps = ReaderCapabilities(2000, narrator, offline, catalog)
+            check(settings.saveTested(endpoint, caps, null) && settings.enableNarration(endpoint))
+            val roles = checkNotNull(settings.overview()?.voiceCatalog?.plan(listOf("narrator", "alternate", "alternate")))
+            check(settings.chooseRemoteVoicePlan(endpoint, roles))
+            check(open().remoteVoicePlan(endpoint) == roles)
+            check(!open().needsExplicitSingleVoice(endpoint, true))
+            val fresh = catalog.copy(live = mapOf("narrator" to narrator, "alternate" to alternate.copy(recipe = "live-a2")))
+            check(settings.saveTested(endpoint, caps.copy(adaptive = fresh), endpoint))
+            check(settings.isAllowed(endpoint) && settings.adaptiveVoiceWasRequested(endpoint))
+            check(settings.remoteVoicePlan(endpoint) == null && settings.needsExplicitSingleVoice(endpoint, false))
+            check(!settings.chooseRemoteVoicePlan(endpoint, roles))
+            val single = checkNotNull(settings.overview()?.voiceCatalog?.plan(List(3) { "alternate" }))
+            check(settings.chooseRemoteVoicePlan(endpoint, single) && open().remoteVoicePlan(endpoint) == single)
+            check(settings.saveTested(endpoint, caps.copy(adaptive = null), endpoint))
+            check(settings.remoteVoicePlan(endpoint) == null && settings.needsExplicitSingleVoice(endpoint, false))
+        }
+    }
+
     fun reopenedSettingsKeepOnlyTheTestedEndpointAndItsScopedToken(context: Context) {
         withIsolatedSettings(context) { openSettings ->
             val savedOrigin = ReaderOrigin.parse("https://fixture.test:9443")

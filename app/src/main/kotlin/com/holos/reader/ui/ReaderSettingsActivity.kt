@@ -975,9 +975,25 @@ class ReaderSettingsActivity : Activity() {
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
                 initial = prefs.adaptiveVoicesEnabled,
                 onChanged = { prefs.adaptiveVoicesEnabled = it },
-            ) else if (remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
+            ) else if (remoteSettings.overview()?.voiceCatalog != null ||
+                remoteSettings.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) actionRow(
                 label = tr("Адаптивні голоси сервера", "Adaptive server voices"),
-                subtitle = tr("Зараз доступний один голос. Локальний вибір збережено.", "One server voice is available. Your on-device choice is preserved."),
+                subtitle = when {
+                    remoteSettings.remoteVoicePlan(remote)?.isSingle == false -> tr(
+                        "Активні. Використовуються голоси сервера для трьох ролей.",
+                        "Active. Server voices are used for the three roles.",
+                    )
+                    remoteSettings.remoteVoicePlan(remote)?.isSingle == true -> {
+                        val voice = remoteSettings.remoteVoicePlan(remote)?.voiceIds?.first().orEmpty()
+                        tr("Один голос: $voice", "Single voice: $voice")
+                    }
+                    remoteSettings.overview()?.voiceCatalog != null -> tr(
+                        "Можна обрати серверні голоси для трьох ролей.",
+                        "Server voices are available for the three roles.",
+                    )
+                    else -> tr("Зараз доступний один голос. Локальний вибір збережено.",
+                        "One server voice is available. Your on-device choice is preserved.")
+                },
                 trailing = tr("Варіанти ›", "Options ›"),
                 onClick = { showRemoteAdaptiveNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
             ) else remoteOptionStatus(

@@ -13,6 +13,7 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
@@ -296,8 +297,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return@Thread
             }
+            val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks).find()
+                ReaderChapterCache(offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks, adaptivePlan).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
@@ -318,7 +320,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
             if (remote != null) {
                 startRemotePipeline(
-                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession,
+                    remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan,
                 )
                 return@Thread
             }
@@ -635,7 +637,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         startIdx: Int,
         speed: Float,
         diagnosticSession: Long,
+        adaptivePlan: ReaderAdaptivePlan?,
     ) {
+        fun consentStillCurrent(): Boolean =
+            settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan
+
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return
             request.disconnect()
@@ -652,6 +658,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     )
                     ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
                     ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
+                    ReaderApiProblem.RECIPE_CHANGED -> AppStrings.t(appContext,
+                        "Голос або рецепт сервера змінився. Перевірте сервер та оберіть голос знову.",
+                        "The server voice or recipe changed. Test the connection and choose the voice again.")
                     ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
                     ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
@@ -664,7 +673,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val api: ReaderApiV1
         val capabilities = try {
             api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
-            api.discover(request).also { requirePreparedText(it.live) }
+            api.discover(request).also {
+                requirePreparedText(it.live)
+                adaptivePlan?.verify(it, offline = false)
+            }
         } catch (error: Exception) {
             fail(error)
             return
@@ -673,7 +685,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
-        val rate = capabilities.live.sampleRate
+        val rate = adaptivePlan?.liveRate ?: capabilities.live.sampleRate
         perfModeTag = "REMOTE"
         perfEmotionOn = false
         perfFlashSrOn = false
@@ -693,10 +705,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         val delivered = api.streamBlock(
                             capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                             awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
-                            maySendText = { settings.isAllowed(endpoint) },
+                            maySendText = ::consentStillCurrent,
+                            adaptivePlan = adaptivePlan,
                         ) { pcm ->
                             request.check()
-                            check(settings.isAllowed(endpoint))
+                            check(consentStillCurrent())
                             speechFrames += pcm.size
                             offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
                         }

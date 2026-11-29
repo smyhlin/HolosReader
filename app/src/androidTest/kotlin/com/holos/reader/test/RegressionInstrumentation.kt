@@ -54,7 +54,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderModalInstrumentedTests.dimsBehindLightAndDarkDialogsAndRestoresNestedState(this) } + Case(
             ReaderServerDialogInstrumentedTests::class.java.name,
             "preservesSavedNarrationAcrossEditorTransitions",
-        ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) }
+        ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
+            ReaderServerInstrumentedTests::class.java.name,
+            "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
         val cases = externalNsd?.let { (name, origin) ->
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)

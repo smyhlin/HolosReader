@@ -54,14 +54,16 @@ internal class ReaderChapterJob(
     val speed: Float,
     capabilities: ReaderCapabilities,
     val offline: ReaderOfflineVoice,
+    val adaptivePlan: ReaderAdaptivePlan? = null,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
     val path get() = "/v1/jobs/$id"
-    val recipe get() = offline.voice.recipe
+    val recipe get() = adaptivePlan?.offlineRecipe ?: offline.voice.recipe
     val blockIds = blocks.map { it.index }
     val body: ByteArray
     val requestSha256: String
+    val voicePlanSha256: String?
 
     init {
         fun reject(problem: ReaderSaveProblem, limit: Int = 0): Nothing =
@@ -71,16 +73,33 @@ internal class ReaderChapterJob(
         if (blocks.size > offline.maxBlocksPerChapter) reject(ReaderSaveProblem.BLOCK_LIMIT, offline.maxBlocksPerChapter)
         require(blockIds.first() >= 0 && blockIds.zipWithNext().all { it.first < it.second })
         requirePreparedText(offline.voice)
-        body = buildString {
-            append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"},"chapters":[{"id":$chapterIndex,"blocks":[""")
-            blocks.forEachIndexed { i, block ->
-                if (i != 0) append(',')
-                val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+        adaptivePlan?.verify(capabilities, offline = true)
+        val adaptiveBlocks = adaptivePlan?.let { plan ->
+            blocks.map { block ->
+                val segments = plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                 if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                block.index to segments
+            }
+        }
+        voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
+        body = buildString {
+            val mode = if (adaptiveBlocks != null) ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""" else ""
+            append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
+            blocks.forEachIndexed { i, block ->
+                if (i != 0) append(',')
                 append("""{"id":${block.index},""")
-                if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
-                else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
+                if (adaptiveBlocks != null) {
+                    adaptiveBlocks[i].second.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",") {
+                        """{"text":${readerJsonQuote(it.text)},"voice":${readerJsonQuote(it.voice)},"recipe":${readerJsonQuote(it.recipe)}}"""
+                    }
+                } else {
+                    val segments = readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+                    if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                    if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                    if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
+                    else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
+                }
                 append('}')
                 // UTF-8 uses at least one byte per UTF-16 code unit for valid text.
                 if (length > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
@@ -103,6 +122,7 @@ internal class ReaderChapterCache(
     origin: ReaderOrigin,
     val speed: Float,
     blocks: List<ReaderBlock>,
+    val adaptivePlan: ReaderAdaptivePlan? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -125,6 +145,7 @@ internal class ReaderChapterCache(
             if (prepared) {
                 add(READER_PREPARED_TEXT_MODE)
                 add(READER_PREPARATION_REVISION)
+                adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
             }
             add(origin.address)
             add(speed.toString())
@@ -147,11 +168,11 @@ internal class ReaderChapterCache(
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix) ?: findWithPrefix(legacyPrefix)
+        return findWithPrefix(prefix) ?: if (adaptivePlan == null) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
-        require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed)
+        require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed && job.adaptivePlan == adaptivePlan)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
         require(validated.sampleRate == job.offline.voice.sampleRate)
         val pause = validated.sampleRate.toLong() * job.offline.pauseMs / 1000L
@@ -229,7 +250,7 @@ internal class ReaderChapterRender(
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
             enter(ReaderSaveStage.PREPARE)
-            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, stressify)
+            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline, cache.adaptivePlan, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)

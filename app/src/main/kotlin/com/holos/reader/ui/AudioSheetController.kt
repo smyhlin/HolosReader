@@ -44,6 +44,7 @@ import com.holos.reader.remote.ReaderSaveException
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.tts.AdaptiveVoiceRouter
 import com.holos.reader.tts.AdaptiveEngineSet
@@ -391,11 +392,13 @@ class AudioSheetController(
         speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
+        val adaptivePlan = remote?.let(server::remoteVoicePlan)
         val adaptiveBlocked = server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)
-        voiceValTv.text = if (remote != null) (server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
+        voiceValTv.text = if (remote != null) (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name ?: tr("Сервер", "Server")).take(16)
             else HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
         voiceSubTv.text = when {
             adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            adaptivePlan?.isSingle == false -> tr("Адаптивні голоси сервера", "Adaptive server voices")
             remote != null -> tr("Голос сервера", "Server voice")
             prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
             else -> tr("Диктор", "Narrator")
@@ -422,7 +425,7 @@ class AudioSheetController(
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val renderSpeed = prefs.speechSpeed
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:${adaptivePlan?.cacheFingerprint}:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -430,7 +433,7 @@ class AudioSheetController(
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
                     val hasRemote = remote != null && runCatching {
                         ReaderChapterCache(
-                            TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks,
+                            TtsPlaybackController.offlineDir(activity), bookId, chapter, remote.origin, renderSpeed, blocks, adaptivePlan,
                         ).find() != null
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1215,6 +1218,15 @@ class AudioSheetController(
     }
 
     private fun openVoicePage() {
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        if (remote != null) {
+            showRemoteAdaptiveNotice(activity, prefs.theme, server, remote) {
+                cachedOfflineKey = ""
+                cachedOfflineReady = false
+            }
+            return
+        }
         playerPage.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.GONE
@@ -1686,6 +1698,7 @@ class AudioSheetController(
             val chapter = callbacks.getChapterIndex()
             val blocks = callbacks.getCurrentBlocks()
             val speed = prefs.speechSpeed
+            val adaptivePlan = server.remoteVoicePlan(remote)
             UiTheme.showThemedDialog(
                 UiTheme.dialogBuilder(activity, prefs.theme)
                     .setTitle(tr("Зберегти аудіо з сервера?", "Save audio from the server?"))
@@ -1697,8 +1710,9 @@ class AudioSheetController(
                     .setPositiveButton(tr("Зберегти аудіо", "Save audio")) { _, _ ->
                         if (server.needsExplicitSingleVoice(remote, prefs.adaptiveVoicesEnabled)) return@setPositiveButton
                         if (callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter &&
-                            server.isAllowed(remote) && offlineRendering.compareAndSet(false, true)
-                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed)
+                            server.isAllowed(remote) && server.remoteVoicePlan(remote) == adaptivePlan &&
+                            offlineRendering.compareAndSet(false, true)
+                        ) renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan)
                     },
                 prefs.theme,
             )
@@ -1885,6 +1899,7 @@ class AudioSheetController(
         chapter: Int,
         blocks: List<ReaderBlock>,
         speed: Float,
+        adaptivePlan: ReaderAdaptivePlan?,
     ) {
         offlineRenderCancel.set(false)
         val request = ReaderRequestCancellation { offlineRenderCancel.get() }
@@ -1903,13 +1918,13 @@ class AudioSheetController(
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )
                 val cache = ReaderChapterCache(
-                    TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
+                    TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks, adaptivePlan,
                 )
                 val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity) }
                 ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan), collectDiagnostics = true) {
                     stressifier.stressify(it)
                 }.render(
-                    cache, request, { settings.isAllowed(endpoint) },
+                    cache, request, { settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan },
                 ) { phase, done, total ->
                     activity.runOnUiThread {
                         if (remoteRenderRequest !== request || offlineRenderCancel.get() || !onCurrentChapter()) return@runOnUiThread

@@ -77,6 +77,7 @@ internal data class ReaderCapabilities(
     val maxTextCodePoints: Int,
     val live: ReaderVoice,
     val offline: ReaderOfflineVoice?,
+    val adaptive: ReaderAdaptiveCatalog? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -119,13 +120,21 @@ internal class ReaderApiV1(
         stressify: (String) -> String,
         awaitPlayback: () -> Boolean,
         maySendText: () -> Boolean,
+        adaptivePlan: ReaderAdaptivePlan? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
         requirePreparedText(capabilities.live)
-        for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
+        if (adaptivePlan != null) {
+            adaptivePlan.verify(capabilities, offline = false)
+            val voices = checkNotNull(capabilities.adaptive).live
+            for (segment in adaptivePlan.segments(text, capabilities.maxTextCodePoints, offline = false, stressify)) {
+                if (!awaitPlayback()) return false
+                stream(capabilities, segment.text, speed, cancel, maySendText, onPcm, voices.getValue(segment.voice), adaptive = true)
+            }
+        } else for (segment in readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify)) {
             if (!awaitPlayback()) return false
-            stream(capabilities, segment, speed, cancel, maySendText, onPcm)
+            stream(capabilities, segment, speed, cancel, maySendText, onPcm, capabilities.live, adaptive = false)
         }
         return true
     }
@@ -137,11 +146,13 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
         onPcm: (FloatArray) -> Unit,
+        voice: ReaderVoice,
+        adaptive: Boolean,
     ) {
-        val voice = capabilities.live
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
-        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"}""".toByteArray(Charsets.UTF_8)
+        val extension = if (adaptive) ""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION,"recipe":${readerJsonQuote(voice.recipe)}""" else ""
+        val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
         request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
             verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
@@ -149,7 +160,8 @@ internal class ReaderApiV1(
                 connection.getHeaderField("X-Holos-Audio-Format") != "pcm_s16le" ||
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
                 connection.getHeaderField("X-Holos-Channels") != "1" ||
-                connection.getHeaderField("X-Holos-Recipe") != voice.recipe
+                connection.getHeaderField("X-Holos-Recipe") != voice.recipe ||
+                (adaptive && connection.getHeaderField("X-Holos-Voice") != voice.voice)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             var trailing = 0
             var frames = 0L
@@ -271,7 +283,9 @@ internal class ReaderApiV1(
     }
 
     private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
-        data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe
+        data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe &&
+            (job.voicePlanSha256 == null || data["voicePlanSha256"] == job.voicePlanSha256 &&
+                (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0)
 
     private fun validJob(valid: Boolean) {
         if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
@@ -373,7 +387,8 @@ internal class ReaderApiV1(
                     descriptor.int("maxBlocksPerChapter", 1..1024), descriptor.int("maxSegmentsPerBlock", 1..16),
                 )
             }
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), data.obj("live").voice(), offline)
+            val adaptive = data["adaptiveVoices"]?.let { runCatching { readAdaptiveCatalog(data.obj("adaptiveVoices")) }.getOrNull() }
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), data.obj("live").voice(), offline, adaptive)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {
@@ -387,6 +402,26 @@ internal class ReaderApiV1(
         require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
         val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
         return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode)
+    }
+
+    private fun readAdaptiveCatalog(value: Map<*, *>): ReaderAdaptiveCatalog {
+        require(value.int("version", 1..1) == READER_ADAPTIVE_VOICE_VERSION)
+        fun voices(key: String): Map<String, ReaderVoice> {
+            val entries = value[key] as? List<*> ?: throw IllegalArgumentException()
+            require(entries.size <= 32)
+            val parsed = entries.map {
+                val descriptor = it as? Map<*, *> ?: throw IllegalArgumentException()
+                descriptor.text("model")
+                descriptor.voice().also { result -> require(result.acceptsPreparedText) }
+            }
+            return parsed.associateBy(ReaderVoice::voice).also { require(it.size == parsed.size) }
+        }
+        val live = voices("live")
+        val offline = voices("offline")
+        require(live.isNotEmpty())
+        val recipe = value["offlineRecipe"]?.let { value.text("offlineRecipe") }
+        require(offline.isEmpty() == (recipe == null))
+        return ReaderAdaptiveCatalog(live, offline, recipe)
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =
