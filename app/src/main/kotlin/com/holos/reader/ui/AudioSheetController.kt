@@ -124,6 +124,7 @@ class AudioSheetController(
     val overlayRoot: FrameLayout
     private val sheetContainer: LinearLayout
     private val playerPage: LinearLayout
+    private val playerPageScroll: ScrollView
     private val voicePage: LinearLayout
     private val speedPage: LinearLayout
     private val sleepPage: LinearLayout
@@ -236,6 +237,9 @@ class AudioSheetController(
         }
 
         playerPage = buildPlayerPage()
+        playerPageScroll = ScrollView(activity).apply {
+            addView(playerPage, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
         voicePage = buildVoicePage().apply { visibility = View.GONE }
         speedPage = buildSpeedPage().apply { visibility = View.GONE }
         sleepPage = buildSleepPage().apply { visibility = View.GONE }
@@ -249,7 +253,7 @@ class AudioSheetController(
         }
         attachSheetDragGesture(handleZone)
         sheetContainer.addView(handleZone, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        sheetContainer.addView(playerPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        sheetContainer.addView(playerPageScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(voicePage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(speedPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         sheetContainer.addView(sleepPage, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -273,6 +277,7 @@ class AudioSheetController(
         sleepPage.visibility = View.GONE
         sheetContainer.translationY = 0f
         setExpanded(false)
+        playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
         updateState(activeIdx, isPlaying, isPaused)
         overlayRoot.visibility = View.VISIBLE
@@ -751,6 +756,7 @@ class AudioSheetController(
         }
         lyricActiveScroll = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
+            isNestedScrollingEnabled = true
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(d(22))
             isFillViewport = true
