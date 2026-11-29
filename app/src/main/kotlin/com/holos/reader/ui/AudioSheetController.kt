@@ -1885,7 +1885,7 @@ class AudioSheetController(
                     TtsPlaybackController.offlineDir(activity), bookId, chapter, endpoint.origin, speed, blocks,
                 )
                 val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity) }
-                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token), collectDiagnostics = true) {
+                ReaderChapterRender(ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan), collectDiagnostics = true) {
                     stressifier.stressify(it)
                 }.render(
                     cache, request, { settings.isAllowed(endpoint) },
@@ -1972,6 +1972,9 @@ class AudioSheetController(
                 tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
             ReaderApiProblem.BUSY ->
                 tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
+            ReaderApiProblem.DIRECT_LAN_REQUIRED ->
+                tr("Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                    "A server without HTTPS requires the same local Wi-Fi or Ethernet network.")
             ReaderApiProblem.NETWORK ->
                 tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
             ReaderApiProblem.PREPARED_UNAVAILABLE ->

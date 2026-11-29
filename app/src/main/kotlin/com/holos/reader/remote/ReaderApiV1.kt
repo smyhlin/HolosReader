@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import android.content.Context
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -8,6 +9,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.math.BigDecimal
+import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -19,12 +21,28 @@ import javax.net.ssl.SSLException
 
 internal class ReaderOrigin private constructor(val uri: URI) {
     val address: String get() = uri.toASCIIString()
+    val isPrivateLanHttp: Boolean get() = uri.scheme == "http"
 
     companion object {
         fun parseUserAddress(text: String): ReaderOrigin {
             val address = text.trim()
             return parse(if ("://" in address) address else "https://$address")
         }
+
+        /** Only an explicitly confirmed, literal private LAN address may use plaintext. */
+        fun parsePrivateLanAddress(text: String): ReaderOrigin {
+            val address = text.trim()
+            val url = runCatching { URI(if ("://" in address) address else "http://$address") }.getOrNull()
+            require(url != null && url.scheme.equals("http", ignoreCase = true) && url.host != null &&
+                !url.rawAuthority.endsWith(':') && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null &&
+                (url.rawPath.isEmpty() || url.rawPath == "/") && (url.port == -1 || url.port in 1..65535)
+            ) { "Expected a literal private LAN address" }
+            val ip = requireNotNull(privateReaderIp(url.host))
+            return ReaderOrigin(URI("http", null, ip.hostAddress, url.port.takeUnless { it == 80 } ?: -1, null, null, null))
+        }
+
+        fun parseStored(text: String): ReaderOrigin =
+            if (text.startsWith("http://")) parsePrivateLanAddress(text) else parse(text)
 
         fun parse(text: String): ReaderOrigin {
             val url = runCatching { URI(text.trim()) }.getOrNull()
@@ -63,7 +81,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, DIRECT_LAN_REQUIRED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -71,9 +89,12 @@ internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus:
 internal class ReaderApiV1(
     private val origin: ReaderOrigin,
     private val token: String?,
+    private val context: Context? = null,
+    private val allowPrivateLanHttp: Boolean = false,
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
     init {
+        require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
         require(token == null || token.isNotEmpty() && token.length <= 2048 && token.all { it in '!'..'~' }) {
             "Invalid bearer token"
         }
@@ -231,7 +252,7 @@ internal class ReaderApiV1(
         ) { _, _ -> Unit }
     }
 
-    private fun readJobJson(connection: HttpsURLConnection, input: InputStream): Map<String, Any?> {
+    private fun readJobJson(connection: HttpURLConnection, input: InputStream): Map<String, Any?> {
         validJob(connection.hasMime("application/json"))
         try {
             val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
@@ -263,12 +284,18 @@ internal class ReaderApiV1(
         method: String = if (body == null) "GET" else "POST",
         successCode: Int = 200,
         allowMissing: Boolean = false,
-        read: (HttpsURLConnection, InputStream) -> T,
+        read: (HttpURLConnection, InputStream) -> T,
     ): T {
         try {
             cancel.check()
             check(body == null || maySendText()) { "Remote narration consent is required" }
-            val connection = connect(origin.uri.resolve(path))
+            val requestUrl = origin.uri.resolve(path)
+            val connection = if (origin.isPrivateLanHttp) {
+                requireNotNull(context) { "LAN transport requires an Android context" }
+                LanReaderHttpConnection(requestUrl) { address -> androidDirectLanSocket(context, address) }
+            } else {
+                connect(requestUrl)
+            }
             try {
                 cancel.attach(connection)
                 connection.instanceFollowRedirects = false
@@ -321,7 +348,7 @@ internal class ReaderApiV1(
         }
     }
 
-    private fun HttpsURLConnection.hasMime(type: String): Boolean =
+    private fun HttpURLConnection.hasMime(type: String): Boolean =
         getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
 
     private fun readCapabilities(bytes: ByteArray): ReaderCapabilities {
@@ -382,18 +409,18 @@ internal class ReaderApiV1(
 }
 
 internal class ReaderRequestCancellation(private val ended: () -> Boolean = { false }) {
-    private val active = AtomicReference<HttpsURLConnection?>()
+    private val active = AtomicReference<HttpURLConnection?>()
 
     fun check() {
         if (ended() || Thread.currentThread().isInterrupted) throw InterruptedIOException()
     }
 
-    fun attach(connection: HttpsURLConnection) {
+    fun attach(connection: HttpURLConnection) {
         check(active.compareAndSet(null, connection))
         check()
     }
 
-    fun detach(connection: HttpsURLConnection): Boolean = active.compareAndSet(connection, null)
+    fun detach(connection: HttpURLConnection): Boolean = active.compareAndSet(connection, null)
 
     /** Stop/seek may run on the UI thread, so transport teardown runs off it. */
     fun disconnect() {

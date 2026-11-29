@@ -2,6 +2,8 @@ package com.holos.reader.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Application
+import android.os.Bundle
 import android.text.InputType
 import android.view.View
 import android.widget.Button
@@ -14,6 +16,7 @@ import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderLanDiscovery
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.ReaderTheme
@@ -46,6 +49,15 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             minHeight = (48 * resources.displayMetrics.density).toInt()
             setOnCheckedChangeListener { _, checked -> token.isEnabled = !checked }
         }
+        val plainLanMode = CheckBox(activity).apply {
+            text = tr("Приватна мережа без HTTPS (без шифрування)", "Private LAN without HTTPS (unencrypted)")
+            setTextColor(colors.primaryText)
+            minHeight = (48 * resources.displayMetrics.density).toInt()
+            isChecked = saved?.origin?.isPrivateLanHttp == true
+        }
+        val discover = Button(activity).apply {
+            text = tr("Знайти Holos Reader у локальній мережі", "Discover Holos Reader on LAN")
+        }
         val status = TextView(activity).apply {
             text = tr(
                 "Щоб зберегти адресу, натисніть «Перевірити й зберегти». Перевірка не надсилає текст книги.",
@@ -65,7 +77,10 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                     "Токен збережено. Залиште поле нового токена порожнім, щоб використати його для цієї адреси.",
                     "Access token saved. Leave the new token blank to keep it for this address.",
                 ) else tr("Токен доступу не збережено.", "No access token saved.")
-                tr("Збережена HTTPS-адреса\n${it.origin.address}", "Saved HTTPS address\n${it.origin.address}") + "\n" + tokenStatus
+                (if (it.origin.isPrivateLanHttp) tr(
+                    "Збережена незашифрована адреса LAN\n${it.origin.address}",
+                    "Saved unencrypted LAN address\n${it.origin.address}",
+                ) else tr("Збережена HTTPS-адреса\n${it.origin.address}", "Saved HTTPS address\n${it.origin.address}")) + "\n" + tokenStatus
             }.orEmpty()
             removeSavedToken.visibility = if (tokenSaved) View.VISIBLE else View.GONE
             narration.visibility = if (current == null) View.GONE else View.VISIBLE
@@ -101,12 +116,15 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             setPadding(padding, 0, padding, 0)
             addView(savedDetails)
             addView(address)
+            addView(plainLanMode)
+            addView(discover)
             addView(token)
             addView(removeSavedToken)
             addView(status)
             addView(narration)
         }
         var cancelTest: (() -> Unit)? = null
+        var cancelBrowse: (() -> Unit)? = null
         val dialog = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(activity, theme)
                 .setTitle(tr("Сервер озвучення", "Narration server"))
@@ -119,29 +137,36 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = saved != null
         dialog.setOnDismissListener {
             cancelTest?.invoke()
+            cancelBrowse?.invoke()
             onDismiss?.invoke()
         }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val origin = try {
-                ReaderOrigin.parseUserAddress(address.text.toString())
-            } catch (_: IllegalArgumentException) {
-                address.error = tr(
-                    "Введіть ім’я хоста й порт, наприклад reader.example:8443, або HTTPS-адресу без шляху й облікових даних.",
-                    "Enter a host and optional port, such as reader.example:8443, or an HTTPS address without a path or credentials.",
+        discover.setOnClickListener {
+            cancelBrowse?.invoke()
+            cancelBrowse = browse(dialog) { candidate ->
+                address.setText(candidate.address)
+                plainLanMode.isChecked = candidate.isPrivateLanHttp
+                token.text.clear()
+                removeSavedToken.isChecked = false
+                status.text = tr(
+                    "Сервер знайдено, але не перевірено. Перевірте адресу й натисніть «Перевірити й зберегти».",
+                    "Discovered, not verified. Review the address and tap Test and save.",
                 )
-                return@setOnClickListener
             }
+        }
+
+        fun startTest(origin: ReaderOrigin, confirmedPlainLan: Boolean) {
             address.error = null
             val candidate = settings.endpointForTest(
                 origin,
                 replacementToken = token.text.toString().trim().ifEmpty { null },
                 removeSavedToken = removeSavedToken.isChecked,
+                confirmedPlainLan = confirmedPlainLan,
             )
             val api = try {
-                ReaderApiV1(origin, candidate.token)
+                ReaderApiV1(origin, candidate.token, activity.applicationContext, candidate.confirmedPlainLan)
             } catch (_: IllegalArgumentException) {
                 token.error = tr("Перевірте токен доступу", "Check the access token")
-                return@setOnClickListener
+                return
             }
             token.error = null
             val test = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -152,6 +177,8 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
             address.isEnabled = false
             token.isEnabled = false
             removeSavedToken.isEnabled = false
+            plainLanMode.isEnabled = false
+            discover.isEnabled = false
             status.text = tr("Перевіряю підключення…", "Testing connection…")
             val stopped = AtomicBoolean(false)
             val cancellation = ReaderRequestCancellation(stopped::get)
@@ -187,13 +214,96 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
                     address.isEnabled = true
                     token.isEnabled = !removeSavedToken.isChecked
                     removeSavedToken.isEnabled = true
+                    plainLanMode.isEnabled = true
+                    discover.isEnabled = true
                 }
             }, "ReaderServerDiscovery").apply { start() }
         }
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val origin = try {
+                if (plainLanMode.isChecked) ReaderOrigin.parsePrivateLanAddress(address.text.toString())
+                else ReaderOrigin.parseUserAddress(address.text.toString())
+            } catch (_: IllegalArgumentException) {
+                address.error = if (plainLanMode.isChecked) tr(
+                    "Введіть приватну IPv4-адресу або ULA IPv6 у дужках, наприклад 192.168.1.20:8443.",
+                    "Enter a private IPv4 address or bracketed ULA IPv6, such as 192.168.1.20:8443.",
+                ) else tr(
+                    "Введіть HTTPS-адресу або ім’я хоста з портом, без шляху й облікових даних.",
+                    "Enter an HTTPS address or host and optional port, without a path or credentials.",
+                )
+                return@setOnClickListener
+            }
+            if (!origin.isPrivateLanHttp) {
+                startTest(origin, false)
+            } else {
+                UiTheme.showThemedDialog(
+                    UiTheme.dialogBuilder(activity, theme)
+                        .setTitle(tr("Дозволити незашифроване підключення?", "Allow an unencrypted connection?"))
+                        .setMessage(tr(
+                            "Цей пристрій з’єднається з ${origin.address} без HTTPS. Люди в цій мережі можуть читати або змінювати токен, текст книги й аудіо. Продовжуйте лише у своїй довіреній локальній мережі.",
+                            "This device will connect to ${origin.address} without HTTPS. People on this network can read or alter the token, book text and audio. Continue only on a local network you trust.",
+                        ))
+                        .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                        .setPositiveButton(tr("Перевірити без HTTPS", "Test without HTTPS")) { _, _ ->
+                            if (dialog.isShowing) startTest(origin, true)
+                        },
+                    theme,
+                )
+            }
+        }
+    }
+
+    private fun browse(parent: AlertDialog, onSelected: (ReaderOrigin) -> Unit): () -> Unit {
+        val search = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(activity, theme)
+                .setTitle(tr("Пошук Holos Reader…", "Finding Holos Reader…"))
+                .setMessage(tr("Шукаємо лише цей сервіс у локальній мережі.", "Looking for this service on your local network only."))
+                .setNegativeButton(tr("Скасувати", "Cancel"), null),
+            theme,
+        )
+        val discovery = ReaderLanDiscovery(activity.applicationContext) { candidates, failed ->
+            search.dismiss()
+            if (!parent.isShowing || activity.isFinishing || activity.isDestroyed) return@ReaderLanDiscovery
+            val title = tr("Сервери Holos Reader", "Holos Reader servers")
+            val result = UiTheme.dialogBuilder(activity, theme).setTitle(title)
+                .setNegativeButton(tr("Закрити", "Close"), null)
+            if (candidates.isEmpty()) result.setMessage(
+                if (failed) tr("Не вдалося запустити пошук. Введіть адресу вручну.", "Discovery could not start. Enter the address manually.")
+                else tr("Сервісів не знайдено. Введіть адресу вручну.", "No services found. Enter the address manually."),
+            ) else {
+                val choices = candidates.map { candidate ->
+                    val label = if (candidate.origin.isPrivateLanHttp) tr("Без шифрування", "Unencrypted") else tr("HTTPS", "HTTPS")
+                    "${candidate.name} · $label\n${candidate.origin.address}"
+                }.toTypedArray()
+                result.setItems(choices) { _, which -> onSelected(candidates[which].origin) }
+            }
+            UiTheme.showThemedDialog(result, theme)
+        }
+        val lifecycle = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(a: Activity, state: Bundle?) {}
+            override fun onActivityStarted(a: Activity) {}
+            override fun onActivityResumed(a: Activity) {}
+            override fun onActivityPaused(a: Activity) {}
+            override fun onActivitySaveInstanceState(a: Activity, state: Bundle) {}
+            override fun onActivityStopped(a: Activity) { if (a === activity) search.dismiss() }
+            override fun onActivityDestroyed(a: Activity) { if (a === activity) search.dismiss() }
+        }
+        activity.application.registerActivityLifecycleCallbacks(lifecycle)
+        search.setOnDismissListener {
+            discovery.cancel()
+            activity.application.unregisterActivityLifecycleCallbacks(lifecycle)
+        }
+        discovery.start()
+        return { if (search.isShowing) search.dismiss() }
     }
 
     private fun message(problem: ReaderApiProblem?): String = when (problem) {
         ReaderApiProblem.AUTHENTICATION -> tr("Сервер відхилив токен доступу.", "The server rejected the access token.")
+        ReaderApiProblem.DIRECT_LAN_REQUIRED -> tr(
+            "Підключіться до тієї самої мережі Wi-Fi або Ethernet, що й сервер. VPN та інші маршрути потребують HTTPS.",
+            "Join the same Wi-Fi or Ethernet network as the server. VPN and routed connections require HTTPS.",
+        )
         ReaderApiProblem.TLS -> tr(
             "Не вдалося перевірити сертифікат HTTPS. Введіть ім’я сервера із сертифіката. IP-адреса працює, якщо її вказано в довіреному сертифікаті.",
             "HTTPS certificate verification failed. Use the hostname in the certificate. An IP address works if it is listed in the trusted certificate.",

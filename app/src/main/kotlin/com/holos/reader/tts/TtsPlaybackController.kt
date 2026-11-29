@@ -629,6 +629,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 pausedFlag.set(false)
                 val detail = when ((error as? ReaderApiException)?.problem) {
                     ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
+                    ReaderApiProblem.DIRECT_LAN_REQUIRED -> AppStrings.t(
+                        appContext, "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                        "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
+                    )
                     ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
                     ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
                     ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
@@ -643,7 +647,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val api: ReaderApiV1
         val capabilities = try {
             if (adaptiveRequested) throw ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE)
-            api = ReaderApiV1(endpoint.origin, endpoint.token)
+            api = ReaderApiV1(endpoint.origin, endpoint.token, appContext, endpoint.confirmedPlainLan)
             api.discover(request).also { requirePreparedText(it.live) }
         } catch (error: Exception) {
             fail(error)

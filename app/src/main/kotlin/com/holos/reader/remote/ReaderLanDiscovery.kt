@@ -1,0 +1,146 @@
+package com.holos.reader.remote
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+
+internal const val READER_DNS_SD_TYPE = "_holosreader._tcp."
+
+internal data class ReaderLanCandidate(val name: String, val origin: ReaderOrigin)
+
+private fun Map<String, ByteArray>.text(key: String): String? = this[key]?.let { bytes ->
+    if (bytes.isEmpty() || bytes.size > 255) return null
+    runCatching {
+        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
+    }.getOrNull()?.takeIf { it.all { c -> c in '!'..'~' } }
+}
+
+internal fun readerLanCandidates(
+    name: String,
+    type: String,
+    port: Int,
+    attributes: Map<String, ByteArray>,
+    addresses: List<InetAddress>,
+): List<ReaderLanCandidate> {
+    if (type.trimEnd('.') != READER_DNS_SD_TYPE.trimEnd('.') || port !in 1..65535 ||
+        attributes.text("api") != "1") return emptyList()
+    val label = name.filter { c -> !Character.isISOControl(c) && Character.getType(c) != Character.FORMAT.toInt() }
+        .trim().take(64).ifEmpty { "Holos Reader" }
+    return when (attributes.text("scheme")) {
+        "https" -> {
+            // TXT 'host' is the certificate identity, not the numeric address returned by resolution.
+            // An explicitly advertised IP identity must match one of the resolved IPs.
+            val identity = attributes.text("host") ?: return emptyList()
+            val origin = runCatching {
+                val uri = URI("https", null, identity, port, null, null, null)
+                ReaderOrigin.parse(uri.toASCIIString())
+            }.getOrNull() ?: return emptyList()
+            val literal = readerLiteralIp(requireNotNull(origin.uri.host))
+            if (literal != null && literal !in addresses) return emptyList()
+            listOf(ReaderLanCandidate(label, origin))
+        }
+        "http" -> addresses.asSequence().mapNotNull { ip ->
+            val value = ip.hostAddress ?: return@mapNotNull null
+            val host = if (ip is Inet6Address) "[$value]" else value
+            runCatching { ReaderOrigin.parsePrivateLanAddress("$host:$port") }.getOrNull()
+        }.distinctBy { it.address }.map { ReaderLanCandidate(label, it) }.toList()
+        else -> emptyList()
+    }
+}
+
+/** Foreground, one-shot DNS-SD browse. Resolution never connects to an endpoint. */
+@Suppress("DEPRECATION") // API 29+ fallback, only one resolution active per browse.
+internal class ReaderLanDiscovery(
+    context: Context,
+    private val finished: (List<ReaderLanCandidate>, Boolean) -> Unit,
+) {
+    private val nsd = context.getSystemService(NsdManager::class.java)
+    private val main = Handler(Looper.getMainLooper())
+    private val queue = ArrayDeque<NsdServiceInfo>()
+    private val names = mutableSetOf<String>()
+    private val results = linkedMapOf<String, ReaderLanCandidate>()
+    private var started = false
+    private var stopped = false
+    private var resolving = false
+    private val timeout = Runnable { finish(false) }
+
+    private val discovery = object : NsdManager.DiscoveryListener {
+        override fun onDiscoveryStarted(serviceType: String) { }
+        override fun onDiscoveryStopped(serviceType: String) { }
+        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
+        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
+        override fun onServiceLost(service: NsdServiceInfo) { }
+        override fun onServiceFound(service: NsdServiceInfo) {
+            main.post {
+                if (stopped || service.serviceType.trimEnd('.') != READER_DNS_SD_TYPE.trimEnd('.') ||
+                    names.size >= 32 || !names.add(service.serviceName)
+                ) return@post
+                queue.addLast(service)
+                resolveNext()
+            }
+        }
+    }
+
+    fun start() {
+        if (stopped || started) return
+        val manager = nsd ?: return finish(true)
+        try {
+            started = true
+            manager.discoverServices(READER_DNS_SD_TYPE, NsdManager.PROTOCOL_DNS_SD, discovery)
+            main.postDelayed(timeout, 8_000L)
+        } catch (_: RuntimeException) {
+            finish(true)
+        }
+    }
+
+    fun cancel() {
+        if (stopped) return
+        stopped = true
+        main.removeCallbacks(timeout)
+        if (started) runCatching { nsd?.stopServiceDiscovery(discovery) }
+        queue.clear()
+    }
+
+    private fun finish(error: Boolean) {
+        if (stopped) return
+        cancel()
+        finished(results.values.toList(), error)
+    }
+
+    private fun resolveNext() {
+        if (stopped || resolving || queue.isEmpty() || results.size >= 16) return
+        val service = queue.removeFirst()
+        val manager = nsd ?: return finish(true)
+        resolving = true
+        val callback = object : NsdManager.ResolveListener {
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                main.post { resolving = false; resolveNext() }
+            }
+            override fun onServiceResolved(info: NsdServiceInfo) {
+                main.post {
+                    if (stopped) return@post
+                    resolving = false
+                    val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+                    readerLanCandidates(info.serviceName, info.serviceType, info.port, info.attributes, addresses)
+                        .take((16 - results.size).coerceAtLeast(0))
+                        .forEach { results.putIfAbsent(it.origin.address, it) }
+                    resolveNext()
+                }
+            }
+        }
+        try {
+            manager.resolveService(service, callback)
+        } catch (_: RuntimeException) {
+            resolving = false
+            resolveNext()
+        }
+    }
+}

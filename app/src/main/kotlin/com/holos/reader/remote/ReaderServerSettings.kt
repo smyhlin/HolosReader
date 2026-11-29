@@ -6,17 +6,20 @@ import android.content.Context
 internal class ReaderServerSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
 
-    class Endpoint(val origin: ReaderOrigin, val token: String?)
+    class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
-    fun endpointForTest(origin: ReaderOrigin, replacementToken: String?, removeSavedToken: Boolean): Endpoint {
+    fun endpointForTest(
+        origin: ReaderOrigin, replacementToken: String?, removeSavedToken: Boolean, confirmedPlainLan: Boolean = false,
+    ): Endpoint {
+        require(!origin.isPrivateLanHttp || confirmedPlainLan)
         val token = when {
             removeSavedToken -> null
             replacementToken != null -> replacementToken
             else -> configured()?.takeIf { it.origin.address == origin.address }?.token
         }
-        return Endpoint(origin, token)
+        return Endpoint(origin, token, confirmedPlainLan && origin.isPrivateLanHttp)
     }
 
     fun forNarration(): Endpoint? {
@@ -28,14 +31,17 @@ internal class ReaderServerSettings(context: Context) {
     fun isAllowed(endpoint: Endpoint): Boolean {
         val snapshot = prefs.all
         return snapshot["origin"] == endpoint.origin.address && snapshot["narration_origin"] == endpoint.origin.address &&
-            snapshot["token"] == endpoint.token
+            snapshot["token"] == endpoint.token && (!endpoint.origin.isPrivateLanHttp ||
+            endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
     fun save(endpoint: Endpoint) {
+        require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
         prefs.edit()
             .putString("origin", endpoint.origin.address)
             .putString("token", endpoint.token)
+            .putString("plaintext_lan_origin", endpoint.origin.address.takeIf { endpoint.confirmedPlainLan && endpoint.origin.isPrivateLanHttp })
             .apply {
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
                     remove("narration_origin")
@@ -61,7 +67,9 @@ internal class ReaderServerSettings(context: Context) {
 
     private fun endpoint(snapshot: Map<String, *>): Endpoint? {
         val raw = snapshot["origin"] as? String ?: return null
-        val origin = runCatching { ReaderOrigin.parse(raw) }.getOrNull() ?: return null
-        return Endpoint(origin, snapshot["token"] as? String)
+        val origin = runCatching { ReaderOrigin.parseStored(raw) }.getOrNull() ?: return null
+        val confirmedPlainLan = origin.isPrivateLanHttp && snapshot["plaintext_lan_origin"] == origin.address
+        if (origin.isPrivateLanHttp && !confirmedPlainLan) return null
+        return Endpoint(origin, snapshot["token"] as? String, confirmedPlainLan)
     }
 }
