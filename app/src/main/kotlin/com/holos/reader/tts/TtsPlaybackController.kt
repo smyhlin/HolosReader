@@ -13,6 +13,7 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
+import com.holos.reader.remote.PreparedStressPart
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.remote.ReaderFlashSrProfile
@@ -350,7 +351,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
                 if (emotion != null) ReaderEmotionCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
-                    emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary), pronunciations?.revision,
+                    emotionSpeedMilli(speed), blocks, emotion, adaptivePlan, checkNotNull(primary),
+                    contextualPronunciationRevision(pronunciations?.revision, contextualStress),
                 ).find() else ReaderChapterCache(
                     offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
                     adaptivePlan.takeIf { remoteFlashSr == null }, remoteFlashSr,
@@ -815,9 +817,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         }
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                            val resolve = contextualSession?.let { session ->
+                                { parts: List<PreparedStressPart> ->
+                                    session.resolveParts(block.index, parts, capabilities.maxTextCodePoints, request, ::consentStillCurrent)
+                                }
+                            }
                             val prepared = ReaderEmotionBlock.prepareReaderBlock(
                                 checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
-                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints,
+                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
                             )
                             paced.play(prepared, request, ::consentStillCurrent) { bytes ->
                                 feed(FloatArray(bytes.size / 2) { frame ->

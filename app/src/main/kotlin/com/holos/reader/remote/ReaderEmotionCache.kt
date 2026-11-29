@@ -128,6 +128,7 @@ internal class ReaderEmotionCache(
 
 internal class ReaderEmotionSave(
     private val client: ReaderEmotionClient,
+    private val contextualStress: ReaderContextualStressSession? = null,
     private val stressifier: () -> UkrainianStressifier,
 ) {
     fun render(
@@ -148,6 +149,7 @@ internal class ReaderEmotionSave(
             checkActive()
             val caps = retry(cancel, ::checkActive) { client.discoverOrdinary(cancel) }
             val offline = caps.offline ?: stop(ReaderSaveProblem.NOT_ADVERTISED)
+            contextualStress?.verify(caps)
             cache.adaptivePlan?.verify(caps, offline = false)
             cache.adaptivePlan?.verify(caps, offline = true)
             if (cache.adaptivePlan == null && (caps.live.voice != cache.primary || offline.voice.voice != cache.primary ||
@@ -161,8 +163,13 @@ internal class ReaderEmotionSave(
             val accents = stressifier()
             val job = ReaderEmotionJob(UUID.randomUUID().toString().replace("-", ""), cache.spoken.map { block ->
                 checkActive()
+                val resolve = contextualStress?.let { session ->
+                    { parts: List<PreparedStressPart> ->
+                        session.resolveParts(block.index, parts, caps.maxTextCodePoints, cancel, mayContinue)
+                    }
+                }
                 ReaderEmotionBlock.prepareReaderBlock(cache.chapterIndex, block.index, cache.baseSpeedMilli, cache.profile,
-                    block.text, cache.adaptivePlan, cache.primary, accents, caps.maxTextCodePoints)
+                    block.text, cache.adaptivePlan, cache.primary, accents, caps.maxTextCodePoints, resolve)
             })
             stage = ReaderSaveStage.SUBMIT
             submitted = job
