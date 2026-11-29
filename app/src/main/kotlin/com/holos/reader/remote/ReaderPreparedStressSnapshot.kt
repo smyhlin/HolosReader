@@ -36,7 +36,22 @@ internal class PreparedStressSnapshot private constructor(
     parts: List<PreparedStressPart>,
     segments: List<PreparedStressSegment>,
 ) {
+    val partRoles: List<VoiceRole> = immutable(parts.map { it.role })
     val segments: List<PreparedStressSegment> = immutable(segments)
+    private val candidates = buildMap {
+        for ((segmentIndex, segment) in segments.withIndex()) {
+            var end = 0
+            val length = segment.utf8().size
+            for (span in segment.spans) {
+                check(span.byteStart >= end && span.byteEnd > span.byteStart && span.byteEnd <= length)
+                end = span.byteEnd
+                if (span.source == StressOrigin.AMBIGUOUS_AUTOMATIC) {
+                    put(PreparedStressSlot(segmentIndex, span.byteStart, span.byteEnd), span)
+                }
+            }
+        }
+    }
+    val eligibleSlots: List<PreparedStressSlot> = immutable(candidates.keys.toList())
     val digest: String = run {
         val digest = MessageDigest.getInstance("SHA-256")
         fun field(value: Int) = digest.update(ByteBuffer.allocate(4).putInt(value).array())
@@ -69,20 +84,40 @@ internal class PreparedStressSnapshot private constructor(
 
     fun validate(proposal: PreparedStressProposal): PreparedStressDecision {
         if (proposal.digest != digest) return PreparedStressDecision.Rejected
-        val segment = segments.getOrNull(proposal.segment) ?: return PreparedStressDecision.Rejected
-        val span = segment.spans.singleOrNull { it.byteStart == proposal.byteStart && it.byteEnd == proposal.byteEnd }
-            ?.takeIf { it.source == StressOrigin.AMBIGUOUS_AUTOMATIC } ?: return PreparedStressDecision.Rejected
+        val span = candidates[PreparedStressSlot(proposal.segment, proposal.byteStart, proposal.byteEnd)]
+            ?: return PreparedStressDecision.Rejected
         val replacement = proposal.replacement ?: return PreparedStressDecision.Abstained
-        if (replacement !in span.allowed) return PreparedStressDecision.Rejected
-        val bytes = segment.utf8()
-        val before = bytes.decodeToString(span.byteStart, span.byteEnd, throwOnInvalidSequence = true)
-        if (before == replacement) return PreparedStressDecision.Rejected
-        // The allowlist is derived by placing one and only one primary acute on unchanged
-        // base spelling. Equal byte width guarantees no other source/boundary can shift.
-        val replacementBytes = replacement.encodeToByteArray()
-        if (replacementBytes.size != span.byteEnd - span.byteStart) return PreparedStressDecision.Rejected
+        val bytes = segments[proposal.segment].utf8()
+        val replacementBytes = authorizedAccent(span, bytes, replacement) ?: return PreparedStressDecision.Rejected
         replacementBytes.copyInto(bytes, span.byteStart)
         return PreparedStressDecision.Applied(proposal.segment, bytes.decodeToString(throwOnInvalidSequence = true))
+    }
+
+    /**
+     * All eligible slots need exactly one decision (including explicit abstentions).
+     * No detached output is built or returned until the entire set is authorized.
+     */
+    fun validateBatch(snapshotDigest: String, choices: List<PreparedStressBatchChoice>): PreparedStressBatchResult {
+        if (snapshotDigest != digest || choices.size != eligibleSlots.size) return PreparedStressBatchResult.Rejected
+        val seen = HashSet<PreparedStressSlot>(candidates.size)
+        val frozen = segments.map { it.utf8() }
+        val edits = HashMap<PreparedStressSlot, ByteArray>()
+        for ((slot, replacement) in choices) {
+            // Exact membership in the disjoint, snapshot-derived index denies partial,
+            // overlapping, cross-segment and otherwise unauthorized ranges, even on abstention.
+            val span = candidates[slot] ?: return PreparedStressBatchResult.Rejected
+            if (!seen.add(slot)) return PreparedStressBatchResult.Rejected
+            if (replacement == null) continue
+            edits[slot] = authorizedAccent(span, frozen[slot.segment], replacement)
+                ?: return PreparedStressBatchResult.Rejected
+        }
+        if (seen.size != candidates.size) return PreparedStressBatchResult.Rejected
+        // The accepted set is complete and unique; apply by byte order, never server ordering.
+        for (slot in eligibleSlots) edits[slot]?.copyInto(frozen[slot.segment], slot.byteStart)
+        return PreparedStressBatchResult.Accepted(partRoles, segments.mapIndexed { index, segment ->
+            PreparedStressOutputSegment(segment.partIndex, segment.role,
+                frozen[index].decodeToString(throwOnInvalidSequence = true))
+        }, edits.size)
     }
 
     companion object {
@@ -106,6 +141,37 @@ internal class PreparedStressSnapshot private constructor(
             }
             return PreparedStressSnapshot(blockId, source, final)
         }
+    }
+}
+
+private fun authorizedAccent(span: PreparedStressSpan, source: ByteArray, value: String): ByteArray? {
+    if (value !in span.allowed) return null
+    val previous = source.decodeToString(span.byteStart, span.byteEnd, throwOnInvalidSequence = true)
+    if (value == previous) return null
+    // Independently guard the local allowlist invariant: a shift is exactly one
+    // primary combining acute on otherwise unchanged spelling, at fixed byte width.
+    val acute = '\u0301'
+    if (value.count { it == acute } != 1 || previous.count { it == acute } != 1 ||
+        value.replace(acute.toString(), "") != previous.replace(acute.toString(), "")) return null
+    return value.encodeToByteArray().takeIf { it.size == span.byteEnd - span.byteStart }
+}
+
+internal data class PreparedStressSlot(val segment: Int, val byteStart: Int, val byteEnd: Int)
+
+/** Null is an explicit abstention for exactly this slot, never an omitted decision. */
+internal data class PreparedStressBatchChoice(val slot: PreparedStressSlot, val replacement: String?)
+
+internal data class PreparedStressOutputSegment(val partIndex: Int, val role: VoiceRole, val text: String)
+
+internal sealed interface PreparedStressBatchResult {
+    data object Rejected : PreparedStressBatchResult
+    class Accepted(
+        partRoles: List<VoiceRole>,
+        segments: List<PreparedStressOutputSegment>,
+        val changes: Int,
+    ) : PreparedStressBatchResult {
+        val partRoles: List<VoiceRole> = immutable(partRoles)
+        val segments: List<PreparedStressOutputSegment> = immutable(segments)
     }
 }
 
