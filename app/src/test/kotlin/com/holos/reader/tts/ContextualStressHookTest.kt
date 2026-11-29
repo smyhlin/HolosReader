@@ -90,4 +90,19 @@ class ContextualStressHookTest {
         val overrides = UserStressOverrides().apply { loadFromText("великого=велико́го\nпригоди=приго́ди") }
         assertEquals("велико́го приго́ди.", UkrainianStressifier(dictionary, overrides).stressify(normalized))
     }
+
+    @Test
+    fun onePreparedOperationRetainsPhraseAndWordOverridesAfterEditing() {
+        val overrides = UserStressOverrides().apply {
+            loadFromText("замок=замо́к\nстарий сад=ста́рий са́д")
+        }
+        val original = UkrainianStressifier(homographDict, overrides)
+        val beforeEdit = original.withoutContextualResolver()
+        val line = "замок. старий сад."
+        val expectedBefore = beforeEdit.stressify(line)
+        assertEquals("замо́к. ста́рий са́д.", expectedBefore)
+        overrides.loadFromText("замок=за́мок\nстарий сад=стари́й са́д")
+        assertEquals(expectedBefore, beforeEdit.stressify(line))
+        assertEquals("за́мок. стари́й са́д.", original.withoutContextualResolver().stressify(line))
+    }
 }

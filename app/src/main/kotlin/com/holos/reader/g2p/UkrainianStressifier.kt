@@ -67,13 +67,14 @@ class UkrainianStressifier(
     }
 
     internal fun withoutContextualResolver(): UkrainianStressifier =
-        UkrainianStressifier(dict, overrides, neuralAccentor)
+        UkrainianStressifier(dict, overrides?.frozenCopy(), neuralAccentor)
 
     fun stressify(rawText: String): String {
         // NFKC composes some Cyrillic vowel+grave pairs. Keep the mark in the same
         // token so neither the suffix nor the author-marked word is guessed again.
         val decomposed = UkrainianIpa.decomposeGrave(rawText)
-        val text = overrides?.applyPhraseOverrides(decomposed) ?: decomposed
+        val operationOverrides = overrides?.snapshot
+        val text = operationOverrides?.applyPhraseOverrides(decomposed) ?: decomposed
         val matches = WORD_REGEX.findAll(text).toList()
         if (matches.isEmpty()) return text
 
@@ -95,7 +96,7 @@ class UkrainianStressifier(
                 if (gap.any { it == '.' || it == '!' || it == '?' || it == '…' || it == '\n' }) null
                 else APOSTROPHE_REGEX.replace(nm.value.lowercase(), "'")
             }
-            sb.append(stressWord(word, normalized, recentTokens.toList(), nextLower, text, m.range.first, m.range.last + 1))
+            sb.append(stressWord(word, normalized, recentTokens.toList(), nextLower, text, m.range.first, m.range.last + 1, operationOverrides))
 
             if (recentTokens.size >= 3) recentTokens.removeFirst()
             recentTokens.addLast(normalized)
@@ -113,10 +114,11 @@ class UkrainianStressifier(
         fullText: String = word,
         wordStart: Int = 0,
         wordEnd: Int = word.length,
+        operationOverrides: UserStressOverrides.Snapshot?,
     ): String {
         // Tier 0: User-defined stress / pronunciation overrides ALWAYS win over author marks (H20)
         val baseNormalized = normalized.replace(ACUTE.toString(), "").replace(GRAVE.toString(), "")
-        val userOverride = overrides?.lookup(baseNormalized)
+        val userOverride = operationOverrides?.lookup(baseNormalized)
         if (userOverride != null) return userOverride
 
         if (word.indexOf(ACUTE) >= 0 || word.indexOf(GRAVE) >= 0) return word

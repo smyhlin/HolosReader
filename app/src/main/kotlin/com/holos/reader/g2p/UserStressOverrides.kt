@@ -15,14 +15,23 @@ import java.io.File
  */
 class UserStressOverrides {
 
-    @Volatile
-    private var exactWordMap: Map<String, String> = emptyMap()
+    internal class Snapshot(
+        private val words: Map<String, String>,
+        private val phrases: List<Pair<Regex, String>>,
+        val rawText: String,
+    ) {
+        fun lookup(wordLower: String): String? = words[normalizeKey(wordLower)]
+        fun applyPhraseOverrides(text: String): String = phrases.fold(text) { current, (re, replacement) ->
+            re.replace(current, Regex.escapeReplacement(replacement))
+        }
+        fun size(): Int = words.size + phrases.size
+    }
 
     @Volatile
-    private var phraseRules: List<Pair<Regex, String>> = emptyList()
+    internal var snapshot = Snapshot(emptyMap(), emptyList(), DEFAULT_TEMPLATE)
+        private set
 
-    @Volatile
-    private var rawLinesText: String = DEFAULT_TEMPLATE
+    internal fun frozenCopy(): UserStressOverrides = UserStressOverrides().also { it.snapshot = snapshot }
 
     fun loadFromFile(file: File) {
         if (!file.exists()) {
@@ -61,26 +70,16 @@ class UserStressOverrides {
         }
         // Longer phrases first so specific multi-word rules win over shorter substrings
         nextPhrases.sortByDescending { it.first.pattern.length }
-        rawLinesText = text
-        exactWordMap = nextWords
-        phraseRules = nextPhrases
+        snapshot = Snapshot(nextWords.toMap(), nextPhrases.toList(), text)
     }
 
-    fun getRawText(): String = rawLinesText
+    fun getRawText(): String = snapshot.rawText
 
-    fun lookup(wordLower: String): String? = exactWordMap[normalizeKey(wordLower)]
+    fun lookup(wordLower: String): String? = snapshot.lookup(wordLower)
 
-    fun applyPhraseOverrides(text: String): String {
-        val rules = phraseRules
-        if (rules.isEmpty()) return text
-        var result = text
-        for ((re, repl) in rules) {
-            result = re.replace(result, Regex.escapeReplacement(repl))
-        }
-        return result
-    }
+    fun applyPhraseOverrides(text: String): String = snapshot.applyPhraseOverrides(text)
 
-    fun size(): Int = exactWordMap.size + phraseRules.size
+    fun size(): Int = snapshot.size()
 
     companion object {
         private const val ACUTE = '\u0301'
