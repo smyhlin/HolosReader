@@ -81,7 +81,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, DIRECT_LAN_REQUIRED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)

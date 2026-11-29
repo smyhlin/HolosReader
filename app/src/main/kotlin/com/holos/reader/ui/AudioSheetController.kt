@@ -1975,6 +1975,9 @@ class AudioSheetController(
             ReaderApiProblem.DIRECT_LAN_REQUIRED ->
                 tr("Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
                     "A server without HTTPS requires the same local Wi-Fi or Ethernet network.")
+            ReaderApiProblem.LAN_POLICY_DENIED ->
+                tr("Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
+                    "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.")
             ReaderApiProblem.NETWORK ->
                 tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
             ReaderApiProblem.PREPARED_UNAVAILABLE ->

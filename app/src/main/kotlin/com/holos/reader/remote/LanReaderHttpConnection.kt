@@ -5,9 +5,11 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
@@ -71,7 +73,18 @@ internal class LanReaderHttpConnection(
             socket = opened
         }
         opened.soTimeout = readTimeout
-        opened.connect(InetSocketAddress(destination, uri.port.takeIf { it != -1 } ?: 80), connectTimeout)
+        val family = if (destination is Inet6Address) 6 else 4
+        try {
+            opened.connect(InetSocketAddress(destination, uri.port.takeIf { it != -1 } ?: 80), connectTimeout)
+            ReaderLanDiagnostics.transport("tcp_connected", family)
+        } catch (err: IOException) {
+            val denied = readerLanPolicyDenied(err)
+            ReaderLanDiagnostics.transport(if (denied) "connect_denied" else "connect_failed", family)
+            if (denied) throw ReaderApiException(ReaderApiProblem.LAN_POLICY_DENIED) else throw err
+        } catch (_: SecurityException) {
+            ReaderLanDiagnostics.transport("connect_denied", family)
+            throw ReaderApiException(ReaderApiProblem.LAN_POLICY_DENIED)
+        }
         val head = buildString {
             append(requestMethod).append(' ').append(uri.rawPath).append(" HTTP/1.1\r\n")
             append("Host: ").append(uri.rawAuthority).append("\r\nConnection: close\r\n")

@@ -3,6 +3,11 @@ package com.holos.reader.remote
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.RouteInfo
+import android.os.Build
+import android.system.ErrnoException
+import android.system.OsConstants
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -49,6 +54,19 @@ internal fun sharedReaderPrefix(first: InetAddress, second: InetAddress, prefix:
     return remainder == 0 || (a[complete].toInt() xor b[complete].toInt()) and (0xff shl (8 - remainder) and 0xff) == 0
 }
 
+internal fun isReaderPhysicalLan(caps: NetworkCapabilities): Boolean =
+    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+
+internal fun readerOnLink(hasLocalPrefix: Boolean, bestPrefix: Int?, allBestRoutesDirect: Boolean): Boolean =
+    hasLocalPrefix && bestPrefix != null && bestPrefix > 0 && allBestRoutesDirect
+
+internal fun readerLanPolicyDenied(err: Throwable): Boolean =
+    generateSequence(err) { it.cause }.take(8).any {
+        it is SecurityException || it is ErrnoException && it.errno in setOf(OsConstants.EACCES, OsConstants.EPERM)
+    }
+
 /**
  * Re-check on every request; never fall back to the default network, a VPN, or a gateway route.
  * Bind the socket before connecting so route changes fail closed rather than use another network.
@@ -56,18 +74,38 @@ internal fun sharedReaderPrefix(first: InetAddress, second: InetAddress, prefix:
 internal fun androidDirectLanSocket(context: Context, address: InetAddress): Socket {
     val manager = context.getSystemService(ConnectivityManager::class.java)
         ?: throw ReaderApiException(ReaderApiProblem.DIRECT_LAN_REQUIRED)
-    @Suppress("DEPRECATION")
-    val eligible = manager.allNetworks.filter { network ->
+    val defaultVpn = ReaderLanDiagnostics.active && manager.activeNetwork?.let(manager::getNetworkCapabilities)
+        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    @Suppress("DEPRECATION") val local = manager.allNetworks.filter { network ->
         val caps = manager.getNetworkCapabilities(network) ?: return@filter false
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
-            !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-        ) return@filter false
-        val link = manager.getLinkProperties(network) ?: return@filter false
-        if (link.linkAddresses.none { sharedReaderPrefix(it.address, address, it.prefixLength) }) return@filter false
-        val matchingRoutes = link.routes.filter { it.destination.contains(address) }
-        val bestPrefix = matchingRoutes.maxOfOrNull { it.destination.prefixLength } ?: return@filter false
-        bestPrefix > 0 && matchingRoutes.filter { it.destination.prefixLength == bestPrefix }.all { !it.hasGateway() }
+        isReaderPhysicalLan(caps)
     }
-    return eligible.singleOrNull()?.socketFactory?.createSocket()
-        ?: throw ReaderApiException(ReaderApiProblem.DIRECT_LAN_REQUIRED)
+    val eligible = local.filter { network ->
+        val link = manager.getLinkProperties(network) ?: return@filter false
+        val localPrefix = link.linkAddresses.any { sharedReaderPrefix(it.address, address, it.prefixLength) }
+        val matchingRoutes = link.routes.filter { it.destination.contains(address) }
+        val bestPrefix = matchingRoutes.maxOfOrNull { it.destination.prefixLength }
+        val direct = matchingRoutes.filter { it.destination.prefixLength == bestPrefix }.all {
+            !it.hasGateway() && (Build.VERSION.SDK_INT < 33 || it.type == RouteInfo.RTN_UNICAST)
+        }
+        readerOnLink(localPrefix, bestPrefix, direct)
+    }
+    val network = eligible.singleOrNull()
+    if (network == null) {
+        ReaderLanDiagnostics.route(if (eligible.isEmpty()) "no_direct_route" else "ambiguous_route", defaultVpn, local.size, eligible.size)
+        throw ReaderApiException(ReaderApiProblem.DIRECT_LAN_REQUIRED)
+    }
+    return try {
+        // Android/netd can reject this bind (e.g. its current VPN policy). Never use an
+        // unbound/default socket if the system rejects it.
+        network.socketFactory.createSocket().also {
+            ReaderLanDiagnostics.route("socket_bound", defaultVpn, local.size, eligible.size)
+        }
+    } catch (err: Exception) {
+        val denied = readerLanPolicyDenied(err)
+        ReaderLanDiagnostics.route(if (denied) "bind_denied" else "bind_failed", defaultVpn, local.size, eligible.size)
+        if (denied) throw ReaderApiException(ReaderApiProblem.LAN_POLICY_DENIED)
+        if (err is IOException) throw err
+        throw ReaderApiException(ReaderApiProblem.NETWORK)
+    }
 }

@@ -19,6 +19,37 @@ class ReaderPrivateLanTest {
         assertEquals(ReaderLanEmptyReason.INCOMPATIBLE, readerLanEmptyReason(false, 1, 1))
     }
 
+    @Test fun AndroidPolicyDenialFailsClosedBeforeAnyHttpBytes() {
+        assertTrue(readerLanPolicyDenied(java.net.SocketException().apply { initCause(SecurityException()) }))
+        assertFalse(readerLanPolicyDenied(java.net.SocketTimeoutException()))
+        assertFalse(readerLanPolicyDenied(java.net.ConnectException()))
+        assertTrue(readerOnLink(hasLocalPrefix = true, bestPrefix = 24, allBestRoutesDirect = true))
+        assertFalse(readerOnLink(hasLocalPrefix = false, bestPrefix = 24, allBestRoutesDirect = true))
+        assertFalse(readerOnLink(hasLocalPrefix = true, bestPrefix = 0, allBestRoutesDirect = true))
+        assertFalse(readerOnLink(hasLocalPrefix = true, bestPrefix = null, allBestRoutesDirect = true))
+        assertFalse(readerOnLink(hasLocalPrefix = true, bestPrefix = 32, allBestRoutesDirect = false))
+
+        var connections = 0
+        val captured = ByteArrayOutputStream()
+        val denyingSocket = object : Socket() {
+            override fun connect(endpoint: SocketAddress?, timeout: Int) { throw SecurityException("fixture") }
+            override fun setSoTimeout(timeout: Int) = Unit
+            override fun getOutputStream(): java.io.OutputStream = captured
+        }
+        val origin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val connection = LanReaderHttpConnection(origin.uri.resolve("/v1/synthesize")) { connections++; denyingSocket }
+        connection.requestMethod = "POST"
+        connection.doOutput = true
+        connection.setRequestProperty("Authorization", "Bearer fixture")
+        connection.setFixedLengthStreamingMode(4)
+        connection.outputStream.use { it.write("test".toByteArray()) }
+        val denied = assertThrows(ReaderApiException::class.java) { connection.responseCode }
+        assertEquals(ReaderApiProblem.LAN_POLICY_DENIED, denied.problem)
+        assertEquals(1, connections)
+        assertEquals(0, captured.size())
+        connection.disconnect()
+    }
+
     @Test fun plaintextOptInRequiresExactLiteralPrivateOrigin() {
         assertEquals("http://192.168.1.42:8443", ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8443").address)
         assertTrue(ReaderOrigin.parsePrivateLanAddress("[fd01::2]:8443").isPrivateLanHttp)

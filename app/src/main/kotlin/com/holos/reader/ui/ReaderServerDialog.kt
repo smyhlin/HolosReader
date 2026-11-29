@@ -314,8 +314,12 @@ internal class ReaderServerDialog(private val activity: Activity, private val th
     private fun message(problem: ReaderApiProblem?): String = when (problem) {
         ReaderApiProblem.AUTHENTICATION -> tr("Сервер відхилив токен доступу.", "The server rejected the access token.")
         ReaderApiProblem.DIRECT_LAN_REQUIRED -> tr(
-            "Підключіться до тієї самої мережі Wi-Fi або Ethernet, що й сервер. VPN та інші маршрути потребують HTTPS.",
-            "Join the same Wi-Fi or Ethernet network as the server. VPN and routed connections require HTTPS.",
+            "Не вдалося вибрати прямий маршрут Wi-Fi або Ethernet до сервера. Якщо він доступний іншим маршрутом, введіть його довірену HTTPS-адресу.",
+            "No direct Wi-Fi or Ethernet route could be selected. If the server is reachable another way, enter its trusted HTTPS address.",
+        )
+        ReaderApiProblem.LAN_POLICY_DENIED -> tr(
+            "Android не дозволив пряме з’єднання. Залиште VPN увімкненим і спробуйте довірену HTTPS-адресу сервера, якщо вона доступна.",
+            "Android did not allow the direct connection. Keep your VPN on and use the server’s trusted HTTPS address if reachable.",
         )
         ReaderApiProblem.TLS -> tr(
             "Не вдалося перевірити сертифікат HTTPS. Введіть ім’я сервера із сертифіката. IP-адреса працює, якщо її вказано в довіреному сертифікаті.",

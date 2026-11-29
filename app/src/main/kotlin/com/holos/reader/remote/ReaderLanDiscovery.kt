@@ -1,6 +1,10 @@
 package com.holos.reader.remote
 
+import android.annotation.TargetApi
 import android.content.Context
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -11,6 +15,7 @@ import java.net.InetAddress
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.Executor
 
 internal const val READER_DNS_SD_TYPE = "_holosreader._tcp."
 
@@ -82,40 +87,64 @@ internal class ReaderLanDiscovery(
 ) {
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val main = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { main.post(it) }
+    private data class ServiceKey(val name: String, val network: Network?)
     private val queue = ArrayDeque<NsdServiceInfo>()
-    private val names = mutableSetOf<String>()
-    private val results = linkedMapOf<String, List<ReaderLanCandidate>>()
-    private val resolved = mutableSetOf<String>()
+    private val names = mutableSetOf<ServiceKey>()
+    private val results = linkedMapOf<ServiceKey, List<ReaderLanCandidate>>()
+    private val resolved = mutableSetOf<ServiceKey>()
+    private val subscriptions = mutableMapOf<ServiceKey, () -> Unit>()
     private var started = false
     private var stopped = false
-    private var resolving: String? = null
+    private var resolving: ServiceKey? = null
+    private val mode: String get() = when {
+        Build.VERSION.SDK_INT >= 34 -> "scoped_callback"
+        Build.VERSION.SDK_INT >= 33 -> "scoped_legacy_resolve"
+        else -> "legacy"
+    }
+    private fun log(phase: String, error: Int = 0) = ReaderLanDiagnostics.browse(mode, phase, names.size, resolved.size, error)
+    private fun key(service: NsdServiceInfo): ServiceKey = ServiceKey(
+        service.serviceName, if (Build.VERSION.SDK_INT >= 33) service.network else null,
+    )
     private val graceTimeout = Runnable { finish(false) }
     private val timeout = Runnable {
         // Legacy Android offers no public way to interrupt an in-flight NSD resolution.
         // Give it a small bounded grace period rather than reporting a PTR hit as absent.
-        if (resolving == null || results.isNotEmpty()) finish(false) else main.postDelayed(graceTimeout, 4_000L)
+        if ((resolving == null && subscriptions.isEmpty()) || results.isNotEmpty()) finish(false) else {
+            log("resolve_grace")
+            main.postDelayed(graceTimeout, 4_000L)
+        }
     }
 
     private val discovery = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(serviceType: String) { }
+        override fun onDiscoveryStarted(serviceType: String) { main.post { if (!stopped) log("browse_started") } }
         override fun onDiscoveryStopped(serviceType: String) { }
-        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
-        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { main.post { finish(true) } }
+        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+            main.post { if (!stopped) { log("browse_start_failed", errorCode); finish(true) } }
+        }
+        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+            main.post { if (!stopped) { log("browse_stop_failed", errorCode); finish(true) } }
+        }
         override fun onServiceLost(service: NsdServiceInfo) {
             main.post {
                 if (stopped) return@post
-                names.remove(service.serviceName)
-                resolved.remove(service.serviceName)
-                queue.removeAll { it.serviceName == service.serviceName }
-                results.remove(service.serviceName)
+                val target = key(service)
+                names.remove(target)
+                resolved.remove(target)
+                queue.removeAll { key(it) == target }
+                results.remove(target)
+                subscriptions.remove(target)?.invoke()
+                log("announcement_lost")
+                resolveNext()
             }
         }
         override fun onServiceFound(service: NsdServiceInfo) {
             main.post {
-                if (stopped || !isReaderDnsSdType(service.serviceType) ||
-                    names.size >= 32 || !names.add(service.serviceName)
-                ) return@post
-                if (resolving != service.serviceName) queue.addLast(service)
+                if (stopped || !isReaderDnsSdType(service.serviceType)) return@post
+                val target = key(service)
+                if (names.size >= 32 || !names.add(target)) return@post
+                log("announcement")
+                if (resolving != target) queue.addLast(service)
                 resolveNext()
             }
         }
@@ -126,9 +155,20 @@ internal class ReaderLanDiscovery(
         val manager = nsd ?: return finish(true)
         try {
             started = true
-            manager.discoverServices(READER_DNS_SD_TYPE, NsdManager.PROTOCOL_DNS_SD, discovery)
+            if (Build.VERSION.SDK_INT >= 33) {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build()
+                // Transport types are alternatives. Android owns network selection and policy.
+                manager.discoverServices(READER_DNS_SD_TYPE, NsdManager.PROTOCOL_DNS_SD, request, mainExecutor, discovery)
+            } else {
+                manager.discoverServices(READER_DNS_SD_TYPE, NsdManager.PROTOCOL_DNS_SD, discovery)
+            }
             main.postDelayed(timeout, 8_000L)
         } catch (_: RuntimeException) {
+            log("browse_exception")
             finish(true)
         }
     }
@@ -139,44 +179,100 @@ internal class ReaderLanDiscovery(
         main.removeCallbacks(timeout)
         main.removeCallbacks(graceTimeout)
         if (started) runCatching { nsd?.stopServiceDiscovery(discovery) }
+        val close = subscriptions.values.toList()
+        subscriptions.clear()
+        close.forEach { it() }
         queue.clear()
     }
 
     private fun finish(error: Boolean) {
         if (stopped) return
+        log(if (resolving != null || subscriptions.isNotEmpty()) "complete_pending" else "complete")
         cancel()
         val candidates = results.values.flatten().distinctBy { it.origin.address }.take(16)
         finished(ReaderLanBrowseResult(candidates, readerLanEmptyReason(error, names.size, resolved.size)))
     }
 
     private fun resolveNext() {
-        if (stopped || resolving != null || queue.isEmpty() || results.size >= 16) return
-        val service = queue.removeFirst()
+        if (stopped || queue.isEmpty() || results.size >= 16) return
         val manager = nsd ?: return finish(true)
-        resolving = service.serviceName
+        if (Build.VERSION.SDK_INT >= 34) {
+            while (queue.isNotEmpty() && subscriptions.size < 4 && results.size < 16) {
+                resolveModern(manager, queue.removeFirst())
+            }
+            return
+        }
+        if (resolving != null) return
+        val service = queue.removeFirst()
+        val target = key(service)
+        resolving = target
         val callback = object : NsdManager.ResolveListener {
             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                main.post { resolving = null; resolveNext() }
+                main.post {
+                    if (stopped) return@post
+                    resolving = null
+                    log("resolve_failed", errorCode)
+                    resolveNext()
+                }
             }
             override fun onServiceResolved(info: NsdServiceInfo) {
                 main.post {
                     if (stopped) return@post
                     resolving = null
-                    if (service.serviceName in names) {
-                        resolved.add(service.serviceName)
-                        val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
-                        val candidates = readerLanCandidates(info.serviceName, info.serviceType, info.port, info.attributes, addresses).take(16)
-                        if (candidates.isNotEmpty()) results[service.serviceName] = candidates
-                    }
+                    acceptResolution(target, info, listOfNotNull(info.host))
                     resolveNext()
                 }
             }
         }
         try {
+            log("resolve_started")
             manager.resolveService(service, callback)
         } catch (_: RuntimeException) {
             resolving = null
+            log("resolve_exception")
             resolveNext()
+        }
+    }
+
+    private fun acceptResolution(target: ServiceKey, info: NsdServiceInfo, addresses: List<InetAddress>): Boolean {
+        if (target !in names) return false
+        resolved.add(target)
+        val candidates = readerLanCandidates(info.serviceName, info.serviceType, info.port, info.attributes, addresses).take(16)
+        if (candidates.isNotEmpty()) results[target] = candidates
+        log(if (candidates.isEmpty()) "resolved_incompatible" else "candidate")
+        return candidates.isNotEmpty()
+    }
+
+    @TargetApi(34)
+    private fun resolveModern(manager: NsdManager, service: NsdServiceInfo) {
+        val target = key(service)
+        fun close(phase: String, errorCode: Int = 0) {
+            if (stopped || target !in subscriptions) return
+            subscriptions.remove(target)?.invoke()
+            log(phase, errorCode)
+            resolveNext()
+        }
+        val deadline = Runnable { close("resolve_timeout") }
+        val callback = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceUpdated(info: NsdServiceInfo) {
+                if (stopped || target !in subscriptions) return
+                if (acceptResolution(target, info, info.hostAddresses)) close("resolve_done")
+            }
+            override fun onServiceLost() { close("resolve_lost") }
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { close("resolve_failed", errorCode) }
+            override fun onServiceInfoCallbackUnregistered() { close("resolve_unregistered") }
+        }
+        subscriptions[target] = {
+            main.removeCallbacks(deadline)
+            runCatching { manager.unregisterServiceInfoCallback(callback) }
+        }
+        try {
+            log("resolve_started")
+            manager.registerServiceInfoCallback(service, mainExecutor, callback)
+            main.postDelayed(deadline, 3_000L)
+        } catch (_: RuntimeException) {
+            subscriptions.remove(target)?.invoke()
+            log("resolve_exception")
         }
     }
 }
