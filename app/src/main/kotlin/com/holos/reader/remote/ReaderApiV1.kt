@@ -97,6 +97,7 @@ internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
     PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     OPUS_DATA_SAVER_BLOCKED,
+    OPUS_STREAM_INTERRUPTED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -110,8 +111,12 @@ internal class ReaderApiV1(
     private val context: Context? = null,
     private val allowPrivateLanHttp: Boolean = false,
     private val createOpusDecoder: () -> MediaCodec = OggOpusLiveDecoder::createDecoder,
+    private val createOpusPacketDecoder: (() -> OpusPacketDecoder)? = null,
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
+    companion object {
+        internal const val MAX_OPUS_POST_START_RETRIES = 1
+    }
     init {
         require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
         require(validReaderToken(token)) {
@@ -186,6 +191,7 @@ internal class ReaderApiV1(
             }
             coalesced.add(segment to voice)
         }
+        var emittedOpusInBlock = false
         for ((idx, item) in coalesced.withIndex()) {
             val (segment, voice) = item
             if (!awaitPlayback()) return false
@@ -195,12 +201,14 @@ internal class ReaderApiV1(
                     onRoleSwitchPause?.invoke()
                 }
             }
-            stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
+            val usedOpus = stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
                 isMeteredNetwork = isMeteredNetwork,
                 deviceHasOpusDecoder = deviceHasOpusDecoder,
+                allowPcmFallback = !emittedOpusInBlock,
                 onTransportStats = onTransportStats)
+            if (usedOpus) emittedOpusInBlock = true
         }
         return true
     }
@@ -260,8 +268,9 @@ internal class ReaderApiV1(
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM,
         isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
+        allowPcmFallback: Boolean = true,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
-    ) {
+    ): Boolean {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
         val serverSupportsOpus = voice.supportsOggOpus &&
@@ -278,24 +287,71 @@ internal class ReaderApiV1(
             is LiveFormatDecision.Selected -> decision.format
         }
         if (selectedFormat == LiveAudioFormat.OGG_OPUS) {
-            var emittedAnyPcm = false
-            try {
-                streamWithFormat(
-                    capabilities, text, speed, cancel, maySendText,
-                    onPcm = { chunk -> emittedAnyPcm = true; onPcm(chunk) },
-                    voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
-                    onTransportStats = onTransportStats,
-                )
-                return
-            } catch (e: ReaderApiException) {
+            var emittedFrames = 0L
+            var postStartRetries = 0
+            while (true) {
                 cancel.check()
-                val canFallback = !emittedAnyPcm && e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                    (liveTransportPolicy != LiveTransportPolicy.FORCE_OPUS_DATA_SAVER || !isMeteredNetwork())
-                if (!canFallback) {
-                    if (!emittedAnyPcm && e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        liveTransportPolicy == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER && isMeteredNetwork()
-                    ) throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-                    throw e
+                val skipFrames = emittedFrames
+                var skippedInAttempt = 0L
+                val filteringOnPcm: (FloatArray) -> Unit = { chunk ->
+                    if (skippedInAttempt >= skipFrames) {
+                        emittedFrames += chunk.size
+                        onPcm(chunk)
+                    } else {
+                        val toDrop = minOf(skipFrames - skippedInAttempt, chunk.size.toLong()).toInt()
+                        skippedInAttempt += toDrop
+                        if (toDrop < chunk.size) {
+                            val tail = chunk.copyOfRange(toDrop, chunk.size)
+                            emittedFrames += tail.size
+                            onPcm(tail)
+                        }
+                    }
+                }
+                try {
+                    streamWithFormat(
+                        capabilities, text, speed, cancel, maySendText,
+                        onPcm = filteringOnPcm,
+                        voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
+                        onTransportStats = onTransportStats,
+                    )
+                    if (skipFrames > 0L && skippedInAttempt < skipFrames) {
+                        throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
+                    }
+                    return true
+                } catch (e: ReaderApiException) {
+                    cancel.check()
+                    val isPostStart = emittedFrames > 0L || e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED
+                    if (isPostStart) {
+                        // Post-start fault: never fall back to uncompressed PCM (guarantees zero PCM
+                        // retries on metered FORCE_OPUS_DATA_SAVER and prevents mid-block codec mixing).
+                        // Perform at most one bounded Opus-only retry, skipping already-emitted frames
+                        // so speech is neither duplicated nor skipped.
+                        val retryable = e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED ||
+                            e.problem == ReaderApiProblem.NETWORK
+                        if (retryable && postStartRetries < MAX_OPUS_POST_START_RETRIES && maySendText()) {
+                            postStartRetries++
+                            continue
+                        }
+                        throw if (e.problem == ReaderApiProblem.NETWORK) e
+                        else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
+                    }
+                    // Fail-before-audio (emittedFrames == 0L):
+                    val meteredNow = metered || isMeteredNetwork()
+                    val blockedByDataSaver = e.problem == ReaderApiProblem.INCOMPATIBLE &&
+                        liveTransportPolicy == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER && meteredNow
+                    if (blockedByDataSaver) {
+                        throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+                    }
+                    val canFallback = allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE &&
+                        (liveTransportPolicy != LiveTransportPolicy.FORCE_OPUS_DATA_SAVER || !meteredNow)
+                    if (canFallback) {
+                        break
+                    }
+                    throw if (!allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE) {
+                        ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
+                    } else {
+                        e
+                    }
                 }
             }
         }
@@ -304,6 +360,7 @@ internal class ReaderApiV1(
             voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
             onTransportStats = onTransportStats,
         )
+        return false
     }
 
     private fun streamWithFormat(
@@ -341,10 +398,24 @@ internal class ReaderApiV1(
                 (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (useOpus) {
+                var decodedInAttempt = 0L
                 val summary = try {
-                    OggOpusLiveDecoder.decodeStream(input, voice.sampleRate, cancel, createOpusDecoder, onPcm)
+                    OggOpusLiveDecoder.decodeStream(
+                        input = input,
+                        targetSampleRate = voice.sampleRate,
+                        cancel = cancel,
+                        createPacketDecoder = createOpusPacketDecoder
+                            ?: { OggOpusLiveDecoder.createMediaCodecPacketDecoder(createOpusDecoder) },
+                        onPcm = { chunk ->
+                            decodedInAttempt += chunk.size
+                            onPcm(chunk)
+                        },
+                    )
                 } catch (e: IOException) {
                     cancel.check()
+                    if (decodedInAttempt > 0L) {
+                        throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
+                    }
                     throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
                 }
                 onTransportStats?.invoke(LiveAudioFormat.OGG_OPUS, summary.wireBytes)
