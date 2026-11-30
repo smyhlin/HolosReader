@@ -60,6 +60,8 @@ object BookSearchDialog {
         var currentQuery = ""
         var nextCursorRowId = 0L
         var nextCursorCharOffset = -1
+        var cursorQuery = ""
+        var cursorIgnoreAcute = true
         var hasMore = false
         var ignoreAcute = true
 
@@ -177,6 +179,16 @@ object BookSearchDialog {
                 adapter.notifyDataSetChanged()
                 return
             }
+            val queryIgnoreAcute = ignoreAcute
+            if (!append) {
+                nextCursorRowId = 0L
+                nextCursorCharOffset = -1
+                hasMore = false
+                cursorQuery = ""
+                loadMoreBtn.visibility = View.GONE
+            } else if (!hasMore || q != cursorQuery || queryIgnoreAcute != cursorIgnoreAcute) {
+                return
+            }
             val cursorRow = if (append) nextCursorRowId else 0L
             val cursorOff = if (append) nextCursorCharOffset else -1
             queryWorker.execute {
@@ -188,7 +200,7 @@ object BookSearchDialog {
                         spine = spine,
                         chapterTitles = chapterTitles,
                         query = q,
-                        ignoreCombiningAcute = ignoreAcute,
+                        ignoreCombiningAcute = queryIgnoreAcute,
                         limit = BookSearchIndex.DEFAULT_PAGE_SIZE,
                         afterRowId = cursorRow,
                         afterCharOffset = cursorOff,
@@ -208,6 +220,8 @@ object BookSearchDialog {
                     nextCursorRowId = page.nextCursorRowId
                     nextCursorCharOffset = page.nextCursorCharOffset
                     hasMore = page.hasMore
+                    cursorQuery = q
+                    cursorIgnoreAcute = queryIgnoreAcute
                     loadMoreBtn.visibility = if (hasMore) View.VISIBLE else View.GONE
                     statusTv.text = if (hits.isEmpty()) {
                         tr("Нічого не знайдено", "No matches found")
@@ -227,6 +241,9 @@ object BookSearchDialog {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 currentQuery = s?.toString().orEmpty()
+                hasMore = false
+                cursorQuery = ""
+                loadMoreBtn.visibility = View.GONE
                 mainHandler.removeCallbacks(debounceRunnable)
                 mainHandler.postDelayed(debounceRunnable, 220L)
             }
