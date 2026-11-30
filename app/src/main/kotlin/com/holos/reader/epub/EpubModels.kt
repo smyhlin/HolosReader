@@ -152,4 +152,5 @@ data class ParsedEpubMeta(
 data class ParsedChapter(
     val blocks: List<ReaderBlock>,
     val anchorToBlock: Map<String, Int> = emptyMap(),
+    val missingResource: Boolean = false,
 )

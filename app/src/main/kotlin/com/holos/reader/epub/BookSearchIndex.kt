@@ -31,6 +31,7 @@ data class BookSearchProgress(
     val totalChapters: Int,
     val complete: Boolean,
     val error: String? = null,
+    val missingChapters: Int = 0,
 )
 
 /**
@@ -39,11 +40,13 @@ data class BookSearchProgress(
  * Uses a single consistent normalized-substring search semantics with row-ID cursor pagination
  * so verified hits are never hidden behind non-matching token candidates or missed on substrings.
  */
+class MissingChapterResourceException(val spineIndex: Int) : RuntimeException("missing_chapter_$spineIndex")
+
 object BookSearchIndex {
 
     const val BATCH_CHAPTERS = 50
     const val DEFAULT_PAGE_SIZE = 40
-    const val INDEX_REVISION = 2
+    const val INDEX_REVISION = 4
     private const val CANDIDATE_BATCH = 200
     private class BookIndexState {
         val lock = ReentrantLock()
@@ -84,9 +87,11 @@ object BookSearchIndex {
                 indexed_chapters INTEGER NOT NULL DEFAULT 0,
                 total_chapters INTEGER NOT NULL DEFAULT 0,
                 complete INTEGER NOT NULL DEFAULT 0,
-                uses_fts INTEGER NOT NULL DEFAULT 1
+                uses_fts INTEGER NOT NULL DEFAULT 1,
+                missing_chapters INTEGER NOT NULL DEFAULT 0
             )
         """)
+        runCatching { db.execSQL("ALTER TABLE book_search_meta ADD COLUMN missing_chapters INTEGER NOT NULL DEFAULT 0") }
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS book_search_blocks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,17 +137,24 @@ object BookSearchIndex {
         try { db.delete("book_search_fts", "book_id=?", args) } catch (_: Exception) {}
     }
 
+    private fun ensureMissingChaptersColumn(db: SQLiteDatabase) {
+        if (!db.isReadOnly) {
+            runCatching { db.execSQL("ALTER TABLE book_search_meta ADD COLUMN missing_chapters INTEGER NOT NULL DEFAULT 0") }
+        }
+    }
+
     fun getProgress(db: SQLiteDatabase, bookId: String, contentSha256: String?, parserVersion: Int): BookSearchProgress? {
+        ensureMissingChaptersColumn(db)
         val expectedVersion = versionKey(parserVersion)
         db.rawQuery(
-            "SELECT content_sha256, parser_version, indexed_chapters, total_chapters, complete FROM book_search_meta WHERE book_id=?",
+            "SELECT content_sha256, parser_version, indexed_chapters, total_chapters, complete, missing_chapters FROM book_search_meta WHERE book_id=?",
             arrayOf(bookId),
         ).use { c ->
             if (!c.moveToFirst()) return null
             val sha = c.getString(0)
             val pv = c.getInt(1)
             if (pv != expectedVersion || (contentSha256 != null && sha != contentSha256)) return null
-            return BookSearchProgress(c.getInt(2), c.getInt(3), c.getInt(4) == 1)
+            return BookSearchProgress(c.getInt(2), c.getInt(3), c.getInt(4) == 1, missingChapters = c.getInt(5))
         }
     }
 
@@ -166,9 +178,16 @@ object BookSearchIndex {
                 return BookSearchProgress(0, totalChapters, false)
             }
             val existing = getProgress(db, bookId, contentSha256, parserVersion)
-            if (existing != null && existing.complete && existing.totalChapters == totalChapters) {
-                onProgress(existing)
-                return existing
+            if (existing != null && existing.totalChapters == totalChapters) {
+                if (existing.complete) {
+                    onProgress(existing)
+                    return existing
+                }
+                if (existing.indexedChapters >= totalChapters) {
+                    val incomplete = existing.copy(complete = false, error = "incomplete_missing_chapters")
+                    onProgress(incomplete)
+                    return incomplete
+                }
             }
             var committedCh = if (existing == null || existing.totalChapters != totalChapters) {
                 clearBook(db, bookId)
@@ -176,6 +195,7 @@ object BookSearchIndex {
             } else existing.indexedChapters
             val version = versionKey(parserVersion)
 
+            var missingChapters = if (existing == null || existing.totalChapters != totalChapters) 0 else existing.missingChapters
             while (committedCh < totalChapters && !cancelled.get() && !invalidated()) {
                 var ch = committedCh
                 val batchEnd = (ch + BATCH_CHAPTERS).coerceAtMost(totalChapters)
@@ -186,7 +206,12 @@ object BookSearchIndex {
                     )
                     try {
                         while (ch < batchEnd && !cancelled.get() && !invalidated()) {
-                            val blocks = loadChapterBlocks(ch)
+                            val blocks = try {
+                                loadChapterBlocks(ch)
+                            } catch (_: MissingChapterResourceException) {
+                                missingChapters++
+                                emptyList()
+                            }
                             if (invalidated()) break
                             for (b in blocks) {
                                 if (b.text.isBlank()) continue
@@ -205,7 +230,7 @@ object BookSearchIndex {
                         blockStmt.close()
                     }
                     if (invalidated()) return BookSearchProgress(committedCh, totalChapters, false)
-                    val done = ch >= totalChapters
+                    val done = ch >= totalChapters && missingChapters == 0
                     db.insertWithOnConflict(
                         "book_search_meta",
                         null,
@@ -217,6 +242,7 @@ object BookSearchIndex {
                             put("total_chapters", totalChapters)
                             put("complete", if (done) 1 else 0)
                             put("uses_fts", 0)
+                            put("missing_chapters", missingChapters)
                         },
                         SQLiteDatabase.CONFLICT_REPLACE,
                     )
@@ -230,9 +256,13 @@ object BookSearchIndex {
                 } finally {
                     db.endTransaction()
                 }
-                onProgress(BookSearchProgress(committedCh, totalChapters, committedCh >= totalChapters))
+                val completeNow = committedCh >= totalChapters && missingChapters == 0
+                val missingErr = if (missingChapters > 0 && committedCh >= totalChapters) "missing_chapters:$missingChapters" else null
+                onProgress(BookSearchProgress(committedCh, totalChapters, completeNow, error = missingErr, missingChapters = missingChapters))
             }
-            return BookSearchProgress(committedCh, totalChapters, committedCh >= totalChapters)
+            val finalComplete = committedCh >= totalChapters && missingChapters == 0
+            val finalErr = if (missingChapters > 0 && committedCh >= totalChapters) "missing_chapters:$missingChapters" else null
+            return BookSearchProgress(committedCh, totalChapters, finalComplete, error = finalErr, missingChapters = missingChapters)
         } finally {
             state.lock.unlock()
         }
