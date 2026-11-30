@@ -231,9 +231,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val res = PublicationLocatorResolver.resolve(loc, b.id, b.contentSha256, spine) { idx ->
             if (idx == chapterIndex && currentBlocks.isNotEmpty()) currentBlocks
             else epubSession?.borrowZip { zip ->
-                val parsed = EpubStreamingParser.parseChapterWithAnchors(zip, spine[idx])
-                if (parsed.missingResource) throw com.holos.reader.epub.MissingChapterResourceException(idx)
-                parsed.blocks
+                EpubStreamingParser.parseChapterWithAnchors(zip, spine[idx]).takeUnless { it.missingResource }?.blocks
             } ?: emptyList()
         }
         when (res) {

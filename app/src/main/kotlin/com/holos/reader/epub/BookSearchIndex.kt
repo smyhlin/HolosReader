@@ -45,7 +45,7 @@ object BookSearchIndex {
 
     const val BATCH_CHAPTERS = 50
     const val DEFAULT_PAGE_SIZE = 40
-    const val INDEX_REVISION = 2
+    const val INDEX_REVISION = 3
     private const val CANDIDATE_BATCH = 200
     private class BookIndexState {
         val lock = ReentrantLock()
@@ -168,9 +168,16 @@ object BookSearchIndex {
                 return BookSearchProgress(0, totalChapters, false)
             }
             val existing = getProgress(db, bookId, contentSha256, parserVersion)
-            if (existing != null && existing.complete && existing.totalChapters == totalChapters) {
-                onProgress(existing)
-                return existing
+            if (existing != null && existing.totalChapters == totalChapters) {
+                if (existing.complete) {
+                    onProgress(existing)
+                    return existing
+                }
+                if (existing.indexedChapters >= totalChapters) {
+                    val incomplete = existing.copy(complete = false, error = "incomplete_missing_chapters")
+                    onProgress(incomplete)
+                    return incomplete
+                }
             }
             var committedCh = if (existing == null || existing.totalChapters != totalChapters) {
                 clearBook(db, bookId)

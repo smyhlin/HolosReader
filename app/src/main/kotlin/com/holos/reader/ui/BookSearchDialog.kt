@@ -272,7 +272,11 @@ object BookSearchDialog {
                     totalChapters = spine.size,
                     cancelled = cancelled,
                     loadChapterBlocks = { chIdx ->
-                        session.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[chIdx]) } ?: throw IllegalStateException("EPUB zip unavailable")
+                        session.borrowZip { zip ->
+                            val parsed = EpubStreamingParser.parseChapterWithAnchors(zip, spine[chIdx])
+                            if (parsed.missingResource) throw com.holos.reader.epub.MissingChapterResourceException(chIdx)
+                            parsed.blocks
+                        } ?: throw IllegalStateException("EPUB zip unavailable")
                     },
                     isBookCurrent = {
                         db.getBook(book.id)?.let {
