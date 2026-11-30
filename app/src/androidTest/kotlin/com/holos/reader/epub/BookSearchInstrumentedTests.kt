@@ -17,11 +17,8 @@ object BookSearchInstrumentedTests {
         val db = BookDatabase(context)
         val bookId = "test-search-audit-${System.nanoTime()}"
         val book = BookRecord(
-            id = bookId, title = "Audit Search Book", author = "Test",
-            filePath = "", fileSize = 0L, coverPath = null,
-            chapterCount = 4, lastChapter = 0, lastBlock = 0,
-            lastScrollOffset = 0, progressPercent = 0f,
-            contentSha256 = "sha-$bookId", parserVersion = 4,
+            id = bookId, fileName = "$bookId.epub", title = "Audit Search Book", author = "Test",
+            chapterCount = 4, contentSha256 = "sha-$bookId", parserVersion = 4,
         )
         val spine = (0..3).map { SpineItem(it, "s$it", "ch$it.xhtml", "application/xhtml+xml") }
         val titles = mapOf(0 to "Ch1", 1 to "Ch2", 2 to "Ch3", 3 to "Ch4")
@@ -130,11 +127,8 @@ object BookSearchInstrumentedTests {
             val importMs = (System.nanoTime() - importStart) / 1_000_000L
             check(parsed.spine.size == chapterCount) { "Expected $chapterCount spine items, got ${parsed.spine.size}" }
             val book = BookRecord(
-                id = bookId, title = parsed.title, author = parsed.author,
-                filePath = epubFile.absolutePath, fileSize = epubFile.length(), coverPath = null,
-                chapterCount = parsed.spine.size, lastChapter = 0, lastBlock = 0,
-                lastScrollOffset = 0, progressPercent = 0f,
-                contentSha256 = "sha-6k-$bookId", parserVersion = 4,
+                id = bookId, fileName = epubFile.name, title = parsed.title, author = parsed.author,
+                chapterCount = parsed.spine.size, contentSha256 = "sha-6k-$bookId", parserVersion = 4,
             )
             val titles = parsed.spine.indices.associateWith { "Ch ${it + 1}" }
             val t0 = System.nanoTime()
