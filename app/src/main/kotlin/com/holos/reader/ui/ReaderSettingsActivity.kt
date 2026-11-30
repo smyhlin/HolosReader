@@ -1290,8 +1290,8 @@ class ReaderSettingsActivity : Activity() {
                 toggleRow(
                     label = tr("FlashSR 48 кГц апскейлер", "FlashSR 48 kHz Upsampler"),
                     subtitle = tr(
-                        "Піднімає якість звуку HolosTTS з 24 до 48 кГц (~0,5 МБ)",
-                        "Neural super-resolution lifting HolosTTS 24 kHz audio to 48 kHz (~0.5 MB)",
+                        "Піднімає HolosTTS до 48 кГц (~0,5 МБ). Якщо живе озвучення робить паузи на CPU, вимкніть FlashSR або скористайтеся «Зберегти аудіо».",
+                        "Lifts local HolosTTS to 48 kHz (~0.5 MB). If live playback pauses on CPU, turn off FlashSR or use Save Audio.",
                     ),
                     initial = prefs.flashSrEnabled,
                     onChanged = {
