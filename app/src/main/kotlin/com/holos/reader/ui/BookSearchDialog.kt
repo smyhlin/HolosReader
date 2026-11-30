@@ -1,0 +1,275 @@
+package com.holos.reader.ui
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.BookSearchHit
+import com.holos.reader.epub.BookSearchIndex
+import com.holos.reader.epub.EpubSession
+import com.holos.reader.epub.EpubStreamingParser
+import com.holos.reader.epub.SpineItem
+import com.holos.reader.tts.ReaderPreferences
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Full-text search dialog across the currently open book (#213, #188).
+ */
+object BookSearchDialog {
+
+    fun show(
+        activity: Activity,
+        db: BookDatabase,
+        prefs: ReaderPreferences,
+        book: BookRecord,
+        sessionProvider: () -> EpubSession?,
+        onSelectHit: (BookSearchHit) -> Unit,
+    ) {
+        val p = UiTheme.palette(prefs.theme)
+        val dp = activity.resources.displayMetrics.density
+        fun d(v: Int) = (v * dp).toInt()
+        fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
+
+        val cancelled = AtomicBoolean(false)
+        val queryGeneration = AtomicLong(0L)
+        val worker = Executors.newSingleThreadExecutor()
+        val mainHandler = Handler(Looper.getMainLooper())
+
+        val hits = ArrayList<BookSearchHit>()
+        var currentQuery = ""
+        var currentOffset = 0
+        var hasMore = false
+        var ignoreAcute = true
+
+        val statusTv = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(p.secondaryText)
+            setPadding(0, d(6), 0, d(6))
+            text = tr("Підготовка індексу книги…", "Preparing book index…")
+        }
+
+        val input = EditText(activity).apply {
+            hint = tr("Пошук у тексті книги…", "Search inside book…")
+            setTextColor(p.primaryText)
+            setHintTextColor(p.secondaryText)
+            setSingleLine(true)
+            textSize = 15f
+        }
+
+        val acuteBox = CheckBox(activity).apply {
+            text = tr("Ігнорувати наголоси (́)", "Ignore stress marks (́)")
+            isChecked = true
+            setTextColor(p.secondaryText)
+            textSize = 12f
+        }
+
+        val loadMoreBtn = Button(activity).apply {
+            text = tr("Показати ще", "Load more")
+            visibility = View.GONE
+        }
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = hits.size
+            override fun getItem(position: Int): Any = hits[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val box = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(d(10), d(10), d(10), d(10))
+                    addView(TextView(activity).apply {
+                        tag = "chapter"
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                    })
+                    addView(TextView(activity).apply {
+                        tag = "snippet"
+                        textSize = 14f
+                        maxLines = 3
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, d(3), 0, 0)
+                    })
+                }
+                val item = hits[position]
+                box.findViewWithTag<TextView>("chapter").apply {
+                    text = "${item.chapterTitle}  •  #${item.spineIndex + 1}"
+                    setTextColor(p.accentBlue)
+                }
+                box.findViewWithTag<TextView>("snippet").apply {
+                    text = item.snippet
+                    setTextColor(p.primaryText)
+                }
+                return box
+            }
+        }
+
+        val listView = ListView(activity).apply {
+            this.adapter = adapter
+            dividerHeight = 1
+        }
+
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(12), d(16), d(8))
+            setBackgroundColor(p.sheetBg)
+            addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(acuteBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(320)))
+            addView(loadMoreBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            })
+        }
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(tr("Пошук у книзі", "Search in book"))
+            .setView(container)
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .create()
+
+        val spine = db.getAllSpineHrefs(book.id).mapIndexed { idx, href -> SpineItem(idx, "s$idx", href, "application/xhtml+xml") }
+        val chapterTitles = db.queryToc(book.id).associate { it.spineIndex to it.title }
+
+        fun runQuery(query: String, append: Boolean) {
+            val gen = queryGeneration.incrementAndGet()
+            val q = query.trim()
+            if (q.length < 2) {
+                hits.clear()
+                hasMore = false
+                loadMoreBtn.visibility = View.GONE
+                adapter.notifyDataSetChanged()
+                return
+            }
+            val offset = if (append) currentOffset else 0
+            worker.execute {
+                if (cancelled.get() || queryGeneration.get() != gen) return@execute
+                val page = try {
+                    BookSearchIndex.search(
+                        db = db.readableDatabase,
+                        book = book,
+                        spine = spine,
+                        chapterTitles = chapterTitles,
+                        query = q,
+                        ignoreCombiningAcute = ignoreAcute,
+                        limit = BookSearchIndex.DEFAULT_PAGE_SIZE,
+                        offset = offset,
+                    )
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                mainHandler.post {
+                    if (cancelled.get() || queryGeneration.get() != gen) return@post
+                    if (!append) hits.clear()
+                    hits.addAll(page)
+                    currentOffset = hits.size
+                    hasMore = page.size >= BookSearchIndex.DEFAULT_PAGE_SIZE
+                    loadMoreBtn.visibility = if (hasMore) View.VISIBLE else View.GONE
+                    statusTv.text = if (hits.isEmpty()) {
+                        tr("Нічого не знайдено", "No matches found")
+                    } else {
+                        tr("Знайдено: ${hits.size}${if (hasMore) "+" else ""}", "Matches: ${hits.size}${if (hasMore) "+" else ""}")
+                    }
+                    adapter.notifyDataSetChanged()
+                }
+            }
+        }
+
+        val debounceRunnable = Runnable { runQuery(currentQuery, append = false) }
+
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                currentQuery = s?.toString().orEmpty()
+                mainHandler.removeCallbacks(debounceRunnable)
+                mainHandler.postDelayed(debounceRunnable, 220L)
+            }
+        })
+
+        acuteBox.setOnCheckedChangeListener { _, checked ->
+            ignoreAcute = checked
+            runQuery(currentQuery, append = false)
+        }
+
+        loadMoreBtn.setOnClickListener {
+            runQuery(currentQuery, append = true)
+        }
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val hit = hits.getOrNull(position) ?: return@setOnItemClickListener
+            cancelled.set(true)
+            dialog.dismiss()
+            onSelectHit(hit)
+        }
+
+        dialog.setOnDismissListener {
+            cancelled.set(true)
+            mainHandler.removeCallbacks(debounceRunnable)
+            worker.shutdownNow()
+        }
+
+        worker.execute {
+            val session = sessionProvider()
+            if (session == null) {
+                mainHandler.post {
+                    if (!cancelled.get()) statusTv.text = tr("Книга недоступна для індексації", "Book unavailable for indexing")
+                }
+                return@execute
+            }
+            val progress = try {
+                BookSearchIndex.indexBookIncremental(
+                    db = db.writableDatabase,
+                    bookId = book.id,
+                    contentSha256 = book.contentSha256,
+                    parserVersion = book.parserVersion,
+                    totalChapters = spine.size,
+                    cancelled = cancelled,
+                    loadChapterBlocks = { chIdx ->
+                        try { session.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[chIdx]) } ?: emptyList() } catch (_: Exception) { emptyList() }
+                    },
+                    onProgress = { prog ->
+                        mainHandler.post {
+                            if (!cancelled.get()) {
+                                statusTv.text = if (prog.complete) {
+                                    tr("Індекс готовий (${prog.totalChapters} розд.)", "Index ready (${prog.totalChapters} ch.)")
+                                } else {
+                                    tr("Індексація: ${prog.indexedChapters} / ${prog.totalChapters}…", "Indexing: ${prog.indexedChapters} / ${prog.totalChapters}…")
+                                }
+                            }
+                        }
+                    },
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (progress != null && progress.complete && !cancelled.get()) {
+                mainHandler.post {
+                    if (!cancelled.get() && currentQuery.trim().length >= 2) {
+                        runQuery(currentQuery, append = false)
+                    }
+                }
+            }
+        }
+
+        dialog.show()
+    }
+}

@@ -112,6 +112,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 pages INTEGER NOT NULL DEFAULT 0
             )
         """)
+        BookSearchIndex.createTables(db)
     }
 
     private fun existingColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -198,6 +199,9 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             if ("locator_json" !in bmCols) {
                 db.execSQL("ALTER TABLE bookmarks ADD COLUMN locator_json TEXT")
             }
+        }
+        if (oldVersion < 10) {
+            BookSearchIndex.createTables(db)
         }
     }
 
@@ -1164,6 +1168,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         try {
             for (id in bookIds) {
                 db.delete("bookmarks", "book_id=?", arrayOf(id))
+                BookSearchIndex.clearBook(db, id)
                 db.delete("toc", "book_id=?", arrayOf(id))
                 db.delete("spine", "book_id=?", arrayOf(id))
                 db.delete("books", "id=?", arrayOf(id))
@@ -1193,7 +1198,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 9
+        private const val DB_VERSION = 10
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

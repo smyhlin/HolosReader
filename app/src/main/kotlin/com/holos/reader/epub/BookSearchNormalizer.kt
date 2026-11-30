@@ -1,0 +1,99 @@
+package com.holos.reader.epub
+
+import java.util.Locale
+
+/**
+ * Search text normalization with exact UTF-16 source-offset back-mapping (#213).
+ *
+ * - Normalizes Unicode case and apostrophe variants (`’`, `ʼ`, `` ` ``, `ʹ` -> `'`).
+ * - Optionally ignores combining acute stress marks (`\u0301`) while keeping distinct letters
+ *   (`ґ`/`г`, `і`/`и`, `ї`/`і`, `є`/`е`) strictly distinct.
+ * - Maps every match back to exact original UTF-16 `[start, end)` offsets in the source block.
+ */
+object BookSearchNormalizer {
+
+    private const val COMBINING_ACUTE = '\u0301'
+
+    data class NormalizedText(
+        val text: String,
+        /** For each UTF-16 index i in [text], [sourceIndex][i] is its original UTF-16 index in raw. */
+        val sourceIndex: IntArray,
+        val rawLength: Int,
+    )
+
+    fun normalizeWithMapping(raw: String, ignoreCombiningAcute: Boolean = true): NormalizedText {
+        val sb = StringBuilder(raw.length)
+        val map = IntArray(raw.length + 1)
+        var outLen = 0
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ignoreCombiningAcute && ch == COMBINING_ACUTE) {
+                i++
+                continue
+            }
+            val normalizedChar = when (ch) {
+                '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018' -> '\''
+                else -> ch
+            }
+            val lowered = normalizedChar.toString().lowercase(Locale.ROOT)
+            for (k in 0 until lowered.length) {
+                sb.append(lowered[k])
+                if (outLen < map.size) map[outLen] = i
+                outLen++
+            }
+            i++
+        }
+        return NormalizedText(
+            text = sb.toString(),
+            sourceIndex = map.copyOf(outLen),
+            rawLength = raw.length,
+        )
+    }
+
+    fun normalizeQuery(query: String, ignoreCombiningAcute: Boolean = true): String =
+        normalizeWithMapping(query.trim(), ignoreCombiningAcute).text
+
+    /**
+     * Finds all non-overlapping matches of [query] inside [raw], returning exact original UTF-16
+     * `[startOffset, endOffset)` ranges (inclusive of any trailing combining acute mark).
+     */
+    fun findAllMatches(
+        raw: String,
+        query: String,
+        ignoreCombiningAcute: Boolean = true,
+        maxMatches: Int = 32,
+    ): List<IntRange> {
+        val normQuery = normalizeQuery(query, ignoreCombiningAcute)
+        if (normQuery.isEmpty() || raw.isEmpty()) return emptyList()
+        val norm = normalizeWithMapping(raw, ignoreCombiningAcute)
+        val hits = ArrayList<IntRange>()
+        var pos = norm.text.indexOf(normQuery)
+        while (pos >= 0 && hits.size < maxMatches) {
+            val endNorm = pos + normQuery.length
+            val rawStart = norm.sourceIndex[pos]
+            var rawEnd = if (endNorm < norm.sourceIndex.size) {
+                norm.sourceIndex[endNorm]
+            } else {
+                raw.length
+            }
+            // If the last matched character was followed by a skipped combining acute, include it
+            while (rawEnd < raw.length && ignoreCombiningAcute && raw[rawEnd] == COMBINING_ACUTE) {
+                rawEnd++
+            }
+            val safeStart = PublicationLocatorResolver.clampToSafeUtf16Boundary(raw, rawStart, expandForward = false)
+            val safeEnd = PublicationLocatorResolver.clampToSafeUtf16Boundary(raw, maxOf(safeStart, rawEnd), expandForward = true)
+            hits.add(safeStart until safeEnd)
+            pos = norm.text.indexOf(normQuery, endNorm)
+        }
+        return hits
+    }
+
+    fun buildSnippet(raw: String, startOffset: Int, endOffset: Int, radius: Int = 48): String {
+        val s = PublicationLocatorResolver.clampToSafeUtf16Boundary(raw, (startOffset - radius).coerceAtLeast(0), expandForward = false)
+        val e = PublicationLocatorResolver.clampToSafeUtf16Boundary(raw, (endOffset + radius).coerceAtMost(raw.length), expandForward = true)
+        val prefix = if (s > 0) "…" else ""
+        val suffix = if (e < raw.length) "…" else ""
+        return prefix + raw.substring(s, e).replace('\n', ' ').trim() + suffix
+    }
+}

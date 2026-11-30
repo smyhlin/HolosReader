@@ -45,6 +45,7 @@ class TocSheetController(
     private val prefs: ReaderPreferences,
     private val onSelectChapter: (TocEntry) -> Unit,
     private val onSelectBookmark: (BookmarkRecord) -> Unit,
+    private val onOpenBookSearch: (() -> Unit)? = null,
 ) {
     val root: FrameLayout
     private val sheet: LinearLayout
@@ -262,11 +263,24 @@ class TocSheetController(
             setPadding(d(12), d(12), d(12), d(12))
             setOnClickListener { switchTab(1) }
         }
+        val bookSearchBtn = TextView(activity).apply {
+            text = tr("У тексті", "Search")
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(d(12), d(12), d(12), d(12))
+            visibility = if (onOpenBookSearch != null) View.VISIBLE else View.GONE
+            setOnClickListener {
+                hide()
+                onOpenBookSearch?.invoke()
+            }
+        }
         val tabsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(d(12), d(6), d(12), d(6))
             addView(tocTabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(bmTabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(8) })
+            addView(bookSearchBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(8) })
         }
 
         sheet.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))

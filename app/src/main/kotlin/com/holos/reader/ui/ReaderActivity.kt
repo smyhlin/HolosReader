@@ -694,6 +694,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onSelectBookmark = { bm ->
                 loadChapter(bm.chapterIndex, scrollToBlock = bm.blockIndex, autoPlay = false, targetExcerpt = bm.excerpt)
             },
+            onOpenBookSearch = {
+                val b = book ?: return@TocSheetController
+                BookSearchDialog.show(
+                    activity = this,
+                    db = db,
+                    prefs = prefs,
+                    book = b,
+                    sessionProvider = { epubSession },
+                    onSelectHit = { hit ->
+                        loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
+                    },
+                )
+            },
         )
         frameRoot.addView(tocSheet.root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frameRoot)
