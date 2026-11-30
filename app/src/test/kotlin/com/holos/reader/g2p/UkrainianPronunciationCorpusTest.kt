@@ -1,18 +1,236 @@
 package com.holos.reader.g2p
 
+import com.holos.reader.remote.PreparedStressDecision
+import com.holos.reader.remote.PreparedStressPart
+import com.holos.reader.remote.PreparedStressProposal
+import com.holos.reader.remote.PreparedStressSnapshot
 import com.holos.reader.remote.READER_PREPARATION_REVISION
+import com.holos.reader.remote.READER_PREPARED_TEXT_MODE
 import com.holos.reader.remote.readerNarrationSegments
 import com.holos.reader.tts.AudioCacheRecipe
+import com.holos.reader.tts.SupertonicLanguageSplitter
+import com.holos.reader.tts.VoiceRole
+import com.holos.reader.util.BoundedJson
+import java.math.BigDecimal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Shared Ukrainian pronunciation regression corpus for local Holos and remote reader-prepared-v1 (#228).
+ * Shared versioned Ukrainian pronunciation regression corpus for local Holos and remote
+ * reader-prepared-v1 (#228 / Server #37).
  */
 class UkrainianPronunciationCorpusTest {
+
+    private val corpus: Map<*, *> by lazy {
+        val raw = checkNotNull(javaClass.getResourceAsStream("/uk-pronunciation-corpus-v1.json")) {
+            "Missing /uk-pronunciation-corpus-v1.json test resource"
+        }.use { it.readBytes().decodeToString() }
+        BoundedJson(raw).read()
+    }
+
+    private fun List<*>.asMaps(): List<Map<*, *>> = map { it as Map<*, *> }
+
+    private fun Map<*, *>.intField(key: String): Int = (this[key] as BigDecimal).intValueExact()
+
+    private val homographDict = StressDictionaryLookup { word ->
+        when (word) {
+            "замок" -> StressLookupResult.Ambiguous(
+                listOf(
+                    StressVariant(intArrayOf(2), intArrayOf(MorphTag.UPOS_NOUN, MorphTag.CASE_NOM)),
+                    StressVariant(intArrayOf(4), intArrayOf(MorphTag.UPOS_NOUN, MorphTag.CASE_NOM)),
+                )
+            )
+            else -> null
+        }
+    }
+
+    @Test
+    fun corpusMetadataMatchesPreparedContract() {
+        assertEquals("uk-pronunciation-corpus-v1", corpus["schemaVersion"])
+        assertEquals(READER_PREPARED_TEXT_MODE, corpus["preparedTextMode"])
+        assertEquals(READER_PREPARATION_REVISION, corpus["preparationRevision"])
+        assertEquals("CC0-1.0", corpus["license"])
+    }
+
+    @Test
+    fun normalizationCorpusCoversAllCategoriesCoordinatesAndPreparedIdempotency() {
+        val cases = (corpus["normalizationCases"] as List<*>).asMaps()
+        val categories = cases.map { it["category"] as String }.toSet()
+        for (required in listOf(
+            "numbers",
+            "date_declensions",
+            "signed_decimals",
+            "time",
+            "currencies",
+            "apostrophes",
+            "acronyms",
+            "authored_accents",
+            "literal_plus_vs_stress",
+        )) {
+            assertTrue("Missing required corpus category: $required", required in categories)
+        }
+
+        for (entry in cases) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val range = entry["inputRange"] as Map<*, *>
+            val start = range.intField("start")
+            val end = range.intField("end")
+            val targetSpan = range["targetSpan"] as String
+            assertEquals("inputRange mismatch for $id", targetSpan, input.substring(start, end))
+
+            val expectedNorm = entry["expectedNormalized"] as String
+            val expectedPrepared = entry["expectedPrepared"] as String
+            val actualNorm = UkrainianTextNormalizer.normalize(input)
+            assertEquals("local normalize mismatch [$id]: $input", expectedNorm, actualNorm)
+
+            val preparedSegments = readerNarrationSegments(input, maxPoints = 500) { it }
+            assertEquals("prepared segments mismatch [$id]: $input", listOf(expectedPrepared), preparedSegments)
+
+            if (entry["expectNoDigits"] == true) {
+                assertFalse("prepared text still contains digits [$id]: $preparedSegments",
+                    preparedSegments.joinToString(" ").any(Char::isDigit))
+            }
+            if (entry["expectIdempotent"] == true) {
+                // Prepared-path idempotency: a second normalization pass must not alter lexical output.
+                val secondPass = UkrainianTextNormalizer.normalize(
+                    preparedSegments.single(),
+                    ensureTerminalPunctuation = true,
+                )
+                assertEquals("prepared path not idempotent [$id]", preparedSegments.single(), secondPass)
+            }
+        }
+    }
+
+    @Test
+    fun englishControlCasesSplitCleanlyForSupertonic() {
+        val controls = (corpus["englishControlCases"] as List<*>).asMaps()
+        assertTrue(controls.isNotEmpty())
+        for (entry in controls) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val expectedEn = (entry["expectedEnSpans"] as List<*>).map { it as String }
+            val spans = SupertonicLanguageSplitter.split(input, englishPronunciationEnabled = true)
+            val actualEn = spans.filter { it.lang == "en" }.map { it.text }
+            assertEquals("English control mismatch [$id]", expectedEn, actualEn)
+        }
+    }
+
+    @Test
+    fun plusAccentControlsVerifyBothFormatsAsExistingBehavior() {
+        val controls = (corpus["plusAccentControls"] as List<*>).asMaps()
+        assertTrue(controls.size >= 4)
+        for (entry in controls) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val expected = entry["expected"] as String
+            assertEquals("convertPlusToAcute mismatch [$id]", expected, UserStressOverrides.convertPlusToAcute(input))
+        }
+    }
+
+    @Test
+    fun stressAndOverrideCorpusVerifiesProtectionExactUtf8CoordinatesAndContextualChoice() {
+        val cases = (corpus["stressAndOverrideCases"] as List<*>).asMaps()
+        assertTrue(cases.isNotEmpty())
+
+        for (entry in cases) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val overridesText = entry["overridesText"] as String
+            val contextualWord = entry["contextualWord"] as String?
+            val contextualOrdinal = (entry["contextualVowelOrdinal"] as? BigDecimal)?.intValueExact()
+            val expectedContains = (entry["expectedContains"] as List<*>).map { it as String }
+
+            val overrides = overridesText.takeIf { it.isNotBlank() }?.let { raw ->
+                UserStressOverrides().apply { loadFromText(raw) }
+            }
+            val resolver = if (contextualWord != null && contextualOrdinal != null) {
+                ContextualHomographResolver { ctx, start, end, candidates ->
+                    if (ctx.substring(start, end).lowercase() == contextualWord && contextualOrdinal in candidates) {
+                        contextualOrdinal
+                    } else null
+                }
+            } else null
+
+            val stressifier = UkrainianStressifier(
+                dict = homographDict,
+                overrides = overrides,
+                neuralAccentor = null,
+                contextualResolver = resolver,
+            )
+            val stressed = stressifier.stressify(input)
+            for (needle in expectedContains) {
+                assertTrue("stressify [$id] expected '$needle' in '$stressed'", needle in stressed)
+            }
+
+            // Verify exact UTF-8 byte coordinates & protection policy in PreparedStressSnapshot.
+            val snapshot = PreparedStressSnapshot.prepare(
+                blockId = 1,
+                parts = listOf(PreparedStressPart(VoiceRole.NARRATOR, input)),
+                maxPoints = 500,
+                stressifier = stressifier,
+            )
+            val segment = snapshot.segments.single()
+            val utf8 = segment.utf8()
+            val expectedSpans = (entry["expectedSpans"] as List<*>).asMaps()
+            for (exp in expectedSpans) {
+                val expectedSurface = exp["surface"] as String
+                val expectedOrigin = StressOrigin.valueOf(exp["origin"] as String)
+                val matched = segment.spans.firstOrNull { span ->
+                    span.source == expectedOrigin &&
+                        utf8.decodeToString(span.byteStart, span.byteEnd, throwOnInvalidSequence = true) == expectedSurface
+                }
+                assertTrue(
+                    "Missing span ($expectedOrigin, '$expectedSurface') in [$id]; actual=" +
+                        segment.spans.map { "${it.source}:${utf8.decodeToString(it.byteStart, it.byteEnd)}" },
+                    matched != null,
+                )
+                matched!!
+                if (expectedOrigin == StressOrigin.AMBIGUOUS_AUTOMATIC) {
+                    val expectedAllowed = (exp["allowed"] as List<*>).map { it as String }.toSet()
+                    assertEquals("allowed set mismatch [$id]", expectedAllowed, matched.allowed.toSet())
+                    val candidate = exp["applyCandidate"] as String
+                    val applied = snapshot.validate(
+                        PreparedStressProposal(snapshot.digest, 0, matched.byteStart, matched.byteEnd, candidate)
+                    ) as PreparedStressDecision.Applied
+                    assertEquals(
+                        "applied candidate UTF-8 slice mismatch [$id]",
+                        candidate,
+                        applied.text.encodeToByteArray().decodeToString(matched.byteStart, matched.byteEnd),
+                    )
+                } else {
+                    assertEquals("protected span must have empty allowed list [$id]", emptyList<String>(), matched.allowed)
+                    assertSame(
+                        "protected span must reject mutation [$id]",
+                        PreparedStressDecision.Rejected,
+                        snapshot.validate(
+                            PreparedStressProposal(snapshot.digest, 0, matched.byteStart, matched.byteEnd, "замо́к")
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun expectedUnsupportedCasesRemainVisibleUntilImplemented() {
+        val gaps = (corpus["expectedUnsupportedCases"] as List<*>).asMaps()
+        assertTrue(gaps.isNotEmpty())
+        for (entry in gaps) {
+            val id = entry["id"] as String
+            assertEquals("known_gap", entry["status"])
+            val input = entry["input"] as String
+            val currentBehavior = entry["currentBehavior"] as String
+            val desiredFuture = entry["desiredFutureBehavior"] as String
+            val actual = UkrainianTextNormalizer.normalize(input)
+            assertEquals("Known gap [$id] changed — promote to normalizationCases if fixed!", currentBehavior, actual)
+            assertNotEquals("Known gap [$id] already matches desired behavior", desiredFuture, actual)
+        }
+    }
 
     @Test
     fun expandsLocativeFloorOrdinalsWithoutAffectingControls() {
@@ -86,7 +304,6 @@ class UkrainianPronunciationCorpusTest {
         assertTrue(v6.cacheKeyHex().length == 24)
         assertTrue(v7.cacheKeyHex().length == 24)
     }
-
 
     @Test
     fun speaksTargetedLatinAbbreviationsInUkrainianHolosPath() {
