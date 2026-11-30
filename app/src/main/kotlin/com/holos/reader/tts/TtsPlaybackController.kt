@@ -888,6 +888,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 onPacedPause = { pauseMs = it },
                                 liveTransportPolicy = settings.liveTransportPolicy(),
+                                onRoleSwitchPause = {
+                                    if (isCurrent(gen, sessionCancel)) {
+                                        val rolePause = FloatArray((rate * 135) / 1000)
+                                        speechFrames += rolePause.size.toLong()
+                                        offerBlocking(queue, Packet.Audio(i, rolePause), gen, sessionCancel)
+                                    }
+                                },
                                 onPcm = ::feed,
                             )
                             if (!delivered) return@Thread

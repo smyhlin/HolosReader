@@ -19,6 +19,8 @@ internal data class OggPacketEvent(
 
 /** Incremental RFC 3533 Ogg page demuxer for live streaming Ogg Opus responses. */
 internal object OggPageStreamDemuxer {
+    private const val MAX_PACKET_BYTES = 128 * 1024
+
     fun demux(
         input: InputStream,
         cancel: ReaderRequestCancellation,
@@ -74,6 +76,7 @@ internal object OggPageStreamDemuxer {
                 val segLen = lacing[i].toInt() and 0xFF
                 if (segLen > 0) {
                     if (!readExact(segBuf, 0, segLen)) throw EOFException("Truncated Ogg segment")
+                    if (packet.size() + segLen > MAX_PACKET_BYTES) throw IOException("Ogg packet exceeds bound")
                     packet.write(segBuf, 0, segLen)
                 }
                 if (segLen < 255) {
@@ -197,6 +200,7 @@ internal object OggOpusLiveDecoder {
 
         fun drainOutput(mc: MediaCodec, untilEos: Boolean) {
             val info = MediaCodec.BufferInfo()
+            val deadlineNs = System.nanoTime() + 10_000_000_000L
             while (true) {
                 cancel.check()
                 val timeoutUs = if (untilEos) 10_000L else 0L
@@ -216,6 +220,7 @@ internal object OggOpusLiveDecoder {
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!untilEos) break
+                    if (System.nanoTime() >= deadlineNs) throw IOException("MediaCodec Opus drain timeout")
                 }
             }
         }
@@ -258,9 +263,9 @@ internal object OggOpusLiveDecoder {
                             setByteBuffer("csd-2", ByteBuffer.wrap(preroll8))
                         }
                         val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                        codec = mc
                         mc.configure(format, null, null, 0)
                         mc.start()
-                        codec = mc
                     }
                     1 -> {
                         if (ev.payload.size < 8 || String(ev.payload, 0, 8, Charsets.US_ASCII) != "OpusTags") {
@@ -289,6 +294,9 @@ internal object OggOpusLiveDecoder {
                 hasCarry = false
             }
             if (emittedTarget <= 0L) throw IOException("Ogg Opus stream produced zero audio frames")
+            if (targetPresentation48k != Long.MAX_VALUE && emitted48k < targetPresentation48k) {
+                throw IOException("Truncated Ogg Opus stream: decoded=$emitted48k expected=$targetPresentation48k")
+            }
             return OggOpusDecodeSummary(
                 wireBytes = wireBytes,
                 decodedFrames48k = emitted48k,

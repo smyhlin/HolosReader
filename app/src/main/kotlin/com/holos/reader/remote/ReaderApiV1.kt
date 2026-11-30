@@ -141,6 +141,7 @@ internal class ReaderApiV1(
         isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
+        onRoleSwitchPause: (() -> Unit)? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
@@ -170,8 +171,27 @@ internal class ReaderApiV1(
             onPacedPause(pauseMs)
             speedMilli / 1000f
         }
+        val coalesced = ArrayList<Pair<String, ReaderVoice>>(segments.size)
         for ((segment, voice) in segments) {
+            val prev = coalesced.lastOrNull()
+            if (prev != null && prev.second.voice == voice.voice && prev.second.recipe == voice.recipe) {
+                val merged = "${prev.first} $segment"
+                if (merged.codePointCount(0, merged.length) <= capabilities.maxTextCodePoints) {
+                    coalesced[coalesced.lastIndex] = merged to voice
+                    continue
+                }
+            }
+            coalesced.add(segment to voice)
+        }
+        for ((idx, item) in coalesced.withIndex()) {
+            val (segment, voice) = item
             if (!awaitPlayback()) return false
+            if (idx > 0) {
+                val prevVoice = coalesced[idx - 1].second
+                if (prevVoice.voice != voice.voice || prevVoice.recipe != voice.recipe) {
+                    onRoleSwitchPause?.invoke()
+                }
+            }
             stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
@@ -241,19 +261,61 @@ internal class ReaderApiV1(
     ) {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
-        val serverSupportsOpus = (voice.supportsOggOpus || capabilities.live.supportsOggOpus) &&
+        val serverSupportsOpus = voice.supportsOggOpus &&
             (voice.sampleRate == 24000 || voice.sampleRate == 48000)
+        val metered = isMeteredNetwork()
         val decision = ReaderOpusNegotiator.chooseLiveFormat(
             policy = liveTransportPolicy,
             serverSupportsOpus = serverSupportsOpus,
             deviceHasOpusDecoder = deviceHasOpusDecoder(),
-            isMeteredNetwork = isMeteredNetwork(),
+            isMeteredNetwork = metered,
         )
         val selectedFormat = when (decision) {
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             is LiveFormatDecision.Selected -> decision.format
         }
-        val useOpus = selectedFormat == LiveAudioFormat.OGG_OPUS
+        if (selectedFormat == LiveAudioFormat.OGG_OPUS) {
+            var emittedAnyPcm = false
+            try {
+                streamWithFormat(
+                    capabilities, text, speed, cancel, maySendText,
+                    onPcm = { chunk -> emittedAnyPcm = true; onPcm(chunk) },
+                    voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
+                    onTransportStats = onTransportStats,
+                )
+                return
+            } catch (e: ReaderApiException) {
+                cancel.check()
+                val canFallback = !emittedAnyPcm && e.problem == ReaderApiProblem.INCOMPATIBLE &&
+                    (liveTransportPolicy != LiveTransportPolicy.FORCE_OPUS_DATA_SAVER || !isMeteredNetwork())
+                if (!canFallback) {
+                    if (!emittedAnyPcm && e.problem == ReaderApiProblem.INCOMPATIBLE &&
+                        liveTransportPolicy == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER && isMeteredNetwork()
+                    ) throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+                    throw e
+                }
+            }
+        }
+        streamWithFormat(
+            capabilities, text, speed, cancel, maySendText, onPcm,
+            voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
+            onTransportStats = onTransportStats,
+        )
+    }
+
+    private fun streamWithFormat(
+        capabilities: ReaderCapabilities,
+        text: String,
+        speed: Float,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+        onPcm: (FloatArray) -> Unit,
+        voice: ReaderVoice,
+        adaptive: Boolean,
+        flash: Boolean,
+        useOpus: Boolean,
+        onTransportStats: ((LiveAudioFormat, Long) -> Unit)?,
+    ) {
         val extension = buildString {
             if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
             if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
