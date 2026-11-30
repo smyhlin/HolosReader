@@ -2,7 +2,9 @@ package com.holos.reader.epub
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 data class BookSearchHit(
     val spineIndex: Int,
@@ -14,22 +16,34 @@ data class BookSearchHit(
     val locator: PublicationLocator,
 )
 
+data class BookSearchPage(
+    val hits: List<BookSearchHit>,
+    val nextCursorRowId: Long,
+    val hasMore: Boolean,
+)
+
 data class BookSearchProgress(
     val indexedChapters: Int,
     val totalChapters: Int,
     val complete: Boolean,
+    val error: String? = null,
 )
 
 /**
  * Bounded, incremental SQLite full-text book search index (#213, #188).
  *
- * Uses SQLite FTS4 when available on the device, with a transparent LIKE fallback table
- * if FTS4 virtual tables are unavailable. Never loads the full book index into RAM.
+ * Uses a single consistent normalized-substring search semantics with row-ID cursor pagination
+ * so verified hits are never hidden behind non-matching token candidates or missed on substrings.
  */
 object BookSearchIndex {
 
     const val BATCH_CHAPTERS = 50
     const val DEFAULT_PAGE_SIZE = 40
+    private const val CANDIDATE_BATCH = 200
+    private val bookLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    private fun lockFor(bookId: String): ReentrantLock =
+        bookLocks.computeIfAbsent(bookId) { ReentrantLock() }
 
     fun createTables(db: SQLiteDatabase) {
         db.execSQL("""
@@ -54,6 +68,7 @@ object BookSearchIndex {
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bsb_book_spine ON book_search_blocks(book_id, spine_idx)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bsb_book_id ON book_search_blocks(book_id, id)")
         try {
             db.execSQL("""
                 CREATE VIRTUAL TABLE IF NOT EXISTS book_search_fts USING fts4(
@@ -64,26 +79,13 @@ object BookSearchIndex {
                     tokenize=unicode61
                 )
             """)
-        } catch (_: Exception) {
-            // Fallback to book_search_blocks LIKE scan if FTS4 is unavailable
-        }
+        } catch (_: Exception) {}
     }
 
     fun clearBook(db: SQLiteDatabase, bookId: String) {
         db.delete("book_search_meta", "book_id=?", arrayOf(bookId))
         db.delete("book_search_blocks", "book_id=?", arrayOf(bookId))
-        try {
-            db.delete("book_search_fts", "book_id=?", arrayOf(bookId))
-        } catch (_: Exception) {}
-    }
-
-    private fun hasFtsTable(db: SQLiteDatabase): Boolean = try {
-        db.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_search_fts'",
-            null,
-        ).use { it.moveToFirst() }
-    } catch (_: Exception) {
-        false
+        try { db.delete("book_search_fts", "book_id=?", arrayOf(bookId)) } catch (_: Exception) {}
     }
 
     fun getProgress(db: SQLiteDatabase, bookId: String, contentSha256: String?, parserVersion: Int): BookSearchProgress? {
@@ -99,10 +101,6 @@ object BookSearchIndex {
         }
     }
 
-    /**
-     * Incrementally indexes [totalChapters] in bounded SQLite transactions off the UI thread.
-     * Supports cancellation via [cancelled] and resumes from the last committed chapter.
-     */
     fun indexBookIncremental(
         db: SQLiteDatabase,
         bookId: String,
@@ -113,87 +111,157 @@ object BookSearchIndex {
         loadChapterBlocks: (Int) -> List<ReaderBlock>,
         onProgress: (BookSearchProgress) -> Unit = {},
     ): BookSearchProgress {
-        val existing = getProgress(db, bookId, contentSha256, parserVersion)
-        if (existing != null && existing.complete && existing.totalChapters == totalChapters) {
-            onProgress(existing)
-            return existing
-        }
-        val usesFts = hasFtsTable(db)
-        var startChapter = existing?.indexedChapters ?: 0
-        if (existing == null || existing.totalChapters != totalChapters) {
-            clearBook(db, bookId)
-            startChapter = 0
-        }
-
-        var ch = startChapter
-        while (ch < totalChapters && !cancelled.get()) {
-            val batchEnd = (ch + BATCH_CHAPTERS).coerceAtMost(totalChapters)
-            db.beginTransaction()
-            try {
-                val blockStmt = db.compileStatement(
-                    "INSERT INTO book_search_blocks(book_id, spine_idx, block_idx, norm_text, raw_text) VALUES(?, ?, ?, ?, ?)"
-                )
-                val ftsStmt = if (usesFts) {
-                    db.compileStatement(
-                        "INSERT INTO book_search_fts(book_id, spine_idx, block_idx, norm_text) VALUES(?, ?, ?, ?)"
-                    )
-                } else null
-                try {
-                    while (ch < batchEnd && !cancelled.get()) {
-                        val blocks = loadChapterBlocks(ch)
-                        for (b in blocks) {
-                            if (b.text.isBlank()) continue
-                            val norm = BookSearchNormalizer.normalizeWithMapping(b.text, ignoreCombiningAcute = true).text
-                            blockStmt.clearBindings()
-                            blockStmt.bindString(1, bookId)
-                            blockStmt.bindLong(2, ch.toLong())
-                            blockStmt.bindLong(3, b.index.toLong())
-                            blockStmt.bindString(4, norm)
-                            blockStmt.bindString(5, b.text)
-                            blockStmt.executeInsert()
-                            if (ftsStmt != null) {
-                                ftsStmt.clearBindings()
-                                ftsStmt.bindString(1, bookId)
-                                ftsStmt.bindLong(2, ch.toLong())
-                                ftsStmt.bindLong(3, b.index.toLong())
-                                ftsStmt.bindString(4, norm)
-                                ftsStmt.executeInsert()
-                            }
-                        }
-                        ch++
-                    }
-                } finally {
-                    blockStmt.close()
-                    ftsStmt?.close()
-                }
-                val done = ch >= totalChapters
-                db.insertWithOnConflict(
-                    "book_search_meta",
-                    null,
-                    ContentValues().apply {
-                        put("book_id", bookId)
-                        put("content_sha256", contentSha256)
-                        put("parser_version", parserVersion)
-                        put("indexed_chapters", ch)
-                        put("total_chapters", totalChapters)
-                        put("complete", if (done) 1 else 0)
-                        put("uses_fts", if (usesFts) 1 else 0)
-                    },
-                    SQLiteDatabase.CONFLICT_REPLACE,
-                )
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
+        val lock = lockFor(bookId)
+        lock.lock()
+        try {
+            val existing = getProgress(db, bookId, contentSha256, parserVersion)
+            if (existing != null && existing.complete && existing.totalChapters == totalChapters) {
+                onProgress(existing)
+                return existing
             }
-            onProgress(BookSearchProgress(ch, totalChapters, ch >= totalChapters))
+            var ch = if (existing == null || existing.totalChapters != totalChapters) {
+                clearBook(db, bookId)
+                0
+            } else existing.indexedChapters
+
+            while (ch < totalChapters && !cancelled.get()) {
+                val batchEnd = (ch + BATCH_CHAPTERS).coerceAtMost(totalChapters)
+                db.beginTransaction()
+                try {
+                    val blockStmt = db.compileStatement(
+                        "INSERT INTO book_search_blocks(book_id, spine_idx, block_idx, norm_text, raw_text) VALUES(?, ?, ?, ?, ?)"
+                    )
+                    try {
+                        while (ch < batchEnd && !cancelled.get()) {
+                            // Propagate chapter load errors rather than silently advancing progress over unreadable chapters.
+                            val blocks = loadChapterBlocks(ch)
+                            for (b in blocks) {
+                                if (b.text.isBlank()) continue
+                                val norm = BookSearchNormalizer.normalizeWithMapping(b.text, ignoreCombiningAcute = true).text
+                                blockStmt.clearBindings()
+                                blockStmt.bindString(1, bookId)
+                                blockStmt.bindLong(2, ch.toLong())
+                                blockStmt.bindLong(3, b.index.toLong())
+                                blockStmt.bindString(4, norm)
+                                blockStmt.bindString(5, b.text)
+                                blockStmt.executeInsert()
+                            }
+                            ch++
+                        }
+                    } finally {
+                        blockStmt.close()
+                    }
+                    val done = ch >= totalChapters
+                    db.insertWithOnConflict(
+                        "book_search_meta",
+                        null,
+                        ContentValues().apply {
+                            put("book_id", bookId)
+                            put("content_sha256", contentSha256)
+                            put("parser_version", parserVersion)
+                            put("indexed_chapters", ch)
+                            put("total_chapters", totalChapters)
+                            put("complete", if (done) 1 else 0)
+                            put("uses_fts", 0)
+                        },
+                        SQLiteDatabase.CONFLICT_REPLACE,
+                    )
+                    db.setTransactionSuccessful()
+                } catch (e: Exception) {
+                    val errProg = BookSearchProgress(ch, totalChapters, false, error = e.message ?: "index_error")
+                    onProgress(errProg)
+                    return errProg
+                } finally {
+                    db.endTransaction()
+                }
+                onProgress(BookSearchProgress(ch, totalChapters, ch >= totalChapters))
+            }
+            return BookSearchProgress(ch, totalChapters, ch >= totalChapters)
+        } finally {
+            lock.unlock()
         }
-        return BookSearchProgress(ch, totalChapters, ch >= totalChapters)
     }
 
     /**
-     * Queries the bounded SQLite index with pagination and maps every match back to its exact
-     * original UTF-16 range and [PublicationLocator].
+     * Cursor-paginated exact normalized-substring search over committed SQLite rows.
+     * Supports arbitrary substrings (e.g. "oo"), exact phrases (e.g. "foo bar"), and multiple hits per block.
      */
+    fun searchPage(
+        db: SQLiteDatabase,
+        book: BookRecord,
+        spine: List<SpineItem>,
+        chapterTitles: Map<Int, String>,
+        query: String,
+        ignoreCombiningAcute: Boolean = true,
+        limit: Int = DEFAULT_PAGE_SIZE,
+        afterRowId: Long = 0L,
+    ): BookSearchPage {
+        val normQuery = BookSearchNormalizer.normalizeQuery(query, ignoreCombiningAcute)
+        if (normQuery.length < 2) return BookSearchPage(emptyList(), afterRowId, false)
+
+        val escaped = normQuery.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        val likeArg = "%$escaped%"
+        val hits = ArrayList<BookSearchHit>(limit)
+        var cursorId = afterRowId
+        var hasMore = false
+
+        while (hits.size < limit) {
+            var fetched = 0
+            db.rawQuery(
+                "SELECT id, spine_idx, block_idx, raw_text FROM book_search_blocks " +
+                    "WHERE book_id = ? AND id > ? AND norm_text LIKE ? ESCAPE '\\' " +
+                    "ORDER BY id ASC LIMIT ?",
+                arrayOf(book.id, cursorId.toString(), likeArg, CANDIDATE_BATCH.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    fetched++
+                    val rowId = c.getLong(0)
+                    val spineIdx = c.getInt(1)
+                    val blockIdx = c.getInt(2)
+                    val rawText = c.getString(3)
+                    val ranges = BookSearchNormalizer.findAllMatches(rawText, query, ignoreCombiningAcute, maxMatches = 8)
+                    if (ranges.isEmpty()) {
+                        cursorId = rowId
+                        continue
+                    }
+                    if (hits.size >= limit) {
+                        hasMore = true
+                        break
+                    }
+                    cursorId = rowId
+                    val block = ReaderBlock(blockIdx, BlockType.PARAGRAPH, rawText)
+                    for (range in ranges) {
+                        val start = range.first
+                        val end = range.last + 1
+                        val locator = PublicationLocatorResolver.capture(
+                            publicationId = book.id,
+                            contentSha256 = book.contentSha256,
+                            spine = spine,
+                            spineIndex = spineIdx,
+                            blocks = listOf(block),
+                            blockIndex = blockIdx,
+                            startOffset = start,
+                            endOffset = end,
+                        )
+                        hits.add(
+                            BookSearchHit(
+                                spineIndex = spineIdx,
+                                chapterTitle = chapterTitles[spineIdx] ?: "Розділ ${spineIdx + 1}",
+                                blockIndex = blockIdx,
+                                startOffset = start,
+                                endOffset = end,
+                                snippet = BookSearchNormalizer.buildSnippet(rawText, start, end),
+                                locator = locator,
+                            ),
+                        )
+                    }
+                }
+            }
+            if (hasMore || fetched < CANDIDATE_BATCH) break
+        }
+        return BookSearchPage(hits, cursorId, hasMore)
+    }
+
     fun search(
         db: SQLiteDatabase,
         book: BookRecord,
@@ -203,79 +271,5 @@ object BookSearchIndex {
         ignoreCombiningAcute: Boolean = true,
         limit: Int = DEFAULT_PAGE_SIZE,
         offset: Int = 0,
-    ): List<BookSearchHit> {
-        val normQuery = BookSearchNormalizer.normalizeQuery(query, ignoreCombiningAcute)
-        if (normQuery.length < 2) return emptyList()
-
-        val hits = ArrayList<BookSearchHit>()
-        val usesFts = hasFtsTable(db)
-        val ftsTokens = normQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
-
-        val sql: String
-        val args: Array<String>
-        if (usesFts && ftsTokens.isNotEmpty()) {
-            val matchExpr = ftsTokens.joinToString(" ") { tok ->
-                val clean = tok.replace("\"", "").replace("*", "")
-                if (clean.isEmpty()) "" else "\"$clean*\""
-            }.trim()
-            if (matchExpr.isNotEmpty()) {
-                sql = """
-                    SELECT b.spine_idx, b.block_idx, b.raw_text
-                    FROM book_search_fts f
-                    JOIN book_search_blocks b
-                      ON b.book_id = f.book_id AND b.spine_idx = f.spine_idx AND b.block_idx = f.block_idx
-                    WHERE f.book_id = ? AND f.norm_text MATCH ?
-                    ORDER BY b.spine_idx ASC, b.block_idx ASC
-                    LIMIT ? OFFSET ?
-                """.trimIndent()
-                args = arrayOf(book.id, matchExpr, limit.toString(), offset.toString())
-            } else {
-                return emptyList()
-            }
-        } else {
-            sql = """
-                SELECT spine_idx, block_idx, raw_text
-                FROM book_search_blocks
-                WHERE book_id = ? AND norm_text LIKE ?
-                ORDER BY spine_idx ASC, block_idx ASC
-                LIMIT ? OFFSET ?
-            """.trimIndent()
-            args = arrayOf(book.id, "%${normQuery.replace("%", "")}%", limit.toString(), offset.toString())
-        }
-
-        db.rawQuery(sql, args).use { c ->
-            while (c.moveToNext() && hits.size < limit) {
-                val spineIdx = c.getInt(0)
-                val blockIdx = c.getInt(1)
-                val rawText = c.getString(2)
-                val ranges = BookSearchNormalizer.findAllMatches(rawText, query, ignoreCombiningAcute, maxMatches = 1)
-                val range = ranges.firstOrNull() ?: continue
-                val start = range.first
-                val end = range.last + 1
-                val block = ReaderBlock(blockIdx, BlockType.PARAGRAPH, rawText)
-                val locator = PublicationLocatorResolver.capture(
-                    publicationId = book.id,
-                    contentSha256 = book.contentSha256,
-                    spine = spine,
-                    spineIndex = spineIdx,
-                    blocks = listOf(block),
-                    blockIndex = blockIdx,
-                    startOffset = start,
-                    endOffset = end,
-                )
-                hits.add(
-                    BookSearchHit(
-                        spineIndex = spineIdx,
-                        chapterTitle = chapterTitles[spineIdx] ?: "Розділ ${spineIdx + 1}",
-                        blockIndex = blockIdx,
-                        startOffset = start,
-                        endOffset = end,
-                        snippet = BookSearchNormalizer.buildSnippet(rawText, start, end),
-                        locator = locator,
-                    ),
-                )
-            }
-        }
-        return hits
-    }
+    ): List<BookSearchHit> = searchPage(db, book, spine, chapterTitles, query, ignoreCombiningAcute, limit, afterRowId = 0L).hits
 }

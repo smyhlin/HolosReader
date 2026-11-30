@@ -178,6 +178,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private var book: BookRecord? = null
     private var epubSession: EpubSession? = null
+    private var activeSearchHit: Triple<Int, Int, IntRange>? = null
     private var coverBitmap: Bitmap? = null
     private var chapterIndex: Int = 0
     private var currentChapterIsLinear = true
@@ -704,6 +705,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     book = b,
                     sessionProvider = { epubSession },
                     onSelectHit = { hit ->
+                        activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
                         loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
                     },
                 )
@@ -2235,9 +2237,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun applyBlockHighlightToView(tv: HighlightTextView, position: Int, p: UiPalette) {
         val b = book; val blk = currentBlocks.getOrNull(position)
-        tv.setAnnotationHighlights(if (b != null && blk != null) db.listChapterAnnotations(b.id, chapterIndex)
-            .filter { it.blockIndex == blk.index }
-            .map { HighlightTextView.AnnotationSpanHighlight(it.startOffset, it.endOffset, it.color().fillArgb) } else emptyList())
+        val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
+        if (b != null && blk != null) {
+            for (ann in db.listChapterAnnotations(b.id, chapterIndex)) {
+                if (ann.blockIndex == blk.index) {
+                    spans.add(HighlightTextView.AnnotationSpanHighlight(ann.startOffset, ann.endOffset, ann.color().fillArgb))
+                }
+            }
+            val sh = activeSearchHit
+            if (sh != null && sh.first == chapterIndex && sh.second == blk.index) {
+                spans.add(HighlightTextView.AnnotationSpanHighlight(sh.third.first, sh.third.last + 1, 0x77F59E0B))
+            }
+        }
+        tv.setAnnotationHighlights(spans)
         val gran = prefs.ttsHighlightGranularity
         val isActive = gran != "OFF" && position == activeBlockIndex && activeBlockIndex >= 0
         if (!isActive) {

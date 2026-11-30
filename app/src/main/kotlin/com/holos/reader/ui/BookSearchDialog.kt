@@ -52,12 +52,13 @@ object BookSearchDialog {
 
         val cancelled = AtomicBoolean(false)
         val queryGeneration = AtomicLong(0L)
-        val worker = Executors.newSingleThreadExecutor()
+        val indexWorker = Executors.newSingleThreadExecutor()
+        val queryWorker = Executors.newSingleThreadExecutor()
         val mainHandler = Handler(Looper.getMainLooper())
 
         val hits = ArrayList<BookSearchHit>()
         var currentQuery = ""
-        var currentOffset = 0
+        var nextCursorRowId = 0L
         var hasMore = false
         var ignoreAcute = true
 
@@ -159,11 +160,11 @@ object BookSearchDialog {
                 adapter.notifyDataSetChanged()
                 return
             }
-            val offset = if (append) currentOffset else 0
-            worker.execute {
+            val cursor = if (append) nextCursorRowId else 0L
+            queryWorker.execute {
                 if (cancelled.get() || queryGeneration.get() != gen) return@execute
                 val page = try {
-                    BookSearchIndex.search(
+                    BookSearchIndex.searchPage(
                         db = db.readableDatabase,
                         book = book,
                         spine = spine,
@@ -171,17 +172,17 @@ object BookSearchDialog {
                         query = q,
                         ignoreCombiningAcute = ignoreAcute,
                         limit = BookSearchIndex.DEFAULT_PAGE_SIZE,
-                        offset = offset,
+                        afterRowId = cursor,
                     )
                 } catch (_: Exception) {
-                    emptyList()
+                    com.holos.reader.epub.BookSearchPage(emptyList(), cursor, false)
                 }
                 mainHandler.post {
                     if (cancelled.get() || queryGeneration.get() != gen) return@post
                     if (!append) hits.clear()
-                    hits.addAll(page)
-                    currentOffset = hits.size
-                    hasMore = page.size >= BookSearchIndex.DEFAULT_PAGE_SIZE
+                    hits.addAll(page.hits)
+                    nextCursorRowId = page.nextCursorRowId
+                    hasMore = page.hasMore
                     loadMoreBtn.visibility = if (hasMore) View.VISIBLE else View.GONE
                     statusTv.text = if (hits.isEmpty()) {
                         tr("Нічого не знайдено", "No matches found")
@@ -224,10 +225,11 @@ object BookSearchDialog {
         dialog.setOnDismissListener {
             cancelled.set(true)
             mainHandler.removeCallbacks(debounceRunnable)
-            worker.shutdownNow()
+            indexWorker.shutdownNow()
+            queryWorker.shutdownNow()
         }
 
-        worker.execute {
+        indexWorker.execute {
             val session = sessionProvider()
             if (session == null) {
                 mainHandler.post {
@@ -244,12 +246,14 @@ object BookSearchDialog {
                     totalChapters = spine.size,
                     cancelled = cancelled,
                     loadChapterBlocks = { chIdx ->
-                        try { session.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[chIdx]) } ?: emptyList() } catch (_: Exception) { emptyList() }
+                        session.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[chIdx]) } ?: throw IllegalStateException("EPUB zip unavailable")
                     },
                     onProgress = { prog ->
                         mainHandler.post {
                             if (!cancelled.get()) {
-                                statusTv.text = if (prog.complete) {
+                                statusTv.text = if (prog.error != null) {
+                                    tr("Помилка індексації: \${prog.error}", "Indexing error: \${prog.error}")
+                                } else if (prog.complete) {
                                     tr("Індекс готовий (${prog.totalChapters} розд.)", "Index ready (${prog.totalChapters} ch.)")
                                 } else {
                                     tr("Індексація: ${prog.indexedChapters} / ${prog.totalChapters}…", "Indexing: ${prog.indexedChapters} / ${prog.totalChapters}…")

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
+import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
@@ -91,7 +92,13 @@ class RegressionInstrumentation : Instrumentation() {
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
-        ) { ReaderServerInstrumentedTests.emotionOptInIsExplicitAndScopedToVerifiedDryProfile(targetContext) }
+        ) { ReaderServerInstrumentedTests.emotionOptInIsExplicitAndScopedToVerifiedDryProfile(targetContext) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "verifiesAuditFortyOneRowPhraseSubstringAndPagination",
+        ) { BookSearchInstrumentedTests.verifiesAuditFortyOneRowPhraseSubstringAndPagination(targetContext) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
+        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) }
         val cases = if (verifyLiteRt) {
             listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
                 check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
