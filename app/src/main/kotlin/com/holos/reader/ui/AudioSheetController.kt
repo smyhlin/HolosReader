@@ -1865,7 +1865,8 @@ class AudioSheetController(
                         api.streamBlock(caps, (editingRole.takeIf { server.remoteVoicePlan(endpoint)?.isSingle == false }
                             ?: VoiceRole.NARRATOR).previewTextUk, prefs.speechSpeed, cancel, stressifier::stressify,
                             { !request.cancelled.get() }, { server.isAllowed(endpoint) && !request.cancelled.get() },
-                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash, onPcm = emit)
+                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash,
+                            liveTransportPolicy = server.liveTransportPolicy(), onPcm = emit)
                     }
                     return@execute
                 }
@@ -1908,7 +1909,12 @@ class AudioSheetController(
             } catch (t: Throwable) {
                 activity.runOnUiThread {
                     if (voicePreview === request && !request.cancelled.get()) {
-                        Toast.makeText(activity, tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}"), Toast.LENGTH_SHORT).show()
+                        val msg = if (t is ReaderApiException && t.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED) {
+                            tr("Економія трафіку блокує прев’ю без Opus у лімітованій мережі", "Data Saver blocks preview without Opus on a metered network")
+                        } else {
+                            tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}")
+                        }
+                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             } finally {
