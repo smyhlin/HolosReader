@@ -126,7 +126,7 @@ object BookSearchInstrumentedTests {
                 }
             }
             val importStart = System.nanoTime()
-            val parsed = ZipFile(epubFile).use { zip -> EpubStreamingParser.parseMetadata(zip) }
+            val parsed = EpubStreamingParser.parsePackage(epubFile)
             val importMs = (System.nanoTime() - importStart) / 1_000_000L
             check(parsed.spine.size == chapterCount) { "Expected $chapterCount spine items, got ${parsed.spine.size}" }
             val book = BookRecord(

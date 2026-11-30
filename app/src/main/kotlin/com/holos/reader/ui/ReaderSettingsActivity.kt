@@ -797,6 +797,20 @@ class ReaderSettingsActivity : Activity() {
                 initial = prefs.readingTimeTrackingEnabled,
                 onChanged = { prefs.readingTimeTrackingEnabled = it },
             ),
+            stepperRow(
+                label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
+                valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
+                onMinus = {
+                    val cur = prefs.readingInactivityTimeoutSec / 60
+                    val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
+                    prefs.readingInactivityTimeoutSec = next * 60
+                },
+                onPlus = {
+                    val cur = prefs.readingInactivityTimeoutSec / 60
+                    val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
+                    prefs.readingInactivityTimeoutSec = next * 60
+                },
+            ),
             toggleRow(
                 label = tr("Зменшити анімації", "Reduce motion"),
                 subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),

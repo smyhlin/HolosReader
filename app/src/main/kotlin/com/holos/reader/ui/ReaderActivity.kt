@@ -74,6 +74,7 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.AnnotationExporter
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.LocatorResolution
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.PublicationLocatorResolver
 import com.holos.reader.epub.SpineItem
@@ -185,19 +186,70 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
     private var chapterAnnotationsByBlock: Map<Int, List<BookAnnotation>> = emptyMap()
-    private var lastTapX: Float = 0f
-    private var lastTapY: Float = 0f
+    private var lastTapX: Float = -1f
+    private var lastTapY: Float = -1f
+    private var hasValidTouchTap: Boolean = false
+    private fun setActiveReaderTheme(t: ReaderTheme) {
+        if (prefs.readerThemeFollowsLibrary) prefs.theme = t else prefs.readerThemeOverride = t
+    }
     private fun handleReaderTap() {
         sessionTracker.recordUserActivity()
-        val action = TapZoneScrollPolicy.classify(prefs.tapZoneScrollEnabled, lastTapX, lastTapY, blocksListView.width, blocksListView.height)
+        val useTouch = hasValidTouchTap
+        val tx = lastTapX
+        val ty = lastTapY
+        hasValidTouchTap = false
+        lastTapX = -1f
+        lastTapY = -1f
+        if (!useTouch || !prefs.tapZoneScrollEnabled) {
+            toggleChromeVisibility()
+            return
+        }
+        val vw = (blocksListView.width - blocksListView.paddingLeft - blocksListView.paddingRight).coerceAtLeast(1)
+        val vh = (blocksListView.height - blocksListView.paddingTop - blocksListView.paddingBottom).coerceAtLeast(1)
+        val lx = (tx - blocksListView.paddingLeft).coerceIn(0f, vw.toFloat())
+        val ly = (ty - blocksListView.paddingTop).coerceIn(0f, vh.toFloat())
+        val action = TapZoneScrollPolicy.classify(true, lx, ly, vw, vh)
         when (action) {
             TapZoneAction.PAGE_UP, TapZoneAction.PAGE_DOWN -> {
-                val delta = TapZoneScrollPolicy.scrollDeltaPx(blocksListView.height, action)
+                val delta = TapZoneScrollPolicy.scrollDeltaPx(vh, action)
                 val dur = if (prefs.shouldReduceMotion(this)) 0 else 180
                 blocksListView.smoothScrollBy(delta, dur)
             }
             TapZoneAction.TOGGLE_CHROME -> toggleChromeVisibility()
             TapZoneAction.NONE -> {}
+        }
+    }
+    private fun navigateWithLocator(locatorJson: String?, fallbackSpine: Int, fallbackBlock: Int, fallbackQuote: String?) {
+        val b = book ?: return
+        val loc = locatorJson?.let { PublicationLocator.fromJson(it) }
+        if (loc == null) {
+            loadChapter(fallbackSpine, scrollToBlock = fallbackBlock, autoPlay = false, targetExcerpt = fallbackQuote)
+            return
+        }
+        val spine = db.getAllSpineHrefs(b.id).mapIndexed { idx, href -> SpineItem(idx, "s$idx", href, "application/xhtml+xml") }
+        val quoteHint = loc.quote.ifBlank { fallbackQuote }
+        val res = PublicationLocatorResolver.resolve(loc, b.id, b.contentSha256, spine) { idx ->
+            if (idx == chapterIndex && currentBlocks.isNotEmpty()) currentBlocks
+            else epubSession?.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[idx]) } ?: emptyList()
+        }
+        when (res) {
+            is LocatorResolution.Exact -> {
+                if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
+                loadChapter(res.spineIndex, scrollToBlock = res.blockIndex, autoPlay = false, targetExcerpt = quoteHint)
+            }
+            is LocatorResolution.Relocated -> {
+                if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
+                loadChapter(res.spineIndex, scrollToBlock = res.blockIndex, autoPlay = false, targetExcerpt = quoteHint)
+            }
+            is LocatorResolution.Ambiguous -> {
+                Toast.makeText(this, tr("Знайдено кілька збігів позиції; відкрито перший.", "Multiple locator matches; jumped to first."), Toast.LENGTH_SHORT).show()
+                val first = res.candidates.firstOrNull()
+                loadChapter(first?.spineIndex ?: fallbackSpine, scrollToBlock = first?.blockIndex ?: fallbackBlock, autoPlay = false, targetExcerpt = quoteHint)
+            }
+            is LocatorResolution.Unresolved -> {
+                Toast.makeText(this, tr("Точну позицію не знайдено; використано резервний блок.", "Exact locator unresolved; using fallback block."), Toast.LENGTH_SHORT).show()
+                loadChapter(fallbackSpine, scrollToBlock = fallbackBlock, autoPlay = false, targetExcerpt = quoteHint)
+            }
         }
     }
     private fun refreshChapterAnnotations() {
@@ -733,7 +785,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
             },
             onSelectBookmark = { bm ->
-                loadChapter(bm.chapterIndex, scrollToBlock = bm.blockIndex, autoPlay = false, targetExcerpt = bm.excerpt)
+                navigateWithLocator(bm.locatorJson, bm.chapterIndex, bm.blockIndex, bm.excerpt)
             },
             onOpenBookSearch = {
                 val b = book ?: return@TocSheetController
@@ -753,7 +805,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val b = book ?: return@TocSheetController
                 AnnotationsDialog.showList(
                     activity = this, db = db, prefs = prefs, book = b,
-                    onJump = { ann -> loadChapter(ann.spineIndex, scrollToBlock = ann.blockIndex, autoPlay = false, targetExcerpt = ann.quote) },
+                    onJump = { ann -> navigateWithLocator(ann.locatorJson, ann.spineIndex, ann.blockIndex, ann.quote) },
                     onChanged = { refreshChapterAnnotations(); blocksAdapter.notifyDataSetChanged() },
                     onExportMarkdown = {
                         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -1359,16 +1411,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (audioSheet.isVisible()) audioSheet.updateActiveWord(wordStart, wordEnd)
 
             wordAnimator?.cancel()
-            val anim = ValueAnimator.ofFloat(0.20f, 1.0f).apply {
-                duration = 130L
-                interpolator = DecelerateInterpolator()
-                addUpdateListener { va ->
-                    activeWordAlpha = va.animatedValue as Float
-                    updateActiveBlockTextInPlace()
+            wordAnimator = null
+            if (prefs.shouldReduceMotion(this@ReaderActivity)) {
+                activeWordAlpha = 1.0f
+                updateActiveBlockTextInPlace()
+            } else {
+                val anim = ValueAnimator.ofFloat(0.20f, 1.0f).apply {
+                    duration = 130L
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener { va ->
+                        activeWordAlpha = va.animatedValue as Float
+                        updateActiveBlockTextInPlace()
+                    }
                 }
+                wordAnimator = anim
+                anim.start()
             }
-            wordAnimator = anim
-            anim.start()
         }
     }
 
@@ -1389,10 +1447,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val line = child.layout.getLineForOffset(safeOff)
             val wordAbsY = child.top + child.paddingTop + child.layout.getLineBottom(line)
             val safeBottom = (blocksListView.height - d(140)).coerceAtLeast(blocksListView.height / 2)
+            val scrollDur = if (prefs.shouldReduceMotion(this)) 0 else 180
             if (wordAbsY > safeBottom) {
-                blocksListView.smoothScrollBy(wordAbsY - blocksListView.height / 2, 180)
+                blocksListView.smoothScrollBy(wordAbsY - blocksListView.height / 2, scrollDur)
             } else if (wordAbsY < d(40)) {
-                blocksListView.smoothScrollBy(wordAbsY - blocksListView.height / 3, 180)
+                blocksListView.smoothScrollBy(wordAbsY - blocksListView.height / 3, scrollDur)
             }
         }
     }
@@ -1499,7 +1558,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     // --- Dialogs (Typography, Speed, Sleep, Image Zoom) ---
 
-    private fun AlertDialog.Builder.showThemed(): AlertDialog = UiTheme.showThemedDialog(this, prefs.theme)
+    private fun AlertDialog.Builder.showThemed(): AlertDialog = UiTheme.showThemedDialog(this, prefs.effectiveReaderTheme)
 
     private fun showTocDialog() {
         val b = book ?: return
@@ -1545,7 +1604,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(420)))
         }
 
-        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
+        val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
             .setTitle(tr("Зміст (${b.chapterCount} розд.)", "Contents (${b.chapterCount} ch.)"))
             .setView(container)
             .create()
@@ -1560,7 +1619,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(chosen.spineIndex, scrollToBlock = 0, autoPlay = controller.isPlaying, targetFragment = frag)
             }
         }
-        UiTheme.showThemedDialog(dialog, prefs.theme)
+        UiTheme.showThemedDialog(dialog, prefs.effectiveReaderTheme)
     }
 
     private fun toggleCurrentBookmark() {
@@ -1616,18 +1675,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         val labels = list.map { "${tr("Розд.", "Ch.")} ${it.chapterIndex + 1}: ${it.excerpt}" }.toTypedArray()
-        UiTheme.dialogBuilder(this, prefs.theme)
+        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
             .setTitle(tr("Закладки", "Bookmarks"))
             .setItems(labels) { _, which ->
                 val bm = list[which]
-                loadChapter(bm.chapterIndex, scrollToBlock = bm.blockIndex, autoPlay = false)
+                navigateWithLocator(bm.locatorJson, bm.chapterIndex, bm.blockIndex, bm.excerpt)
             }
             .showThemed()
     }
 
     private fun cycleTheme() {
         val all = ReaderTheme.entries
-        prefs.theme = all[(all.indexOf(prefs.theme) + 1) % all.size]
+        setActiveReaderTheme(all[(all.indexOf(prefs.effectiveReaderTheme) + 1) % all.size])
         applyTheme()
     }
 
@@ -1644,13 +1703,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ),
             "${if (prefs.bionicReading) "✓ " else ""}${tr("Біонічне читання (жирний початок слів)", "Bionic Reading (bold word prefixes)")}",
         )
-        UiTheme.dialogBuilder(this, prefs.theme)
+        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
             .setTitle(tr("Вигляд тексту", "Text Appearance"))
             .setItems(opts) { _, which ->
                 when (which) {
-                    0 -> prefs.theme = ReaderTheme.LIGHT
-                    1 -> prefs.theme = ReaderTheme.SEPIA
-                    2 -> prefs.theme = ReaderTheme.DARK
+                    0 -> setActiveReaderTheme(ReaderTheme.LIGHT)
+                    1 -> setActiveReaderTheme(ReaderTheme.SEPIA)
+                    2 -> setActiveReaderTheme(ReaderTheme.DARK)
                     3 -> prefs.fontSizeSp = prefs.fontSizeSp + 2f
                     4 -> prefs.fontSizeSp = prefs.fontSizeSp - 2f
                     5 -> prefs.useSerif = !prefs.useSerif
@@ -1664,7 +1723,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun showSpeedDialog() {
         val speeds = floatArrayOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
         val labels = speeds.map { String.format(Locale.US, "%.2f×", it) }.toTypedArray()
-        UiTheme.dialogBuilder(this, prefs.theme)
+        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
             .setTitle(tr("Швидкість озвучення", "Speech Speed"))
             .setItems(labels) { _, which ->
                 prefs.speechSpeed = speeds[which]
@@ -1683,7 +1742,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             tr("60 хвилин", "60 minutes"),
             tr("Кінець розділу", "End of chapter"),
         )
-        UiTheme.dialogBuilder(this, prefs.theme)
+        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
             .setTitle(tr("Таймер сну", "Sleep Timer"))
             .setItems(labels) { _, which ->
                 when (which) {
@@ -1715,7 +1774,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setImageBitmap(bmp)
                     setBackgroundColor(0xFF000000.toInt())
                 }
-                UiTheme.dialogBuilder(this, prefs.theme)
+                UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                     .setView(iv)
                     .setPositiveButton(tr("Закрити", "Close"), null)
                     .showThemed()
@@ -1830,7 +1889,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 tv.background = null
                 if (!preview) {
                     paintContinuePulse(tv, position, keepBackground = false)
-                    tv.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) { lastTapX = ev.rawX; lastTapY = ev.rawY }; false }
+                    tv.setOnTouchListener { _, ev -> when (ev.actionMasked) { android.view.MotionEvent.ACTION_DOWN -> { val loc = IntArray(2); blocksListView.getLocationOnScreen(loc); lastTapX = ev.rawX - loc[0]; lastTapY = ev.rawY - loc[1]; hasValidTouchTap = true }; android.view.MotionEvent.ACTION_CANCEL -> { hasValidTouchTap = false } }; false }
                 tv.setOnClickListener { handleReaderTap() }
                 }
                 return tv
@@ -1884,7 +1943,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
 
             if (!preview) {
-                tv.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) { lastTapX = ev.rawX; lastTapY = ev.rawY }; false }
+                tv.setOnTouchListener { _, ev -> when (ev.actionMasked) { android.view.MotionEvent.ACTION_DOWN -> { val loc = IntArray(2); blocksListView.getLocationOnScreen(loc); lastTapX = ev.rawX - loc[0]; lastTapY = ev.rawY - loc[1]; hasValidTouchTap = true }; android.view.MotionEvent.ACTION_CANCEL -> { hasValidTouchTap = false } }; false }
                 tv.setOnClickListener { handleReaderTap() }
                 tv.setOnLongClickListener {
                     val b = book
@@ -2024,7 +2083,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     minWidth = d(86)
                     setPadding(d(16), d(13), d(16), d(13))
                     setOnClickListener {
-                        prefs.theme = t
+                        setActiveReaderTheme(t)
                         applyTheme()
                     }
                 }
@@ -2178,7 +2237,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val tv = themeCardsRow.getChildAt(i) as? TextView ?: continue
                 val t = tv.tag as? ReaderTheme ?: continue
                 val tp = UiTheme.palette(t)
-                val isSelected = t == prefs.theme
+                val isSelected = t == prefs.effectiveReaderTheme
                 tv.text = AppStrings.themeLabel(this, t)
                 tv.background = UiTheme.rounded(
                     tp.canvasBg,
@@ -2207,7 +2266,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val darkOn = UiTheme.palette(prefs.effectiveReaderTheme).isDark
         UiTheme.showIconMenuDialog(
             this,
-            prefs.theme,
+            prefs.effectiveReaderTheme,
             tr("Меню читання", "Reading Menu"),
             listOf(
                 IconMenuItem(R.drawable.ic_settings, tr("Налаштування читання", "Reading Settings"), tr("Шрифт, макет, тема, поведінка, TTS", "Font, layout, theme, behavior, TTS")) {
@@ -2232,7 +2291,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     toggleAutoScroll()
                 },
                 IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Швидке перемикання світлої / темної", "Quick Dark / Light toggle"), checked = darkOn) {
-                    prefs.theme = if (darkOn) ReaderTheme.LIGHT else ReaderTheme.DARK
+                    setActiveReaderTheme(if (darkOn) ReaderTheme.LIGHT else ReaderTheme.DARK)
                     applyTheme()
                 },
                 IconMenuItem(R.drawable.ic_label, tr("Словник наголосів", "Stress Dictionary"), tr("Редагувати stress_user.txt", "Edit stress_user.txt")) {
@@ -2243,7 +2302,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     startActivity(Intent(this, StatisticsActivity::class.java))
                 },
                 IconMenuItem(R.drawable.ic_info, tr("Про програму", "About"), tr("GitHub, HolosTTS, словники та джерела", "GitHub, HolosTTS, dictionaries, and sources")) {
-                    UiTheme.showAboutDialog(this, prefs.theme)
+                    UiTheme.showAboutDialog(this, prefs.effectiveReaderTheme)
                 },
             ),
         )

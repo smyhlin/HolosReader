@@ -89,7 +89,7 @@ class TocSheetController(
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = UiTheme.palette(prefs.theme)
+            val p = UiTheme.palette(prefs.effectiveReaderTheme)
             val row = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -346,7 +346,7 @@ class TocSheetController(
     private fun reloadCurrentFilter() = reloadToc(searchInput.text.toString())
 
     fun applyPalette() {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         root.setBackgroundColor(p.sheetBg)
         sheet.setBackgroundColor(p.sheetBg)
         backBtn.setColorFilter(p.primaryText)
@@ -380,7 +380,7 @@ class TocSheetController(
             adapter.notifyDataSetChanged()
             showListMessage(AppStrings.t(activity, "Закладок ще немає", "No bookmarks yet").takeIf { bookmarks.isEmpty() })
         }
-        styleTabs(UiTheme.palette(prefs.theme))
+        styleTabs(UiTheme.palette(prefs.effectiveReaderTheme))
     }
 
     private fun showListMessage(message: String?) {

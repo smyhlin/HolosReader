@@ -221,7 +221,7 @@ class AudioSheetController(
         abLoopEnd = -1
         if (::abBtn.isInitialized) {
             abBtn.text = "A–B"
-            abBtn.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+            abBtn.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
         }
     }
 
@@ -459,7 +459,7 @@ class AudioSheetController(
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 }
                 offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
-                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 return
             }
             val wavFile = if (remote == null) getChapterWavFile() else null
@@ -495,7 +495,7 @@ class AudioSheetController(
                             if (!offlineRendering.get() && cachedOfflineKey == cacheKey) {
                                 offlineSubTv.text = if (ok) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
                                 offlineBadgeTv.text = if (ok) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
-                                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                             }
                         }
                     }
@@ -503,7 +503,7 @@ class AudioSheetController(
             }
             offlineSubTv.text = if (cachedOfflineReady) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
             offlineBadgeTv.text = if (cachedOfflineReady) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
-            offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+            offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
         }
     }
 
@@ -572,8 +572,8 @@ class AudioSheetController(
     }
 
     fun applyPalette() {
-        val p = UiTheme.palette(prefs.theme)
-        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(prefs.effectiveReaderTheme))
         sheetContainer.background = UiTheme.topRounded(p.sheetBg, d(28).toFloat())
         sheetContainer.findViewWithTag<View>("handle")?.background = UiTheme.rounded(p.handleColor, d(4).toFloat())
 
@@ -842,7 +842,7 @@ class AudioSheetController(
 
         autoAdvBtn = textTransportBtn(tr("АВТО", "AUTO"), 11f) {
             prefs.autoAdvanceChapter = !prefs.autoAdvanceChapter
-            val p = UiTheme.palette(prefs.theme)
+            val p = UiTheme.palette(prefs.effectiveReaderTheme)
             autoAdvBtn.setTextColor(if (prefs.autoAdvanceChapter) p.accentBlue else p.secondaryText)
             Toast.makeText(
                 activity,
@@ -862,7 +862,7 @@ class AudioSheetController(
         val nextCh = UiTheme.iconView(activity, R.drawable.ic_fast_forward, padDp = 8, tagName = "icon_btn") { callbacks.onJumpChapter(+1) }
         abBtn = textTransportBtn("A–B", 11f) {
             val en = AppStrings.isEnglish(activity)
-            val p = UiTheme.palette(prefs.theme)
+            val p = UiTheme.palette(prefs.effectiveReaderTheme)
             when {
                 abLoopStart < 0 -> {
                     abLoopStart = scrubber.progress
@@ -1110,7 +1110,7 @@ class AudioSheetController(
                 if (!prefs.adaptiveVoicesEnabled) editingRole = VoiceRole.NARRATOR
                 stopPreview()
                 pickerModel = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(editingRole) else null
-                styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
                 renderVoiceList()
                 voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
                 callbacks.onVoiceSelected(prefs.selectedVoice.orEmpty())
@@ -1147,7 +1147,7 @@ class AudioSheetController(
                     editingRole = role
                     stopPreview()
                     pickerModel = prefs.roleModel(role)
-                    styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                    styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
                     renderVoiceList()
                 }
             }
@@ -1180,7 +1180,7 @@ class AudioSheetController(
             setPadding(d(16), d(7), d(16), d(7))
             setOnClickListener {
                 voiceFilter = key
-                styleVoiceFilterTabs(UiTheme.palette(prefs.theme))
+                styleVoiceFilterTabs(UiTheme.palette(prefs.effectiveReaderTheme))
                 renderVoiceList()
             }
         }.also { voiceFilterTabs.add(key to it) }
@@ -1230,13 +1230,13 @@ class AudioSheetController(
             onSpeedLive = { spd ->
                 speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                 speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.palette(prefs.theme))
+                styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
             }
             onSpeedCommitted = { spd ->
                 prefs.speechSpeed = spd
                 speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                 speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.palette(prefs.theme))
+                styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
                 callbacks.onSpeedChanged(spd)
             }
         }
@@ -1259,7 +1259,7 @@ class AudioSheetController(
                     speedRuler.setSpeed(spd)
                     speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                     speedValTv.text = String.format(Locale.US, "%.1f×", spd)
-                    styleSpeedPresets(UiTheme.palette(prefs.theme))
+                    styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
                     callbacks.onSpeedChanged(spd)
                 }
             }
@@ -1316,7 +1316,7 @@ class AudioSheetController(
                     if (server.isAllowed(remote) && server.saveTested(remote, fresh, remote)) {
                         refreshServerControls()
                         if (voicePage.visibility == View.VISIBLE) {
-                            styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                            styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
                             renderVoiceList()
                         }
                     }
@@ -1370,7 +1370,7 @@ class AudioSheetController(
 
     private fun renderSleepOptions() {
         sleepListContainer.removeAllViews()
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val en = AppStrings.isEnglish(activity)
         val items = listOf(
             Triple("OFF", if (en) "No Timeout" else "Вимкнено", 0),
@@ -1472,7 +1472,7 @@ class AudioSheetController(
         stopPreview()
         if (plan.isSingle) editingRole = VoiceRole.NARRATOR
         refreshServerControls()
-        styleAdaptiveCard(UiTheme.palette(prefs.theme))
+        styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
         renderVoiceList()
         callbacks.onVoiceSelected(ids.first())
     }
@@ -1481,7 +1481,7 @@ class AudioSheetController(
         ReaderPrivateVoiceUi(activity, prefs, callbacks::onPickPrivateVoiceSample) {
             refreshServerControls()
             if (voicePage.visibility == View.VISIBLE) {
-                styleAdaptiveCard(UiTheme.palette(prefs.theme))
+                styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
                 renderVoiceList()
             }
         }
@@ -1496,7 +1496,7 @@ class AudioSheetController(
     private fun renderVoiceList() {
         voiceListContainer.removeAllViews()
         previewRowViews.clear()
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
 
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
@@ -1700,7 +1700,7 @@ class AudioSheetController(
         voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
 
         if (prefs.adaptiveVoicesEnabled) {
-            styleAdaptiveCard(UiTheme.palette(prefs.theme))
+            styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
             renderVoiceList()
             Toast.makeText(
                 activity,
@@ -1715,7 +1715,7 @@ class AudioSheetController(
     }
 
     private fun updatePreviewVisuals() {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val active = previewingVoice
         for ((voice, pair) in previewRowViews) {
             val (row, btn) = pair
@@ -1972,7 +1972,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Спочатку завантажте модель TTS", "Download a TTS model first")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 }
                 return@execute
             }
@@ -2013,7 +2013,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Офлайн-аудіо вже використовується", "Offline audio is already in use")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 }
                 return@execute
             }
@@ -2100,14 +2100,14 @@ class AudioSheetController(
                         cachedOfflineReady = true
                         offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
                         offlineBadgeTv.text = tr("Готово", "Ready")
-                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).accentBlue)
+                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).accentBlue)
                     }
                 } else {
                     tmp.delete()
                     activity.runOnUiThread {
                         offlineSubTv.text = tr("Генерацію зупинено", "Generation stopped")
                         offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                     }
                 }
             } catch (e: Exception) {
@@ -2115,7 +2115,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = tr("Помилка: ${e.message}", "Error: ${e.message}")
                     offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 }
             } finally {
                 cacheLease.close()
@@ -2128,7 +2128,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Помилка: ${e.message}", "Error: ${e.message}")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 }
             } finally {
                 offlineRendering.set(false)
@@ -2221,7 +2221,7 @@ class AudioSheetController(
                 if (!onCurrentChapter()) return@runOnUiThread
                 cachedOfflineReady = result.isSuccess
                 offlineBadgeTv.text = if (result.isSuccess) tr("Готово", "Ready") else tr("Повторити ›", "Retry ›")
-                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.theme).secondaryText)
+                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
                 val cancelled = offlineRenderCancel.get()
                 val status = when {
                     result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
@@ -2232,11 +2232,11 @@ class AudioSheetController(
                 if (result.isFailure && !cancelled) {
                     if (isVisible() && playerPage.visibility == View.VISIBLE) {
                         UiTheme.showThemedDialog(
-                            UiTheme.dialogBuilder(activity, prefs.theme)
+                            UiTheme.dialogBuilder(activity, prefs.effectiveReaderTheme)
                                 .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
                                 .setMessage(status)
                                 .setPositiveButton("OK", null),
-                            prefs.theme,
+                            prefs.effectiveReaderTheme,
                         )
                     } else {
                         Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
