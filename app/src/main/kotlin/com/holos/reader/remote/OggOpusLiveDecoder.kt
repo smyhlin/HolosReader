@@ -144,6 +144,7 @@ internal object OggOpusLiveDecoder {
         var ptsUs = 0L
         var hasCarry = false
         var carrySample = 0
+        var sawOutputEos = false
 
         fun emitDecoded48k(rawBytes: ByteArray, size: Int) {
             val totalSamples = size / 2
@@ -199,9 +200,10 @@ internal object OggOpusLiveDecoder {
         }
 
         fun drainOutput(mc: MediaCodec, untilEos: Boolean) {
+            if (sawOutputEos) return
             val info = MediaCodec.BufferInfo()
             val deadlineNs = System.nanoTime() + 10_000_000_000L
-            while (true) {
+            while (!sawOutputEos) {
                 cancel.check()
                 val timeoutUs = if (untilEos) 10_000L else 0L
                 val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
@@ -217,7 +219,10 @@ internal object OggOpusLiveDecoder {
                         }
                     }
                     mc.releaseOutputBuffer(outIdx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        sawOutputEos = true
+                        break
+                    }
                 } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!untilEos) break
                     if (System.nanoTime() >= deadlineNs) throw IOException("MediaCodec Opus drain timeout")
