@@ -309,6 +309,10 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("reduce_motion_enabled", false)
         set(v) = prefs.edit().putBoolean("reduce_motion_enabled", v).apply()
 
+    var tapZoneScrollEnabled: Boolean
+        get() = prefs.getBoolean("tap_zone_scroll_enabled", false)
+        set(v) = prefs.edit().putBoolean("tap_zone_scroll_enabled", v).apply()
+
     fun shouldReduceMotion(context: Context): Boolean {
         if (reduceMotionEnabled) return true
         val scale = try {
