@@ -30,7 +30,7 @@ object AnnotationsDialog {
         initialColorHex: String = AnnotationColor.YELLOW.hex, initialNote: String = "",
         isEditing: Boolean = false, onSave: (String, String) -> Unit, onDelete: (() -> Unit)? = null,
     ) {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
@@ -86,7 +86,7 @@ object AnnotationsDialog {
         onJump: (BookAnnotation) -> Unit, onChanged: () -> Unit,
         onExportMarkdown: () -> Unit, onExportJson: () -> Unit,
     ) {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)

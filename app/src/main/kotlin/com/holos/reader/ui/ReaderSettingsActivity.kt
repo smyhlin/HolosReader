@@ -802,6 +802,21 @@ class ReaderSettingsActivity : Activity() {
                 initial = prefs.reduceMotionEnabled,
                 onChanged = { prefs.reduceMotionEnabled = it },
             ),
+            toggleRow(
+                label = tr("Прокрутка зонами натискання", "Tap-zone page scroll"),
+                subtitle = tr("Верхня/нижня зони гортають екран; центр керує панелями", "Top/bottom zones page-scroll; center toggles chrome"),
+                initial = prefs.tapZoneScrollEnabled,
+                onChanged = { prefs.tapZoneScrollEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
+                subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
+                initial = prefs.readerThemeFollowsLibrary,
+                onChanged = { follow ->
+                    if (follow) prefs.resetReaderThemeToLibrary()
+                    else prefs.readerThemeOverride = prefs.effectiveReaderTheme
+                },
+            ),
             pickerRow(
                 label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
                 subtitle = tr(

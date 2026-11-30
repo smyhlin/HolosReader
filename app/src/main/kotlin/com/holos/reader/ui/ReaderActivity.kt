@@ -185,6 +185,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
     private var chapterAnnotationsByBlock: Map<Int, List<BookAnnotation>> = emptyMap()
+    private var lastTapX: Float = 0f
+    private var lastTapY: Float = 0f
+    private fun handleReaderTap() {
+        sessionTracker.recordUserActivity()
+        val action = TapZoneScrollPolicy.classify(prefs.tapZoneScrollEnabled, lastTapX, lastTapY, blocksListView.width, blocksListView.height)
+        when (action) {
+            TapZoneAction.PAGE_UP, TapZoneAction.PAGE_DOWN -> {
+                val delta = TapZoneScrollPolicy.scrollDeltaPx(blocksListView.height, action)
+                val dur = if (prefs.shouldReduceMotion(this)) 0 else 180
+                blocksListView.smoothScrollBy(delta, dur)
+            }
+            TapZoneAction.TOGGLE_CHROME -> toggleChromeVisibility()
+            TapZoneAction.NONE -> {}
+        }
+    }
     private fun refreshChapterAnnotations() {
         val b = book
         chapterAnnotationsByBlock = if (b != null) db.listChapterAnnotations(b.id, chapterIndex).groupBy { it.blockIndex } else emptyMap()
@@ -830,8 +845,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun applyTheme() {
         if (quickTypographyWrite) return
-        UiTheme.applySystemBars(this, prefs.theme)
-        val p = UiTheme.palette(prefs.theme)
+        UiTheme.applySystemBars(this, prefs.effectiveReaderTheme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         frameRoot.setBackgroundColor(p.canvasBg)
         readerCanvas.setBackgroundColor(p.canvasBg)
         topOverlayBar.setBackgroundColor(p.canvasBg)
@@ -1364,7 +1379,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val child = blocksListView.getChildAt(idx - first) as? HighlightTextView ?: return
         val block = currentBlocks[idx]
         if (block.type == BlockType.IMAGE || block.type == BlockType.HR) return
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         applyBlockHighlightToView(child, idx, p)
         if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
             child.text = buildBlockSpannable(block, idx, p)
@@ -1583,7 +1598,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val isBookmarked = db.findBookmarkId(b.id, chapterIndex, idx) != null
         topBookmarkBtn.contentDescription = if (isBookmarked) tr("Видалити закладку", "Remove bookmark") else tr("Додати закладку", "Add bookmark")
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         if (isBookmarked) {
             topBookmarkBtn.setImageResource(R.drawable.ic_bookmark_filled)
             topBookmarkBtn.setColorFilter(0xFFE53935.toInt())
@@ -1725,7 +1740,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = UiTheme.palette(prefs.theme)
+            val p = UiTheme.palette(prefs.effectiveReaderTheme)
             val type = getItemViewType(position)
 
             if (type == 2) {
@@ -1772,9 +1787,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                         iv.setImageBitmap(bmp)
                                     } else {
                                         iv.setImageDrawable(null)
-                                        iv.setBackgroundColor(UiTheme.palette(prefs.theme).cardBg)
+                                        iv.setBackgroundColor(UiTheme.palette(prefs.effectiveReaderTheme).cardBg)
                                     }
-                                    iv.colorFilter = if (prefs.invertImagesInDark && UiTheme.palette(prefs.theme).isDark) {
+                                    iv.colorFilter = if (prefs.invertImagesInDark && UiTheme.palette(prefs.effectiveReaderTheme).isDark) {
                                         ColorMatrixColorFilter(floatArrayOf(
                                             -1f, 0f, 0f, 0f, 255f,
                                             0f, -1f, 0f, 0f, 255f,
@@ -1815,7 +1830,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 tv.background = null
                 if (!preview) {
                     paintContinuePulse(tv, position, keepBackground = false)
-                    tv.setOnClickListener { toggleChromeVisibility() }
+                    tv.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) { lastTapX = ev.rawX; lastTapY = ev.rawY }; false }
+                tv.setOnClickListener { handleReaderTap() }
                 }
                 return tv
             }
@@ -1868,7 +1884,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
 
             if (!preview) {
-                tv.setOnClickListener { toggleChromeVisibility() }
+                tv.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) { lastTapX = ev.rawX; lastTapY = ev.rawY }; false }
+                tv.setOnClickListener { handleReaderTap() }
                 tv.setOnLongClickListener {
                     val b = book
                     if (b == null || block.text.isBlank()) {
@@ -2142,7 +2159,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun refreshQuickPanelsUi() {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         if (::bottomSunBtn.isInitialized && ::lightThemeBar.isInitialized) {
             bottomSunBtn.setColorFilter(if (lightThemeBar.visibility == View.VISIBLE) p.accentBlue else p.primaryText)
         }
@@ -2187,7 +2204,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun showReaderMenu() {
-        val darkOn = UiTheme.palette(prefs.theme).isDark
+        val darkOn = UiTheme.palette(prefs.effectiveReaderTheme).isDark
         UiTheme.showIconMenuDialog(
             this,
             prefs.theme,
@@ -2537,7 +2554,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun showScrubberPreviewStatus(message: String) {
-        val palette = UiTheme.palette(prefs.theme)
+        val palette = UiTheme.palette(prefs.effectiveReaderTheme)
         scrubberPreviewList.visibility = View.GONE
         scrubberPreviewStatus.apply {
             text = message
@@ -2554,7 +2571,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             scrubberPreviewAdapter.notifyDataSetChanged()
         }
         scrubberPreviewList.apply {
-            setBackgroundColor(UiTheme.palette(prefs.theme).canvasBg)
+            setBackgroundColor(UiTheme.palette(prefs.effectiveReaderTheme).canvasBg)
             setPadding(blocksListView.paddingLeft, blocksListView.paddingTop, blocksListView.paddingRight, blocksListView.paddingBottom)
             visibility = View.VISIBLE
             setSelection(target.blockIndex(blocks.size))
@@ -2686,7 +2703,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun refreshBookScrubberUi() {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         if (::bottomScrubberBtn.isInitialized && ::bookScrubberBar.isInitialized) {
             val open = bookScrubberBar.visibility == View.VISIBLE
             bottomScrubberBtn.setColorFilter(if (open) p.accentBlue else p.primaryText)

@@ -45,7 +45,7 @@ object BookSearchDialog {
         sessionProvider: () -> EpubSession?,
         onSelectHit: (BookSearchHit) -> Unit,
     ) {
-        val p = UiTheme.palette(prefs.theme)
+        val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
