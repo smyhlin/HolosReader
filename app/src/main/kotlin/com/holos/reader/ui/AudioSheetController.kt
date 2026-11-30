@@ -1863,7 +1863,8 @@ class AudioSheetController(
                         api.streamBlock(caps, (editingRole.takeIf { server.remoteVoicePlan(endpoint)?.isSingle == false }
                             ?: VoiceRole.NARRATOR).previewTextUk, prefs.speechSpeed, cancel, stressifier::stressify,
                             { !request.cancelled.get() }, { server.isAllowed(endpoint) && !request.cancelled.get() },
-                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash, onPcm = emit)
+                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash,
+                            liveTransportPolicy = server.liveTransportPolicy(), onPcm = emit)
                     }
                     return@execute
                 }
