@@ -275,6 +275,14 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("haptic_feedback", true)
         set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
 
+    var readingTimeTrackingEnabled: Boolean
+        get() = prefs.getBoolean("reading_time_tracking_enabled", true)
+        set(v) = prefs.edit().putBoolean("reading_time_tracking_enabled", v).apply()
+
+    var readingInactivityTimeoutSec: Int
+        get() = prefs.getInt("reading_inactivity_timeout_sec", 300).coerceIn(30, 1800)
+        set(v) = prefs.edit().putInt("reading_inactivity_timeout_sec", v.coerceIn(30, 1800)).apply()
+
     var chapterPullStyle: String
         get() = prefs.getString("chapter_pull_style", "ELASTIC_CAPSULE_BADGE") ?: "ELASTIC_CAPSULE_BADGE"
         set(v) = prefs.edit().putString("chapter_pull_style", v).apply()
