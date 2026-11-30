@@ -31,6 +31,7 @@ data class PublicationLocator(
     val quote: String = "",
     val prefixContext: String = "",
     val suffixContext: String = "",
+    val hasExplicitOccurrence: Boolean = true,
 ) {
     fun toJson(): String = buildString(256) {
         append('{')
@@ -63,6 +64,7 @@ data class PublicationLocator(
             val si = (fields["si"] as? Number)?.toInt() ?: return null
             val bi = (fields["bi"] as? Number)?.toInt() ?: return null
             val v = (fields["v"] as? Number)?.toInt() ?: CURRENT_SCHEMA_VERSION
+            val hasOcc = fields.containsKey("occ")
             val occ = (fields["occ"] as? Number)?.toInt() ?: 0
             val s = (fields["s"] as? Number)?.toInt() ?: 0
             val e = (fields["e"] as? Number)?.toInt() ?: s
@@ -81,6 +83,7 @@ data class PublicationLocator(
                 quote = (fields["q"] as? String).orEmpty(),
                 prefixContext = (fields["pre"] as? String).orEmpty(),
                 suffixContext = (fields["suf"] as? String).orEmpty(),
+                hasExplicitOccurrence = hasOcc,
             )
         }
 
@@ -282,8 +285,10 @@ object PublicationLocatorResolver {
 
         val exactSpine = spine.getOrNull(locator.spineIndex)?.takeIf {
             locator.spineHref.isEmpty() || (
-                it.href == locator.spineHref &&
-                    spine.take(locator.spineIndex).count { item -> item.href == locator.spineHref } == locator.hrefOccurrence
+                it.href == locator.spineHref && (
+                    !locator.hasExplicitOccurrence ||
+                        spine.take(locator.spineIndex).count { item -> item.href == locator.spineHref } == locator.hrefOccurrence
+                    )
                 )
         }
         val resolvedSpineIndex: Int

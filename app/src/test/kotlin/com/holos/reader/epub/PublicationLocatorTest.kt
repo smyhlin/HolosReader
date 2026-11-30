@@ -136,4 +136,26 @@ class PublicationLocatorTest {
         assertEquals(3, relocated.spineIndex)
         assertEquals("spine_shifted", relocated.reason)
     }
+
+    @Test
+    fun `legacy json without occ preserves exact spineIndex when href still matches`() {
+        val spine = listOf(
+            SpineItem(0, "s0", "ch1.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "interlude.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s2", "interlude.xhtml", "application/xhtml+xml"),
+        )
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Синтетичний абзац інтерлюдії."))
+        val legacyJson = """{"v":1,"pub":"pub-dup","si":2,"href":"interlude.xhtml","bi":0,"unit":"utf16_code_unit","s":0,"e":11,"q":"Синтетичний"}"""
+        val loc = requireNotNull(PublicationLocator.fromJson(legacyJson))
+        assertEquals(false, loc.hasExplicitOccurrence)
+        val res = PublicationLocatorResolver.resolve(
+            locator = loc,
+            currentPublicationId = "pub-dup",
+            currentContentSha256 = null,
+            spine = spine,
+            chapterBlocksProvider = { blocks },
+        )
+        val exact = res as? LocatorResolution.Exact ?: error("Expected Exact at spineIndex 2, got $res")
+        assertEquals(2, exact.spineIndex)
+    }
 }
