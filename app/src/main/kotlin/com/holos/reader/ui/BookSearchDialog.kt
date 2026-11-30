@@ -51,16 +51,13 @@ object BookSearchDialog {
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
         val cancelled = AtomicBoolean(false)
-        val queryGeneration = AtomicLong(0L)
+        val pagination = com.holos.reader.epub.SearchPaginationGuard(initialIgnoreAcute = true)
         val indexWorker = Executors.newSingleThreadExecutor()
         val queryWorker = Executors.newSingleThreadExecutor()
         val mainHandler = Handler(Looper.getMainLooper())
 
         val hits = ArrayList<BookSearchHit>()
         var currentQuery = ""
-        var nextCursorRowId = 0L
-        var nextCursorCharOffset = -1
-        var hasMore = false
         var ignoreAcute = true
 
         val indexStatusTv = TextView(activity).apply {
@@ -164,23 +161,23 @@ object BookSearchDialog {
         val chapterTitles = db.queryToc(book.id).associate { it.spineIndex to it.title }
 
         fun runQuery(query: String, append: Boolean) {
-            val gen = queryGeneration.incrementAndGet()
             val q = query.trim()
             retryBtn.visibility = View.GONE
             if (q.length < 2) {
+                pagination.invalidateImmediate()
                 hits.clear()
-                nextCursorRowId = 0L
-                nextCursorCharOffset = -1
-                hasMore = false
                 loadMoreBtn.visibility = View.GONE
                 statusTv.text = ""
                 adapter.notifyDataSetChanged()
                 return
             }
-            val cursorRow = if (append) nextCursorRowId else 0L
-            val cursorOff = if (append) nextCursorCharOffset else -1
+            val queryIgnoreAcute = ignoreAcute
+            val gen = pagination.beginQuery(q, queryIgnoreAcute, append) ?: return
+            if (!append) loadMoreBtn.visibility = View.GONE
+            val cursorRow = if (append) pagination.nextCursorRowId else 0L
+            val cursorOff = if (append) pagination.nextCursorCharOffset else -1
             queryWorker.execute {
-                if (cancelled.get() || queryGeneration.get() != gen) return@execute
+                if (cancelled.get() || pagination.currentGeneration() != gen) return@execute
                 val result = runCatching {
                     BookSearchIndex.searchPage(
                         db = db.readableDatabase,
@@ -188,14 +185,14 @@ object BookSearchDialog {
                         spine = spine,
                         chapterTitles = chapterTitles,
                         query = q,
-                        ignoreCombiningAcute = ignoreAcute,
+                        ignoreCombiningAcute = queryIgnoreAcute,
                         limit = BookSearchIndex.DEFAULT_PAGE_SIZE,
                         afterRowId = cursorRow,
                         afterCharOffset = cursorOff,
                     )
                 }
                 mainHandler.post {
-                    if (cancelled.get() || queryGeneration.get() != gen) return@post
+                    if (cancelled.get() || pagination.currentGeneration() != gen) return@post
                     val err = result.exceptionOrNull()
                     if (err != null) {
                         statusTv.text = tr("Помилка пошуку: ${err.message ?: "SQLite"}", "Search error: ${err.message ?: "SQLite"}")
@@ -203,16 +200,16 @@ object BookSearchDialog {
                         return@post
                     }
                     val page = result.getOrThrow()
+                    if (!pagination.commitPage(gen, q, queryIgnoreAcute, page.nextCursorRowId, page.nextCursorCharOffset, page.hasMore)) {
+                        return@post
+                    }
                     if (!append) hits.clear()
                     hits.addAll(page.hits)
-                    nextCursorRowId = page.nextCursorRowId
-                    nextCursorCharOffset = page.nextCursorCharOffset
-                    hasMore = page.hasMore
-                    loadMoreBtn.visibility = if (hasMore) View.VISIBLE else View.GONE
+                    loadMoreBtn.visibility = if (pagination.hasMore) View.VISIBLE else View.GONE
                     statusTv.text = if (hits.isEmpty()) {
                         tr("Нічого не знайдено", "No matches found")
                     } else {
-                        tr("Знайдено: ${hits.size}${if (hasMore) "+" else ""}", "Matches: ${hits.size}${if (hasMore) "+" else ""}")
+                        tr("Знайдено: ${hits.size}${if (pagination.hasMore) "+" else ""}", "Matches: ${hits.size}${if (pagination.hasMore) "+" else ""}")
                     }
                     adapter.notifyDataSetChanged()
                 }
@@ -227,6 +224,8 @@ object BookSearchDialog {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 currentQuery = s?.toString().orEmpty()
+                pagination.invalidateImmediate()
+                loadMoreBtn.visibility = View.GONE
                 mainHandler.removeCallbacks(debounceRunnable)
                 mainHandler.postDelayed(debounceRunnable, 220L)
             }
