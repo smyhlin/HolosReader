@@ -46,6 +46,7 @@ class TocSheetController(
     private val onSelectChapter: (TocEntry) -> Unit,
     private val onSelectBookmark: (BookmarkRecord) -> Unit,
     private val onOpenBookSearch: (() -> Unit)? = null,
+    private val onOpenAnnotations: (() -> Unit)? = null,
 ) {
     val root: FrameLayout
     private val sheet: LinearLayout
@@ -281,6 +282,12 @@ class TocSheetController(
             addView(tocTabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(bmTabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(8) })
             addView(bookSearchBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(8) })
+            if (onOpenAnnotations != null) {
+                addView(TextView(activity).apply {
+                    text = tr("Нотатки", "Notes"); textSize = 14f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER; setPadding(d(12), d(12), d(12), d(12))
+                    setOnClickListener { hide(); onOpenAnnotations.invoke() }
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(8) })
+            }
         }
 
         sheet.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))

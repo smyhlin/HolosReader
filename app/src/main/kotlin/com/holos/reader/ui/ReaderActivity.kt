@@ -71,6 +71,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.AnnotationExporter
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubSession
@@ -704,6 +705,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     sessionProvider = { epubSession },
                     onSelectHit = { hit ->
                         loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
+                    },
+                )
+            },
+            onOpenAnnotations = {
+                val b = book ?: return@TocSheetController
+                AnnotationsDialog.showList(
+                    activity = this, db = db, prefs = prefs, book = b,
+                    onJump = { ann -> loadChapter(ann.spineIndex, scrollToBlock = ann.blockIndex, autoPlay = false, targetExcerpt = ann.quote) },
+                    onChanged = { blocksAdapter?.notifyDataSetChanged() },
+                    onExportMarkdown = {
+                        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE); type = "text/markdown"
+                            putExtra(Intent.EXTRA_TITLE, "${b.title.take(40).ifBlank { "annotations" }}.md")
+                        }, REQ_EXPORT_ANNOTATIONS_MD)
+                    },
+                    onExportJson = {
+                        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
+                            putExtra(Intent.EXTRA_TITLE, "${b.title.take(40).ifBlank { "annotations" }}.json")
+                        }, REQ_EXPORT_ANNOTATIONS_JSON)
                     },
                 )
             },
@@ -2166,6 +2187,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     @Deprecated("Zero-AndroidX compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if ((requestCode == REQ_EXPORT_ANNOTATIONS_MD || requestCode == REQ_EXPORT_ANNOTATIONS_JSON) && resultCode == RESULT_OK) {
+            val uri = data?.data; val b = book
+            if (uri != null && b != null) {
+                try {
+                    val anns = db.listAnnotations(b.id)
+                    val titles = db.queryToc(b.id).associate { it.spineIndex to it.title }
+                    val outText = if (requestCode == REQ_EXPORT_ANNOTATIONS_MD) AnnotationExporter.toMarkdown(b.title, b.author, anns, titles)
+                        else AnnotationExporter.toVersionedJson(b.title, b.author, b.contentSha256, anns)
+                    contentResolver.openOutputStream(uri)?.use { it.write(outText.toByteArray(Charsets.UTF_8)) }
+                    Toast.makeText(this, AppStrings.t(this, "Нотатки експортовано", "Annotations exported"), Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                    Toast.makeText(this, AppStrings.t(this, "Помилка експорту", "Export failed"), Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
         if (requestCode == REQ_PRIVATE_VOICE_SAMPLE) {
             audioSheet.onPrivateVoiceSample(data?.data.takeIf { resultCode == RESULT_OK })
             return
@@ -2197,6 +2234,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun applyBlockHighlightToView(tv: HighlightTextView, position: Int, p: UiPalette) {
+        val b = book; val blk = currentBlocks.getOrNull(position)
+        tv.setAnnotationHighlights(if (b != null && blk != null) db.listChapterAnnotations(b.id, chapterIndex)
+            .filter { it.blockIndex == blk.index }
+            .map { HighlightTextView.AnnotationSpanHighlight(it.startOffset, it.endOffset, it.color().fillArgb) } else emptyList())
         val gran = prefs.ttsHighlightGranularity
         val isActive = gran != "OFF" && position == activeBlockIndex && activeBlockIndex >= 0
         if (!isActive) {
@@ -2790,6 +2831,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     companion object {
+        private const val REQ_EXPORT_ANNOTATIONS_MD = 9215
+        private const val REQ_EXPORT_ANNOTATIONS_JSON = 9216
         const val EXTRA_BOOK_ID = "book_id"
         private const val STATE_CHAPTER_IDX = "state_chapter_idx"
         private const val STATE_BLOCK_IDX = "state_block_idx"

@@ -13,6 +13,12 @@ import android.widget.TextView
  * and Bionic Reading bold-prefix fixation intact.
  */
 class HighlightTextView(context: Context) : TextView(context) {
+    data class AnnotationSpanHighlight(val start: Int, val end: Int, val colorArgb: Int)
+    private var annotationHighlights: List<AnnotationSpanHighlight> = emptyList()
+    private val annotationPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    fun setAnnotationHighlights(items: List<AnnotationSpanHighlight>) {
+        if (annotationHighlights != items) { annotationHighlights = items; invalidate() }
+    }
 
     private var highlightParagraph: Boolean = false
     private var paraCardColor: Int = 0
@@ -76,6 +82,26 @@ class HighlightTextView(context: Context) : TextView(context) {
             }
         }
 
+        val annLyt = layout
+        val annTxtLen = text?.length ?: 0
+        if (annLyt != null && annotationHighlights.isNotEmpty() && annTxtLen > 0) {
+            val padL = totalPaddingLeft.toFloat(); val padT = totalPaddingTop.toFloat()
+            for (ann in annotationHighlights) {
+                val st = ann.start.coerceIn(0, annTxtLen); val en = ann.end.coerceIn(st, annTxtLen)
+                if (en <= st) continue
+                annotationPaint.color = ann.colorArgb
+                val sl = annLyt.getLineForOffset(st); val el = annLyt.getLineForOffset((en - 1).coerceAtLeast(st))
+                for (line in sl..el) {
+                    val ls = if (line == sl) st else annLyt.getLineStart(line)
+                    val le = if (line == el) en else annLyt.getLineEnd(line)
+                    if (le <= ls) continue
+                    val x1 = padL + annLyt.getPrimaryHorizontal(ls)
+                    val x2 = if (line == el && le < annLyt.getLineEnd(line)) padL + annLyt.getPrimaryHorizontal(le) else padL + annLyt.getLineRight(line)
+                    rect.set(minOf(x1, x2), padT + annLyt.getLineTop(line) + dp, maxOf(x1, x2), padT + annLyt.getLineBaseline(line) + 3f * dp)
+                    canvas.drawRoundRect(rect, 4f * dp, 4f * dp, annotationPaint)
+                }
+            }
+        }
         // 2. Smooth antialiased rounded pill or sleek underline behind the currently spoken word
         val lyt = layout
         val txtLen = text?.length ?: 0
