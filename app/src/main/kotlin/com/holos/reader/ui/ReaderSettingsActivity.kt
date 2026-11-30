@@ -412,10 +412,7 @@ class ReaderSettingsActivity : Activity() {
             background = UiTheme.rounded(p.cardBg, d(16).toFloat(), p.divider, 1)
         }
         fun refreshPreview() {
-            val sample = tr(
-                "Навичка II «Бенкет»: Зайці 3-го рівня тепер ледве могли подряпати її — оболонка стала майже невразливою.",
-                "Skill II «Feast»: Level 3 rabbits could barely scratch it now — the shell had become nearly impervious.",
-            )
+            val sample = ReaderFontCatalog.previewSample(AppStrings.isEnglish(this))
             val ssb = SpannableStringBuilder(sample)
             if (prefs.bionicReading) BionicTextHelper.applyBionic(ssb)
             previewTv.text = ssb
@@ -454,28 +451,11 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Книжкові шрифти та читання", "Reading Fonts")))
+        val isEnglish = AppStrings.isEnglish(this)
         val packagedFonts = try { assets.list("fonts")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
-        val candidateBundled = listOf(
-            Triple("NOTO_SERIF", "NotoSerif-Regular.ttf", tr("Noto Serif (книжковий)", "Noto Serif (Book)")),
-            Triple("NOTO_SERIF_DISPLAY", "NotoSerifDisplay-Regular.ttf", tr("Noto Serif Display (літературний)", "Noto Serif Display (Editorial)")),
-            Triple("DEJAVU_SERIF", "DejaVuSerif.ttf", tr("DejaVu Serif (e-ink стиль)", "DejaVu Serif (E-Ink)")),
-            Triple("LIBERATION_SERIF", "LiberationSerif-Regular.ttf", tr("Liberation Serif (друкована книга)", "Liberation Serif (Classic Print)")),
-            Triple("CARLITO", "Carlito-Regular.ttf", tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)")),
-            Triple("NOTO_SANS", "NotoSans-Regular.ttf", tr("Noto Sans (сучасний)", "Noto Sans (Modern)")),
-            Triple("DEJAVU_SANS", "DejaVuSans.ttf", tr("DejaVu Sans (широкий)", "DejaVu Sans (Wide)")),
-            Triple("NOTO_MONO", "NotoSansMono-Regular.ttf", tr("Noto Sans Mono (моноширинний)", "Noto Sans Mono (Monospace)")),
-        )
-        val platformOptions = listOf(
-            "SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "MONO" to tr("Системний моноширинний (Mono)", "System Monospace"),
-        )
-        val availableBundled = candidateBundled.filter { it.second in packagedFonts }.map { it.first to it.third }
-        val fontOptions = availableBundled + platformOptions
+        val fontOptions = ReaderFontCatalog.availableOptions(packagedFonts).map { it.key to it.label(isEnglish) }
         val familyLabels = fontOptions.toMap()
-        fun currentFontKey(): String = prefs.fontFamily.let {
-            if (it in familyLabels) it else platformFontKey(it)
-        }
+        fun currentFontKey(): String = ReaderFontCatalog.effectiveFontKey(prefs.fontFamily, familyLabels.keys)
         host.addView(groupedCard(listOf(
             pickerRow(
                 label = tr("Основний шрифт", "Preferred Font"),
@@ -483,9 +463,9 @@ class ReaderSettingsActivity : Activity() {
                 options = fontOptions,
                 selectedKey = ::currentFontKey,
                 itemIcon = { R.drawable.ic_font },
-                itemSample = tr("Плавне читання щодня · Ґґ Єє Іі Її", "Clear reading every day · Ґґ Єє Іі Її"),
+                itemSample = ReaderFontCatalog.pickerSample(isEnglish),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
-                currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
+                currentTypeface = { resolveFontAsset(this, currentFontKey()) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
             ),
             toggleRow(
@@ -2372,38 +2352,34 @@ class ReaderSettingsActivity : Activity() {
 
         private val fontCache = ConcurrentHashMap<String, Typeface>()
 
-        private fun platformFontKey(familyKey: String): String = when {
-            familyKey.contains("SERIF") -> "SERIF"
-            familyKey.contains("MONO") -> "MONO"
-            else -> "SANS"
-        }
-
         fun resolveFontAsset(
             context: Context,
             familyKey: String,
             bold: Boolean = false,
         ): Typeface {
-            val assetName = when (familyKey) {
-                "NOTO_SERIF", "SERIF" -> if (bold) "fonts/NotoSerif-Bold.ttf" else "fonts/NotoSerif-Regular.ttf"
-                "NOTO_SERIF_DISPLAY" -> if (bold) "fonts/NotoSerifDisplay-Bold.ttf" else "fonts/NotoSerifDisplay-Regular.ttf"
-                "DEJAVU_SERIF" -> if (bold) "fonts/DejaVuSerif-Bold.ttf" else "fonts/DejaVuSerif.ttf"
-                "LIBERATION_SERIF" -> if (bold) "fonts/LiberationSerif-Bold.ttf" else "fonts/LiberationSerif-Regular.ttf"
-                "NOTO_SANS" -> if (bold) "fonts/NotoSans-Bold.ttf" else "fonts/NotoSans-Regular.ttf"
-                "DEJAVU_SANS" -> if (bold) "fonts/DejaVuSans-Bold.ttf" else "fonts/DejaVuSans.ttf"
-                "NOTO_MONO", "MONO" -> if (bold) "fonts/NotoSansMono-Bold.ttf" else "fonts/NotoSansMono-Regular.ttf"
-                else -> if (bold) "fonts/Carlito-Bold.ttf" else "fonts/Carlito-Regular.ttf"
-            }
-            return fontCache.getOrPut(assetName) {
-                try {
-                    Typeface.createFromAsset(context.applicationContext.assets, assetName)
-                } catch (_: Throwable) {
-                    val fb = when (platformFontKey(familyKey)) {
-                        "SERIF" -> Typeface.SERIF
-                        "MONO" -> Typeface.MONOSPACE
-                        else -> Typeface.SANS_SERIF
-                    }
-                    if (bold) Typeface.create(fb, Typeface.BOLD) else fb
-                }
+            val cacheKey = ReaderFontCatalog.cacheKey(familyKey, bold)
+            return fontCache.getOrPut(cacheKey) {
+                val appAssets = context.applicationContext.assets
+                ReaderFontCatalog.resolveFace(
+                    familyKey = familyKey,
+                    bold = bold,
+                    loadAsset = { assetPath ->
+                        try {
+                            Typeface.createFromAsset(appAssets, assetPath)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    },
+                    synthesizeBold = { regular -> Typeface.create(regular, Typeface.BOLD) },
+                    platformFace = { family, isBold ->
+                        val base = when (family) {
+                            ReaderFontCatalog.PlatformFamily.SERIF -> Typeface.SERIF
+                            ReaderFontCatalog.PlatformFamily.MONO -> Typeface.MONOSPACE
+                            ReaderFontCatalog.PlatformFamily.SANS -> Typeface.SANS_SERIF
+                        }
+                        if (isBold) Typeface.create(base, Typeface.BOLD) else base
+                    },
+                )
             }
         }
 
@@ -2411,11 +2387,11 @@ class ReaderSettingsActivity : Activity() {
             context: Context,
             prefs: ReaderPreferences,
             bookTypeface: Typeface? = null,
-        ): Typeface {
-            if (!prefs.overrideBookFont && bookTypeface != null) {
-                return bookTypeface
-            }
-            return resolveFontAsset(context, prefs.fontFamily, prefs.fontWeight >= 600)
+        ): Typeface = ReaderFontCatalog.resolveEffectiveFace(
+            overrideBookFont = prefs.overrideBookFont,
+            bookFace = bookTypeface,
+        ) {
+            resolveFontAsset(context, prefs.fontFamily, prefs.fontWeight >= 600)
         }
     }
 }
