@@ -1123,6 +1123,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 followAudio = true
                 updateFollowAudioChip()
                 chapterIndex = targetChapter
+                refreshChapterAnnotations()
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
                 remainingChapterChars = suffixChars
@@ -2394,6 +2395,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
         if (b != null && blk != null) {
             for (ann in chapterAnnotationsByBlock[blk.index].orEmpty()) {
+                if (ann.spineIndex != chapterIndex) continue
                 if (true) {
                     spans.add(HighlightTextView.AnnotationSpanHighlight(ann.startOffset, ann.endOffset, ann.color().fillArgb))
                 }
