@@ -225,7 +225,13 @@ object EpubStreamingParser {
             return first
         }
 
-        fun emitBlock(type: BlockType, text: String, spans: List<InlineSpan> = emptyList(), imagePath: String? = null) {
+        fun emitBlock(
+            type: BlockType,
+            text: String,
+            spans: List<InlineSpan> = emptyList(),
+            imagePath: String? = null,
+            isDecorativeImage: Boolean = false,
+        ) {
             val idx = blocks.size
             val primaryAnchor = bindAnchorsTo(idx)
             blocks.add(
@@ -236,6 +242,7 @@ object EpubStreamingParser {
                     spans = spans,
                     imageEntryPath = imagePath,
                     anchorId = primaryAnchor,
+                    isDecorativeImage = isDecorativeImage,
                 )
             )
         }
@@ -466,7 +473,13 @@ object EpubStreamingParser {
                         }
                         if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
                         extractImageBlock(attrs, chapterDir, blocks.size)?.let { imgBlk ->
-                            emitBlock(BlockType.IMAGE, imgBlk.text, emptyList(), imgBlk.imageEntryPath)
+                            emitBlock(
+                                BlockType.IMAGE,
+                                imgBlk.text,
+                                emptyList(),
+                                imgBlk.imageEntryPath,
+                                isDecorativeImage = imgBlk.isDecorativeImage,
+                            )
                         }
                     }
                     continue
@@ -665,8 +678,18 @@ object EpubStreamingParser {
         val rawSrc = fastAttr(attrs, "src") ?: fastAttr(attrs, "xlink:href") ?: fastAttr(attrs, "href")
         if (rawSrc.isNullOrBlank()) return null
         val resolved = resolvePath(chapterDir, splitRawHref(rawSrc).first)
-        val alt = fastAttr(attrs, "alt")?.let { decodeEntities(it).trim() }.orEmpty()
-        return ReaderBlock(blockIdx, BlockType.IMAGE, alt, imageEntryPath = resolved)
+        val rawAlt = fastAttr(attrs, "alt")
+        val alt = rawAlt?.let { decodeEntities(it).trim() }.orEmpty()
+        val role = fastAttr(attrs, "role")?.trim()?.lowercase()
+        val ariaHidden = fastAttr(attrs, "aria-hidden")?.trim()?.equals("true", ignoreCase = true) == true
+        val isDecorative = ariaHidden || role == "presentation" || role == "none" || (rawAlt != null && alt.isEmpty())
+        return ReaderBlock(
+            index = blockIdx,
+            type = BlockType.IMAGE,
+            text = alt,
+            imageEntryPath = resolved,
+            isDecorativeImage = isDecorative,
+        )
     }
 
     private fun parseEpub3NavFast(

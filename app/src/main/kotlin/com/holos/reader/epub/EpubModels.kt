@@ -132,6 +132,7 @@ data class ReaderBlock(
     val spans: List<InlineSpan> = emptyList(),
     val imageEntryPath: String? = null,
     val anchorId: String? = null,
+    val isDecorativeImage: Boolean = false,
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()

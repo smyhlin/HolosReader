@@ -81,7 +81,10 @@ import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubSession
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import com.holos.reader.epub.EpubStreamingParser
+import com.holos.reader.epub.ReaderAccessibilitySemantics
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpanStyle
 import com.holos.reader.epub.TocEntry
@@ -1758,10 +1761,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             .showThemed()
     }
 
-    private fun showImageZoomDialog(entryPath: String) {
+    private fun showImageZoomDialog(
+        entryPath: String,
+        altText: String = "",
+        returnBlockPosition: Int = -1,
+        returnAnchorView: View? = null,
+    ) {
         val session = epubSession ?: return
         val maxW = resources.displayMetrics.widthPixels
         val chapterGeneration = chapterLoadGen.get()
+        val returnFirstVisible = blocksListView.firstVisiblePosition
+        val returnTopOffset = blocksListView.getChildAt(0)?.top ?: 0
+        val anchorRef = java.lang.ref.WeakReference(returnAnchorView)
         bgExecutor.execute {
             val bmp = session.loadImage(entryPath, maxW) ?: return@execute
             runOnUiThread {
@@ -1773,11 +1784,35 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setImageBitmap(bmp)
                     setBackgroundColor(0xFF000000.toInt())
+                    contentDescription = ReaderAccessibilitySemantics.imageViewerContentDescription(
+                        altText = altText,
+                        en = AppStrings.isEnglish(this@ReaderActivity),
+                    )
                 }
-                UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+                val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                     .setView(iv)
                     .setPositiveButton(tr("Закрити", "Close"), null)
                     .showThemed()
+                dialog.setOnDismissListener {
+                    if (isFinishing || isDestroyed || chapterGeneration != chapterLoadGen.get()) return@setOnDismissListener
+                    if (returnFirstVisible >= 0 && blocksListView.firstVisiblePosition != returnFirstVisible) {
+                        blocksListView.setSelectionFromTop(returnFirstVisible, returnTopOffset)
+                    }
+                    blocksListView.post {
+                        if (isFinishing || isDestroyed || chapterGeneration != chapterLoadGen.get()) return@post
+                        val childIdx = ReaderAccessibilitySemantics.resolveVisibleChildIndex(
+                            targetAdapterPosition = returnBlockPosition,
+                            firstVisiblePosition = blocksListView.firstVisiblePosition,
+                            childCount = blocksListView.childCount,
+                        )
+                        val target = (if (childIdx >= 0) blocksListView.getChildAt(childIdx) else null)
+                            ?: anchorRef.get()?.takeIf { it.isAttachedToWindow }
+                            ?: blocksListView
+                        target.requestFocus()
+                        target.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                        target.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+                    }
+                }
             }
         }
     }
@@ -1810,6 +1845,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setPadding(d(16), d(14), d(16), d(14))
                 }
                 val next = nextLinearChapterIndex
+                btn.isAccessibilityHeading = false
                 btn.text = if (next != null) tr("Наступний розділ →", "Next chapter →") else tr("Кінець книги", "End of book")
                 btn.background = UiTheme.rounded(p.cardBg, d(14).toFloat())
                 btn.setTextColor(p.primaryText)
@@ -1820,6 +1856,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
 
             val block = blocks[position]
+            val en = AppStrings.isEnglish(this@ReaderActivity)
 
             if (type == 1) {
                 val iv = (convertView as? ImageView) ?: ImageView(this@ReaderActivity).apply {
@@ -1828,8 +1865,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setPadding(0, d(8), 0, d(8))
                 }
                 val imgPath = block.imageEntryPath
+                val imgA11y = ReaderAccessibilitySemantics.imageSemantics(
+                    block = block,
+                    nextBlock = blocks.getOrNull(position + 1),
+                    en = en,
+                    preview = preview,
+                )
                 iv.tag = imgPath
                 iv.setImageDrawable(null)
+                iv.isAccessibilityHeading = false
+                if (imgA11y.isDecorative) {
+                    iv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    iv.contentDescription = null
+                    iv.isClickable = false
+                    iv.isFocusable = false
+                    iv.setOnClickListener(null)
+                } else {
+                    iv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    iv.contentDescription = imgA11y.contentDescription
+                    iv.isClickable = imgA11y.clickable
+                    iv.isFocusable = imgA11y.clickable
+                    if (imgA11y.clickable && imgPath != null) {
+                        iv.setOnClickListener { view ->
+                            showImageZoomDialog(
+                                entryPath = imgPath,
+                                altText = block.text,
+                                returnBlockPosition = position,
+                                returnAnchorView = view,
+                            )
+                        }
+                    } else {
+                        iv.setOnClickListener(null)
+                    }
+                }
                 if (imgPath != null) {
                     val maxW = resources.displayMetrics.widthPixels - d(36)
                     bgExecutor.execute {
@@ -1860,12 +1928,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             }
                         }
                     }
-                    if (!preview) iv.setOnClickListener { showImageZoomDialog(imgPath) }
                 }
                 return iv
             }
 
             val tv = (convertView as? HighlightTextView) ?: HighlightTextView(this@ReaderActivity)
+            val textA11y = ReaderAccessibilitySemantics.textBlockSemantics(block, en = en)
+            tv.isAccessibilityHeading = textA11y.isHeading
+            tv.contentDescription = textA11y.contentDescription
+            tv.importantForAccessibility = if (textA11y.isDecorative) {
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            } else {
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                tv.stateDescription = textA11y.stateDescription
+            }
             tv.setLineSpacing(0f, prefs.lineSpacingMult)
             tv.letterSpacing = prefs.letterSpacingEm
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
