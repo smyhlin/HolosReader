@@ -103,7 +103,8 @@ data class AudioCacheRecipe(
         // v3 could key a render using a different generation's globally loaded model.
         // v4 rendered every percentage with the same noun form.
         // v5 predates the Ukrainian calendar and cardinal narration changes.
-        const val CURRENT_RECIPE_VERSION = 6
+        // v6 predates floor locative, day-month, and expiry month-year narration fixes (#228).
+        const val CURRENT_RECIPE_VERSION = 7
         private const val HEX = "0123456789abcdef"
 
         fun resolve(

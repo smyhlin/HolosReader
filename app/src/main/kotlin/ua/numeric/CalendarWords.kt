@@ -27,6 +27,13 @@ internal object CalendarWords {
         "(?:(у|в|з|із|зі|до|від|після)$SPACE)?([0-9]{4})(?:$DASH(й|го|му))?" +
             "(?:$SPACE(рі\u0301?к|ро\u0301?ку|ро\u0301?ці)|${OPT_SPACE}(р\\.))",
     )
+    private val dayMonthPattern = pattern("([0-9]{1,2})$SPACE($monthPattern)")
+    private val expiryContextKeywords =
+        "термі\u0301?н[уаі]?|стро\u0301?к[уаі]?|ді\u0301?йсн[аиейоії]+|прида\u0301?тн[аиейоії]+|вжи\u0301?ти|ви\u0301?користати|чи\u0301?нн[аиейоії]+|ді\u0301?є|ді\u0301?ї|гара\u0301?нті[яюїє]+"
+    private val monthYearExpiryPattern = Regex(
+        "(?<![\\p{L}\\p{N}])((?:$expiryContextKeywords)(?:$SPACE\\p{L}+){0,3}$SPACE(?:до|від|з|із|зі|після))$SPACE(0[1-9]|1[0-2])\\.([12][0-9]{3})(?:${SPACE}ро\u0301?ку|${OPT_SPACE}(р\\.))?(?![\\p{L}\\p{N}/-]|\\.[0-9])",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun date(day: Int, month: Int, year: Int, stress: Boolean): String {
         require(isValidDate(day, month, year)) { "Invalid Gregorian date: $day-$month-$year" }
@@ -49,10 +56,33 @@ internal object CalendarWords {
             val date = renderDateMatch(match, stress = false) ?: return@replace match.value
             format(date) + abbreviationPause(text, match, group = 2)
         }
-        return yearPattern.replace(dates) { match ->
-            val year = renderYearMatch(match, stress = false) ?: return@replace match.value
-            format(year) + abbreviationPause(dates, match, group = 5)
+        val dayMonths = dayMonthPattern.replace(dates) { match ->
+            val dayMonth = renderDayMonthMatch(match, stress = false) ?: return@replace match.value
+            format(dayMonth)
         }
+        val expiryMonthYears = monthYearExpiryPattern.replace(dayMonths) { match ->
+            val prefix = match.groupValues[1]
+            val month = match.groupValues[2].toIntOrNull() ?: return@replace match.value
+            val year = match.groupValues[3].toIntOrNull() ?: return@replace match.value
+            if (month !in 1..12 || year !in 1000..9999) return@replace match.value
+            val spokenMonth = months[month - 1].withoutStress()
+            val spoken = "$spokenMonth ${renderYear(year, YearForm.GENITIVE, stress = false)}"
+            "$prefix ${format(spoken)}" + abbreviationPause(dayMonths, match, group = 4)
+        }
+        return yearPattern.replace(expiryMonthYears) { match ->
+            val year = renderYearMatch(match, stress = false) ?: return@replace match.value
+            format(year) + abbreviationPause(expiryMonthYears, match, group = 5)
+        }
+    }
+
+    private fun renderDayMonthMatch(match: MatchResult, stress: Boolean): String? {
+        val day = match.groupValues[1].toIntOrNull() ?: return null
+        val month = monthIndexes[match.groupValues[2].withoutStress().lowercase()] ?: return null
+        val maxDay = if (month == 2) 29 else daysInMonth[month - 1]
+        if (day !in 1..maxDay) return null
+        val spokenDay = UaNumericEngine.ordinal(day.toLong(), Case.GENITIVE, stress = stress)
+        val spokenMonth = months[month - 1].let { if (stress) it else it.withoutStress() }
+        return "$spokenDay $spokenMonth"
     }
 
     private fun pattern(core: String): Regex = Regex("$TOKEN_START$core$TOKEN_END", RegexOption.IGNORE_CASE)

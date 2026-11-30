@@ -77,6 +77,11 @@ object UkrainianTextNormalizer {
         Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t]*|[ \t]+))([^.!?…\r\n;]+)""")
     private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-Z]+)\)""")
 
+    // Contextual locative floor ordinals: "На 3 поверсі" -> "На третьому поверсі"
+    private val RE_FLOOR_LOCATIVE = Regex(
+        """(?iu)(?<![\p{L}\p{N}])(на|у|в)([\p{Zs}\t]+)(\d{1,3})([\p{Zs}\t]+)(по\u0301?версі)(?![\p{L}\p{N}])"""
+    )
+
     // Ukrainian hyphenated ordinals (supports ASCII hyphen, non-breaking hyphen U+2011, en/em-dash, minus; 0..999999)
     private val RE_ORDINAL = Regex(
         "(?iu)(?<!\\d)(\\d{1,6})[-\u2010\u2011\u2012\u2013\u2014\u2212]" +
@@ -375,6 +380,14 @@ object UkrainianTextNormalizer {
 
         // 4. Full dates and calendar year phrases.
         text = normalizeCalendarPhrases(text)
+
+        // 4b. Contextual locative floor ordinals before general cardinal/ordinal passes.
+        text = RE_FLOOR_LOCATIVE.replace(text) { m ->
+            val floor = m.groupValues[3].toLongOrNull() ?: return@replace m.value
+            if (floor !in 1..999) return@replace m.value
+            val ordinal = UaNumericEngine.ordinal(floor, Case.LOCATIVE, Gender.MASCULINE).toNormalizerApostrophe()
+            "${m.groupValues[1]}${m.groupValues[2]}$ordinal${m.groupValues[4]}${m.groupValues[5]}"
+        }
 
         // 5. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
         text = RE_CHAPTER_ROMAN.replace(text) { m ->

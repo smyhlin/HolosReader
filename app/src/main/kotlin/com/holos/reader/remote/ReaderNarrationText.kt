@@ -4,7 +4,7 @@ import com.holos.reader.g2p.SentenceSplitter
 import com.holos.reader.g2p.UkrainianTextNormalizer
 
 internal const val READER_PREPARED_TEXT_MODE = "reader-prepared-v1"
-internal const val READER_PREPARATION_REVISION = "uk-reader-stress-v1"
+internal const val READER_PREPARATION_REVISION = "uk-reader-stress-v2"
 
 internal fun requirePreparedText(voice: ReaderVoice) {
     if (!voice.acceptsPreparedText) throw ReaderApiException(ReaderApiProblem.PREPARED_UNAVAILABLE)
