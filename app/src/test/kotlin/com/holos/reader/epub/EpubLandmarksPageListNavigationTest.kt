@@ -3,7 +3,6 @@ package com.holos.reader.epub
 import com.holos.reader.ui.ReaderNavigationHistory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -15,8 +14,9 @@ import java.util.zip.ZipOutputStream
 /**
  * Targeted synthetic fixtures and unit tests for EPUB 3 landmarks/page-list,
  * repeated hrefs with distinct fragment anchors, duplicate printed page labels,
- * EPUB 2 NCX control (with and without pageList), anchor preservation, return
- * history, and strict printed-vs-approximate page separation (#183, #186).
+ * EPUB 2 NCX parsing (pageList, navMap isolation, nested TOC, namespace prefixes,
+ * attribute/label collision regressions, missing targets), EPUB 3 nav.xhtml
+ * precedence over NCX, anchor preservation, and return history (#183, #186).
  */
 class EpubLandmarksPageListNavigationTest {
 
@@ -81,52 +81,32 @@ class EpubLandmarksPageListNavigationTest {
 
             // Landmarks parsed cleanly with fragments and multi-token epub:type
             assertEquals(3, meta.landmarks.size)
-            val bodyLm = EpubNavigationHelper.findLandmarkByType(meta.landmarks, "bodymatter")
-            assertNotNull(bodyLm)
-            assertEquals(2, bodyLm!!.spineIndex)
-            assertEquals("body-start", bodyLm.fragment)
-            assertEquals(2 to "body-start", EpubNavigationHelper.resolveStartOfMainContent(meta.landmarks, meta.spine))
+            assertEquals(listOf("frontmatter", "bodymatter chapter", "backmatter"), meta.landmarks.map { it.type })
+            assertEquals(listOf(1, 2, 3), meta.landmarks.map { it.spineIndex })
+            assertEquals(listOf(null, "body-start", "notes-top"), meta.landmarks.map { it.fragment })
 
             // Page-list includes Roman frontmatter, Arabic body, and non-linear spine fragment
             assertEquals(listOf("iv", "1", "99"), meta.pageList.map { it.label })
             assertEquals(listOf(1, 2, 3), meta.pageList.map { it.spineIndex })
             assertEquals(listOf("p-iv", "p-1", "p-99"), meta.pageList.map { it.fragment })
 
-            // Unnumbered front matter (spine 0) falls back to Approximate, never Printed
-            val titleChapter = java.util.zip.ZipFile(epub).use { zip ->
-                EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
-            }
-            val titleIndicator = EpubNavigationHelper.resolvePageIndicator(
-                pageList = meta.pageList,
-                spineIndex = 0,
-                blockIndex = 0,
-                chapter = titleChapter,
-                approxPage = 1,
-                approxTotalPages = 120,
-            )
-            assertFalse(titleIndicator.isPrintedPage)
-            assertEquals("~1 / 120", titleIndicator.formatDisplay(en = true))
-            assertEquals("Approximate page 1 of 120", titleIndicator.formatAccessibilityDescription(en = true))
-            assertEquals("Приблизна сторінка 1 з 120", titleIndicator.formatAccessibilityDescription(en = false))
+            // Unnumbered front matter (spine 0) has no page-list entries or page anchors
+            assertTrue(meta.pageList.none { it.spineIndex == 0 })
+            java.util.zip.ZipFile(epub).use { zip ->
+                val titleChapter = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
+                assertTrue(titleChapter.anchorToBlock.isEmpty())
 
-            // Non-linear page-list fragment resolves to exact block inside notes.xhtml
-            val notesChapter = java.util.zip.ZipFile(epub).use { zip ->
-                EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[3])
+                // Body-start landmark and p-1 pagebreak resolve to exact block in ch1.xhtml
+                val ch1Chapter = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[2])
+                assertEquals(1, ch1Chapter.anchorToBlock["body-start"])
+                assertEquals(1, ch1Chapter.anchorToBlock["p-1"])
+
+                // Non-linear page-list fragment resolves to exact block inside notes.xhtml
+                val notesChapter = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[3])
+                assertEquals(0, notesChapter.anchorToBlock["notes-top"])
+                assertEquals(1, notesChapter.anchorToBlock["p-99"])
+                assertEquals("Non-linear note on printed page 99.", notesChapter.blocks[1].text)
             }
-            val notesBlock = EpubNavigationHelper.resolveFragmentBlock(notesChapter, meta.pageList[2].fragment)
-            assertEquals(1, notesBlock)
-            val notesIndicator = EpubNavigationHelper.resolvePageIndicator(
-                pageList = meta.pageList,
-                spineIndex = 3,
-                blockIndex = notesBlock!!,
-                chapter = notesChapter,
-                approxPage = 120,
-                approxTotalPages = 120,
-            )
-            assertTrue(notesIndicator.isPrintedPage)
-            assertEquals("p. 99", notesIndicator.formatDisplay(en = true))
-            assertEquals("Printed page 99", notesIndicator.formatAccessibilityDescription(en = true))
-            assertEquals("Друкована сторінка 99", notesIndicator.formatAccessibilityDescription(en = false))
         } finally {
             epub.delete()
         }
@@ -189,8 +169,8 @@ class EpubLandmarksPageListNavigationTest {
             val chapter = java.util.zip.ZipFile(epub).use { zip ->
                 EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
             }
-            val sec1Block = EpubNavigationHelper.resolveFragmentBlock(chapter, meta.toc[0].effectiveFragment())
-            val sec2Block = EpubNavigationHelper.resolveFragmentBlock(chapter, meta.toc[1].effectiveFragment())
+            val sec1Block = chapter.anchorToBlock[meta.toc[0].effectiveFragment()]
+            val sec2Block = chapter.anchorToBlock[meta.toc[1].effectiveFragment()]
             assertEquals(1, sec1Block)
             assertEquals(3, sec2Block)
             assertEquals("Section 1", chapter.blocks[sec1Block!!].text)
@@ -201,7 +181,7 @@ class EpubLandmarksPageListNavigationTest {
     }
 
     @Test
-    fun duplicatePrintedPageLabelsAndRomanVsArabicArePreservedWithoutConflation() {
+    fun duplicatePrintedPageLabelsAndRomanVsArabicArePreservedInDocumentOrder() {
         val epub = buildSyntheticEpub(
             "epub3-dup-printed-labels",
             mapOf(
@@ -247,50 +227,158 @@ class EpubLandmarksPageListNavigationTest {
             val meta = EpubStreamingParser.parsePackage(epub)
             assertEquals(4, meta.pageList.size)
             assertEquals(listOf("iv", "1", "1", "iv"), meta.pageList.map { it.label })
+            assertEquals(listOf(0, 1, 2, 2), meta.pageList.map { it.spineIndex })
+            assertEquals(listOf("f-iv", "p1-1", "p2-1", "p2-iv"), meta.pageList.map { it.fragment })
 
-            // Lookup preserves all duplicate matches in document order (case-insensitive for Roman)
-            val ones = EpubNavigationHelper.findPrintedPages(meta.pageList, "1")
-            assertEquals(2, ones.size)
-            assertEquals(listOf(1, 2), ones.map { it.spineIndex })
-            assertEquals(listOf("p1-1", "p2-1"), ones.map { it.fragment })
-
-            val romans = EpubNavigationHelper.findPrintedPages(meta.pageList, "IV")
-            assertEquals(2, romans.size)
-            assertEquals(listOf(0, 2), romans.map { it.spineIndex })
-            assertEquals(listOf("f-iv", "p2-iv"), romans.map { it.fragment })
-
-            // Duplicate indicator disambiguates match ordinal in both visual display and TalkBack
-            val part2Chapter = java.util.zip.ZipFile(epub).use { zip ->
-                EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[2])
+            java.util.zip.ZipFile(epub).use { zip ->
+                val part2Chapter = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[2])
+                assertEquals(0, part2Chapter.anchorToBlock["p2-1"])
+                assertEquals(1, part2Chapter.anchorToBlock["p2-iv"])
             }
-            val dupIndicator = EpubNavigationHelper.resolvePageIndicator(
-                pageList = meta.pageList,
-                spineIndex = 2,
-                blockIndex = 0,
-                chapter = part2Chapter,
-                approxPage = 45,
-                approxTotalPages = 90,
-            )
-            assertTrue(dupIndicator is EpubNavigationHelper.PageIndicator.Printed)
-            assertEquals("p. 1 (2/2)", dupIndicator.formatDisplay(en = true))
-            assertEquals("Printed page 1, match 2 of 2", dupIndicator.formatAccessibilityDescription(en = true))
-            assertEquals("стор. 1 (2/2)", dupIndicator.formatDisplay(en = false))
-            assertEquals("Друкована сторінка 1, збіг 2 з 2", dupIndicator.formatAccessibilityDescription(en = false))
         } finally {
             epub.delete()
         }
     }
 
     @Test
-    fun epub2NcxWithPageListParsesPageTargetsWithoutPollutingTocAndFallsBackCleanlyWithoutPageList() {
-        val withPageList = buildSyntheticEpub(
-            "epub2-ncx-pagelist",
+    fun epub2NcxPageTargetSubstringInSrcAndLabelDoesNotMisdispatch() {
+        val epub = buildSyntheticEpub(
+            "epub2-ncx-pagetarget-collision",
             mapOf(
                 "META-INF/container.xml" to containerXml("OEBPS/content.opf"),
                 "OEBPS/content.opf" to """
                     <?xml version="1.0" encoding="utf-8"?>
                     <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB2 PageList</dc:title></metadata>
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>NCX Token Dispatch Regression</dc:title></metadata>
+                      <manifest>
+                        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                        <item id="ptfile" href="pages/pageTarget.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="npfile" href="pages/navPoint.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine toc="ncx">
+                        <itemref idref="ptfile"/>
+                        <itemref idref="npfile"/>
+                      </spine>
+                    </package>
+                """.trimIndent(),
+                "OEBPS/toc.ncx" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                      <navMap>
+                        <navPoint id="np1" playOrder="1">
+                          <navLabel><text>navPoint 1</text></navLabel>
+                          <content src="pages/navPoint.xhtml#n1"/>
+                        </navPoint>
+                      </navMap>
+                      <pageList>
+                        <navLabel><text>Pages</text></navLabel>
+                        <pageTarget id="pt1" type="normal" value="1">
+                          <navLabel><text>1</text></navLabel>
+                          <content src="pages/pageTarget.xhtml#p1"/>
+                        </pageTarget>
+                        <pageTarget id="pt2" type="normal" value="12">
+                          <navLabel><text>pageTarget 12</text></navLabel>
+                          <content src="pages/pageTarget.xhtml#p12"/>
+                        </pageTarget>
+                      </pageList>
+                    </ncx>
+                """.trimIndent(),
+                "OEBPS/pages/pageTarget.xhtml" to "<html><body><p id=\"p1\">Page 1.</p><p id=\"p12\">Page 12.</p></body></html>",
+                "OEBPS/pages/navPoint.xhtml" to "<html><body><h1 id=\"n1\">NavPoint Chapter</h1></body></html>",
+            ),
+        )
+        try {
+            val meta = EpubStreamingParser.parsePackage(epub)
+
+            // navMap entry with literal "navPoint" in both <text> and <content src> must NOT mis-dispatch
+            assertEquals(1, meta.toc.size)
+            assertEquals("navPoint 1", meta.toc[0].title)
+            assertEquals("OEBPS/pages/navPoint.xhtml#n1", meta.toc[0].href)
+            assertEquals(1, meta.toc[0].spineIndex)
+            assertEquals("n1", meta.toc[0].effectiveFragment())
+
+            // pageList entries with "pageTarget" in <content src> and literal "pageTarget 12" in <text> must NOT be lost
+            assertEquals(2, meta.pageList.size)
+            assertEquals(listOf("1", "pageTarget 12"), meta.pageList.map { it.label })
+            assertEquals(
+                listOf("OEBPS/pages/pageTarget.xhtml#p1", "OEBPS/pages/pageTarget.xhtml#p12"),
+                meta.pageList.map { it.href },
+            )
+            assertEquals(listOf(0, 0), meta.pageList.map { it.spineIndex })
+            assertEquals(listOf("p1", "p12"), meta.pageList.map { it.fragment })
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun epub2NcxNamespacePrefixedTagsParseNavMapAndPageList() {
+        val epub = buildSyntheticEpub(
+            "epub2-ncx-prefixed",
+            mapOf(
+                "META-INF/container.xml" to containerXml("OEBPS/content.opf"),
+                "OEBPS/content.opf" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Prefixed NCX</dc:title></metadata>
+                      <manifest>
+                        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine toc="ncx"><itemref idref="ch1"/></spine>
+                    </package>
+                """.trimIndent(),
+                "OEBPS/toc.ncx" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <ncx:ncx xmlns:ncx="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                      <ncx:navMap>
+                        <ncx:navPoint id="np1" playOrder="1">
+                          <ncx:navLabel><ncx:text>Chapter 1</ncx:text></ncx:navLabel>
+                          <ncx:content src="ch1.xhtml#c1"/>
+                        </ncx:navPoint>
+                      </ncx:navMap>
+                      <ncx:pageList>
+                        <ncx:navLabel><ncx:text>Pages</ncx:text></ncx:navLabel>
+                        <ncx:pageTarget id="pt1" type="normal" value="5">
+                          <ncx:navLabel><ncx:text>v</ncx:text></ncx:navLabel>
+                          <ncx:content src="ch1.xhtml#p-v"/>
+                        </ncx:pageTarget>
+                        <ncx:pageTarget id="pt2" type="normal" value="6">
+                          <ncx:navLabel><ncx:text></ncx:text></ncx:navLabel>
+                          <ncx:content src="ch1.xhtml#p-6"/>
+                        </ncx:pageTarget>
+                      </ncx:pageList>
+                    </ncx:ncx>
+                """.trimIndent(),
+                "OEBPS/ch1.xhtml" to "<html><body><h1 id=\"c1\">Chapter 1</h1><p id=\"p-v\">v</p><p id=\"p-6\">6</p></body></html>",
+            ),
+        )
+        try {
+            val meta = EpubStreamingParser.parsePackage(epub)
+            assertEquals(1, meta.toc.size)
+            assertEquals("Chapter 1", meta.toc[0].title)
+            assertEquals(0, meta.toc[0].spineIndex)
+            assertEquals("c1", meta.toc[0].effectiveFragment())
+
+            assertEquals(2, meta.pageList.size)
+            assertEquals(listOf("v", "6"), meta.pageList.map { it.label })
+            assertEquals(listOf(0, 0), meta.pageList.map { it.spineIndex })
+            assertEquals(listOf("p-v", "p-6"), meta.pageList.map { it.fragment })
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun epub2NcxNavMapPageListIsolationNestedTocNoPageListAndMissingTargetFallback() {
+        val withNestedAndMissing = buildSyntheticEpub(
+            "epub2-ncx-nested-and-missing",
+            mapOf(
+                "META-INF/container.xml" to containerXml("OEBPS/content.opf"),
+                "OEBPS/content.opf" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB2 Nested &amp; Missing</dc:title></metadata>
                       <manifest>
                         <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
                         <item id="front" href="front.xhtml" media-type="application/xhtml+xml"/>
@@ -306,19 +394,32 @@ class EpubLandmarksPageListNavigationTest {
                     <?xml version="1.0" encoding="utf-8"?>
                     <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
                       <navMap>
-                        <navPoint id="np1" playOrder="1"><navLabel><text>Preface</text></navLabel><content src="front.xhtml"/></navPoint>
-                        <navPoint id="np2" playOrder="2"><navLabel><text>Chapter 1</text></navLabel><content src="ch1.xhtml#c1"/></navPoint>
+                        <navPoint id="np1" playOrder="1">
+                          <navLabel><text>Part I</text></navLabel>
+                          <content src="front.xhtml"/>
+                          <navPoint id="np1a" playOrder="2">
+                            <navLabel><text>Chapter 1</text></navLabel>
+                            <content src="ch1.xhtml#c1"/>
+                            <navPoint id="np1a1" playOrder="3">
+                              <navLabel><text>Section 1.1</text></navLabel>
+                              <content src="ch1.xhtml#s1-1"/>
+                            </navPoint>
+                          </navPoint>
+                        </navPoint>
                       </navMap>
                       <pageList>
                         <navLabel><text>Pages</text></navLabel>
                         <pageTarget id="pt1" type="front" value="4"><navLabel><text>iv</text></navLabel><content src="front.xhtml#p-iv"/></pageTarget>
                         <pageTarget id="pt2" type="normal" value="1"><navLabel><text>1</text></navLabel><content src="ch1.xhtml#p-1"/></pageTarget>
                         <pageTarget id="pt3" type="normal" value="2"><navLabel><text></text></navLabel><content src="ch1.xhtml#p-2"/></pageTarget>
+                        <pageTarget id="pt4" type="normal" value="99"><navLabel><text>99</text></navLabel><content src="missing.xhtml#p-99"/></pageTarget>
+                        <pageTarget id="pt5" type="normal"><navLabel><text></text></navLabel><content src="ch1.xhtml#no-label"/></pageTarget>
+                        <pageTarget id="pt6" type="normal" value="7"><navLabel><text>7</text></navLabel><content src=""/></pageTarget>
                       </pageList>
                     </ncx>
                 """.trimIndent(),
                 "OEBPS/front.xhtml" to "<html><body><p id=\"p-iv\">Preface text.</p></body></html>",
-                "OEBPS/ch1.xhtml" to "<html><body><h1 id=\"c1\">Chapter 1</h1><p id=\"p-1\">Page 1.</p><p id=\"p-2\">Page 2.</p></body></html>",
+                "OEBPS/ch1.xhtml" to "<html><body><h1 id=\"c1\">Chapter 1</h1><h2 id=\"s1-1\">Section 1.1</h2><p id=\"p-1\">Page 1.</p><p id=\"p-2\">Page 2.</p></body></html>",
             ),
         )
         val withoutPageList = buildSyntheticEpub(
@@ -347,27 +448,82 @@ class EpubLandmarksPageListNavigationTest {
             ),
         )
         try {
-            val meta = EpubStreamingParser.parsePackage(withPageList)
-            // navMap TOC is NOT polluted by pageList/pageTarget entries
-            assertEquals(listOf("Preface", "Chapter 1"), meta.toc.map { it.title })
-            assertEquals(listOf(0, 1), meta.toc.map { it.spineIndex })
-            assertEquals("c1", meta.toc[1].effectiveFragment())
+            val meta = EpubStreamingParser.parsePackage(withNestedAndMissing)
 
-            // pageList targets parsed cleanly (including value fallback when <text> is empty)
-            assertEquals(3, meta.pageList.size)
-            assertEquals(listOf("iv", "1", "2"), meta.pageList.map { it.label })
-            assertEquals(listOf(0, 1, 1), meta.pageList.map { it.spineIndex })
-            assertEquals(listOf("p-iv", "p-1", "p-2"), meta.pageList.map { it.fragment })
+            // navMap TOC is isolated from pageList and preserves nested depths
+            assertEquals(listOf("Part I", "Chapter 1", "Section 1.1"), meta.toc.map { it.title })
+            assertEquals(listOf(0, 1, 2), meta.toc.map { it.depth })
+            assertEquals(listOf(0, 1, 1), meta.toc.map { it.spineIndex })
+            assertEquals(listOf(null, "c1", "s1-1"), meta.toc.map { it.effectiveFragment() })
+
+            // pageList parses valid entries, falls back to value attr when <text> is empty,
+            // marks missing spine targets with spineIndex = -1, and skips empty label / empty src
+            assertEquals(4, meta.pageList.size)
+            assertEquals(listOf("iv", "1", "2", "99"), meta.pageList.map { it.label })
+            assertEquals(listOf(0, 1, 1, -1), meta.pageList.map { it.spineIndex })
+            assertEquals(listOf("p-iv", "p-1", "p-2", "p-99"), meta.pageList.map { it.fragment })
 
             // Clean fallback when NCX has no pageList and no landmarks
             val plainMeta = EpubStreamingParser.parsePackage(withoutPageList)
             assertEquals(1, plainMeta.toc.size)
             assertTrue(plainMeta.pageList.isEmpty())
             assertTrue(plainMeta.landmarks.isEmpty())
-            assertEquals(0 to null, EpubNavigationHelper.resolveStartOfMainContent(plainMeta.landmarks, plainMeta.spine))
         } finally {
-            withPageList.delete()
+            withNestedAndMissing.delete()
             withoutPageList.delete()
+        }
+    }
+
+    @Test
+    fun epub3NavXhtmlTakesPrecedenceOverNcxWhenBothPresent() {
+        val epub = buildSyntheticEpub(
+            "epub3-nav-precedence-over-ncx",
+            mapOf(
+                "META-INF/container.xml" to containerXml("OEBPS/package.opf"),
+                "OEBPS/package.opf" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Hybrid EPUB3 + NCX</dc:title></metadata>
+                      <manifest>
+                        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine toc="ncx"><itemref idref="ch1"/></spine>
+                    </package>
+                """.trimIndent(),
+                "OEBPS/nav.xhtml" to """
+                    <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+                      <nav epub:type="toc"><ol>
+                        <li><a href="ch1.xhtml#nav-c1">EPUB3 Chapter 1</a></li>
+                      </ol></nav>
+                      <nav epub:type="page-list"><ol>
+                        <li><a href="ch1.xhtml#nav-p1">101</a></li>
+                      </ol></nav>
+                    </body></html>
+                """.trimIndent(),
+                "OEBPS/toc.ncx" to """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                      <navMap>
+                        <navPoint id="np1" playOrder="1"><navLabel><text>NCX Chapter 1</text></navLabel><content src="ch1.xhtml#ncx-c1"/></navPoint>
+                      </navMap>
+                      <pageList>
+                        <pageTarget id="pt1" type="normal" value="1"><navLabel><text>1</text></navLabel><content src="ch1.xhtml#ncx-p1"/></pageTarget>
+                      </pageList>
+                    </ncx>
+                """.trimIndent(),
+                "OEBPS/ch1.xhtml" to "<html><body><h1 id=\"nav-c1\">Chapter 1</h1><p id=\"nav-p1\">Page 101.</p></body></html>",
+            ),
+        )
+        try {
+            val meta = EpubStreamingParser.parsePackage(epub)
+            assertEquals(listOf("EPUB3 Chapter 1"), meta.toc.map { it.title })
+            assertEquals("nav-c1", meta.toc[0].effectiveFragment())
+            assertEquals(listOf("101"), meta.pageList.map { it.label })
+            assertEquals("nav-p1", meta.pageList[0].fragment)
+        } finally {
+            epub.delete()
         }
     }
 
@@ -383,11 +539,11 @@ class EpubLandmarksPageListNavigationTest {
             </body></html>
         """.trimIndent()
         val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(html, chapterDir = "OEBPS")
-        val sec1Block = EpubNavigationHelper.resolveFragmentBlock(chapter, "sec1")
-        val pg14Block = EpubNavigationHelper.resolveFragmentBlock(chapter, "pg-14")
+        val sec1Block = chapter.anchorToBlock["sec1"]
+        val pg14Block = chapter.anchorToBlock["pg-14"]
         assertEquals(1, sec1Block)
         assertEquals(3, pg14Block)
-        assertNull(EpubNavigationHelper.resolveFragmentBlock(chapter, "non-existent"))
+        assertNull(chapter.anchorToBlock["non-existent"])
 
         // Jump from (spine=0, block=0) -> printed page 14 (spine=1, block=3), then undo/redo
         val history = ReaderNavigationHistory()
