@@ -59,14 +59,25 @@ object BookSearchDialog {
         val hits = ArrayList<BookSearchHit>()
         var currentQuery = ""
         var nextCursorRowId = 0L
+        var nextCursorCharOffset = -1
         var hasMore = false
         var ignoreAcute = true
 
+        val indexStatusTv = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(p.secondaryText)
+            setPadding(0, d(4), 0, d(2))
+            text = tr("Підготовка індексу книги…", "Preparing book index…")
+        }
         val statusTv = TextView(activity).apply {
             textSize = 12f
             setTextColor(p.secondaryText)
-            setPadding(0, d(6), 0, d(6))
-            text = tr("Підготовка індексу книги…", "Preparing book index…")
+            setPadding(0, d(2), 0, d(6))
+            text = ""
+        }
+        val retryBtn = Button(activity).apply {
+            text = tr("Повторити запит", "Retry search")
+            visibility = View.GONE
         }
 
         val input = EditText(activity).apply {
@@ -134,8 +145,10 @@ object BookSearchDialog {
             setBackgroundColor(p.sheetBg)
             addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(acuteBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(indexStatusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(320)))
+            addView(retryBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(300)))
             addView(loadMoreBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             })
@@ -153,17 +166,22 @@ object BookSearchDialog {
         fun runQuery(query: String, append: Boolean) {
             val gen = queryGeneration.incrementAndGet()
             val q = query.trim()
+            retryBtn.visibility = View.GONE
             if (q.length < 2) {
                 hits.clear()
+                nextCursorRowId = 0L
+                nextCursorCharOffset = -1
                 hasMore = false
                 loadMoreBtn.visibility = View.GONE
+                statusTv.text = ""
                 adapter.notifyDataSetChanged()
                 return
             }
-            val cursor = if (append) nextCursorRowId else 0L
+            val cursorRow = if (append) nextCursorRowId else 0L
+            val cursorOff = if (append) nextCursorCharOffset else -1
             queryWorker.execute {
                 if (cancelled.get() || queryGeneration.get() != gen) return@execute
-                val page = try {
+                val result = runCatching {
                     BookSearchIndex.searchPage(
                         db = db.readableDatabase,
                         book = book,
@@ -172,16 +190,23 @@ object BookSearchDialog {
                         query = q,
                         ignoreCombiningAcute = ignoreAcute,
                         limit = BookSearchIndex.DEFAULT_PAGE_SIZE,
-                        afterRowId = cursor,
+                        afterRowId = cursorRow,
+                        afterCharOffset = cursorOff,
                     )
-                } catch (_: Exception) {
-                    com.holos.reader.epub.BookSearchPage(emptyList(), cursor, false)
                 }
                 mainHandler.post {
                     if (cancelled.get() || queryGeneration.get() != gen) return@post
+                    val err = result.exceptionOrNull()
+                    if (err != null) {
+                        statusTv.text = tr("Помилка пошуку: ${err.message ?: "SQLite"}", "Search error: ${err.message ?: "SQLite"}")
+                        retryBtn.visibility = View.VISIBLE
+                        return@post
+                    }
+                    val page = result.getOrThrow()
                     if (!append) hits.clear()
                     hits.addAll(page.hits)
                     nextCursorRowId = page.nextCursorRowId
+                    nextCursorCharOffset = page.nextCursorCharOffset
                     hasMore = page.hasMore
                     loadMoreBtn.visibility = if (hasMore) View.VISIBLE else View.GONE
                     statusTv.text = if (hits.isEmpty()) {
@@ -193,6 +218,7 @@ object BookSearchDialog {
                 }
             }
         }
+        retryBtn.setOnClickListener { runQuery(currentQuery, append = false) }
 
         val debounceRunnable = Runnable { runQuery(currentQuery, append = false) }
 
@@ -251,12 +277,15 @@ object BookSearchDialog {
                     onProgress = { prog ->
                         mainHandler.post {
                             if (!cancelled.get()) {
-                                statusTv.text = if (prog.error != null) {
-                                    tr("Помилка індексації: \${prog.error}", "Indexing error: \${prog.error}")
+                                indexStatusTv.text = if (prog.error != null) {
+                                    tr("Помилка індексації: ${prog.error}", "Indexing error: ${prog.error}")
                                 } else if (prog.complete) {
                                     tr("Індекс готовий (${prog.totalChapters} розд.)", "Index ready (${prog.totalChapters} ch.)")
                                 } else {
                                     tr("Індексація: ${prog.indexedChapters} / ${prog.totalChapters}…", "Indexing: ${prog.indexedChapters} / ${prog.totalChapters}…")
+                                }
+                                if (currentQuery.trim().length >= 2 && (prog.complete || hits.isEmpty())) {
+                                    runQuery(currentQuery, append = false)
                                 }
                             }
                         }

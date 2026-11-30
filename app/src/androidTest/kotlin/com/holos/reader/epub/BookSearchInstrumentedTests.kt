@@ -1,63 +1,91 @@
 package com.holos.reader.epub
 
 import android.content.Context
+import android.util.Log
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
-internal object BookSearchInstrumentedTests {
+object BookSearchInstrumentedTests {
+    private const val TAG = "BookSearchAvdTest"
 
     fun verifiesAuditFortyOneRowPhraseSubstringAndPagination(context: Context) {
         val db = BookDatabase(context)
-        val bookId = "search-audit-41"
-        val spine = (0 until 45).map { SpineItem(it, "s$it", "ch$it.xhtml", "application/xhtml+xml") }
-        val book = BookRecord(bookId, "audit.epub", "Audit", "Test", chapterCount = spine.size, contentSha256 = "sha-41", parserVersion = 4)
-        BookSearchIndex.clearBook(db.writableDatabase, bookId)
+        val bookId = "test-search-audit-${System.nanoTime()}"
+        val book = BookRecord(
+            id = bookId, title = "Audit Search Book", author = "Test",
+            filePath = "", fileSize = 0L, coverPath = null,
+            chapterCount = 4, lastChapter = 0, lastBlock = 0,
+            lastScrollOffset = 0, progressPercent = 0f,
+            contentSha256 = "sha-$bookId", parserVersion = 4,
+        )
+        val spine = (0..3).map { SpineItem(it, "s$it", "ch$it.xhtml", "application/xhtml+xml") }
+        val titles = mapOf(0 to "Ch1", 1 to "Ch2", 2 to "Ch3", 3 to "Ch4")
+
         try {
-            val prog = BookSearchIndex.indexBookIncremental(
-                db = db.writableDatabase,
-                bookId = bookId,
-                contentSha256 = book.contentSha256,
-                parserVersion = book.parserVersion,
-                totalChapters = spine.size,
-                cancelled = AtomicBoolean(false),
-                loadChapterBlocks = { ch ->
-                    when {
-                        ch < 40 -> listOf(ReaderBlock(0, BlockType.PARAGRAPH, "foo x bar chapter $ch"))
-                        ch == 40 -> listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Exact match foo bar and second foo bar here."))
-                        else -> listOf(ReaderBlock(0, BlockType.PARAGRAPH, "П\u2019ятнадцятого ка\u0301ва chapter $ch"))
-                    }
+            val ch0 = (0 until 40).map { ReaderBlock(it, BlockType.PARAGRAPH, "foo x bar row $it") } +
+                ReaderBlock(40, BlockType.PARAGRAPH, "exact foo bar match on row 40")
+            val ch1 = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Запашна ка\u0301ва вранці та звичайна кава і кава\u0301 ввечері."),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Апостроф м’яч і м'яч у тексті."),
+                // 12 hits in a single block (> 8) to verify mid-block (rowId, charOffset) pagination
+                ReaderBlock(2, BlockType.PARAGRAPH, (1..12).joinToString(" ") { "маркер$it" }),
+            )
+            // 205 false-positive candidates for exact-stress "ка́ва" followed by 1 exact match on row 205
+            val ch2 = (0 until 205).map { ReaderBlock(it, BlockType.PARAGRAPH, "просто кава рядок $it") } +
+                ReaderBlock(205, BlockType.PARAGRAPH, "цільова ка\u0301ва після 205 рядків")
+
+            var failOnce = true
+            val errProg = BookSearchIndex.indexBookIncremental(
+                db = db.writableDatabase, bookId = bookId, contentSha256 = book.contentSha256,
+                parserVersion = book.parserVersion, totalChapters = 4, cancelled = AtomicBoolean(false),
+                loadChapterBlocks = { idx ->
+                    if (idx == 1 && failOnce) { failOnce = false; throw IllegalStateException("injected_io_error") }
+                    when (idx) { 0 -> ch0; 1 -> ch1; 2 -> ch2; else -> emptyList() }
                 },
             )
-            check(prog.complete && prog.indexedChapters == 45 && prog.error == null)
+            check(errProg.error != null && errProg.indexedChapters == 0 && !errProg.complete) {
+                "Expected rollback to committed watermark 0 on error, got $errProg"
+            }
 
-            // 1. Audit 41-row repro: "foo bar" must be found on page 1 (both occurrences in chapter 40)
-            val phrasePage = BookSearchIndex.searchPage(db.readableDatabase, book, spine, emptyMap(), "foo bar", limit = 40)
-            check(phrasePage.hits.size == 2) { "Expected 2 hits for 'foo bar', got ${phrasePage.hits.size}" }
-            check(phrasePage.hits[0].spineIndex == 40 && phrasePage.hits[0].startOffset == 12 && phrasePage.hits[0].endOffset == 19)
-            check(phrasePage.hits[1].spineIndex == 40 && phrasePage.hits[1].startOffset == 31 && phrasePage.hits[1].endOffset == 38)
-
-            // 2. Substring "oo" must return hits across chapters and paginate cleanly across >1 page
-            val p1 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, emptyMap(), "oo", limit = 25, afterRowId = 0L)
-            check(p1.hits.size == 25 && p1.hasMore) { "Page 1 expected 25+more, got ${p1.hits.size} hasMore=${p1.hasMore}" }
-            val p2 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, emptyMap(), "oo", limit = 25, afterRowId = p1.nextCursorRowId)
-            check(p2.hits.isNotEmpty() && p2.hits.first().spineIndex > p1.hits.last().spineIndex)
-
-            // 3. Apostrophe & combining acute normalization on Android SQLite
-            val uaPage = BookSearchIndex.searchPage(db.readableDatabase, book, spine, emptyMap(), "п'ятнадцятого кава", ignoreCombiningAcute = true)
-            check(uaPage.hits.size == 4) { "Expected 4 UA hits, got ${uaPage.hits.size}" }
-
-            // 4. Chapter-read error must NOT advance indexed_chapters
-            val errId = "search-audit-err"
-            BookSearchIndex.clearBook(db.writableDatabase, errId)
-            val errProg = BookSearchIndex.indexBookIncremental(
-                db = db.writableDatabase, bookId = errId, contentSha256 = "sha-err", parserVersion = 4,
-                totalChapters = 5, cancelled = AtomicBoolean(false),
-                loadChapterBlocks = { ch -> if (ch == 2) throw IllegalStateException("corrupt") else listOf(ReaderBlock(0, BlockType.PARAGRAPH, "ok $ch")) },
+            val okProg = BookSearchIndex.indexBookIncremental(
+                db = db.writableDatabase, bookId = bookId, contentSha256 = book.contentSha256,
+                parserVersion = book.parserVersion, totalChapters = 4, cancelled = AtomicBoolean(false),
+                loadChapterBlocks = { idx -> when (idx) { 0 -> ch0; 1 -> ch1; 2 -> ch2; else -> emptyList() } },
             )
-            check(!errProg.complete && errProg.error != null && BookSearchIndex.getProgress(db.readableDatabase, errId, "sha-err", 4) == null)
+            check(okProg.complete && okProg.indexedChapters == 4 && okProg.error == null)
+
+            // 1. 41-row exact phrase repro
+            val phrasePage = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "foo bar", true, 40, 0L)
+            check(phrasePage.hits.size == 1 && phrasePage.hits[0].blockIndex == 40)
+
+            // 2. Exact stress vs relaxed stress (including past 205 false-positive candidates!)
+            val strictHits = BookSearchIndex.search(db.readableDatabase, book, spine, titles, "ка\u0301ва", ignoreCombiningAcute = false, limit = 50, offset = 0)
+            check(strictHits.size == 2 && strictHits[0].spineIndex == 1 && strictHits[1].spineIndex == 2 && strictHits[1].blockIndex == 205) {
+                "Expected 2 strict-stress hits (ch1 + ch2#205), got ${strictHits.size}"
+            }
+            val relaxedHits = BookSearchIndex.search(db.readableDatabase, book, spine, titles, "ка\u0301ва", ignoreCombiningAcute = true, limit = 5, offset = 0)
+            check(relaxedHits.size == 5)
+
+            // 3. Mid-block >8 hits pagination (12 hits paged by 5 -> 5 + 5 + 2)
+            val p1 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "маркер", true, 5, 0L, -1)
+            check(p1.hits.size == 5 && p1.hasMore)
+            val p2 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "маркер", true, 5, p1.nextCursorRowId, p1.nextCursorCharOffset)
+            check(p2.hits.size == 5 && p2.hasMore)
+            val p3 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "маркер", true, 5, p2.nextCursorRowId, p2.nextCursorCharOffset)
+            check(p3.hits.size == 2 && !p3.hasMore)
+
+            // 4. Substring "oo" pagination
+            val oo1 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "oo", true, 20, 0L, -1)
+            check(oo1.hits.size == 20 && oo1.hasMore)
+            val oo2 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "oo", true, 20, oo1.nextCursorRowId, oo1.nextCursorCharOffset)
+            check(oo2.hits.size == 20 && oo2.hasMore)
+            val oo3 = BookSearchIndex.searchPage(db.readableDatabase, book, spine, titles, "oo", true, 20, oo2.nextCursorRowId, oo2.nextCursorCharOffset)
+            check(oo3.hits.size == 1 && !oo3.hasMore)
         } finally {
             BookSearchIndex.clearBook(db.writableDatabase, bookId)
         }
@@ -65,46 +93,70 @@ internal object BookSearchInstrumentedTests {
 
     fun benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(context: Context) {
         val db = BookDatabase(context)
-        val bookId = "search-bench-6k"
-        val total = 6000
-        val epub = File(context.cacheDir, "synthetic-6k.epub")
-        BookSearchIndex.clearBook(db.writableDatabase, bookId)
+        val bookId = "test-6k-epub-${System.nanoTime()}"
+        val epubFile = File(context.cacheDir, "$bookId.epub")
+        val chapterCount = 6000
         try {
-            ZipOutputStream(epub.outputStream()).use { zos ->
-                val mime = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+            ZipOutputStream(FileOutputStream(epubFile)).use { zos ->
+                val mimeBytes = "application/epub+zip".toByteArray(Charsets.US_ASCII)
                 zos.putNextEntry(ZipEntry("mimetype").apply {
-                    method = ZipEntry.STORED; size = mime.size.toLong(); compressedSize = mime.size.toLong()
-                    crc = CRC32().apply { update(mime) }.value
+                    method = ZipEntry.STORED; size = mimeBytes.size.toLong(); compressedSize = mimeBytes.size.toLong()
+                    crc = CRC32().apply { update(mimeBytes) }.value
                 })
-                zos.write(mime); zos.closeEntry()
-                for (i in 0 until total) {
-                    zos.putNextEntry(ZipEntry("c$i.xhtml"))
-                    val body = if (i == 5997 || i == 12) "<p>Артефа\u0301кт знайдено у розділі $i.</p>" else "<p>Звичайний текст розділу $i.</p>"
-                    zos.write("<html><body>$body</body></html>".toByteArray(Charsets.UTF_8))
+                zos.write(mimeBytes); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("META-INF/container.xml"))
+                zos.write("""<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray())
+                zos.closeEntry()
+                val manifest = StringBuilder()
+                val spineXml = StringBuilder()
+                for (i in 0 until chapterCount) {
+                    manifest.append("""<item id="c$i" href="c$i.xhtml" media-type="application/xhtml+xml"/>""")
+                    spineXml.append("""<itemref idref="c$i"/>""")
+                }
+                zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
+                zos.write("""<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Synthetic 6000</dc:title><dc:creator>Benchmark</dc:creator></metadata><manifest>$manifest</manifest><spine>$spineXml</spine></package>""".toByteArray())
+                zos.closeEntry()
+                for (i in 0 until chapterCount) {
+                    zos.putNextEntry(ZipEntry("OEBPS/c$i.xhtml"))
+                    val body = if (i == 4999) "<p>Унікальний маяк пошуку в розділі п’ять тисяч.</p>"
+                    else if (i == 5999) "<p>Фінальний маяк пошуку в останньому розділі.</p>"
+                    else "<p>Звичайний абзац розділу $i для реального бенчмарку SQLite на Android.</p>"
+                    zos.write("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body>$body</body></html>".toByteArray())
                     zos.closeEntry()
                 }
             }
-            val spine = (0 until total).map { SpineItem(it, "s$it", "c$it.xhtml", "application/xhtml+xml") }
-            val book = BookRecord(bookId, epub.name, "6k Bench", "Test", chapterCount = total, contentSha256 = "sha-6k", parserVersion = 4)
-            val session = EpubSession(epub)
-            val tIndex0 = System.nanoTime()
-            val prog = BookSearchIndex.indexBookIncremental(
-                db = db.writableDatabase, bookId = bookId, contentSha256 = book.contentSha256,
-                parserVersion = book.parserVersion, totalChapters = total, cancelled = AtomicBoolean(false),
-                loadChapterBlocks = { ch -> session.borrowZip { z -> EpubStreamingParser.parseChapterBlocks(z, spine[ch]) } ?: error("zip closed") },
+            val importStart = System.nanoTime()
+            val parsed = ZipFile(epubFile).use { zip -> EpubStreamingParser.parseMetadata(zip) }
+            val importMs = (System.nanoTime() - importStart) / 1_000_000L
+            check(parsed.spine.size == chapterCount) { "Expected $chapterCount spine items, got ${parsed.spine.size}" }
+            val book = BookRecord(
+                id = bookId, title = parsed.title, author = parsed.author,
+                filePath = epubFile.absolutePath, fileSize = epubFile.length(), coverPath = null,
+                chapterCount = parsed.spine.size, lastChapter = 0, lastBlock = 0,
+                lastScrollOffset = 0, progressPercent = 0f,
+                contentSha256 = "sha-6k-$bookId", parserVersion = 4,
             )
-            val indexMs = (System.nanoTime() - tIndex0) / 1_000_000L
-            session.close()
-            check(prog.complete && prog.indexedChapters == total)
-
-            val tQuery0 = System.nanoTime()
-            val res = BookSearchIndex.searchPage(db.readableDatabase, book, spine, emptyMap(), "артефакт", ignoreCombiningAcute = true)
-            val queryMs = (System.nanoTime() - tQuery0) / 1_000_000L
-            check(res.hits.size == 2 && res.hits[0].spineIndex == 12 && res.hits[1].spineIndex == 5997)
-            android.util.Log.i("HolosBench", "AVD_6K_REAL_EPUB_SQLITE indexMs=$indexMs warmQueryMs=$queryMs hits=${res.hits.size}")
+            val titles = parsed.spine.indices.associateWith { "Ch ${it + 1}" }
+            val t0 = System.nanoTime()
+            ZipFile(epubFile).use { zip ->
+                val prog = BookSearchIndex.indexBookIncremental(
+                    db = db.writableDatabase, bookId = bookId, contentSha256 = book.contentSha256,
+                    parserVersion = book.parserVersion, totalChapters = parsed.spine.size,
+                    cancelled = AtomicBoolean(false),
+                    loadChapterBlocks = { idx -> EpubStreamingParser.parseChapterBlocks(zip, parsed.spine[idx]) },
+                )
+                check(prog.complete && prog.indexedChapters == chapterCount)
+            }
+            val indexMs = (System.nanoTime() - t0) / 1_000_000L
+            val q0 = System.nanoTime()
+            val page = BookSearchIndex.searchPage(db.readableDatabase, book, parsed.spine, titles, "маяк пошуку", true, 40, 0L, -1)
+            val warmQueryMs = (System.nanoTime() - q0) / 1_000_000L
+            val usedMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024 * 1024)
+            Log.i(TAG, "AVD_6K_REAL_VALID_EPUB importMs=$importMs indexMs=$indexMs warmQueryMs=$warmQueryMs hits=${page.hits.size} heapMb=$usedMb")
+            check(page.hits.size == 2 && page.hits[0].spineIndex == 4999 && page.hits[1].spineIndex == 5999)
         } finally {
             BookSearchIndex.clearBook(db.writableDatabase, bookId)
-            epub.delete()
+            epubFile.delete()
         }
     }
 }

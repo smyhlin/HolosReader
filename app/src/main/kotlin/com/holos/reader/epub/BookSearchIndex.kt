@@ -20,6 +20,7 @@ data class BookSearchPage(
     val hits: List<BookSearchHit>,
     val nextCursorRowId: Long,
     val hasMore: Boolean,
+    val nextCursorCharOffset: Int = -1,
 )
 
 data class BookSearchProgress(
@@ -39,8 +40,11 @@ object BookSearchIndex {
 
     const val BATCH_CHAPTERS = 50
     const val DEFAULT_PAGE_SIZE = 40
+    const val INDEX_REVISION = 2
     private const val CANDIDATE_BATCH = 200
     private val bookLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    private fun versionKey(parserVersion: Int): Int = parserVersion * 100 + INDEX_REVISION
 
     private fun lockFor(bookId: String): ReentrantLock =
         bookLocks.computeIfAbsent(bookId) { ReentrantLock() }
@@ -83,12 +87,25 @@ object BookSearchIndex {
     }
 
     fun clearBook(db: SQLiteDatabase, bookId: String) {
-        db.delete("book_search_meta", "book_id=?", arrayOf(bookId))
-        db.delete("book_search_blocks", "book_id=?", arrayOf(bookId))
-        try { db.delete("book_search_fts", "book_id=?", arrayOf(bookId)) } catch (_: Exception) {}
+        val lock = lockFor(bookId)
+        lock.lock()
+        try {
+            db.beginTransaction()
+            try {
+                db.delete("book_search_meta", "book_id=?", arrayOf(bookId))
+                db.delete("book_search_blocks", "book_id=?", arrayOf(bookId))
+                try { db.delete("book_search_fts", "book_id=?", arrayOf(bookId)) } catch (_: Exception) {}
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } finally {
+            lock.unlock()
+        }
     }
 
     fun getProgress(db: SQLiteDatabase, bookId: String, contentSha256: String?, parserVersion: Int): BookSearchProgress? {
+        val expectedVersion = versionKey(parserVersion)
         db.rawQuery(
             "SELECT content_sha256, parser_version, indexed_chapters, total_chapters, complete FROM book_search_meta WHERE book_id=?",
             arrayOf(bookId),
@@ -96,7 +113,7 @@ object BookSearchIndex {
             if (!c.moveToFirst()) return null
             val sha = c.getString(0)
             val pv = c.getInt(1)
-            if (pv != parserVersion || (contentSha256 != null && sha != contentSha256)) return null
+            if (pv != expectedVersion || (contentSha256 != null && sha != contentSha256)) return null
             return BookSearchProgress(c.getInt(2), c.getInt(3), c.getInt(4) == 1)
         }
     }
@@ -119,12 +136,14 @@ object BookSearchIndex {
                 onProgress(existing)
                 return existing
             }
-            var ch = if (existing == null || existing.totalChapters != totalChapters) {
+            var committedCh = if (existing == null || existing.totalChapters != totalChapters) {
                 clearBook(db, bookId)
                 0
             } else existing.indexedChapters
+            val version = versionKey(parserVersion)
 
-            while (ch < totalChapters && !cancelled.get()) {
+            while (committedCh < totalChapters && !cancelled.get()) {
+                var ch = committedCh
                 val batchEnd = (ch + BATCH_CHAPTERS).coerceAtMost(totalChapters)
                 db.beginTransaction()
                 try {
@@ -133,7 +152,6 @@ object BookSearchIndex {
                     )
                     try {
                         while (ch < batchEnd && !cancelled.get()) {
-                            // Propagate chapter load errors rather than silently advancing progress over unreadable chapters.
                             val blocks = loadChapterBlocks(ch)
                             for (b in blocks) {
                                 if (b.text.isBlank()) continue
@@ -158,7 +176,7 @@ object BookSearchIndex {
                         ContentValues().apply {
                             put("book_id", bookId)
                             put("content_sha256", contentSha256)
-                            put("parser_version", parserVersion)
+                            put("parser_version", version)
                             put("indexed_chapters", ch)
                             put("total_chapters", totalChapters)
                             put("complete", if (done) 1 else 0)
@@ -167,16 +185,17 @@ object BookSearchIndex {
                         SQLiteDatabase.CONFLICT_REPLACE,
                     )
                     db.setTransactionSuccessful()
+                    committedCh = ch
                 } catch (e: Exception) {
-                    val errProg = BookSearchProgress(ch, totalChapters, false, error = e.message ?: "index_error")
+                    val errProg = BookSearchProgress(committedCh, totalChapters, false, error = e.message ?: "index_error")
                     onProgress(errProg)
                     return errProg
                 } finally {
                     db.endTransaction()
                 }
-                onProgress(BookSearchProgress(ch, totalChapters, ch >= totalChapters))
+                onProgress(BookSearchProgress(committedCh, totalChapters, committedCh >= totalChapters))
             }
-            return BookSearchProgress(ch, totalChapters, ch >= totalChapters)
+            return BookSearchProgress(committedCh, totalChapters, committedCh >= totalChapters)
         } finally {
             lock.unlock()
         }
@@ -195,23 +214,33 @@ object BookSearchIndex {
         ignoreCombiningAcute: Boolean = true,
         limit: Int = DEFAULT_PAGE_SIZE,
         afterRowId: Long = 0L,
+        afterCharOffset: Int = -1,
     ): BookSearchPage {
-        val normQuery = BookSearchNormalizer.normalizeQuery(query, ignoreCombiningAcute)
-        if (normQuery.length < 2) return BookSearchPage(emptyList(), afterRowId, false)
+        val sqlQuery = BookSearchNormalizer.normalizeQuery(query, ignoreCombiningAcute = true)
+        if (sqlQuery.length < 2) return BookSearchPage(emptyList(), afterRowId, false, afterCharOffset)
 
-        val escaped = normQuery.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        val escaped = sqlQuery.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         val likeArg = "%$escaped%"
         val hits = ArrayList<BookSearchHit>(limit)
-        var cursorId = afterRowId
+        var scanRowId = afterRowId
+        var scanCharOffset = afterCharOffset
+        var lastHitRowId = afterRowId
+        var lastHitCharOffset = afterCharOffset
         var hasMore = false
 
-        while (hits.size < limit) {
+        while (!hasMore) {
             var fetched = 0
-            db.rawQuery(
+            val includeSameRow = scanCharOffset >= 0
+            val sql = if (includeSameRow) {
                 "SELECT id, spine_idx, block_idx, raw_text FROM book_search_blocks " +
-                    "WHERE book_id = ? AND id > ? AND norm_text LIKE ? ESCAPE '\\' " +
-                    "ORDER BY id ASC LIMIT ?",
-                arrayOf(book.id, cursorId.toString(), likeArg, CANDIDATE_BATCH.toString()),
+                    "WHERE book_id = ? AND id >= ? AND norm_text LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT ?"
+            } else {
+                "SELECT id, spine_idx, block_idx, raw_text FROM book_search_blocks " +
+                    "WHERE book_id = ? AND id > ? AND norm_text LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT ?"
+            }
+            db.rawQuery(
+                sql,
+                arrayOf(book.id, scanRowId.toString(), likeArg, CANDIDATE_BATCH.toString()),
             ).use { c ->
                 while (c.moveToNext()) {
                     fetched++
@@ -219,18 +248,20 @@ object BookSearchIndex {
                     val spineIdx = c.getInt(1)
                     val blockIdx = c.getInt(2)
                     val rawText = c.getString(3)
-                    val ranges = BookSearchNormalizer.findAllMatches(rawText, query, ignoreCombiningAcute, maxMatches = 8)
+                    val minOffset = if (rowId == scanRowId) scanCharOffset else -1
+                    val ranges = BookSearchNormalizer.findAllMatches(rawText, query, ignoreCombiningAcute, maxMatches = Int.MAX_VALUE)
+                        .filter { it.first > minOffset }
                     if (ranges.isEmpty()) {
-                        cursorId = rowId
+                        scanRowId = rowId
+                        scanCharOffset = -1
                         continue
                     }
-                    if (hits.size >= limit) {
-                        hasMore = true
-                        break
-                    }
-                    cursorId = rowId
                     val block = ReaderBlock(blockIdx, BlockType.PARAGRAPH, rawText)
                     for (range in ranges) {
+                        if (hits.size >= limit) {
+                            hasMore = true
+                            break
+                        }
                         val start = range.first
                         val end = range.last + 1
                         val locator = PublicationLocatorResolver.capture(
@@ -254,12 +285,19 @@ object BookSearchIndex {
                                 locator = locator,
                             ),
                         )
+                        lastHitRowId = rowId
+                        lastHitCharOffset = start
                     }
+                    if (hasMore) break
+                    scanRowId = rowId
+                    scanCharOffset = -1
                 }
             }
             if (hasMore || fetched < CANDIDATE_BATCH) break
         }
-        return BookSearchPage(hits, cursorId, hasMore)
+        val nextRow = if (hits.isNotEmpty()) lastHitRowId else scanRowId
+        val nextOff = if (hits.isNotEmpty()) lastHitCharOffset else scanCharOffset
+        return BookSearchPage(hits, nextRow, hasMore, nextOff)
     }
 
     fun search(
@@ -271,5 +309,18 @@ object BookSearchIndex {
         ignoreCombiningAcute: Boolean = true,
         limit: Int = DEFAULT_PAGE_SIZE,
         offset: Int = 0,
-    ): List<BookSearchHit> = searchPage(db, book, spine, chapterTitles, query, ignoreCombiningAcute, limit, afterRowId = 0L).hits
+    ): List<BookSearchHit> {
+        val target = offset + limit
+        val collected = ArrayList<BookSearchHit>(target)
+        var rowId = 0L
+        var charOff = -1
+        while (collected.size < target) {
+            val page = searchPage(db, book, spine, chapterTitles, query, ignoreCombiningAcute, limit = target - collected.size, afterRowId = rowId, afterCharOffset = charOff)
+            collected.addAll(page.hits)
+            if (!page.hasMore || page.hits.isEmpty()) break
+            rowId = page.nextCursorRowId
+            charOff = page.nextCursorCharOffset
+        }
+        return if (offset >= collected.size) emptyList() else collected.subList(offset, minOf(collected.size, target))
+    }
 }
