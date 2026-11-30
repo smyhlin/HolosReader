@@ -87,7 +87,8 @@ object BookSearchIndex {
                 indexed_chapters INTEGER NOT NULL DEFAULT 0,
                 total_chapters INTEGER NOT NULL DEFAULT 0,
                 complete INTEGER NOT NULL DEFAULT 0,
-                uses_fts INTEGER NOT NULL DEFAULT 1
+                uses_fts INTEGER NOT NULL DEFAULT 1,
+                missing_chapters INTEGER NOT NULL DEFAULT 0
             )
         """)
         runCatching { db.execSQL("ALTER TABLE book_search_meta ADD COLUMN missing_chapters INTEGER NOT NULL DEFAULT 0") }
@@ -136,7 +137,14 @@ object BookSearchIndex {
         try { db.delete("book_search_fts", "book_id=?", args) } catch (_: Exception) {}
     }
 
+    private fun ensureMissingChaptersColumn(db: SQLiteDatabase) {
+        if (!db.isReadOnly) {
+            runCatching { db.execSQL("ALTER TABLE book_search_meta ADD COLUMN missing_chapters INTEGER NOT NULL DEFAULT 0") }
+        }
+    }
+
     fun getProgress(db: SQLiteDatabase, bookId: String, contentSha256: String?, parserVersion: Int): BookSearchProgress? {
+        ensureMissingChaptersColumn(db)
         val expectedVersion = versionKey(parserVersion)
         db.rawQuery(
             "SELECT content_sha256, parser_version, indexed_chapters, total_chapters, complete, missing_chapters FROM book_search_meta WHERE book_id=?",
