@@ -96,4 +96,44 @@ class PublicationLocatorTest {
         val relocated = PublicationLocatorResolver.resolve(loc, "book-1", "sha-1", spine) { blocks }
         assertEquals(LocatorResolution.Relocated(0, 0, 0, 15, "unique_quote_match"), relocated)
     }
+
+    @Test
+    fun `resolve respects hrefOccurrence when spine shift places another occurrence at original spineIndex`() {
+        val spineV1 = listOf(
+            SpineItem(0, "s0", "ch1.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "interlude.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s2", "interlude.xhtml", "application/xhtml+xml"),
+        )
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Синтетичний абзац інтерлюдії."))
+        val loc = PublicationLocatorResolver.capture(
+            publicationId = "pub-dup",
+            contentSha256 = "sha-v1",
+            spine = spineV1,
+            spineIndex = 2,
+            blocks = blocks,
+            blockIndex = 0,
+            startOffset = 0,
+            endOffset = 11,
+        )
+        assertEquals(1, loc.hrefOccurrence)
+
+        // Revision v2 inserts a prologue at index 0, shifting occurrence 0 to index 2 and occurrence 1 to index 3.
+        val spineV2 = listOf(
+            SpineItem(0, "s_pre", "prologue.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s0", "ch1.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s1", "interlude.xhtml", "application/xhtml+xml"),
+            SpineItem(3, "s2", "interlude.xhtml", "application/xhtml+xml"),
+        )
+        val res = PublicationLocatorResolver.resolve(
+            locator = loc,
+            currentPublicationId = "pub-dup",
+            currentContentSha256 = "sha-v2",
+            spine = spineV2,
+            chapterBlocksProvider = { blocks },
+        )
+        val relocated = res as? LocatorResolution.Relocated
+            ?: error("Expected Relocated to occurrence 1 at spineIndex 3, got $res")
+        assertEquals(3, relocated.spineIndex)
+        assertEquals("spine_shifted", relocated.reason)
+    }
 }

@@ -281,7 +281,10 @@ object PublicationLocatorResolver {
         if (!samePub) return LocatorResolution.Unresolved("publication_mismatch")
 
         val exactSpine = spine.getOrNull(locator.spineIndex)?.takeIf {
-            locator.spineHref.isEmpty() || it.href == locator.spineHref
+            locator.spineHref.isEmpty() || (
+                it.href == locator.spineHref &&
+                    spine.take(locator.spineIndex).count { item -> item.href == locator.spineHref } == locator.hrefOccurrence
+                )
         }
         val resolvedSpineIndex: Int
         val spineRelocated: Boolean
