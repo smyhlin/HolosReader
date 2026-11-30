@@ -100,7 +100,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 chapter_idx INTEGER NOT NULL,
                 block_idx INTEGER NOT NULL,
                 excerpt TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                locator_json TEXT
             )
         """)
         db.execSQL("CREATE INDEX idx_bm_book ON bookmarks(book_id)")
@@ -191,6 +192,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 8) {
             ensureBookColumn(db, bookCols, "web_content_sha256", "TEXT")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_books_web_content ON books(web_content_sha256)")
+        }
+        if (oldVersion < 9) {
+            val bmCols = existingColumns(db, "bookmarks")
+            if ("locator_json" !in bmCols) {
+                db.execSQL("ALTER TABLE bookmarks ADD COLUMN locator_json TEXT")
+            }
         }
     }
 
@@ -1119,7 +1126,13 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("bookmarks", "id=?", arrayOf(bookmarkId.toString()))
     }
 
-    fun addBookmark(bookId: String, chapterIndex: Int, blockIndex: Int, excerpt: String) {
+    fun addBookmark(
+        bookId: String,
+        chapterIndex: Int,
+        blockIndex: Int,
+        excerpt: String,
+        locatorJson: String? = null,
+    ) {
         if (findBookmarkId(bookId, chapterIndex, blockIndex) != null) return
         writableDatabase.insert("bookmarks", null, ContentValues().apply {
             put("book_id", bookId)
@@ -1127,17 +1140,18 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             put("block_idx", blockIndex)
             put("excerpt", excerpt.take(120))
             put("created_at", System.currentTimeMillis())
+            if (locatorJson != null) put("locator_json", locatorJson)
         })
     }
 
     fun listBookmarks(bookId: String): List<BookmarkRecord> {
         val out = mutableListOf<BookmarkRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, book_id, chapter_idx, block_idx, excerpt, created_at FROM bookmarks WHERE book_id=? ORDER BY created_at DESC",
+            "SELECT id, book_id, chapter_idx, block_idx, excerpt, created_at, locator_json FROM bookmarks WHERE book_id=? ORDER BY created_at DESC",
             arrayOf(bookId)
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(BookmarkRecord(c.getLong(0), c.getString(1), c.getInt(2), c.getInt(3), c.getString(4), c.getLong(5)))
+                out.add(BookmarkRecord(c.getLong(0), c.getString(1), c.getInt(2), c.getInt(3), c.getString(4), c.getLong(5), c.getString(6)))
             }
         }
         return out
@@ -1179,7 +1193,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 8
+        private const val DB_VERSION = 9
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

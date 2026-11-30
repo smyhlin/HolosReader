@@ -77,6 +77,7 @@ data class BookmarkRecord(
     val blockIndex: Int,
     val excerpt: String,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val locatorJson: String? = null,
 )
 
 enum class SpanStyle {
