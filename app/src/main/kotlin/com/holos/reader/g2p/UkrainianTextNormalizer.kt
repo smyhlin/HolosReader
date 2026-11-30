@@ -194,6 +194,9 @@ object UkrainianTextNormalizer {
         Regex("\\bRPG\\b") to "ар-пі-джі",
         Regex("\\bVR\\b") to "ві-ар",
         Regex("\\bAI\\b") to "ей-ай",
+        Regex("\\bPDF\\b") to "пі-ді-еф",
+        Regex("\\bGPS\\b") to "джі-пі-ес",
+        Regex("\\bUSB\\b") to "ю-ес-бі",
     )
 
     // Standalone Unicode/ASCII symbols frequently used in light novels & system windows

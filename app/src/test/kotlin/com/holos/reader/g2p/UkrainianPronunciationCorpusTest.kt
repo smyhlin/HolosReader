@@ -87,6 +87,13 @@ class UkrainianPronunciationCorpusTest {
         assertTrue(v7.cacheKeyHex().length == 24)
     }
 
+
+    @Test
+    fun speaksTargetedLatinAbbreviationsInUkrainianHolosPath() {
+        checkBoth("Файл PDF через USB.", "Файл пі-ді-еф через ю-ес-бі.")
+        checkBoth("Навігатор GPS та AI.", "Навігатор джі-пі-ес та ей-ай.")
+    }
+
     private fun checkBoth(input: String, expected: String) {
         val local = UkrainianTextNormalizer.normalize(input)
         assertEquals("local: $input", expected, local)
