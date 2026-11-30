@@ -143,10 +143,12 @@ internal class ReaderChapterCache(
     val flashSr: ReaderFlashSrProfile? = null,
     private val pronunciationRevision: String? = null,
     val emotionPacing: ReaderEmotionProfile? = null,
+    private val legacyAdaptiveFingerprint: String? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
     private val legacyPrefix: String
+    private val legacyAdaptivePrefixes: List<String>
     private val ids: List<Int>
 
     init {
@@ -156,7 +158,7 @@ internal class ReaderChapterCache(
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
         ids = spoken.map { it.index }
-        fun cachePrefix(prepared: Boolean): String {
+        fun cachePrefix(prepared: Boolean, adaptiveFingerprint: String? = adaptivePlan?.cacheFingerprint): String {
             val hash = MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
@@ -168,7 +170,7 @@ internal class ReaderChapterCache(
                 add(READER_PREPARED_TEXT_MODE)
                 add(READER_PREPARATION_REVISION)
                 pronunciationRevision?.let { add("pronunciation"); add(it) }
-                adaptivePlan?.let { add("adaptive-v1"); add(it.cacheFingerprint) }
+                adaptiveFingerprint?.let { add("adaptive-v1"); add(it) }
                 flashSr?.let { add("flashsr-v1"); add(it.encode()) }
                 emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
             }
@@ -182,6 +184,12 @@ internal class ReaderChapterCache(
         }
         prefix = cachePrefix(prepared = true)
         legacyPrefix = cachePrefix(prepared = false)
+        legacyAdaptivePrefixes = if (adaptivePlan == null) emptyList() else buildList {
+            add(cachePrefix(prepared = true, adaptiveFingerprint = adaptivePlan.legacyCacheFingerprint))
+            if (legacyAdaptiveFingerprint != null && legacyAdaptiveFingerprint != adaptivePlan.legacyCacheFingerprint) {
+                add(cachePrefix(prepared = true, adaptiveFingerprint = legacyAdaptiveFingerprint))
+            }
+        }
     }
 
     fun find(): File? {
@@ -193,7 +201,9 @@ internal class ReaderChapterCache(
             .map { File(directory, it.name.removeSuffix(".ready")) }
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix) ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
+        return findWithPrefix(prefix)
+            ?: legacyAdaptivePrefixes.firstNotNullOfOrNull(::findWithPrefix)
+            ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {

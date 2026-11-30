@@ -231,6 +231,22 @@ internal class ReaderServerSettings(context: Context) {
         return current.takeIf { it.copy(offlineRecipe = approved.offlineRecipe) == approved }
     }
 
+    /** Prior approved plan's pre-#230 legacy cache fingerprint when only the aggregate catalog recipe changed. */
+    fun legacyAdaptiveFingerprint(expected: Endpoint): String? {
+        val current = remoteVoicePlan(expected) ?: return null
+        val approved = ReaderAdaptivePlan.decode(prefs.getString("adaptive_remote_approved_plan", null)) ?: return null
+        return legacyAdaptiveFingerprintFor(approved, current)
+    }
+
+    companion object {
+        internal fun legacyAdaptiveFingerprintFor(
+            approved: ReaderAdaptivePlan,
+            current: ReaderAdaptivePlan,
+        ): String? = approved.legacyCacheFingerprint.takeIf {
+            current.copy(offlineRecipe = approved.offlineRecipe) == approved && it != current.legacyCacheFingerprint
+        }
+    }
+
     private fun approvedFlashSr(): ReaderFlashSrProfile? =
         ReaderFlashSrProfile.decode(prefs.getString("flashsr_remote_approved", null))
 
