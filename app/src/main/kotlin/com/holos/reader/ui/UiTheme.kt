@@ -325,6 +325,7 @@ object UiTheme {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = d(48)
                 setPadding(d(8), d(12), d(8), d(12))
                 val out = TypedValue()
                 if (item.enabled && activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
