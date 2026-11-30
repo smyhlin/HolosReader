@@ -283,6 +283,24 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getInt("reading_inactivity_timeout_sec", 300).coerceIn(30, 1800)
         set(v) = prefs.edit().putInt("reading_inactivity_timeout_sec", v.coerceIn(30, 1800)).apply()
 
+    var reduceMotionEnabled: Boolean
+        get() = prefs.getBoolean("reduce_motion_enabled", false)
+        set(v) = prefs.edit().putBoolean("reduce_motion_enabled", v).apply()
+
+    fun shouldReduceMotion(context: Context): Boolean {
+        if (reduceMotionEnabled) return true
+        val scale = try {
+            android.provider.Settings.Global.getFloat(
+                context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            )
+        } catch (_: Exception) {
+            1f
+        }
+        return scale <= 0f
+    }
+
     var chapterPullStyle: String
         get() = prefs.getString("chapter_pull_style", "ELASTIC_CAPSULE_BADGE") ?: "ELASTIC_CAPSULE_BADGE"
         set(v) = prefs.edit().putString("chapter_pull_style", v).apply()
