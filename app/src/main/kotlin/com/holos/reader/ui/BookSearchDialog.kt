@@ -241,6 +241,9 @@ object BookSearchDialog {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 currentQuery = s?.toString().orEmpty()
+                queryGeneration.incrementAndGet()
+                nextCursorRowId = 0L
+                nextCursorCharOffset = -1
                 hasMore = false
                 cursorQuery = ""
                 loadMoreBtn.visibility = View.GONE
