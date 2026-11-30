@@ -372,6 +372,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     cachePlan.takeIf { cacheFlash == null }, cacheFlash,
                     contextualPronunciationRevision(pronunciations?.revision, cacheStress),
                     emotionPacing = cacheEmotion?.takeIf { it.paragraphPacing },
+                    legacyAdaptiveFingerprint = if (privateCache == null && cacheFlash == null) {
+                        remoteSettings.legacyAdaptiveFingerprint(remote)
+                    } else null,
                 ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {

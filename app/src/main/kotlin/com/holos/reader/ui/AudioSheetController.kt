@@ -468,7 +468,8 @@ class AudioSheetController(
             val renderSpeed = prefs.speechSpeed
             val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
             val primary = server.overview()?.voice?.name
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -485,7 +486,8 @@ class AudioSheetController(
                             ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
-                                emotionPacing = emotion?.takeIf { it.paragraphPacing }).find() != null
+                                emotionPacing = emotion?.takeIf { it.paragraphPacing },
+                                legacyAdaptiveFingerprint = legacyAdaptiveFp).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null

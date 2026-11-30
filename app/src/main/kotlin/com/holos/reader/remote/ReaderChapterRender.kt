@@ -143,11 +143,12 @@ internal class ReaderChapterCache(
     val flashSr: ReaderFlashSrProfile? = null,
     private val pronunciationRevision: String? = null,
     val emotionPacing: ReaderEmotionProfile? = null,
+    private val legacyAdaptiveFingerprint: String? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
     private val legacyPrefix: String
-    private val legacyAdaptivePrefix: String?
+    private val legacyAdaptivePrefixes: List<String>
     private val ids: List<Int>
 
     init {
@@ -183,7 +184,12 @@ internal class ReaderChapterCache(
         }
         prefix = cachePrefix(prepared = true)
         legacyPrefix = cachePrefix(prepared = false)
-        legacyAdaptivePrefix = adaptivePlan?.let { cachePrefix(prepared = true, adaptiveFingerprint = it.legacyCacheFingerprint) }
+        legacyAdaptivePrefixes = if (adaptivePlan == null) emptyList() else buildList {
+            add(cachePrefix(prepared = true, adaptiveFingerprint = adaptivePlan.legacyCacheFingerprint))
+            if (legacyAdaptiveFingerprint != null && legacyAdaptiveFingerprint != adaptivePlan.legacyCacheFingerprint) {
+                add(cachePrefix(prepared = true, adaptiveFingerprint = legacyAdaptiveFingerprint))
+            }
+        }
     }
 
     fun find(): File? {
@@ -196,7 +202,7 @@ internal class ReaderChapterCache(
             .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
         // Previously downloaded audio remains playable on the device without a network request.
         return findWithPrefix(prefix)
-            ?: legacyAdaptivePrefix?.let(::findWithPrefix)
+            ?: legacyAdaptivePrefixes.firstNotNullOfOrNull(::findWithPrefix)
             ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
     }
 
