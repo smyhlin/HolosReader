@@ -117,10 +117,14 @@ object EpubStreamingParser {
 
             // Parse TOC (EPUB 3 nav -> EPUB 2 NCX -> spine fallback)
             var toc: List<TocEntry> = emptyList()
+            var pageList: List<PrintPageEntry> = emptyList()
+            var landmarks: List<LandmarkEntry> = emptyList()
             if (navHref != null) {
                 val navPath = resolvePath(opfDir, navHref!!)
                 readEntryText(zip, navPath)?.let { navHtml ->
                     toc = parseEpub3NavFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
+                    pageList = parseEpub3PageListFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
+                    landmarks = parseEpub3LandmarksFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
                 }
             }
             if (toc.isEmpty() && ncxHref != null) {
@@ -141,6 +145,8 @@ object EpubStreamingParser {
                 coverEntryPath = coverPath,
                 spine = spine,
                 toc = toc,
+                pageList = pageList,
+                landmarks = landmarks,
             )
         }
     }
@@ -694,6 +700,57 @@ object EpubStreamingParser {
             }
         }
         return result
+    }
+
+    private val RE_NAV_PAGELIST_OPEN = Regex("""<nav\b[^>]*\bepub:type\s*=\s*["'][^"']*\bpage-list\b[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE)
+    private val RE_NAV_LANDMARKS_OPEN = Regex("""<nav\b[^>]*\bepub:type\s*=\s*["'][^"']*\blandmarks\b[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE)
+
+    private fun parseEpub3PageListFast(
+        navHtml: String,
+        navPath: String,
+        spineIndexByHref: Map<String, Int>,
+        spineIndexByHrefLower: Map<String, Int>,
+    ): List<PrintPageEntry> {
+        val mOpen = RE_NAV_PAGELIST_OPEN.find(navHtml) ?: return emptyList()
+        val end = navHtml.indexOf("</nav>", mOpen.range.last + 1, ignoreCase = true).let { if (it > mOpen.range.first) it else navHtml.length }
+        val section = navHtml.substring(mOpen.range.first, end)
+        val out = ArrayList<PrintPageEntry>()
+        for (m in RE_NAV_OL_TOKEN.findAll(section)) {
+            if (m.value.startsWith("<ol", true) || m.value.startsWith("</ol", true)) continue
+            val (rawPath, fragment) = fastAttr(m.groupValues[1], "href")?.let { splitRawHref(it) } ?: continue
+            val label = parseInlineRichText(m.groupValues[2]).first.trim()
+            if (label.isEmpty() || (rawPath.isEmpty() && fragment == null)) continue
+            val resolved = if (rawPath.isEmpty()) navPath else resolvePath(parentDir(navPath), rawPath)
+            val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
+            val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
+            out.add(PrintPageEntry(label, fullHref, spineIdx, fragment))
+        }
+        return out
+    }
+
+    private fun parseEpub3LandmarksFast(
+        navHtml: String,
+        navPath: String,
+        spineIndexByHref: Map<String, Int>,
+        spineIndexByHrefLower: Map<String, Int>,
+    ): List<LandmarkEntry> {
+        val mOpen = RE_NAV_LANDMARKS_OPEN.find(navHtml) ?: return emptyList()
+        val end = navHtml.indexOf("</nav>", mOpen.range.last + 1, ignoreCase = true).let { if (it > mOpen.range.first) it else navHtml.length }
+        val section = navHtml.substring(mOpen.range.first, end)
+        val out = ArrayList<LandmarkEntry>()
+        for (m in RE_NAV_OL_TOKEN.findAll(section)) {
+            if (m.value.startsWith("<ol", true) || m.value.startsWith("</ol", true)) continue
+            val attrs = m.groupValues[1]
+            val (rawPath, fragment) = fastAttr(attrs, "href")?.let { splitRawHref(it) } ?: continue
+            val title = parseInlineRichText(m.groupValues[2]).first.trim()
+            val epubType = fastAttr(attrs, "epub:type")?.trim().orEmpty()
+            if (title.isEmpty() || (rawPath.isEmpty() && fragment == null)) continue
+            val resolved = if (rawPath.isEmpty()) navPath else resolvePath(parentDir(navPath), rawPath)
+            val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
+            val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
+            out.add(LandmarkEntry(epubType, title, fullHref, spineIdx, fragment))
+        }
+        return out
     }
 
     private fun parseNcxFast(

@@ -59,6 +59,21 @@ data class SpineItem(
     val linear: Boolean = true,
 )
 
+data class PrintPageEntry(
+    val label: String,
+    val href: String,
+    val spineIndex: Int,
+    val fragment: String? = null,
+)
+
+data class LandmarkEntry(
+    val type: String,
+    val title: String,
+    val href: String,
+    val spineIndex: Int,
+    val fragment: String? = null,
+)
+
 data class TocEntry(
     val title: String,
     val href: String,
@@ -130,6 +145,8 @@ data class ParsedEpubMeta(
     val coverEntryPath: String?,
     val spine: List<SpineItem>,
     val toc: List<TocEntry>,
+    val pageList: List<PrintPageEntry> = emptyList(),
+    val landmarks: List<LandmarkEntry> = emptyList(),
 )
 
 data class ParsedChapter(
