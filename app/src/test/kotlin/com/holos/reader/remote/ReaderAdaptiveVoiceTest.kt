@@ -149,4 +149,24 @@ class ReaderAdaptiveVoiceTest {
         }
     }
 
+
+    @Test
+    fun `cache fingerprint ignores unrelated catalog aggregate changes but invalidates on selected recipe or rate change`() {
+        val planCatalogA = ReaderAdaptivePlan(
+            voiceIds = listOf("holos-uk", "holos-uk-f1", "holos-uk-m1"),
+            liveRecipes = listOf("holos-r4", "holos-f1-r4", "holos-m1-r4"),
+            offlineRecipes = listOf("holos-r4", "holos-f1-r4", "holos-m1-r4"),
+            offlineRecipe = "holos-adaptive-catalog-a",
+            liveRate = 24_000,
+            offlineRate = 24_000,
+        )
+        val planCatalogB = planCatalogA.copy(offlineRecipe = "holos-adaptive-catalog-b-with-extra-family")
+        val planChangedRoleRecipe = planCatalogA.copy(offlineRecipes = listOf("holos-r5", "holos-f1-r4", "holos-m1-r4"))
+        val planChangedRate = planCatalogA.copy(offlineRate = 48_000)
+
+        assertEquals(planCatalogA.cacheFingerprint, planCatalogB.cacheFingerprint)
+        assertNotEquals(planCatalogA.legacyCacheFingerprint, planCatalogB.legacyCacheFingerprint)
+        assertNotEquals(planCatalogA.cacheFingerprint, planChangedRoleRecipe.cacheFingerprint)
+        assertNotEquals(planCatalogA.cacheFingerprint, planChangedRate.cacheFingerprint)
+    }
 }

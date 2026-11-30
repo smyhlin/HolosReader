@@ -84,7 +84,16 @@ internal data class ReaderAdaptivePlan(
     fun encode() = (voiceIds + liveRecipes + offlineRecipes + listOf(offlineRecipe, liveRate.toString(), offlineRate.toString()))
         .joinToString("\t")
 
-    val cacheFingerprint: String get() = MessageDigest.getInstance("SHA-256").digest(encode().toByteArray(Charsets.US_ASCII)).readerHex()
+    /** Offline playback identity bound only to selected per-role voices, recipes and output rate (independent of unrelated catalog additions). */
+    private fun encodePlaybackIdentity() = (voiceIds + offlineRecipes + listOf(offlineRate.toString()))
+        .joinToString("\t")
+
+    val cacheFingerprint: String
+        get() = MessageDigest.getInstance("SHA-256").digest(encodePlaybackIdentity().toByteArray(Charsets.US_ASCII)).readerHex()
+
+    /** Legacy fingerprint including aggregate catalog offlineRecipe for backward-compatible lookup of already-downloaded WAVs. */
+    val legacyCacheFingerprint: String
+        get() = MessageDigest.getInstance("SHA-256").digest(encode().toByteArray(Charsets.US_ASCII)).readerHex()
 
     fun catalog(caps: ReaderCapabilities, flash: Boolean): ReaderAdaptiveCatalog? =
         (if (flash) listOf(caps.adaptiveFlashSr, caps.mixedFlashVoices) else listOf(caps.adaptive, caps.mixedVoices))
