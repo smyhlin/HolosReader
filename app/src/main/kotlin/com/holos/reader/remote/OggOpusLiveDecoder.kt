@@ -280,13 +280,15 @@ internal object OggOpusLiveDecoder {
                             finalGranulePos = ev.pageGranulePos
                             targetPresentation48k = OggOpusHeaderParser.presentationFrames48k(ev.pageGranulePos, head.preSkip48k)
                         }
-                        queuePacket(mc, ev.payload, eos = ev.isEosPage && ev.isLastOnPage)
+                        queuePacket(mc, ev.payload, eos = false)
                     }
                 }
             }
             val mc = codec ?: throw IOException("Empty Ogg Opus stream")
             val head = headInfo ?: throw IOException("Missing OpusHead")
             if (!sawTags || finalGranulePos < 0L) throw IOException("Incomplete Ogg Opus stream")
+            // Signal EOS via a dedicated 0-byte input buffer for Codec2 (API 31+ c2.android.opus.decoder) compatibility.
+            queuePacket(mc, ByteArray(0), eos = true)
             drainOutput(mc, untilEos = true)
             if (targetSampleRate == 24000 && hasCarry) {
                 emittedTarget += 1
