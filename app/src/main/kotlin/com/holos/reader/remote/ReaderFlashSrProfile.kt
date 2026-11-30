@@ -18,7 +18,12 @@ internal data class ReaderFlashSrProfile(val voice: String, val liveRecipe: Stri
     }
 
     fun encode(): String = combinedPlan?.let { "combined-v1\t" + it.encode() } ?: listOf(voice, liveRecipe, offlineRecipe).joinToString("\t")
-    fun liveDescriptor(): ReaderVoice = ReaderVoice(voice, liveRecipe, "remote", READER_FLASH_SR_RATE, true)
+    fun liveDescriptor(capabilities: ReaderCapabilities): ReaderVoice {
+        val advertised = if (combinedPlan == null) capabilities.flashSrLiveVoice
+            else combinedPlan.catalog(capabilities, flash = true)?.live?.get(voice)
+        return advertised?.takeIf { it.voice == voice && it.recipe == liveRecipe && it.sampleRate == READER_FLASH_SR_RATE }
+            ?: ReaderVoice(voice, liveRecipe, "remote", READER_FLASH_SR_RATE, true)
+    }
 
     fun verify(capabilities: ReaderCapabilities) {
         if (combinedPlan != null) {

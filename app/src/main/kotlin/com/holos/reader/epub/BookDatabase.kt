@@ -1168,19 +1168,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun deleteBooks(bookIds: Collection<String>) = synchronized(importIndexLock) {
         val records = bookIds.mapNotNull { getBook(it) }
         val db = writableDatabase
-        db.beginTransaction()
-        try {
-            for (id in bookIds) {
-                db.delete("bookmarks", "book_id=?", arrayOf(id))
-                BookSearchIndex.clearBook(db, id)
-                AnnotationStore.clearForBook(db, id)
-                db.delete("toc", "book_id=?", arrayOf(id))
-                db.delete("spine", "book_id=?", arrayOf(id))
-                db.delete("books", "id=?", arrayOf(id))
+        BookSearchIndex.withBooksInvalidated(bookIds) {
+            db.beginTransaction()
+            try {
+                for (id in bookIds) {
+                    db.delete("bookmarks", "book_id=?", arrayOf(id))
+                    BookSearchIndex.clearBookRows(db, id)
+                    AnnotationStore.clearForBook(db, id)
+                    db.delete("toc", "book_id=?", arrayOf(id))
+                    db.delete("spine", "book_id=?", arrayOf(id))
+                    db.delete("books", "id=?", arrayOf(id))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
         val offlineDir = File(appCtx.filesDir, "offline_chapters")
         for (rec in records) {

@@ -4,7 +4,11 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -12,6 +16,62 @@ import java.util.zip.ZipOutputStream
 
 object BookSearchInstrumentedTests {
     private const val TAG = "BookSearchAvdTest"
+
+    fun verifiesDeleteCancelsIndexAtBatchBoundary(context: Context) {
+        val db = BookDatabase(context)
+        val book = db.importFromPastedText("Concurrent index delete", "Синтетичний текст для перевірки видалення.")
+        val atBoundary = CountDownLatch(1)
+        val resumeIndex = CountDownLatch(1)
+        val deleting = CountDownLatch(1)
+        val deletionThread = AtomicReference<Thread>()
+        val workers = Executors.newFixedThreadPool(2) { task -> Thread(task, "SearchDeleteTest").apply { isDaemon = true } }
+        val batchSize = BookSearchIndex.BATCH_CHAPTERS
+        fun index(load: (Int) -> List<ReaderBlock>, progress: (BookSearchProgress) -> Unit = {}) =
+            BookSearchIndex.indexBookIncremental(
+                db.writableDatabase, book.id, book.contentSha256, book.parserVersion, batchSize + 1,
+                AtomicBoolean(false), load,
+                isBookCurrent = { db.getBook(book.id) != null },
+                onProgress = progress,
+            )
+        var deletionFinished = false
+        try {
+            val indexing = workers.submit<BookSearchProgress> {
+                index({ chapter -> listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Маркер $chapter")) }) { progress ->
+                    if (progress.indexedChapters == batchSize) {
+                        atBoundary.countDown()
+                        check(resumeIndex.await(6, TimeUnit.SECONDS))
+                    }
+                }
+            }
+            check(atBoundary.await(6, TimeUnit.SECONDS))
+            val deletion = workers.submit<Unit> {
+                deletionThread.set(Thread.currentThread())
+                deleting.countDown()
+                db.deleteBooks(listOf(book.id))
+            }
+            check(deleting.await(2, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (deletionThread.get().state != Thread.State.WAITING && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            check(deletionThread.get().state == Thread.State.WAITING) { "Deletion did not wait for the indexing lock" }
+            resumeIndex.countDown()
+            val stopped = indexing.get(6, TimeUnit.SECONDS)
+            deletion.get(6, TimeUnit.SECONDS)
+            deletionFinished = true
+            check(!stopped.complete && stopped.indexedChapters == batchSize)
+            check(db.getBook(book.id) == null)
+            check(!index({ error("A stale index worker parsed a deleted book") }).complete)
+            check(BookSearchIndex.getProgress(db.readableDatabase, book.id, book.contentSha256, book.parserVersion) == null)
+            db.readableDatabase.rawQuery("SELECT COUNT(*) FROM book_search_blocks WHERE book_id=?", arrayOf(book.id)).use {
+                check(it.moveToFirst() && it.getInt(0) == 0)
+            }
+        } finally {
+            resumeIndex.countDown()
+            workers.shutdownNow()
+            if (deletionFinished) db.close()
+        }
+    }
 
     fun verifiesAuditFortyOneRowPhraseSubstringAndPagination(context: Context) {
         val db = BookDatabase(context)

@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import android.content.Context
+import android.media.MediaCodec
 import android.net.ConnectivityManager
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
@@ -89,6 +90,7 @@ internal data class ReaderCapabilities(
     val mixedVoices: ReaderAdaptiveCatalog? = null,
     val mixedFlashVoices: ReaderAdaptiveCatalog? = null,
     val voiceEnrollment: ReaderVoiceEnrollment? = null,
+    val flashSrLiveVoice: ReaderVoice? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -107,6 +109,7 @@ internal class ReaderApiV1(
     private val token: String?,
     private val context: Context? = null,
     private val allowPrivateLanHttp: Boolean = false,
+    private val createOpusDecoder: () -> MediaCodec = OggOpusLiveDecoder::createDecoder,
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
     init {
@@ -151,7 +154,7 @@ internal class ReaderApiV1(
         val plan = flashSr?.combinedPlan ?: adaptivePlan
         plan?.verify(capabilities, offline = false, flash = flashSr != null)
         val voices = plan?.catalog(capabilities, flashSr != null)?.live
-        val defaultVoice = flashSr?.liveDescriptor() ?: capabilities.live
+        val defaultVoice = flashSr?.liveDescriptor(capabilities) ?: capabilities.live
         val segments = when {
             contextualSegments != null -> contextualSegments.map { segment ->
                 val voice = if (plan == null) defaultVoice
@@ -339,7 +342,7 @@ internal class ReaderApiV1(
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (useOpus) {
                 val summary = try {
-                    OggOpusLiveDecoder.decodeStream(input, voice.sampleRate, cancel, onPcm)
+                    OggOpusLiveDecoder.decodeStream(input, voice.sampleRate, cancel, createOpusDecoder, onPcm)
                 } catch (e: IOException) {
                     cancel.check()
                     throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
@@ -702,8 +705,9 @@ internal class ReaderApiV1(
                     fields.int("minSeconds", 1..60), fields.int("maxSeconds", 1..60),
                     fields.int("minSampleRate", 8000..192000), fields.int("maxSampleRate", 8000..192000))
             }.getOrNull() else null
-            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash,
-                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment)
+            return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash?.first,
+                combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment,
+                flashSrLiveVoice = flash?.second)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {
@@ -764,7 +768,7 @@ internal class ReaderApiV1(
         return ReaderAdaptiveCatalog(live, offline, recipe)
     }
 
-    private fun readFlashProfile(value: Map<*, *>, primary: String): ReaderFlashSrProfile? {
+    private fun readFlashProfile(value: Map<*, *>, primary: String): Pair<ReaderFlashSrProfile, ReaderVoice>? {
         require(value.int("version", 1..1) == READER_AUDIO_ADDON_VERSION)
         fun find(key: String): ReaderVoice? {
             val array = value[key] as? List<*> ?: return null
@@ -778,7 +782,7 @@ internal class ReaderApiV1(
         }
         val live = find("live") ?: return null
         val offline = find("offline") ?: return null
-        return ReaderFlashSrProfile(primary, live.recipe, offline.recipe)
+        return ReaderFlashSrProfile(primary, live.recipe, offline.recipe) to live
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =

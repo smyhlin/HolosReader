@@ -274,6 +274,11 @@ object BookSearchDialog {
                     loadChapterBlocks = { chIdx ->
                         session.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[chIdx]) } ?: throw IllegalStateException("EPUB zip unavailable")
                     },
+                    isBookCurrent = {
+                        db.getBook(book.id)?.let {
+                            it.contentSha256 == book.contentSha256 && it.parserVersion == book.parserVersion
+                        } == true
+                    },
                     onProgress = { prog ->
                         mainHandler.post {
                             if (!cancelled.get()) {

@@ -4,7 +4,10 @@ import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class BookSearchHit(
     val spineIndex: Int,
@@ -42,12 +45,35 @@ object BookSearchIndex {
     const val DEFAULT_PAGE_SIZE = 40
     const val INDEX_REVISION = 2
     private const val CANDIDATE_BATCH = 200
-    private val bookLocks = ConcurrentHashMap<String, ReentrantLock>()
+    private class BookIndexState {
+        val lock = ReentrantLock()
+        val generation = AtomicLong()
+        val pendingDeletes = AtomicInteger()
+    }
+    private val bookStates = ConcurrentHashMap<String, BookIndexState>()
 
     private fun versionKey(parserVersion: Int): Int = parserVersion * 100 + INDEX_REVISION
 
-    private fun lockFor(bookId: String): ReentrantLock =
-        bookLocks.computeIfAbsent(bookId) { ReentrantLock() }
+    private fun stateFor(bookId: String): BookIndexState =
+        bookStates.computeIfAbsent(bookId) { BookIndexState() }
+
+    /** Call before opening a SQLite write transaction. All book locks use the same order. */
+    internal fun <T> withBooksInvalidated(bookIds: Collection<String>, action: () -> T): T {
+        val states = bookIds.toSortedSet().map(::stateFor)
+        states.forEach { state ->
+            state.pendingDeletes.incrementAndGet()
+            state.generation.incrementAndGet()
+        }
+        states.forEach { it.lock.lock() }
+        try {
+            return action()
+        } finally {
+            for (state in states.asReversed()) {
+                state.pendingDeletes.decrementAndGet()
+                state.lock.unlock()
+            }
+        }
+    }
 
     fun createTables(db: SQLiteDatabase) {
         db.execSQL("""
@@ -87,21 +113,23 @@ object BookSearchIndex {
     }
 
     fun clearBook(db: SQLiteDatabase, bookId: String) {
-        val lock = lockFor(bookId)
-        lock.lock()
-        try {
+        stateFor(bookId).lock.withLock {
             db.beginTransaction()
             try {
-                db.delete("book_search_meta", "book_id=?", arrayOf(bookId))
-                db.delete("book_search_blocks", "book_id=?", arrayOf(bookId))
-                try { db.delete("book_search_fts", "book_id=?", arrayOf(bookId)) } catch (_: Exception) {}
+                clearBookRows(db, bookId)
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
             }
-        } finally {
-            lock.unlock()
         }
+    }
+
+    /** The caller owns the book lock and the write transaction. */
+    internal fun clearBookRows(db: SQLiteDatabase, bookId: String) {
+        val args = arrayOf(bookId)
+        db.delete("book_search_meta", "book_id=?", args)
+        db.delete("book_search_blocks", "book_id=?", args)
+        try { db.delete("book_search_fts", "book_id=?", args) } catch (_: Exception) {}
     }
 
     fun getProgress(db: SQLiteDatabase, bookId: String, contentSha256: String?, parserVersion: Int): BookSearchProgress? {
@@ -126,11 +154,17 @@ object BookSearchIndex {
         totalChapters: Int,
         cancelled: AtomicBoolean,
         loadChapterBlocks: (Int) -> List<ReaderBlock>,
+        isBookCurrent: () -> Boolean = { true },
         onProgress: (BookSearchProgress) -> Unit = {},
     ): BookSearchProgress {
-        val lock = lockFor(bookId)
-        lock.lock()
+        val state = stateFor(bookId)
+        val generation = state.generation.get()
+        fun invalidated() = state.pendingDeletes.get() != 0 || state.generation.get() != generation
+        state.lock.lock()
         try {
+            if (cancelled.get() || invalidated() || !isBookCurrent()) {
+                return BookSearchProgress(0, totalChapters, false)
+            }
             val existing = getProgress(db, bookId, contentSha256, parserVersion)
             if (existing != null && existing.complete && existing.totalChapters == totalChapters) {
                 onProgress(existing)
@@ -142,7 +176,7 @@ object BookSearchIndex {
             } else existing.indexedChapters
             val version = versionKey(parserVersion)
 
-            while (committedCh < totalChapters && !cancelled.get()) {
+            while (committedCh < totalChapters && !cancelled.get() && !invalidated()) {
                 var ch = committedCh
                 val batchEnd = (ch + BATCH_CHAPTERS).coerceAtMost(totalChapters)
                 db.beginTransaction()
@@ -151,8 +185,9 @@ object BookSearchIndex {
                         "INSERT INTO book_search_blocks(book_id, spine_idx, block_idx, norm_text, raw_text) VALUES(?, ?, ?, ?, ?)"
                     )
                     try {
-                        while (ch < batchEnd && !cancelled.get()) {
+                        while (ch < batchEnd && !cancelled.get() && !invalidated()) {
                             val blocks = loadChapterBlocks(ch)
+                            if (invalidated()) break
                             for (b in blocks) {
                                 if (b.text.isBlank()) continue
                                 val norm = BookSearchNormalizer.normalizeWithMapping(b.text, ignoreCombiningAcute = true).text
@@ -169,6 +204,7 @@ object BookSearchIndex {
                     } finally {
                         blockStmt.close()
                     }
+                    if (invalidated()) return BookSearchProgress(committedCh, totalChapters, false)
                     val done = ch >= totalChapters
                     db.insertWithOnConflict(
                         "book_search_meta",
@@ -184,6 +220,7 @@ object BookSearchIndex {
                         },
                         SQLiteDatabase.CONFLICT_REPLACE,
                     )
+                    if (invalidated()) return BookSearchProgress(committedCh, totalChapters, false)
                     db.setTransactionSuccessful()
                     committedCh = ch
                 } catch (e: Exception) {
@@ -197,7 +234,7 @@ object BookSearchIndex {
             }
             return BookSearchProgress(committedCh, totalChapters, committedCh >= totalChapters)
         } finally {
-            lock.unlock()
+            state.lock.unlock()
         }
     }
 

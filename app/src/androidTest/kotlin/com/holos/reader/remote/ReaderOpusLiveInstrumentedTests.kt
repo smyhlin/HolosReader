@@ -2,7 +2,6 @@ package com.holos.reader.remote
 
 import android.content.Context
 import android.util.Log
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -48,11 +47,38 @@ object ReaderOpusLiveInstrumentedTests {
         check(blocked) { "Expected OPUS_DATA_SAVER_BLOCKED on metered network when server lacks Opus" }
     }
 
-    fun verifiesLiveOggOpusEndToEndAgainstServer(context: Context, originUrl: String, token: String?) {
+    fun verifiesLiveOggOpusEndToEndAgainstServer(context: Context, originUrl: String, token: String?, expectFlash: Boolean) {
         val api = ReaderApiV1(ReaderOrigin.parse(originUrl), token, context)
         val caps = api.discover()
         check(caps.live.supportsOggOpus) { "Expected server /v1/capabilities live.audioFormats to include ogg_opus" }
         val sampleText = "Привіт, це синтетичний тест потокового декодування Ogg Opus на Android."
+        compareTransport(api, caps, "base24", sampleText)
+        if (expectFlash) {
+            val standalone = checkNotNull(caps.flashSr)
+            val advertised = standalone.liveDescriptor(caps)
+            check(advertised.supportsOggOpus && advertised.opusProfile?.inputSampleRate == 48000)
+            compareTransport(api, caps, "flash48", sampleText, standalone)
+
+            val catalog = checkNotNull(caps.adaptiveFlashSr)
+            val choices = checkNotNull(catalog.choices())
+            val alternate = choices.voices.first { it.id != standalone.voice }.id
+            val plan = checkNotNull(choices.plan(listOf(standalone.voice, alternate, standalone.voice)))
+            check(plan.liveRate == 48000 && plan.voiceIds.all { id ->
+                val voice = catalog.live.getValue(id)
+                voice.supportsOggOpus && voice.opusProfile?.inputSampleRate == 48000
+            })
+            compareTransport(api, caps, "adaptiveFlash48", "Марко: «Це синтетичний тест іншого голосу».",
+                ReaderFlashSrProfile.fromCombined(plan))
+        }
+    }
+
+    private fun compareTransport(
+        api: ReaderApiV1,
+        caps: ReaderCapabilities,
+        profile: String,
+        sampleText: String,
+        flash: ReaderFlashSrProfile? = null,
+    ) {
 
         var pcmWireBytes = 0L
         var pcmFrames = 0L
@@ -66,6 +92,7 @@ object ReaderOpusLiveInstrumentedTests {
             stressify = { it },
             awaitPlayback = { true },
             maySendText = { true },
+            flashSr = flash,
             liveTransportPolicy = LiveTransportPolicy.PCM_ONLY,
             onTransportStats = { fmt, bytes ->
                 check(fmt == LiveAudioFormat.PCM_S16LE)
@@ -92,6 +119,7 @@ object ReaderOpusLiveInstrumentedTests {
             stressify = { it },
             awaitPlayback = { true },
             maySendText = { true },
+            flashSr = flash,
             liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
             isMeteredNetwork = { true },
             onTransportStats = { fmt, bytes ->
@@ -112,7 +140,7 @@ object ReaderOpusLiveInstrumentedTests {
         val ratio = pcmWireBytes.toDouble() / opusWireBytes.coerceAtLeast(1L).toDouble()
         Log.i(
             TAG,
-            "AVD_LIVE_OPUS_E2E pcmBytes=$pcmWireBytes opusBytes=$opusWireBytes ratio=${"%.2f".format(ratio)} " +
+            "AVD_LIVE_OPUS_E2E profile=$profile pcmBytes=$pcmWireBytes opusBytes=$opusWireBytes ratio=${"%.2f".format(ratio)} " +
                 "pcmFrames=$pcmFrames opusFrames=$opusFrames pcmFirstMs=$pcmFirstMs opusFirstMs=$opusFirstMs rms=${"%.4f".format(rms)}",
         )
         check(rms > 0.005) { "Decoded Ogg Opus audio is silent (rms=$rms)" }

@@ -138,17 +138,22 @@ class ReaderApiV1Test {
             ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
         val plus = live.dropLast(1).replace("24000", "48000").replace("holos-fp32-speaker84-r1", "flash-live") +
             ""","model":"holos","addons":["flashsr"]}"""
+        val opusProfile = ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":48000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"presentation_frames_after_preskip_excluding_end_padding"}"""
         val save = plus.replace("flash-live", "flash-offline")
         fun body(offlineAddons: String) = capabilities(offline = offline).dropLast(1) +
-            ""","audioAddons":{"version":1,"live":[$plus],"offline":$offlineAddons}}"""
+            ""","audioAddons":{"version":1,"live":[${plus.dropLast(1)}$opusProfile}],"offline":$offlineAddons}}"""
         val caps = ReaderApiV1(origin, null) { Reply(200, body("[$save]")) }.discover()
         val flash = checkNotNull(caps.flashSr)
         assertEquals("flash-offline", flash.offlineRecipe)
+        assertEquals(flash, ReaderFlashSrProfile.decode(flash.encode()))
+        val descriptor = checkNotNull(ReaderFlashSrProfile.decode(flash.encode())).liveDescriptor(caps)
+        assertTrue(descriptor.supportsOggOpus)
+        assertEquals(48000, descriptor.opusProfile?.inputSampleRate)
         assertNull(ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover().flashSr)
         val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
         assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
-            { it }, { true }, { true }, flashSr = flash) {})
+            { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.PCM_ONLY) {})
         val body = reply.sent.toString("UTF-8")
         assertTrue(body.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"flash-live""""))
         assertFalse(body.contains("Було 12."))
@@ -156,8 +161,52 @@ class ReaderApiV1Test {
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000)
         assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
             ReaderApiV1(origin, null) { missing }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
-                { it }, { true }, { true }, flashSr = flash) { error("Unexpected fallback") }
+                { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.PCM_ONLY) { error("Unexpected fallback") }
         }.problem)
+    }
+
+    @Test fun codecStartupFailureRetriesPcmOnlyWhenDataSaverAllowsIt() {
+        val headPage = ByteArray(47)
+        "OggS".toByteArray(Charsets.US_ASCII).copyInto(headPage)
+        headPage[5] = 2
+        headPage[26] = 1
+        headPage[27] = 19
+        "OpusHead".toByteArray(Charsets.US_ASCII).copyInto(headPage, 28)
+        headPage[36] = 1
+        headPage[37] = 1
+        val caps = ReaderCapabilities(2000, ReaderVoice("voice", "recipe", "cpu", 24000, true,
+            supportsOggOpus = true), null)
+        for (error in listOf(IllegalStateException("codec unavailable"), IllegalArgumentException("codec configuration"))) {
+            for (metered in listOf(false, true)) {
+                val opus = Reply(200, "", "audio/ogg; codecs=opus", pcm = headPage, recipe = "recipe",
+                    textMode = READER_PREPARED_TEXT_MODE, audioFormat = "ogg_opus")
+                val pcm = pcmReply(byteArrayOf(1, 2))
+                val requests = mutableListOf<Reply>()
+                var creations = 0
+                val api = ReaderApiV1(origin, null, createOpusDecoder = { creations++; throw error }) {
+                    val response = when (requests.size) { 0 -> opus; 1 -> pcm; else -> error("Unexpected retry") }
+                    response.also { requests.add(it) }
+                }
+                val output = mutableListOf<Float>()
+                fun play() = api.streamBlock(caps, "Тестове речення.", 1f, ReaderRequestCancellation(),
+                    { it }, { true }, { true }, liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                    isMeteredNetwork = { metered }, deviceHasOpusDecoder = { true }) { output.addAll(it.toList()) }
+                if (metered) {
+                    assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED,
+                        assertThrows(ReaderApiException::class.java) { play() }.problem)
+                    assertEquals(listOf(opus), requests)
+                    assertTrue(output.isEmpty())
+                } else {
+                    assertTrue(play())
+                    assertEquals(listOf(opus, pcm), requests)
+                    assertEquals(listOf(513f / 32768f), output)
+                    assertFalse(pcm.sent.toString("UTF-8").contains("audioFormat"))
+                }
+                assertEquals(1, creations)
+                assertTrue(opus.sent.toString("UTF-8").contains(""""audioFormat":"ogg_opus""""))
+                assertTrue(requests.all { it.closed })
+            }
+        }
     }
 
     @Test fun jointFlashLiveRequiresVersionedVoiceRecipeAnd48kFromBothDirectories() {
@@ -398,6 +447,7 @@ class ReaderApiV1Test {
         private val voice: String? = null,
         private val pcmRate: Int = 24000,
         private val addons: String? = null,
+        private val audioFormat: String = "pcm_s16le",
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
@@ -410,7 +460,7 @@ class ReaderApiV1Test {
         override fun getHeaderField(name: String) = when (name) {
             "Content-Type" -> mime
             "Location" -> location
-            "X-Holos-Audio-Format" -> "pcm_s16le"
+            "X-Holos-Audio-Format" -> audioFormat
             "X-Holos-Sample-Rate" -> pcmRate.toString()
             "X-Holos-Channels" -> "1"
             "X-Holos-Recipe" -> recipe

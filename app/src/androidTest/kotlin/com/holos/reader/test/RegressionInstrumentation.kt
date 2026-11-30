@@ -104,6 +104,9 @@ class RegressionInstrumentation : Instrumentation() {
             BookSearchInstrumentedTests::class.java.name,
             "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
         ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "verifiesDeleteCancelsIndexAtBatchBoundary",
+        ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext) } + Case(
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
         ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) }
@@ -127,7 +130,7 @@ class RegressionInstrumentation : Instrumentation() {
         } else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {
                 ReaderOpusLiveInstrumentedTests.verifiesLiveOggOpusEndToEndAgainstServer(
-                    targetContext, checkNotNull(externalOpusOrigin), externalOpusToken
+                    targetContext, checkNotNull(externalOpusOrigin), externalOpusToken, expectFlash
                 )
             }
         }) else if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
