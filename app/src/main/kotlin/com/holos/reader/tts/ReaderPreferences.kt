@@ -213,6 +213,28 @@ class ReaderPreferences(context: Context) {
         get() = ReaderTheme.fromId(prefs.getInt("theme", ReaderTheme.DARK.id))
         set(v) = prefs.edit().putInt("theme", v.id).apply()
 
+    var readerThemeFollowsLibrary: Boolean
+        get() = prefs.getBoolean("reader_theme_follows_library", true)
+        set(v) = prefs.edit().putBoolean("reader_theme_follows_library", v).apply()
+
+    var readerThemeOverride: ReaderTheme?
+        get() {
+            val raw = prefs.getInt("reader_theme_override", -1)
+            return if (raw < 0) null else ReaderTheme.fromId(raw)
+        }
+        set(v) {
+            if (v == null) {
+                prefs.edit().remove("reader_theme_override").putBoolean("reader_theme_follows_library", true).apply()
+            } else {
+                prefs.edit().putInt("reader_theme_override", v.id).putBoolean("reader_theme_follows_library", false).apply()
+            }
+        }
+
+    val effectiveReaderTheme: ReaderTheme
+        get() = if (readerThemeFollowsLibrary) theme else (readerThemeOverride ?: theme)
+
+    fun resetReaderThemeToLibrary() { readerThemeOverride = null }
+
     // -1f = system brightness, 0.01f..1.0f = custom reader brightness
     var readerBrightness: Float
         get() = prefs.getFloat("reader_brightness", -1f)
