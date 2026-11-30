@@ -73,7 +73,7 @@ class UkrainianPronunciationCorpusTest {
     @Test
     fun bumpsCacheIdentityAndPreparationRevisionForNewNormalization() {
         assertEquals(7, AudioCacheRecipe.CURRENT_RECIPE_VERSION)
-        assertEquals("uk-reader-stress-v2", READER_PREPARATION_REVISION)
+        assertEquals("uk-reader-stress-v3", READER_PREPARATION_REVISION)
         val v7 = AudioCacheRecipe(
             recipeVersion = AudioCacheRecipe.CURRENT_RECIPE_VERSION,
             modelId = "holos_fp32",

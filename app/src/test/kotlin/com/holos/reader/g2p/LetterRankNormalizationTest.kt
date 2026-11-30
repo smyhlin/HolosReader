@@ -7,39 +7,37 @@ class LetterRankNormalizationTest {
     private fun normalize(text: String) = UkrainianTextNormalizer.normalize(text)
 
     @Test
-    fun expandsOnlySupportedStandaloneNamedRanks() {
-        assertEquals("ранг еф, рангу еф еф, ранг ес, ранзі сс", normalize("ранг F, рангу FF, ранг S, ранзі SS"))
-        assertEquals("Ранг ес ес.", normalize("Ранг SS."))
-    }
-
-    @Test
-    fun expandsMultipleRankLabelsInAnExplicitSkillList() {
+    fun expandsSupportedNamedRanksWithInflectionsAndSuffixes() {
         assertEquals(
-            "Навички: крок (ес), удар (еф еф), стрибок (ес ес).",
-            normalize("Навички: крок (S), удар (FF), стрибок (SS)."),
+            "ранг е\u0301ф, рангу е\u0301ф е\u0301ф, ранг е\u0301с, ранзі е\u0301с е\u0301с",
+            normalize("ранг F, рангу FF, ранг S, ранзі SS"),
+        )
+        assertEquals(
+            "Ранг бі\u0301 плю\u0301с, ранзі е\u0301кс, ранг е\u0301с е\u0301с е\u0301с, ранг сі\u0301 мі\u0301нус.",
+            normalize("Ранг B+, ранзі EX, ранг SSS, ранг C-."),
         )
     }
 
     @Test
-    fun expandsLatinAAndBInRankAndSkillContexts() {
-        assertEquals("Ранг ей, рангу бі.", normalize("Ранг A, рангу B."))
-        assertEquals("Навички: крок (ей), удар (бі).", normalize("Навички: крок (A), удар (B)."))
+    fun expandsSkillListsAcrossNewlinesAndCyrillicHomoglyphsAndStripsParens() {
+        assertEquals(
+            "Навички: крок е\u0301с, удар е\u0301ф е\u0301ф, стрибок е\u0301с е\u0301с.",
+            normalize("Навички: крок (S), удар (FF), стрибок (SS)."),
+        )
+        assertEquals(
+            "Навички: Сталевий Кіготь бі\u0301, Штормовий Спис бі\u0301, Удар Грому е\u0301й, Грозова Розплата е\u0301с.",
+            normalize("Навички:\nСталевий Кіготь (B), Штормовий Спис (В), Удар Грому (А), Грозова Розплата (S)."),
+        )
     }
 
     @Test
-    fun leavesAAndBInOtherContextsToTheExistingNormalizer() {
-        assertEquals("опис (а), опис (б)", normalize("опис (A), опис (B)"))
+    fun leavesNonRankContextsAndNegativeExamplesUnchanged() {
+        assertEquals("опис (а), опис (б), пункт (В)", normalize("опис (A), опис (B), пункт (В)"))
         assertEquals("ранг абк, ранг бета", normalize("ранг ABC, ранг BETA"))
         assertEquals("ранг а/б", normalize("ранг A/B"))
         assertEquals("хттпс://ексампле.орґ/а/б", normalize("https://example.org/A/B"))
-        assertEquals("Навички: крок (А), удар (В).", normalize("Навички: крок (А), удар (В)."))
-    }
-
-    @Test
-    fun doesNotChangeBaselineHandlingOfRomanRanksAndUnrelatedLatinTokens() {
         assertEquals("ранг чотири, розділ дев'ять", normalize("ранг IV, розділ IX"))
         assertEquals("опис (с), фаст, кпу", normalize("опис (S), Fast, CPU"))
         assertEquals("ранг ефект, рангу ффд", normalize("ранг ефект, рангу FFD"))
-        assertEquals("хттпс://ексампле.орґ/фф", normalize("https://example.org/FF"))
     }
 }

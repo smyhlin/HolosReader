@@ -269,7 +269,7 @@ class ReaderApiV1Test {
             ReaderRequestCancellation(), stressifier::stressify, { true }, { true },
         ) { samples += it.size })
         assertEquals(1, samples)
-        val normalized = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
+        val normalized = "ранг чотири, ранг е́ф е́ф. одинадцять відсотків: двадцять одна година. " +
             "двадцять другого серпня дві тисячі двадцять п'ятого року. За́мок."
         val expected = stressifier.stressify(normalized)
         assertTrue(expected.contains("Замо́к."))

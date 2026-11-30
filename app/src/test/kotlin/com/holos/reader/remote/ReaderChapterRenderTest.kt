@@ -181,7 +181,7 @@ class ReaderChapterRenderTest {
             cache, ReaderRequestCancellation(), { true },
         ) { _, _, _ -> }
         val request = fixture.puts.single().second.toString(Charsets.UTF_8)
-        val first = stressifier.stressify("Ранг ей. двадцять другого серпня дві тисячі двадцять п'ятого року.")
+        val first = stressifier.stressify("Ранг е́й. двадцять другого серпня дві тисячі двадцять п'ятого року.")
         val second = stressifier.stressify("одинадцять відсотків: двадцять одна година. За́мок.")
         assertTrue(second.contains("Замо́к."))
         assertEquals(

@@ -64,18 +64,46 @@ object UkrainianTextNormalizer {
     )
 
     private val LETTER_RANKS = mapOf(
-        "A" to "ей",
-        "B" to "бі",
-        "F" to "еф",
-        "FF" to "еф еф",
-        "S" to "ес",
-        "SS" to "ес ес",
+        "A" to "е\u0301й",
+        "B" to "бі\u0301",
+        "C" to "сі\u0301",
+        "D" to "ді\u0301",
+        "E" to "і\u0301",
+        "F" to "е\u0301ф",
+        "FF" to "е\u0301ф е\u0301ф",
+        "G" to "джі\u0301",
+        "S" to "е\u0301с",
+        "SS" to "е\u0301с е\u0301с",
+        "SSS" to "е\u0301с е\u0301с е\u0301с",
+        "EX" to "е\u0301кс",
     )
     private val RE_NAMED_LETTER_RANK =
-        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг[уаі]?)[ \t]+)([A-Z]+)(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
+        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг(?:у|а|и|ів|ом)?|ранзі)[ \t]+)([A-ZАВСЕ]+)([+-](?![\p{L}\p{N}]))?(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
     private val RE_SKILL_RANK_CONTEXT =
-        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t]*|[ \t]+))([^.!?…\r\n;]+)""")
-    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-Z]+)\)""")
+        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t\r\n]*|[ \t]+))((?:(?!\r?\n\r?\n)[^.!?…])+)""")
+    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-ZАВСЕ]+)([+-])?\)""")
+
+    private fun resolveLetterRank(rawCode: String, suffix: String?): String? {
+        val canonical = buildString(rawCode.length) {
+            for (ch in rawCode) {
+                append(
+                    when (ch) {
+                        'А' -> 'A'
+                        'В' -> 'B'
+                        'С' -> 'C'
+                        'Е' -> 'E'
+                        else -> ch
+                    }
+                )
+            }
+        }
+        val base = LETTER_RANKS[canonical] ?: return null
+        return when (suffix) {
+            "+" -> "$base плю\u0301с"
+            "-" -> "$base мі\u0301нус"
+            else -> base
+        }
+    }
 
     // Contextual locative floor ordinals: "На 3 поверсі" -> "На третьому поверсі"
     private val RE_FLOOR_LOCATIVE = Regex(
@@ -392,7 +420,23 @@ object UkrainianTextNormalizer {
             "${m.groupValues[1]}${m.groupValues[2]}$ordinal${m.groupValues[4]}${m.groupValues[5]}"
         }
 
-        // 5. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
+        // 5a. Letter ranks & skill lists BEFORE Roman numerals so C/D ranks are not read as 100/500
+        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
+            val spoken = resolveLetterRank(match.groupValues[2], match.groupValues[3].ifEmpty { null })
+                ?: return@replace match.value
+            match.groupValues[1] + spoken
+        }
+        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
+            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
+                val spoken = resolveLetterRank(match.groupValues[1], match.groupValues[2].ifEmpty { null })
+                    ?: return@replace match.value
+                val lead = match.value.substringBefore('(').ifEmpty { " " }
+                lead + spoken
+            }
+            context.groupValues[1] + items
+        }
+
+        // 5b. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
         text = RE_CHAPTER_ROMAN.replace(text) { m ->
             val roman = m.groupValues[2].uppercase().replace('І', 'I')
             val num = parseRoman(roman)
@@ -404,17 +448,6 @@ object UkrainianTextNormalizer {
             if (num != null && num in 2..3999) num.toString() else m.value
         }
         text = RE_LATIN_I_NUMERAL.replace(text, "1")
-
-        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
-            LETTER_RANKS[match.groupValues[2]]?.let { match.groupValues[1] + it } ?: match.value
-        }
-        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
-            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
-                val spoken = LETTER_RANKS[match.groupValues[1]] ?: return@replace match.value
-                match.value.substringBefore('(') + "($spoken)"
-            }
-            context.groupValues[1] + items
-        }
 
         // 6. Ukrainian ordinals (1-й, 2-га, 3-тє, 5-го)
         text = RE_ORDINAL.replace(text) { m ->
