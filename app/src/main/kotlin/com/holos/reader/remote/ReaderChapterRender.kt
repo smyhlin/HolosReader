@@ -16,7 +16,10 @@ import java.util.UUID
 internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes: Long) {
     WAV("chapter.wav", 256L * 1024 * 1024 + 44),
     INDEX("chapter.wav.idx", 256L * 1024),
-    READY("chapter.wav.ready", 4096),
+    READY("chapter.wav.ready", 4096);
+
+    fun serverFileName(audioFormat: LiveAudioFormat): String =
+        if (this == WAV && audioFormat == LiveAudioFormat.OGG_OPUS) "chapter.ogg" else nameOnServer
 }
 
 internal enum class ReaderJobFailure(val wireValue: String) {
@@ -59,6 +62,7 @@ internal class ReaderChapterJob(
     val flashSr: ReaderFlashSrProfile? = null,
     contextualBlocks: Map<Int, List<PreparedStressOutputSegment>>? = null,
     val emotionPacing: ReaderEmotionProfile? = null,
+    val audioFormat: LiveAudioFormat = LiveAudioFormat.PCM_S16LE,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
@@ -100,6 +104,7 @@ internal class ReaderChapterJob(
                 if (adaptiveBlocks != null) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
                 emotionPacing?.let { append(""","emotionPacingRecipe":${readerJsonQuote(it.recipe)}""") }
                 if (flashSr != null) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
+                if (audioFormat == LiveAudioFormat.OGG_OPUS) append(""","audioFormat":"${audioFormat.wireName}"""")
             }
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
@@ -253,6 +258,12 @@ internal class ReaderChapterRender(
     private val api: ReaderApiV1,
     private val collectDiagnostics: Boolean = false,
     private val contextualStress: ReaderContextualStressSession? = null,
+    private val transportPolicy: () -> LiveTransportPolicy = { api.defaultTransportPolicy() },
+    private val isMeteredNetwork: () -> Boolean = { api.isMeteredNetwork() },
+    private val deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
+    private val decodeOggToWav: (File, File, Int, ReaderRequestCancellation) -> Unit = { ogg, wav, rate, cancel ->
+        OggOpusLiveDecoder.decodeToWavFile(ogg, wav, rate, cancel, api::createOpusDecoderInstance)
+    },
     private val stressify: (String) -> String,
 ) {
     enum class Phase { RENDERING, DOWNLOADING }
@@ -303,8 +314,19 @@ internal class ReaderChapterRender(
                         cache.flashSr?.combinedPlan ?: cache.adaptivePlan, cancel, maySendText)
                 }
             }
+            val serverSupportsOpus = offlineSupportsOggOpus(capabilities, offline, cache.adaptivePlan, cache.flashSr)
+            val formatDecision = ReaderOpusNegotiator.chooseLiveFormat(
+                policy = transportPolicy(),
+                serverSupportsOpus = serverSupportsOpus,
+                deviceHasOpusDecoder = deviceHasOpusDecoder(),
+                isMeteredNetwork = isMeteredNetwork(),
+            )
+            val audioFormat = when (formatDecision) {
+                is LiveFormatDecision.Selected -> formatDecision.format
+                is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+            }
             val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
-                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, stressify)
+                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, audioFormat, stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)
@@ -334,12 +356,21 @@ internal class ReaderChapterRender(
                 checkActive()
                 progress(Phase.DOWNLOADING, i, ReaderChapterArtifact.entries.size)
                 retryTransient(cancel) {
-                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.nameOnServer), cancel)
+                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
                 }
             }
             enter(ReaderSaveStage.VALIDATE)
+            val stagedWav = File(directory, ReaderChapterArtifact.WAV.nameOnServer)
+            if (job.audioFormat == LiveAudioFormat.OGG_OPUS) {
+                val stagedOgg = File(directory, ReaderChapterArtifact.WAV.serverFileName(LiveAudioFormat.OGG_OPUS))
+                val stagedIdx = File(directory, ReaderChapterArtifact.INDEX.nameOnServer)
+                val stagedReady = File(directory, ReaderChapterArtifact.READY.nameOnServer)
+                verifyCompressedSaveManifest(stagedReady, stagedOgg, stagedIdx)
+                checkActive()
+                decodeOggToWav(stagedOgg, stagedWav, job.outputSampleRate, cancel)
+            }
             return cache.publish(
-                File(directory, ReaderChapterArtifact.WAV.nameOnServer), job,
+                stagedWav, job,
                 onValidated = { enter(ReaderSaveStage.PUBLISH) }, checkActive = ::checkActive,
             ).also { trace(ReaderSaveOutcome.READY) }
         } catch (cancelled: InterruptedIOException) {
@@ -399,5 +430,49 @@ internal class ReaderChapterRender(
             cancel.check()
             return action()
         }
+    }
+
+    private fun offlineSupportsOggOpus(
+        capabilities: ReaderCapabilities,
+        offline: ReaderOfflineVoice,
+        adaptivePlan: ReaderAdaptivePlan?,
+        flashSr: ReaderFlashSrProfile?,
+    ): Boolean {
+        val plan = flashSr?.combinedPlan ?: adaptivePlan
+        if (plan != null) {
+            val catalog = plan.catalog(capabilities, flash = flashSr != null)?.offline ?: return false
+            return plan.voiceIds.all { id -> catalog[id]?.supportsOggOpus == true }
+        }
+        if (flashSr != null) {
+            return capabilities.flashSrOfflineVoice?.supportsOggOpus == true
+        }
+        return offline.voice.supportsOggOpus
+    }
+
+    private fun verifyCompressedSaveManifest(readyFile: File, oggFile: File, idxFile: File) {
+        val map = HashMap<String, String>()
+        for (line in readyFile.readLines(Charsets.UTF_8)) {
+            val eq = line.indexOf('=')
+            if (eq > 0) map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+        }
+        require(map["audioFormat"] == LiveAudioFormat.OGG_OPUS.wireName) { "Manifest missing ogg_opus audioFormat" }
+        require(map["audioFile"] == "chapter.ogg") { "Manifest missing chapter.ogg audioFile" }
+        require(map["audioBytes"]?.toLongOrNull() == oggFile.length()) { "Manifest audioBytes mismatch" }
+        require(map["audioSha256"] == sha256File(oggFile)) { "Manifest audioSha256 mismatch" }
+        require(map["indexBytes"]?.toLongOrNull() == idxFile.length()) { "Manifest indexBytes mismatch" }
+        require(map["indexSha256"] == sha256File(idxFile)) { "Manifest indexSha256 mismatch" }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().readerHex()
     }
 }

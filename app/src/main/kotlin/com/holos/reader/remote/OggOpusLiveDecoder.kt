@@ -3,12 +3,17 @@ package com.holos.reader.remote
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.roundToInt
 
 internal data class OggPacketEvent(
     val payload: ByteArray,
@@ -375,4 +380,72 @@ internal object OggOpusLiveDecoder {
             packetDecoder?.let { decoder -> runCatching { decoder.close() } }
         }
     }
+
+    /**
+     * Decodes a downloaded RFC 7845 Ogg Opus file into a standard mono PCM16 RIFF/WAVE file
+     * at [targetSampleRate], honoring exact pre-skip and final granulepos end-trimming (#152).
+     */
+    fun decodeToWavFile(
+        oggFile: File,
+        wavFile: File,
+        targetSampleRate: Int,
+        cancel: ReaderRequestCancellation,
+        createCodec: () -> MediaCodec = ::createDecoder,
+    ): OggOpusDecodeSummary {
+        require(targetSampleRate == 24000 || targetSampleRate == 48000) {
+            "Unsupported target sample rate: $targetSampleRate"
+        }
+        val maxDataBytes = 256L * 1024 * 1024
+        var dataBytes = 0L
+        val summary: OggOpusDecodeSummary
+        FileOutputStream(wavFile).use { fos ->
+            BufferedOutputStream(fos, 64 * 1024).use { out ->
+                out.write(wavHeader(targetSampleRate, 0))
+                val scratch = ByteArray(16 * 1024)
+                oggFile.inputStream().buffered().use { input ->
+                    summary = decodeStream(input, targetSampleRate, cancel, createCodec) { floats ->
+                        var offset = 0
+                        while (offset < floats.size) {
+                            val count = minOf(floats.size - offset, scratch.size / 2)
+                            var b = 0
+                            for (i in 0 until count) {
+                                val s = (floats[offset + i] * 32768f).roundToInt()
+                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                scratch[b++] = (s and 0xFF).toByte()
+                                scratch[b++] = ((s shr 8) and 0xFF).toByte()
+                            }
+                            dataBytes += b
+                            if (dataBytes > maxDataBytes) throw IOException("Decoded WAV exceeds chapter size limit")
+                            out.write(scratch, 0, b)
+                            offset += count
+                        }
+                    }
+                }
+                out.flush()
+            }
+        }
+        if (dataBytes <= 0L) throw IOException("Decoded Ogg Opus WAV is empty")
+        RandomAccessFile(wavFile, "rw").use { raf ->
+            raf.seek(0)
+            raf.write(wavHeader(targetSampleRate, dataBytes.toInt()))
+            raf.fd.sync()
+        }
+        return summary
+    }
+
+    private fun wavHeader(sampleRate: Int, dataBytes: Int): ByteArray =
+        ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes + 36)
+            put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(sampleRate)
+            putInt(sampleRate * 2)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }.array()
 }

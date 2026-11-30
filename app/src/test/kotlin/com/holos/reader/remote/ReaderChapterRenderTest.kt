@@ -291,6 +291,170 @@ class ReaderChapterRenderTest {
     }
 
 
+    @Test
+    fun compressedSaveNegotiatesOggOpusDecodesToValidatedLocalWavWithCanonicalOffsets() = temp { directory ->
+        val cache = cache(directory)
+        val fixture = Fixture(advertiseOpusOffline = true)
+        var decodedOggBytes = 0L
+        val renderer = ReaderChapterRender(
+            api = fixture.client(),
+            transportPolicy = { LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            decodeOggToWav = { oggFile, wavFile, rate, _ ->
+                assertEquals(24000, rate)
+                decodedOggBytes = oggFile.length()
+                assertTrue(decodedOggBytes > 0)
+                wavFile.writeBytes(artifactBytes(ReaderChapterArtifact.WAV))
+            },
+            stressify = { it },
+        )
+        val output = renderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(1, fixture.oggRequests)
+        assertEquals(0, fixture.wavRequests)
+        assertTrue(fixture.puts.single().second.toString(Charsets.UTF_8).contains(""""audioFormat":"ogg_opus""""))
+        assertEquals(1, fixture.deletes)
+
+        // Validated local WAV is indistinguishable from legacy WAV cache for offline playback/seeking
+        val resolved = cache(directory).find()
+        assertEquals(output, resolved)
+        val validated = requireNotNull(OfflineAudioCache.validate(output, listOf(0, 2)))
+        assertEquals(24000, validated.sampleRate)
+        assertEquals(0L, validated.entries.first().startSample)
+        assertEquals(6242L, validated.entries.last().startSample)
+        assertEquals(12484L, validated.totalSamples)
+        assertTrue(directory.listFiles().orEmpty().none { it.name.endsWith(".ogg") })
+    }
+
+    @Test
+    fun compressedSaveCompatibilityMatrixHandlesLegacyServerDataSaverAndPcmOnly() = temp { directory ->
+        val cache = cache(directory)
+
+        // 1. Legacy PCM-only server + FORCE_OPUS_DATA_SAVER on metered network -> blocked before PUT
+        val legacyFixture = Fixture(advertiseOpusOffline = false)
+        val blockedRenderer = ReaderChapterRender(
+            api = legacyFixture.client(),
+            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            stressify = { it },
+        )
+        val blocked = assertThrows(ReaderSaveException::class.java) {
+            blockedRenderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.PREPARE, blocked.stage)
+        assertEquals(ReaderSaveProblem.API, blocked.problem)
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blocked.api?.problem)
+        assertTrue(legacyFixture.puts.isEmpty())
+
+        // 2. Legacy PCM-only server + FORCE_OPUS_DATA_SAVER on unmetered network -> falls back to PCM WAV
+        val unmeteredRenderer = ReaderChapterRender(
+            api = legacyFixture.client(),
+            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            isMeteredNetwork = { false },
+            deviceHasOpusDecoder = { true },
+            stressify = { it },
+        )
+        val legacyWav = unmeteredRenderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(1, legacyFixture.wavRequests)
+        assertEquals(0, legacyFixture.oggRequests)
+        assertFalse(legacyFixture.puts.single().second.toString(Charsets.UTF_8).contains("audioFormat"))
+        assertEquals(legacyWav, cache.find())
+
+        // 3. Opus-capable server + PCM_ONLY policy -> stays on PCM WAV
+        val opusServer = Fixture(advertiseOpusOffline = true)
+        val pcmOnlyRenderer = ReaderChapterRender(
+            api = opusServer.client(),
+            transportPolicy = { LiveTransportPolicy.PCM_ONLY },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            stressify = { it },
+        )
+        pcmOnlyRenderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(1, opusServer.wavRequests)
+        assertEquals(0, opusServer.oggRequests)
+        assertFalse(opusServer.puts.single().second.toString(Charsets.UTF_8).contains("audioFormat"))
+
+        // 4. Opus-capable server + FORCE_OPUS_DATA_SAVER on metered network -> uses Ogg Opus
+        val dataSaverOpus = Fixture(advertiseOpusOffline = true)
+        val dataSaverRenderer = ReaderChapterRender(
+            api = dataSaverOpus.client(),
+            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            decodeOggToWav = { _, wavFile, _, _ -> wavFile.writeBytes(artifactBytes(ReaderChapterArtifact.WAV)) },
+            stressify = { it },
+        )
+        dataSaverRenderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        assertEquals(1, dataSaverOpus.oggRequests)
+        assertEquals(0, dataSaverOpus.wavRequests)
+    }
+
+    @Test
+    fun compressedSaveRejectsDigestLengthManifestAndDecodedFrameFaultsPreservingExistingCache() = temp { directory ->
+        val cache = cache(directory)
+        val existingWav = testRenderer(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+
+        fun opusRenderer(
+            fixture: Fixture,
+            decode: (File, File, Int, ReaderRequestCancellation) -> Unit = { _, wavFile, _, _ ->
+                wavFile.writeBytes(artifactBytes(ReaderChapterArtifact.WAV))
+            },
+        ) = ReaderChapterRender(
+            api = fixture.client(),
+            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            decodeOggToWav = decode,
+            stressify = { it },
+        )
+
+        // Fault 1: HTTP SHA-256 mismatch on chapter.ogg
+        val badHttpDigest = assertThrows(ReaderSaveException::class.java) {
+            opusRenderer(Fixture(advertiseOpusOffline = true, wrongOggDigest = true))
+                .render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.WAV, badHttpDigest.stage)
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, badHttpDigest.api?.problem)
+        assertEquals(existingWav, cache.find())
+
+        // Fault 2: Truncated chapter.ogg HTTP body (length mismatch)
+        val truncatedOgg = assertThrows(ReaderSaveException::class.java) {
+            opusRenderer(Fixture(advertiseOpusOffline = true, shortOggAlways = true))
+                .render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.WAV, truncatedOgg.stage)
+        assertEquals(ReaderApiProblem.NETWORK, truncatedOgg.api?.problem)
+        assertEquals(existingWav, cache.find())
+
+        // Fault 3: Manifest audioSha256 mismatch
+        val badManifestSha = assertThrows(ReaderSaveException::class.java) {
+            opusRenderer(Fixture(advertiseOpusOffline = true, corruptReadyManifestSha = true))
+                .render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.VALIDATE, badManifestSha.stage)
+        assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, badManifestSha.problem)
+        assertEquals(existingWav, cache.find())
+
+        // Fault 4: Decoded WAV frame count does not match canonical dataBytes
+        val badDecodedFrames = assertThrows(ReaderSaveException::class.java) {
+            opusRenderer(Fixture(advertiseOpusOffline = true)) { _, wavFile, _, _ ->
+                // Write a valid WAV header with 100 samples instead of 12484
+                val wrongBytes = 200
+                wavFile.writeBytes(
+                    ByteBuffer.allocate(44 + wrongBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+                        put("RIFF".toByteArray()).putInt(wrongBytes + 36).put("WAVEfmt ".toByteArray()).putInt(16)
+                        putShort(1).putShort(1).putInt(24000).putInt(48000).putShort(2).putShort(16)
+                        put("data".toByteArray()).putInt(wrongBytes)
+                    }.array()
+                )
+            }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        }
+        assertEquals(ReaderSaveStage.VALIDATE, badDecodedFrames.stage)
+        assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, badDecodedFrames.problem)
+        assertEquals(existingWav, cache.find())
+    }
+
     @Test fun pronunciationRevisionPinsRetryAndCacheWithoutDeletingPriorDownloads() = temp { directory ->
         fun cacheFor(revision: String?) = ReaderChapterCache(directory, "fixture_book", 5, origin, 1f, blocks,
             pronunciationRevision = revision)
@@ -353,16 +517,26 @@ class ReaderChapterRenderTest {
         private val echoSpeed: String = "1.0",
         private val adaptiveReceipts: Boolean = false,
         private val corruptAdaptivePoll: Boolean = false,
+        private val advertiseOpusOffline: Boolean = false,
+        private val wrongOggDigest: Boolean = false,
+        private val shortOggAlways: Boolean = false,
+        private val corruptReadyManifestSha: Boolean = false,
         private val onFirstPut: () -> Unit = {},
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
+        var oggRequests = 0
         var deletes = 0
         val puts = mutableListOf<Pair<String, ByteArray>>()
         private var requestHash = ""
+        private var requestedOpus = false
+        private val opusBytes = "OggS-synthetic-compressed-chapter-payload".toByteArray(Charsets.UTF_8)
         private val descriptor = """{"voice":"$voiceId","recipe":"fixture-recipe","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le"}"""
+        private val opusFields = if (advertiseOpusOffline)
+            ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":24000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"presentation_frames_after_preskip_excluding_end_padding"}"""
+        else ""
         private val offlineDescriptor = if (offlineAvailable)
-            """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16}"""
+            """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16$opusFields}"""
         else "null"
         private val modeField = ""","textModes":["$READER_PREPARED_TEXT_MODE"]"""
         private val modeEcho = if (preparedEcho) ""","textMode":"$READER_PREPARED_TEXT_MODE"""" else ""
@@ -411,9 +585,11 @@ class ReaderChapterRenderTest {
                         if (adaptiveReceipts) assertTrue(text.contains(""""voice":"alt","recipe":"alt-recipe""""))
                         assertTrue(text.contains(""""textMode":"$READER_PREPARED_TEXT_MODE""""))
                         puts += path to request
+                        requestedOpus = text.contains(""""audioFormat":"ogg_opus"""")
                         if (puts.size == 1) onFirstPut()
                         requestHash = hash(request)
-                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho${voiceEcho(false)}}""".toByteArray()
+                        val fmtEcho = if (requestedOpus) ""","audioFormat":"ogg_opus"""" else ""
+                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho$fmtEcho${voiceEcho(false)}}""".toByteArray()
                         return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus
                     }
                     if (requestMethod == "DELETE") {
@@ -426,14 +602,33 @@ class ReaderChapterRenderTest {
                         val state = if (ready) "ready" else "failed"
                         val completed = if (ready) 2 else 0
                         val failureField = failureCode?.let { ""","failureCode":"$it"""" }.orEmpty()
-                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":$echoSpeed,"recipe":"$serverRecipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$failureField${voiceEcho(true)}}""".toByteArray()
+                        val fmtEcho = if (requestedOpus) ""","audioFormat":"ogg_opus"""" else ""
+                        response = """{"state":"$state","completedBlocks":$completed,"totalBlocks":2,"speed":$echoSpeed,"recipe":"$serverRecipe","requestSha256":"$requestHash","chapters":[{"id":${if (wrongChapter) 6 else 5},"ready":$ready}]$modeEcho$fmtEcho$failureField${voiceEcho(true)}}""".toByteArray()
                         return 200
                     }
                     assertTrue(path.contains("/chapters/5/"))
-                    val artifact = ReaderChapterArtifact.entries.single { it.nameOnServer == path.substringAfterLast('/') }
-                    val bytes = if (wrongBlock && artifact == ReaderChapterArtifact.INDEX) {
-                        "0\t0\t2\n3\t6242\t2\n".toByteArray()
-                    } else artifactBytes(artifact)
+                    val requestedName = path.substringAfterLast('/')
+                    if (requestedOpus && requestedName == "chapter.ogg") {
+                        oggRequests++
+                        expectedLength = opusBytes.size.toLong()
+                        digest = if (wrongOggDigest) "0".repeat(64) else hash(opusBytes)
+                        response = if (shortOggAlways) opusBytes.copyOf(10) else opusBytes
+                        mediaType = "audio/ogg"
+                        return 200
+                    }
+                    val artifact = ReaderChapterArtifact.entries.single { it.nameOnServer == requestedName }
+                    val bytes = when {
+                        wrongBlock && artifact == ReaderChapterArtifact.INDEX -> "0\t0\t2\n3\t6242\t2\n".toByteArray()
+                        requestedOpus && artifact == ReaderChapterArtifact.READY -> {
+                            val idxBytes = artifactBytes(ReaderChapterArtifact.INDEX)
+                            val oggSha = if (corruptReadyManifestSha) "f".repeat(64) else hash(opusBytes)
+                            (String(artifactBytes(ReaderChapterArtifact.READY)) +
+                                "audioFormat=ogg_opus\naudioFile=chapter.ogg\naudioBytes=${opusBytes.size}\n" +
+                                "audioSha256=$oggSha\nindexBytes=${idxBytes.size}\nindexSha256=${hash(idxBytes)}\npreSkip48k=312\n")
+                                .toByteArray(Charsets.UTF_8)
+                        }
+                        else -> artifactBytes(artifact)
+                    }
                     expectedLength = bytes.size.toLong()
                     digest = if (wrongDigest && artifact == ReaderChapterArtifact.INDEX) "0".repeat(64) else hash(bytes)
                     response = if (artifact == ReaderChapterArtifact.WAV && ++wavRequests == 1 && shortFirstWav) bytes.copyOf(17) else bytes

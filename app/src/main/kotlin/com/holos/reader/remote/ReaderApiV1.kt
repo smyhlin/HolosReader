@@ -91,6 +91,7 @@ internal data class ReaderCapabilities(
     val mixedFlashVoices: ReaderAdaptiveCatalog? = null,
     val voiceEnrollment: ReaderVoiceEnrollment? = null,
     val flashSrLiveVoice: ReaderVoice? = null,
+    val flashSrOfflineVoice: ReaderVoice? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -123,6 +124,13 @@ internal class ReaderApiV1(
             "Invalid bearer token"
         }
     }
+
+    internal fun isMeteredNetwork(): Boolean = defaultIsMeteredNetwork(context)
+
+    internal fun defaultTransportPolicy(): LiveTransportPolicy =
+        context?.let { ReaderServerSettings(it).liveTransportPolicy() } ?: LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM
+
+    internal fun createOpusDecoderInstance(): MediaCodec = createOpusDecoder()
 
     fun discover(cancel: ReaderRequestCancellation = ReaderRequestCancellation()): ReaderCapabilities =
         request("/v1/capabilities", "application/json", null, cancel) { connection, input ->
@@ -493,7 +501,8 @@ internal class ReaderApiV1(
         target: File,
         cancel: ReaderRequestCancellation,
     ) {
-        request("${job.path}/chapters/${job.chapterIndex}/${artifact.nameOnServer}", "*/*", null, cancel) { connection, input ->
+        val serverName = artifact.serverFileName(job.audioFormat)
+        request("${job.path}/chapters/${job.chapterIndex}/$serverName", "*/*", null, cancel) { connection, input ->
             val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
             val expectedHash = connection.getHeaderField("X-Holos-Content-SHA256")
             validJob(length != null && length in 1..artifact.maxBytes &&
@@ -544,6 +553,11 @@ internal class ReaderApiV1(
     private fun matchesJob(data: Map<String, Any?>, job: ReaderChapterJob): Boolean =
         data["requestSha256"] == job.requestSha256 && data["recipe"] == job.recipe &&
             data["emotionPacingRecipe"] == job.emotionPacing?.recipe &&
+            (if (job.audioFormat == LiveAudioFormat.OGG_OPUS) {
+                data["audioFormat"] == LiveAudioFormat.OGG_OPUS.wireName
+            } else {
+                data["audioFormat"] == null || data["audioFormat"] == LiveAudioFormat.PCM_S16LE.wireName
+            }) &&
             (job.voicePlanSha256 == null || data["voicePlanSha256"] == job.voicePlanSha256 &&
                 (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0) &&
             (job.flashSr == null || data["audioAddons"] == listOf(READER_FLASH_SR) &&
@@ -778,7 +792,7 @@ internal class ReaderApiV1(
             }.getOrNull() else null
             return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash?.first,
                 combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment,
-                flashSrLiveVoice = flash?.second)
+                flashSrLiveVoice = flash?.second, flashSrOfflineVoice = flash?.third)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {
@@ -839,7 +853,7 @@ internal class ReaderApiV1(
         return ReaderAdaptiveCatalog(live, offline, recipe)
     }
 
-    private fun readFlashProfile(value: Map<*, *>, primary: String): Pair<ReaderFlashSrProfile, ReaderVoice>? {
+    private fun readFlashProfile(value: Map<*, *>, primary: String): Triple<ReaderFlashSrProfile, ReaderVoice, ReaderVoice>? {
         require(value.int("version", 1..1) == READER_AUDIO_ADDON_VERSION)
         fun find(key: String): ReaderVoice? {
             val array = value[key] as? List<*> ?: return null
@@ -853,7 +867,7 @@ internal class ReaderApiV1(
         }
         val live = find("live") ?: return null
         val offline = find("offline") ?: return null
-        return ReaderFlashSrProfile(primary, live.recipe, offline.recipe) to live
+        return Triple(ReaderFlashSrProfile(primary, live.recipe, offline.recipe), live, offline)
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =
