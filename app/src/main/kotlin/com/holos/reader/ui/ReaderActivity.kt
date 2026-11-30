@@ -230,7 +230,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val quoteHint = loc.quote.ifBlank { fallbackQuote }
         val res = PublicationLocatorResolver.resolve(loc, b.id, b.contentSha256, spine) { idx ->
             if (idx == chapterIndex && currentBlocks.isNotEmpty()) currentBlocks
-            else epubSession?.borrowZip { zip -> EpubStreamingParser.parseChapterBlocks(zip, spine[idx]) } ?: emptyList()
+            else epubSession?.borrowZip { zip ->
+                val parsed = EpubStreamingParser.parseChapterWithAnchors(zip, spine[idx])
+                if (parsed.missingResource) throw com.holos.reader.epub.MissingChapterResourceException(idx)
+                parsed.blocks
+            } ?: emptyList()
         }
         when (res) {
             is LocatorResolution.Exact -> {
@@ -1092,7 +1096,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val targetTitle = db.getChapterTitle(b.id, targetChapter)
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
-            val blocks = parsedChapter?.blocks
+            val blocks = parsedChapter?.takeUnless { it.missingResource }?.blocks
             val anchorMap = parsedChapter?.anchorToBlock ?: emptyMap()
             val suffixChars = LongArray((blocks?.size ?: 0) + 1)
             if (blocks != null) {

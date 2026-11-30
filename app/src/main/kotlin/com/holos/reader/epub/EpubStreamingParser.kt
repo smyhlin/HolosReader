@@ -157,7 +157,7 @@ object EpubStreamingParser {
         parseChapterWithAnchors(zip, spineItem).blocks
 
     fun parseChapterWithAnchors(zip: ZipFile, spineItem: SpineItem): ParsedChapter {
-        val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap())
+        val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
         return parseHtmlToRichBlocksWithAnchors(html, chapterDir = parentDir(spineItem.href))
     }
 
