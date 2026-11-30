@@ -101,6 +101,11 @@
             android:foregroundServiceType="dataSync" />
 
         <service
+            android:name="com.holos.reader.remote.RemoteSaveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name="com.holos.reader.tts.ReaderAudioService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />

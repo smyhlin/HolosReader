@@ -38,22 +38,17 @@ import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderContextualStressProfile
-import com.holos.reader.remote.ReaderContextualStressSession
 import com.holos.reader.remote.contextualPronunciationRevision
-import com.holos.reader.remote.ReaderChapterRender
-import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderRequestCancellation
-import com.holos.reader.remote.ReaderSaveException
-import com.holos.reader.remote.ReaderSaveProblem
-import com.holos.reader.remote.ReaderSaveStage
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.RemoteSaveService
+import com.holos.reader.remote.RemoteSaveStatus
+import com.holos.reader.remote.RemoteSaveTerminal
 import com.holos.reader.remote.isPrivateServerVoice
 import com.holos.reader.remote.ReaderAdaptivePlan
 import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.ReaderEmotionCache
-import com.holos.reader.remote.ReaderEmotionClient
 import com.holos.reader.remote.ReaderEmotionProfile
-import com.holos.reader.remote.ReaderEmotionSave
 import com.holos.reader.remote.emotionSpeedMilli
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
@@ -117,11 +112,22 @@ class AudioSheetController(
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
-    private val remoteRenderWorker = Executors.newSingleThreadExecutor()
     private var voicePreview: PreviewAudioRequests.Request? = null
     private val offlineRenderCancel = AtomicBoolean(false)
     private val offlineRendering = AtomicBoolean(false)
-    @Volatile private var remoteRenderRequest: ReaderRequestCancellation? = null
+    private var lastRemoteSaveRevision: Long = -1L
+    private val remoteSaveObserver: (RemoteSaveStatus?) -> Unit = { status ->
+        if (!activity.isDestroyed && !activity.isFinishing) {
+            activity.runOnUiThread {
+                if (!activity.isDestroyed && !activity.isFinishing && !offlineRendering.get()) {
+                    applyRemoteSaveStatus(status)
+                }
+            }
+        }
+    }
+    private val remoteSaveTerminalPresenter: (RemoteSaveStatus) -> Boolean = { status ->
+        presentRemoteSaveTerminal(status)
+    }
 
     @Volatile
     private var previewingVoice: String? = null
@@ -268,6 +274,7 @@ class AudioSheetController(
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
         )
         applyPalette()
+        RemoteSaveService.observe(remoteSaveObserver, remoteSaveTerminalPresenter)
     }
 
     fun isVisible(): Boolean = overlayRoot.visibility == View.VISIBLE
@@ -380,10 +387,9 @@ class AudioSheetController(
     }
 
     fun destroy() {
+        RemoteSaveService.removeObserver(remoteSaveObserver)
         stopPreview()
         offlineRenderCancel.set(true)
-        remoteRenderRequest?.disconnect()
-        remoteRenderWorker.shutdownNow()
         previewWorker.shutdownNow()
     }
 
@@ -449,6 +455,11 @@ class AudioSheetController(
         scrubber.progress = idx
 
         if (!offlineRendering.get()) {
+            val remoteStatus = RemoteSaveService.status
+            if (remoteStatus != null && shouldDisplayRemoteSave(remoteStatus)) {
+                applyRemoteSaveStatus(remoteStatus)
+                return
+            }
             if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
@@ -494,7 +505,7 @@ class AudioSheetController(
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
                         activity.runOnUiThread {
-                            if (!offlineRendering.get() && cachedOfflineKey == cacheKey) {
+                            if (!offlineRendering.get() && !hasDisplayedRemoteSave() && cachedOfflineKey == cacheKey) {
                                 offlineSubTv.text = if (ok) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
                                 offlineBadgeTv.text = if (ok) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
                                 offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
@@ -1928,9 +1939,16 @@ class AudioSheetController(
         TtsPlaybackController.offlineChapterFile(activity, callbacks.getBookId(), callbacks.getChapterIndex(), prefs)
 
     private fun preRenderChapterOffline() {
+        val activeRemote = RemoteSaveService.status?.takeIf { it.running }
+        if (activeRemote != null) {
+            if (RemoteSaveService.cancelActive(activeRemote.operationId)) {
+                offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
+                Toast.makeText(activity, tr("Генерацію офлайн-аудіо зупинено", "Offline audio generation stopped"), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (offlineRendering.get()) {
             offlineRenderCancel.set(true)
-            remoteRenderRequest?.disconnect()
             offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
             Toast.makeText(activity, tr("Генерацію офлайн-аудіо зупинено", "Offline audio generation stopped"), Toast.LENGTH_SHORT).show()
             return
@@ -1956,8 +1974,28 @@ class AudioSheetController(
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
             val primary = server.overview()?.voice?.name
-            if (server.isAllowed(remote) && offlineRendering.compareAndSet(false, true)) {
-                renderRemoteChapter(server, remote, bookId, chapter, blocks, speed, adaptivePlan, flashSr, emotion, primary, contextualStress)
+            if (server.isAllowed(remote)) {
+                val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+                    .ifBlank { tr("Збереження аудіо розділу", "Saving chapter audio") }
+                RemoteSaveService.start(
+                    context = activity,
+                    request = RemoteSaveService.Request(
+                        bookId = bookId,
+                        chapterIndex = chapter,
+                        title = saveTitle,
+                        blocks = blocks,
+                        speed = speed,
+                        endpoint = remote,
+                        adaptivePlan = adaptivePlan,
+                        flashSr = flashSr,
+                        emotion = emotion,
+                        primary = primary,
+                        contextualStress = contextualStress,
+                    ),
+                    permissionHost = activity,
+                )
             }
             return
         }
@@ -2144,201 +2182,75 @@ class AudioSheetController(
         }
     }
 
-    private fun renderRemoteChapter(
-        settings: ReaderServerSettings,
-        endpoint: ReaderServerSettings.Endpoint,
-        bookId: String,
-        chapter: Int,
-        blocks: List<ReaderBlock>,
-        speed: Float,
-        adaptivePlan: ReaderAdaptivePlan?,
-        flashSr: ReaderFlashSrProfile?,
-        emotion: ReaderEmotionProfile?,
-        primary: String?,
-        contextualStress: ReaderContextualStressProfile?,
-    ) {
-        offlineRenderCancel.set(false)
-        val request = ReaderRequestCancellation { offlineRenderCancel.get() }
-        remoteRenderRequest = request
-        offlineSubTv.text = tr("Підключення до сервера…", "Connecting to the server…")
-        offlineBadgeTv.text = tr("Зупинити", "Stop")
-        offlineBadgeTv.setTextColor(0xFFE53935.toInt())
-        fun onCurrentChapter(): Boolean =
-            !activity.isDestroyed && !activity.isFinishing &&
-                callbacks.getBookId() == bookId && callbacks.getChapterIndex() == chapter
+    private fun hasDisplayedRemoteSave(): Boolean =
+        RemoteSaveService.status?.let(::shouldDisplayRemoteSave) == true
 
-        remoteRenderWorker.execute {
-            val result = runCatching {
-                if (settings.needsFlashSrChoice(endpoint)) throw ReaderSaveException(
-                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
-                    api = ReaderApiException(ReaderApiProblem.RECIPE_CHANGED),
-                )
-                if (settings.needsExplicitSingleVoice(endpoint)) throw ReaderSaveException(
-                    ReaderSaveStage.DISCOVER, ReaderSaveProblem.API,
-                    api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
-                )
-                fun stillAllowed(): Boolean = settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
-                    settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
-                    settings.emotionWasRequested(endpoint) == (emotion != null) && settings.emotionFor(endpoint) == emotion &&
-                    settings.contextualStressMatches(endpoint, contextualStress) &&
-                    (emotion == null || settings.overview()?.voice?.name == primary)
-                if (!stillAllowed()) throw ReaderSaveException(ReaderSaveStage.DISCOVER, ReaderSaveProblem.CONSENT)
-                val pronunciations = HolosEngineHolder.getRemotePronunciations(activity)
-                val directory = TtsPlaybackController.offlineDir(activity)
-                val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(activity, pronunciations) }
-                val progress: (ReaderChapterRender.Phase, Int, Int) -> Unit = { phase, done, total ->
-                    activity.runOnUiThread {
-                        if (remoteRenderRequest !== request || offlineRenderCancel.get() || !onCurrentChapter()) return@runOnUiThread
-                        offlineSubTv.text = when (phase) {
-                            ReaderChapterRender.Phase.RENDERING ->
-                                tr("Сервер готує аудіо ($done/$total)…", "Server rendering ($done/$total)…")
-                            ReaderChapterRender.Phase.DOWNLOADING ->
-                                tr("Завантаження аудіо ($done/$total)…", "Downloading audio ($done/$total)…")
-                        }
-                    }
-                }
-                val api = ReaderApiV1(endpoint.origin, endpoint.token, activity.applicationContext, endpoint.confirmedPlainLan)
-                val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
-                val revision = contextualPronunciationRevision(pronunciations.revision, contextualStress)
-                if (emotion != null && !emotion.paragraphPacing) {
-                    val cache = ReaderEmotionCache(directory, bookId, chapter, endpoint.origin, emotionSpeedMilli(speed), blocks,
-                        emotion, adaptivePlan, requireNotNull(primary), revision)
-                    try {
-                        ReaderEmotionSave(ReaderEmotionClient(endpoint.origin, requireNotNull(endpoint.token), emotion), contextualSession) { stressifier }
-                            .render(cache, request, ::stillAllowed, progress)
-                    } catch (failure: ReaderSaveException) {
-                        if (failure.stage == ReaderSaveStage.DISCOVER &&
-                            failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED && stillAllowed()
-                        ) settings.markEmotionChanged(endpoint, emotion)
-                        throw failure
-                    }
-                } else {
-                    val cache = ReaderChapterCache(directory, bookId, chapter, endpoint.origin, speed, blocks,
-                        adaptivePlan.takeIf { flashSr == null }, flashSr, revision,
-                        emotionPacing = emotion?.takeIf { it.paragraphPacing })
-                    ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
-                        stressifier.stressify(it)
-                    }.render(cache, request, ::stillAllowed, progress)
-                }
-            }
-            activity.runOnUiThread {
-                if (remoteRenderRequest !== request) return@runOnUiThread
-                remoteRenderRequest = null
-                offlineRendering.set(false)
-                cachedOfflineKey = ""
-                if (!onCurrentChapter()) return@runOnUiThread
-                cachedOfflineReady = result.isSuccess
-                offlineBadgeTv.text = if (result.isSuccess) tr("Готово", "Ready") else tr("Повторити ›", "Retry ›")
-                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
-                val cancelled = offlineRenderCancel.get()
-                val status = when {
-                    result.isSuccess -> tr("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
-                    cancelled -> tr("Збереження скасовано", "Save cancelled")
-                    else -> remoteSaveError(result.exceptionOrNull() as? ReaderSaveException, emotion != null)
-                }
-                offlineSubTv.text = status
-                if (result.isFailure && !cancelled) {
-                    if (isVisible() && playerPage.visibility == View.VISIBLE) {
-                        UiTheme.showThemedDialog(
-                            UiTheme.dialogBuilder(activity, prefs.effectiveReaderTheme)
-                                .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
-                                .setMessage(status)
-                                .setPositiveButton("OK", null),
-                            prefs.effectiveReaderTheme,
-                        )
-                    } else {
-                        Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        }
+    private fun shouldDisplayRemoteSave(status: RemoteSaveStatus): Boolean {
+        if (status.running) return true
+        val bookId = callbacks.getBookId()
+        val chapter = callbacks.getChapterIndex()
+        if (!status.matchesChapter(bookId, chapter)) return false
+        return status.terminal != RemoteSaveTerminal.SUCCEEDED ||
+            lastRemoteSaveRevision != RemoteSaveService.completedRevision
     }
 
-    private fun remoteSaveError(failure: ReaderSaveException?, emotion: Boolean = false): String {
-        if (emotion && (failure?.api?.httpStatus in setOf(413, 422) ||
-                failure?.api?.problem == ReaderApiProblem.PREPARATION_FAILED ||
-                failure?.problem == ReaderSaveProblem.INVALID_CHAPTER)) {
-            return tr("Розділ не відповідає лімітам модуляції темпу. Змініть режим у налаштуваннях і спробуйте ще раз.",
-                "This chapter does not fit Emotion Pacing’s limits. Change the mode in settings and try again.")
+    private fun applyRemoteSaveStatus(status: RemoteSaveStatus?) {
+        if (status == null || !::offlineSubTv.isInitialized || !::offlineBadgeTv.isInitialized) return
+        val bookId = callbacks.getBookId()
+        val chapter = callbacks.getChapterIndex()
+        val sameChapter = status.matchesChapter(bookId, chapter)
+        if (status.running) {
+            offlineSubTv.text = if (sameChapter) {
+                status.message
+            } else {
+                tr("Збереження іншого розділу: ${status.message}", "Saving another chapter: ${status.message}")
+            }
+            offlineBadgeTv.text = if (status.cancelling) tr("Зупинка…", "Stopping…") else tr("Зупинити", "Stop")
+            offlineBadgeTv.setTextColor(0xFFE53935.toInt())
+            return
         }
-        if (emotion && failure?.stage == ReaderSaveStage.DISCOVER &&
-            failure.api?.problem in setOf(ReaderApiProblem.INCOMPATIBLE, ReaderApiProblem.RECIPE_CHANGED)) {
-            return tr("Сервер не підтвердив модуляцію темпу. Перевірте підключення або вимкніть цей режим у налаштуваннях.",
-                "The server did not confirm Emotion Pacing. Retest the connection or turn it off in settings.")
+        val rev = RemoteSaveService.completedRevision
+        if (status.terminal == RemoteSaveTerminal.SUCCEEDED && lastRemoteSaveRevision != rev) {
+            lastRemoteSaveRevision = rev
+            cachedOfflineKey = ""
         }
-        return when (failure?.problem) {
-        ReaderSaveProblem.NOT_ADVERTISED ->
-            tr("Сервер не пропонує збереження аудіо. Перевірте токен і налаштування сервера.", "The server does not offer Save Audio. Check its access token and settings.")
-        ReaderSaveProblem.EMPTY ->
-            tr("У розділі немає тексту для озвучення.", "This chapter has no text to narrate.")
-        ReaderSaveProblem.BLOCK_LIMIT ->
-            tr("Забагато абзаців для сервера. Ліміт: ${failure.limit}.", "Too many paragraphs for the server. Limit: ${failure.limit}.")
-        ReaderSaveProblem.SEGMENT_LIMIT ->
-            tr("Абзац перевищує ліміт сервера: ${failure.limit} фрагментів.", "A paragraph exceeds the server limit of ${failure.limit} segments.")
-        ReaderSaveProblem.BYTE_LIMIT ->
-            tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
-        ReaderSaveProblem.CONSENT ->
-            tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
-        ReaderSaveProblem.TIMED_OUT ->
-            tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
-        ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
-            ReaderJobFailure.EMOTION_PACING_FAILED ->
-                tr("Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
-                    "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.")
-            ReaderJobFailure.NO_SPEECH ->
-                tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
-            ReaderJobFailure.OUTPUT_LIMIT ->
-                tr("Аудіо перевищило ліміт сервера.", "The audio exceeded the server’s output limit.")
-            ReaderJobFailure.ARTIFACT_WRITE_FAILED, ReaderJobFailure.ARTIFACT_PUBLISH_FAILED ->
-                tr("Сервер не записав аудіо. Перевірте вільне місце на сервері.", "The server could not write the audio. Check its free storage.")
-            else ->
-                tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        if (!sameChapter) {
+            cachedOfflineKey = ""
+            lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+            return
         }
-        ReaderSaveProblem.INVALID_ARTIFACT ->
-            tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
-        ReaderSaveProblem.STORAGE ->
-            tr("Не вдалося записати аудіо. Перевірте вільне місце.", "Could not write the audio. Check free storage.")
-        ReaderSaveProblem.API -> when (failure.api?.problem) {
-            ReaderApiProblem.AUTHENTICATION ->
-                tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
-            ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
-                tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
-            ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
-                tr("Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
-                    "Could not verify Contextual Stress. Test the connection or turn it off in settings.")
-            ReaderApiProblem.EMOTION_UNAVAILABLE ->
-                tr("Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
-                    "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.")
-            ReaderApiProblem.RECIPE_CHANGED ->
-                tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
-            ReaderApiProblem.BUSY ->
-                tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
-            ReaderApiProblem.DIRECT_LAN_REQUIRED ->
-                tr("Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
-                    "A server without HTTPS requires the same local Wi-Fi or Ethernet network.")
-            ReaderApiProblem.LAN_POLICY_DENIED ->
-                tr("Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
-                    "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.")
-            ReaderApiProblem.NETWORK ->
-                tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
-            ReaderApiProblem.PREPARED_UNAVAILABLE ->
-                tr("Сервер не підтримує збереження підготовленого тексту Reader. Оновіть сервер.", "The server does not support prepared Reader text for Save Audio. Update the server.")
-            ReaderApiProblem.PREPARATION_FAILED ->
-                tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
-            ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
-                tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
-            else -> when {
-                failure.api?.httpStatus == 413 ->
-                    tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
-                failure.stage in setOf(ReaderSaveStage.WAV, ReaderSaveStage.INDEX, ReaderSaveStage.READY) ->
-                    tr("Сервер не надав перевірені файли аудіо. Повторіть збереження.", "The server did not return verifiable audio files. Try saving again.")
-                else ->
-                    tr("Сервер відхилив запит на збереження. Перевірте сумісність Reader API.", "The server rejected Save Audio. Check Reader API compatibility.")
+        cachedOfflineKey = ""
+        cachedOfflineReady = status.terminal == RemoteSaveTerminal.SUCCEEDED
+        offlineBadgeTv.text = if (status.terminal == RemoteSaveTerminal.SUCCEEDED) {
+            tr("Готово", "Ready")
+        } else {
+            tr("Повторити ›", "Retry ›")
+        }
+        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+        offlineSubTv.text = status.message
+    }
+
+    private fun presentRemoteSaveTerminal(status: RemoteSaveStatus): Boolean {
+        if (activity.isDestroyed || activity.isFinishing) return false
+        if (!status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) return false
+        if (status.resultPresented) return true
+        if (status.terminal == RemoteSaveTerminal.FAILED || status.terminal == RemoteSaveTerminal.TIMED_OUT) {
+            activity.runOnUiThread {
+                if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                if (isVisible() && playerPage.visibility == View.VISIBLE) {
+                    UiTheme.showThemedDialog(
+                        UiTheme.dialogBuilder(activity, prefs.effectiveReaderTheme)
+                            .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
+                            .setMessage(status.message)
+                            .setPositiveButton("OK", null),
+                        prefs.effectiveReaderTheme,
+                    )
+                } else {
+                    Toast.makeText(activity, status.message, Toast.LENGTH_LONG).show()
+                }
             }
         }
-        ReaderSaveProblem.INVALID_CHAPTER, null ->
-            tr("Не вдалося підготувати розділ до збереження.", "Could not prepare this chapter for saving.")
-        }
+        return true
     }
 
     private fun buildWavHeader(pcmDataLen: Int, sampleRate: Int): ByteArray {
