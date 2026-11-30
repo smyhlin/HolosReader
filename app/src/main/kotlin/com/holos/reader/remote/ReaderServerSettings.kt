@@ -366,6 +366,15 @@ internal class ReaderServerSettings(context: Context) {
         return true
     }
 
+    fun liveTransportPolicy(): LiveTransportPolicy {
+        val raw = prefs.getString("live_transport_policy", null) ?: return LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM
+        return runCatching { LiveTransportPolicy.valueOf(raw) }.getOrDefault(LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM)
+    }
+
+    fun setLiveTransportPolicy(policy: LiveTransportPolicy) {
+        prefs.edit().putString("live_transport_policy", policy.name).apply()
+    }
+
     fun remove() {
         prefs.edit().clear().apply()
     }

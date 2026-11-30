@@ -10,6 +10,7 @@ import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
+import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
@@ -32,6 +33,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var expectFlash: Boolean = false
     private var expectCombined: Boolean = false
     private var fixtureCa: String? = null
+    private var externalOpusOrigin: String? = null
+    private var externalOpusToken: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -48,6 +51,8 @@ class RegressionInstrumentation : Instrumentation() {
         expectFlash = arguments?.getString("expectFlashSr") == "yes"
         expectCombined = arguments?.getString("expectAdaptiveFlashSr") == "yes"
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
+        externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
+        externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
         start()
     }
 
@@ -98,7 +103,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { BookSearchInstrumentedTests.verifiesAuditFortyOneRowPhraseSubstringAndPagination(targetContext) } + Case(
             BookSearchInstrumentedTests::class.java.name,
             "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
-        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) }
+        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) } + Case(
+            ReaderOpusLiveInstrumentedTests::class.java.name,
+            "verifiesOpusDecoderAndDataSaverGuard",
+        ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) }
         val cases = if (verifyLiteRt) {
             listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
                 check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
@@ -116,7 +124,13 @@ class RegressionInstrumentation : Instrumentation() {
                     check(samples > 2400 && nonzero)
                 }
             })
-        } else if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
+        } else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
+            withTemporaryFixtureTrust {
+                ReaderOpusLiveInstrumentedTests.verifiesLiveOggOpusEndToEndAgainstServer(
+                    targetContext, checkNotNull(externalOpusOrigin), externalOpusToken
+                )
+            }
+        }) else if (emotionLab != null) listOf(Case(ReaderExternalEmotionLab::class.java.name, "verifiesNativeEmotionPacingOptIn") {
             ReaderExternalEmotionLab.verify(targetContext, checkNotNull(emotionLab))
         }) else if (verifyOffline) listOf(Case(ReaderExternalOfflineSeek::class.java.name, "seeksSavedAdaptiveAudioWithoutNetwork") {
             ReaderExternalOfflineSeek.verify(targetContext)

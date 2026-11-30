@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.LiveTransportPolicy
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
 
@@ -1059,6 +1060,20 @@ class ReaderSettingsActivity : Activity() {
                     ReaderServerDialog(this, prefs.theme).show {
                         if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
                     }
+                },
+            ),
+            toggleRow(
+                label = tr("Економія трафіку (Opus)", "Data Saver (Ogg Opus)"),
+                subtitle = tr(
+                    "Блокувати нестиснений PCM у лімітованій мережі, якщо сервер не підтримує Opus",
+                    "Block uncompressed PCM fallback on metered networks when the server lacks Opus",
+                ),
+                initial = remoteSettings.liveTransportPolicy() == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                onChanged = { enabled ->
+                    remoteSettings.setLiveTransportPolicy(
+                        if (enabled) LiveTransportPolicy.FORCE_OPUS_DATA_SAVER
+                        else LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM
+                    )
                 },
             ),
         )))

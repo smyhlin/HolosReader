@@ -792,6 +792,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
                         "Could not verify Contextual Stress. Retry or turn it off in settings.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
+                    ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED -> AppStrings.t(
+                        appContext,
+                        "Економія трафіку блокує стиснення без Opus у лімітованій мережі. Увімкніть Wi-Fi або оновіть сервер.",
+                        "Data Saver blocks uncompressed PCM fallback on a metered network. Switch to Wi-Fi or update the server.",
+                    )
                     else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
                 }
                 listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
@@ -882,6 +887,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 contextualSegments = contextualSegments,
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 onPacedPause = { pauseMs = it },
+                                liveTransportPolicy = settings.liveTransportPolicy(),
                                 onPcm = ::feed,
                             )
                             if (!delivered) return@Thread

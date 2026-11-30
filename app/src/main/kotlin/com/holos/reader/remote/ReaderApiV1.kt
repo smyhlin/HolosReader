@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import android.content.Context
+import android.net.ConnectivityManager
 import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -62,6 +63,8 @@ internal data class ReaderVoice(
     val sampleRate: Int,
     val acceptsPreparedText: Boolean = false,
     val model: String? = null,
+    val supportsOggOpus: Boolean = false,
+    val opusProfile: ReaderOpusProfile? = null,
 )
 
 internal data class ReaderOfflineVoice(
@@ -91,6 +94,7 @@ internal data class ReaderCapabilities(
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
     PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    OPUS_DATA_SAVER_BLOCKED,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -133,6 +137,10 @@ internal class ReaderApiV1(
         contextualSegments: List<PreparedStressOutputSegment>? = null,
         emotionPacing: ReaderEmotionProfile? = null,
         onPacedPause: (Int) -> Unit = {},
+        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM,
+        isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
+        deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
+        onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
@@ -165,7 +173,11 @@ internal class ReaderApiV1(
         for ((segment, voice) in segments) {
             if (!awaitPlayback()) return false
             stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
-                voice, adaptive = plan != null, flash = flashSr != null)
+                voice, adaptive = plan != null, flash = flashSr != null,
+                liveTransportPolicy = liveTransportPolicy,
+                isMeteredNetwork = isMeteredNetwork,
+                deviceHasOpusDecoder = deviceHasOpusDecoder,
+                onTransportStats = onTransportStats)
         }
         return true
     }
@@ -222,26 +234,57 @@ internal class ReaderApiV1(
         voice: ReaderVoice,
         adaptive: Boolean,
         flash: Boolean = false,
+        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM,
+        isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
+        deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
+        onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
     ) {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
+        val serverSupportsOpus = (voice.supportsOggOpus || capabilities.live.supportsOggOpus) &&
+            (voice.sampleRate == 24000 || voice.sampleRate == 48000)
+        val decision = ReaderOpusNegotiator.chooseLiveFormat(
+            policy = liveTransportPolicy,
+            serverSupportsOpus = serverSupportsOpus,
+            deviceHasOpusDecoder = deviceHasOpusDecoder(),
+            isMeteredNetwork = isMeteredNetwork(),
+        )
+        val selectedFormat = when (decision) {
+            is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+            is LiveFormatDecision.Selected -> decision.format
+        }
+        val useOpus = selectedFormat == LiveAudioFormat.OGG_OPUS
         val extension = buildString {
             if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
             if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
             if (adaptive || flash) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
+            if (useOpus) append(""","audioFormat":"ogg_opus"""")
         }
         val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
-        request("/v1/synthesize", "audio/pcm", body, cancel, maySendText) { connection, input ->
+        val accept = if (useOpus) "audio/ogg; codecs=opus" else "audio/pcm"
+        request("/v1/synthesize", accept, body, cancel, maySendText) { connection, input ->
             verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
-            if (!connection.hasMime("audio/pcm") ||
-                connection.getHeaderField("X-Holos-Audio-Format") != "pcm_s16le" ||
+            val expectedMime = if (useOpus) "audio/ogg" else "audio/pcm"
+            val expectedFormat = if (useOpus) "ogg_opus" else "pcm_s16le"
+            if (!connection.hasMime(expectedMime) ||
+                connection.getHeaderField("X-Holos-Audio-Format") != expectedFormat ||
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
                 connection.getHeaderField("X-Holos-Channels") != "1" ||
                 connection.getHeaderField("X-Holos-Recipe") != voice.recipe ||
                 ((adaptive || flash) && connection.getHeaderField("X-Holos-Voice") != voice.voice) ||
                 (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            if (useOpus) {
+                val summary = try {
+                    OggOpusLiveDecoder.decodeStream(input, voice.sampleRate, cancel, onPcm)
+                } catch (e: IOException) {
+                    cancel.check()
+                    throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+                }
+                onTransportStats?.invoke(LiveAudioFormat.OGG_OPUS, summary.wireBytes)
+                return@request
+            }
             var trailing = 0
             var frames = 0L
             val buffer = ByteArray(8192)
@@ -268,6 +311,7 @@ internal class ReaderApiV1(
             if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
+            onTransportStats?.invoke(LiveAudioFormat.PCM_S16LE, frames * 2)
         }
     }
 
@@ -488,6 +532,7 @@ internal class ReaderApiV1(
                             when (code) {
                                 "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
                                 "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                                "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
                                 else -> ReaderApiProblem.SERVER
                             }
                         } else ReaderApiProblem.SERVER
@@ -609,7 +654,32 @@ internal class ReaderApiV1(
     private fun Map<*, *>.voice(): ReaderVoice {
         require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
         val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
-        return ReaderVoice(text("voice"), text("recipe"), text("backend"), int("sampleRate", 8_000..96_000), mode, this["model"]?.let { text("model") })
+        val sampleRate = int("sampleRate", 8_000..96_000)
+        val formats = (this["audioFormats"] as? List<*>)?.filterIsInstance<String>().orEmpty()
+        val hasOpus = "ogg_opus" in formats && (sampleRate == 24000 || sampleRate == 48000)
+        val opusProfile = (this["opusProfile"] as? Map<*, *>)?.let { p ->
+            runCatching {
+                ReaderOpusProfile(
+                    codec = p.text("codec"),
+                    container = p.text("container"),
+                    channels = p.int("channels", 1..1),
+                    inputSampleRate = p.int("inputSampleRate", 8_000..96_000),
+                    outputSampleRate = p.int("outputSampleRate", 48_000..48_000),
+                    bitrateBps = p.int("bitrateBps", 6_000..512_000),
+                    frameDurationMs = p.int("frameDurationMs", 5..60),
+                    timeline = p.text("timeline"),
+                )
+            }.getOrNull()
+        }
+        return ReaderVoice(
+            text("voice"), text("recipe"), text("backend"), sampleRate, mode,
+            this["model"]?.let { text("model") }, hasOpus, opusProfile,
+        )
+    }
+
+    private fun defaultIsMeteredNetwork(ctx: Context?): Boolean {
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
     }
 
     private fun readAdaptiveCatalog(value: Map<*, *>, nested: Boolean = false): ReaderAdaptiveCatalog {

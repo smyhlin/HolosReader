@@ -1,0 +1,306 @@
+package com.holos.reader.remote
+
+import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+internal data class OggPacketEvent(
+    val payload: ByteArray,
+    val pageGranulePos: Long,
+    val isLastOnPage: Boolean,
+    val isEosPage: Boolean,
+)
+
+/** Incremental RFC 3533 Ogg page demuxer for live streaming Ogg Opus responses. */
+internal object OggPageStreamDemuxer {
+    fun demux(
+        input: InputStream,
+        cancel: ReaderRequestCancellation,
+        onPacket: (OggPacketEvent) -> Unit,
+    ): Long {
+        var totalBytes = 0L
+        fun readExact(buf: ByteArray, off: Int, len: Int): Boolean {
+            var read = 0
+            while (read < len) {
+                cancel.check()
+                val n = input.read(buf, off + read, len - read)
+                cancel.check()
+                if (n < 0) {
+                    if (read == 0) return false
+                    throw EOFException("Truncated Ogg page")
+                }
+                read += n
+                totalBytes += n
+            }
+            return true
+        }
+
+        val header = ByteArray(27)
+        val lacing = ByteArray(255)
+        val segBuf = ByteArray(255)
+        val packet = ByteArrayOutputStream(1024)
+        var sawBos = false
+        var sawEos = false
+
+        while (true) {
+            if (!readExact(header, 0, 27)) break
+            if (header[0] != 'O'.code.toByte() || header[1] != 'g'.code.toByte() ||
+                header[2] != 'g'.code.toByte() || header[3] != 'S'.code.toByte()
+            ) throw IOException("Invalid Ogg capture pattern")
+            if (header[4].toInt() != 0) throw IOException("Unsupported Ogg version")
+            val headerType = header[5].toInt() and 0xFF
+            val isCont = (headerType and 0x01) != 0
+            val isBos = (headerType and 0x02) != 0
+            val isEos = (headerType and 0x04) != 0
+            if (isBos) sawBos = true
+            if (!sawBos) throw IOException("Missing Ogg BOS page")
+            if (!isCont && packet.size() > 0) throw IOException("Unterminated Ogg packet")
+
+            var granule = 0L
+            for (i in 0 until 8) {
+                granule = granule or ((header[6 + i].toLong() and 0xFFL) shl (8 * i))
+            }
+            val numSegs = header[26].toInt() and 0xFF
+            if (numSegs > 0 && !readExact(lacing, 0, numSegs)) {
+                throw EOFException("Truncated Ogg segment table")
+            }
+            for (i in 0 until numSegs) {
+                val segLen = lacing[i].toInt() and 0xFF
+                if (segLen > 0) {
+                    if (!readExact(segBuf, 0, segLen)) throw EOFException("Truncated Ogg segment")
+                    packet.write(segBuf, 0, segLen)
+                }
+                if (segLen < 255) {
+                    val data = packet.toByteArray()
+                    packet.reset()
+                    onPacket(OggPacketEvent(data, granule, i == numSegs - 1, isEos))
+                }
+            }
+            if (isEos) {
+                sawEos = true
+                break
+            }
+        }
+        if (!sawBos || !sawEos) throw IOException("Incomplete Ogg stream")
+        return totalBytes
+    }
+}
+
+internal data class OggOpusDecodeSummary(
+    val wireBytes: Long,
+    val decodedFrames48k: Long,
+    val emittedTargetFrames: Long,
+    val preSkip48k: Int,
+    val finalGranulePos: Long,
+)
+
+/**
+ * Streams an RFC 7845 Ogg Opus mono HTTP response through Android's platform MediaCodec
+ * ("audio/opus"), honoring exact pre-skip and final granulepos end-trimming.
+ */
+internal object OggOpusLiveDecoder {
+    @Volatile
+    private var cachedAvailable: Boolean? = null
+
+    fun isOpusDecoderAvailable(): Boolean {
+        cachedAvailable?.let { return it }
+        val found = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.any { info ->
+                !info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, ignoreCase = true) }
+            }
+        }.getOrDefault(false)
+        cachedAvailable = found
+        return found
+    }
+
+    fun decodeStream(
+        input: InputStream,
+        targetSampleRate: Int,
+        cancel: ReaderRequestCancellation,
+        onPcm: (FloatArray) -> Unit,
+    ): OggOpusDecodeSummary {
+        require(targetSampleRate == 24000 || targetSampleRate == 48000) {
+            "Unsupported target sample rate: $targetSampleRate"
+        }
+        var codec: MediaCodec? = null
+        var headInfo: OpusHeadInfo? = null
+        var sawTags = false
+        var packetIndex = 0
+        var skipRemaining48k = 0L
+        var emitted48k = 0L
+        var emittedTarget = 0L
+        var targetPresentation48k = Long.MAX_VALUE
+        var finalGranulePos = -1L
+        var ptsUs = 0L
+        var hasCarry = false
+        var carrySample = 0
+
+        fun emitDecoded48k(rawBytes: ByteArray, size: Int) {
+            val totalSamples = size / 2
+            if (totalSamples <= 0) return
+            var startIdx = 0
+            if (skipRemaining48k > 0L) {
+                val toSkip = minOf(skipRemaining48k, totalSamples.toLong()).toInt()
+                skipRemaining48k -= toSkip
+                startIdx += toSkip
+            }
+            if (startIdx >= totalSamples) return
+            val remainingAllowed = (targetPresentation48k - emitted48k).coerceAtLeast(0L)
+            if (remainingAllowed <= 0L) return
+            val count48k = minOf((totalSamples - startIdx).toLong(), remainingAllowed).toInt()
+            if (count48k <= 0) return
+            emitted48k += count48k
+
+            if (targetSampleRate == 48000) {
+                val out = FloatArray(count48k) { i ->
+                    val off = (startIdx + i) * 2
+                    val s = (rawBytes[off].toInt() and 0xFF) or (rawBytes[off + 1].toInt() shl 8)
+                    s / 32768f
+                }
+                emittedTarget += out.size
+                onPcm(out)
+            } else {
+                val outCap = (count48k + if (hasCarry) 1 else 0) / 2
+                if (outCap == 0) {
+                    val off = startIdx * 2
+                    carrySample = (rawBytes[off].toInt() and 0xFF) or (rawBytes[off + 1].toInt() shl 8)
+                    hasCarry = true
+                    return
+                }
+                val out = FloatArray(outCap)
+                var outPos = 0
+                for (i in 0 until count48k) {
+                    val off = (startIdx + i) * 2
+                    val s = (rawBytes[off].toInt() and 0xFF) or (rawBytes[off + 1].toInt() shl 8)
+                    if (!hasCarry) {
+                        carrySample = s
+                        hasCarry = true
+                    } else {
+                        out[outPos++] = ((carrySample + s) * 0.5f) / 32768f
+                        hasCarry = false
+                    }
+                }
+                if (outPos > 0) {
+                    val slice = if (outPos == out.size) out else out.copyOf(outPos)
+                    emittedTarget += slice.size
+                    onPcm(slice)
+                }
+            }
+        }
+
+        fun drainOutput(mc: MediaCodec, untilEos: Boolean) {
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                cancel.check()
+                val timeoutUs = if (untilEos) 10_000L else 0L
+                val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
+                if (outIdx >= 0) {
+                    if (info.size > 0) {
+                        val buf = mc.getOutputBuffer(outIdx)
+                        if (buf != null) {
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            buf.get(chunk)
+                            emitDecoded48k(chunk, chunk.size)
+                        }
+                    }
+                    mc.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!untilEos) break
+                }
+            }
+        }
+
+        fun queuePacket(mc: MediaCodec, data: ByteArray, eos: Boolean) {
+            while (true) {
+                cancel.check()
+                val inIdx = mc.dequeueInputBuffer(10_000L)
+                if (inIdx >= 0) {
+                    val buf = mc.getInputBuffer(inIdx) ?: throw IOException("Missing MediaCodec input buffer")
+                    buf.clear()
+                    buf.put(data)
+                    val flags = if (eos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                    mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+                    ptsUs += 20_000L
+                    break
+                }
+                drainOutput(mc, untilEos = false)
+            }
+            drainOutput(mc, untilEos = false)
+        }
+
+        try {
+            val wireBytes = OggPageStreamDemuxer.demux(input, cancel) { ev ->
+                when (packetIndex++) {
+                    0 -> {
+                        val parsed = OggOpusHeaderParser.parseOpusHead(ev.payload)
+                            ?: throw IOException("Invalid OpusHead packet")
+                        if (parsed.channels != 1) throw IOException("Unsupported Opus channel count: ${parsed.channels}")
+                        headInfo = parsed
+                        skipRemaining48k = parsed.preSkip48k.toLong()
+                        val csdHead = ev.payload.copyOf()
+                        csdHead[10] = 0
+                        csdHead[11] = 0
+                        val zero8 = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(0L).array()
+                        val preroll8 = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(80_000_000L).array()
+                        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, 1).apply {
+                            setByteBuffer("csd-0", ByteBuffer.wrap(csdHead))
+                            setByteBuffer("csd-1", ByteBuffer.wrap(zero8))
+                            setByteBuffer("csd-2", ByteBuffer.wrap(preroll8))
+                        }
+                        val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                        mc.configure(format, null, null, 0)
+                        mc.start()
+                        codec = mc
+                    }
+                    1 -> {
+                        if (ev.payload.size < 8 || String(ev.payload, 0, 8, Charsets.US_ASCII) != "OpusTags") {
+                            throw IOException("Invalid OpusTags packet")
+                        }
+                        sawTags = true
+                    }
+                    else -> {
+                        val mc = codec ?: throw IOException("Opus decoder not initialized")
+                        val head = headInfo ?: throw IOException("Missing OpusHead")
+                        if (ev.isEosPage && ev.pageGranulePos >= 0L) {
+                            finalGranulePos = ev.pageGranulePos
+                            targetPresentation48k = OggOpusHeaderParser.presentationFrames48k(ev.pageGranulePos, head.preSkip48k)
+                        }
+                        queuePacket(mc, ev.payload, eos = ev.isEosPage && ev.isLastOnPage)
+                    }
+                }
+            }
+            val mc = codec ?: throw IOException("Empty Ogg Opus stream")
+            val head = headInfo ?: throw IOException("Missing OpusHead")
+            if (!sawTags || finalGranulePos < 0L) throw IOException("Incomplete Ogg Opus stream")
+            drainOutput(mc, untilEos = true)
+            if (targetSampleRate == 24000 && hasCarry) {
+                emittedTarget += 1
+                onPcm(floatArrayOf(carrySample / 32768f))
+                hasCarry = false
+            }
+            if (emittedTarget <= 0L) throw IOException("Ogg Opus stream produced zero audio frames")
+            return OggOpusDecodeSummary(
+                wireBytes = wireBytes,
+                decodedFrames48k = emitted48k,
+                emittedTargetFrames = emittedTarget,
+                preSkip48k = head.preSkip48k,
+                finalGranulePos = finalGranulePos,
+            )
+        } finally {
+            codec?.let { mc ->
+                runCatching { mc.stop() }
+                runCatching { mc.release() }
+            }
+        }
+    }
+}

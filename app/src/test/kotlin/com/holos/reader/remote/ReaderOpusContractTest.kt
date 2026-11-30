@@ -32,4 +32,30 @@ class ReaderOpusContractTest {
         assertEquals(24000, info.inputSampleRate)
         assertEquals(48000L, OggOpusHeaderParser.presentationFrames48k(48312L, info.preSkip48k))
     }
+
+    @Test
+    fun demuxesOggPagesAndPreservesEosGranulePos() {
+        fun oggPage(headerType: Int, granule: Long, payload: ByteArray): ByteArray {
+            val out = ByteArray(27 + 1 + payload.size)
+            "OggS".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+            out[4] = 0
+            out[5] = headerType.toByte()
+            for (i in 0 until 8) out[6 + i] = ((granule ushr (8 * i)) and 0xFFL).toByte()
+            out[26] = 1
+            out[27] = payload.size.toByte()
+            payload.copyInto(out, 28)
+            return out
+        }
+        val stream = oggPage(0x02, 0L, "OpusHead".toByteArray()) +
+            oggPage(0x00, 0L, "OpusTags".toByteArray()) +
+            oggPage(0x04, 1270L, byteArrayOf(1, 2, 3, 4))
+        val events = mutableListOf<OggPacketEvent>()
+        val bytes = OggPageStreamDemuxer.demux(stream.inputStream(), ReaderRequestCancellation()) { events.add(it) }
+        assertEquals(stream.size.toLong(), bytes)
+        assertEquals(3, events.size)
+        assertEquals("OpusHead", String(events[0].payload, Charsets.US_ASCII))
+        assertEquals("OpusTags", String(events[1].payload, Charsets.US_ASCII))
+        assertEquals(1270L, events[2].pageGranulePos)
+        assertTrue(events[2].isEosPage)
+    }
 }
