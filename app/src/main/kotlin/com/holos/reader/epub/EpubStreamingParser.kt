@@ -127,10 +127,16 @@ object EpubStreamingParser {
                     landmarks = parseEpub3LandmarksFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
                 }
             }
-            if (toc.isEmpty() && ncxHref != null) {
+            if ((toc.isEmpty() || pageList.isEmpty()) && ncxHref != null) {
                 val ncxPath = resolvePath(opfDir, ncxHref!!)
                 readEntryText(zip, ncxPath)?.let { ncxXml ->
-                    toc = parseNcxFast(ncxXml, parentDir(ncxPath), spineIndexByHref, spineIndexByHrefLower)
+                    val ncxDir = parentDir(ncxPath)
+                    if (toc.isEmpty()) {
+                        toc = parseNcxFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
+                    }
+                    if (pageList.isEmpty()) {
+                        pageList = parseNcxPageListFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
+                    }
                 }
             }
             if (toc.isEmpty()) {
@@ -782,10 +788,18 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<TocEntry> {
+        val navMapOpen = RE_NCX_NAVMAP_OPEN.find(ncxXml)
+        val navMapSection = if (navMapOpen != null) {
+            val navMapClose = RE_NCX_NAVMAP_CLOSE.find(ncxXml, navMapOpen.range.last + 1)
+            val end = navMapClose?.range?.first ?: ncxXml.length
+            ncxXml.substring(navMapOpen.range.first, end)
+        } else {
+            ncxXml
+        }
         val result = ArrayList<TocEntry>(256)
         var depth = 0
         var pendingLabel: String? = null
-        for (m in RE_NCX_TOKEN.findAll(ncxXml)) {
+        for (m in RE_NCX_TOKEN.findAll(navMapSection)) {
             val v = m.value
             when {
                 v.startsWith("</", ignoreCase = false) && v.contains("navPoint", ignoreCase = true) -> {
@@ -814,6 +828,56 @@ object EpubStreamingParser {
             }
         }
         return result
+    }
+
+    private fun parseNcxPageListFast(
+        ncxXml: String,
+        ncxDir: String,
+        spineIndexByHref: Map<String, Int>,
+        spineIndexByHrefLower: Map<String, Int>,
+    ): List<PrintPageEntry> {
+        val mOpen = RE_NCX_PAGELIST_OPEN.find(ncxXml) ?: return emptyList()
+        val mClose = RE_NCX_PAGELIST_CLOSE.find(ncxXml, mOpen.range.last + 1)
+        val end = mClose?.range?.first ?: ncxXml.length
+        val section = ncxXml.substring(mOpen.range.first, end)
+
+        val out = ArrayList<PrintPageEntry>()
+        var inTarget = false
+        var fallbackValue: String? = null
+        var pendingLabel: String? = null
+        for (m in RE_NCX_PAGETARGET_TOKEN.findAll(section)) {
+            val v = m.value
+            when {
+                v.startsWith("</") && v.contains("pageTarget", ignoreCase = true) -> {
+                    inTarget = false
+                    fallbackValue = null
+                    pendingLabel = null
+                }
+                !v.startsWith("</") && v.contains("pageTarget", ignoreCase = true) -> {
+                    inTarget = true
+                    fallbackValue = fastAttr(m.groupValues[1], "value")
+                        ?.let { decodeEntities(it).trim() }
+                        ?.takeIf { it.isNotEmpty() }
+                    pendingLabel = null
+                }
+                inTarget && m.groupValues[2].isNotEmpty() -> {
+                    pendingLabel = decodeEntities(m.groupValues[2]).trim().takeIf { it.isNotEmpty() }
+                }
+                inTarget && m.groupValues[3].isNotEmpty() -> {
+                    val label = pendingLabel ?: fallbackValue
+                    val rawSrc = fastAttr(m.groupValues[3], "src")
+                    if (!label.isNullOrEmpty() && !rawSrc.isNullOrBlank()) {
+                        val (rawPath, fragment) = splitRawHref(rawSrc)
+                        val resolved = resolvePath(ncxDir, rawPath)
+                        val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
+                        val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
+                        out.add(PrintPageEntry(label, fullHref, spineIdx, fragment))
+                    }
+                    pendingLabel = null
+                }
+            }
+        }
+        return out
     }
 
     private data class ManifestEntry(val id: String, val href: String, val mediaType: String)
@@ -884,6 +948,14 @@ object EpubStreamingParser {
     private val RE_NAV_TOC_OPEN = Regex("""<nav\b[^>]*\b(?:epub:)?type\s*=\s*["'][^"']*\btoc\b[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE)
     private val RE_NCX_TOKEN = Regex(
         """</(?:[a-zA-Z0-9_-]+:)?navPoint\b[^>]*>|<(?:[a-zA-Z0-9_-]+:)?navPoint\b[^>]*>|<(?:[a-zA-Z0-9_-]+:)?text\b[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?text>|<(?:[a-zA-Z0-9_-]+:)?content\b([^>]*)/?>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val RE_NCX_NAVMAP_OPEN = Regex("""<(?:[a-zA-Z0-9_-]+:)?navMap\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val RE_NCX_NAVMAP_CLOSE = Regex("""</(?:[a-zA-Z0-9_-]+:)?navMap\s*>""", RegexOption.IGNORE_CASE)
+    private val RE_NCX_PAGELIST_OPEN = Regex("""<(?:[a-zA-Z0-9_-]+:)?pageList\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val RE_NCX_PAGELIST_CLOSE = Regex("""</(?:[a-zA-Z0-9_-]+:)?pageList\s*>""", RegexOption.IGNORE_CASE)
+    private val RE_NCX_PAGETARGET_TOKEN = Regex(
+        """</(?:[a-zA-Z0-9_-]+:)?pageTarget\b[^>]*>|<(?:[a-zA-Z0-9_-]+:)?pageTarget\b([^>]*)>|<(?:[a-zA-Z0-9_-]+:)?text\b[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?text>|<(?:[a-zA-Z0-9_-]+:)?content\b([^>]*)/?>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val RE_DECLARED_CHARSET = Regex("""(?:encoding|charset)\s*=\s*["']?([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
