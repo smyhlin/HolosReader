@@ -314,6 +314,9 @@ internal class ReaderApiV1(
                         voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
                         onTransportStats = onTransportStats,
                     )
+                    if (skipFrames > 0L && skippedInAttempt < skipFrames) {
+                        throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
+                    }
                     return true
                 } catch (e: ReaderApiException) {
                     cancel.check()

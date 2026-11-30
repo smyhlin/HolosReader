@@ -143,6 +143,56 @@ class ReaderOpusPostStartRecoveryTest {
     }
 
     @Test
+    fun postStartValidButShortRetryFailsInsteadOfSilentlyDroppingTail() {
+        val preSkip = 312
+        val packetFrames48k = 960
+        // Attempt 1 decodes 2 packets ((2*960 - 312) / 2 = 804 frames @ 24kHz) before mid-stream truncation.
+        val truncatedAfterPage2 = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2), includeEos = false) +
+            byteArrayOf('O'.code.toByte(), 'g'.code.toByte(), 'g'.code.toByte())
+        // Retry returns a valid Ogg Opus stream with EOS that only decodes 1 packet (324 frames < skipFrames=804).
+        val validShortRetry = buildOggOpusStream(preSkip, packetFrames48k, listOf(1), includeEos = true)
+
+        for ((policy, metered) in listOf(
+            LiveTransportPolicy.FORCE_OPUS_DATA_SAVER to true,
+            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to false,
+        )) {
+            val fixture = CountedServerFixture(
+                listOf(
+                    CountedReply.opus(truncatedAfterPage2),
+                    CountedReply.opus(validShortRetry),
+                ),
+            )
+            val api = ReaderApiV1(
+                origin = origin,
+                token = null,
+                createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+                connect = fixture::open,
+            )
+            var emittedFrames = 0
+            val error = assertThrows(ReaderApiException::class.java) {
+                api.streamBlock(
+                    capabilities = caps,
+                    text = "Коротка повторна відповідь не повинна вважатися успіхом.",
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation(),
+                    stressify = { it },
+                    awaitPlayback = { true },
+                    maySendText = { true },
+                    liveTransportPolicy = policy,
+                    isMeteredNetwork = { metered },
+                    deviceHasOpusDecoder = { true },
+                    onPcm = { emittedFrames += it.size },
+                )
+            }
+            assertEquals(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, error.problem)
+            assertEquals("Expected only attempt-1 frames to be emitted", 804, emittedFrames)
+            assertEquals(1 + ReaderApiV1.MAX_OPUS_POST_START_RETRIES, fixture.opusRequests)
+            assertEquals("Must never fall back to PCM on short post-start retry", 0, fixture.pcmRequests)
+            assertTrue(fixture.allClosed())
+        }
+    }
+
+    @Test
     fun failBeforeAudioControlRespectsMeteredDataSaverAndAllowsUnmeteredFallback() {
         val invalidHeadOnly = oggPage(0x02, 0L, "NotOpusHead1234567890".toByteArray(Charsets.US_ASCII))
         val pcmPayload = byteArrayOf(10, 0, 20, 0, 30, 0, 40, 0)
