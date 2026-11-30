@@ -790,6 +790,18 @@ class ReaderSettingsActivity : Activity() {
                 initial = prefs.hapticFeedback,
                 onChanged = { prefs.hapticFeedback = it },
             ),
+            toggleRow(
+                label = tr("Облік часу читання", "Track reading time"),
+                subtitle = tr("Зупиняти облік після неактивності; накопичена історія зберігається", "Pause accounting while idle; existing history is preserved"),
+                initial = prefs.readingTimeTrackingEnabled,
+                onChanged = { prefs.readingTimeTrackingEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Зменшити анімації", "Reduce motion"),
+                subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
+                initial = prefs.reduceMotionEnabled,
+                onChanged = { prefs.reduceMotionEnabled = it },
+            ),
             pickerRow(
                 label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
                 subtitle = tr(

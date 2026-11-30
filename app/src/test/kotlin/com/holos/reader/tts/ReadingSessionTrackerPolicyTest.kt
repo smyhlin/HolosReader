@@ -47,4 +47,26 @@ class ReadingSessionTrackerPolicyTest {
         now += 15_000L
         assertEquals(15L, tracker.flushSeconds())
     }
+
+    @Test
+    fun continuousScrollingBeyondFiveMinuteCapAccruesFullTimeAndResumesAfterIdle() {
+        var now = 0L
+        val tracker = ReadingSessionTracker(clockMs = { now }, inactivityTimeoutMs = 300_000L)
+        tracker.setForeground(true)
+        // User scrolls every 60s for 10 minutes (600s > 300s cap)
+        repeat(10) {
+            now += 60_000L
+            tracker.recordUserActivity()
+        }
+        assertEquals(600L, tracker.flushSeconds())
+
+        // User goes idle for 10 minutes -> capped at 300s
+        now += 600_000L
+        assertEquals(300L, tracker.flushSeconds())
+
+        // User resumes scrolling -> accrues normally again
+        tracker.recordUserActivity()
+        now += 45_000L
+        assertEquals(45L, tracker.flushSeconds())
+    }
 }

@@ -342,10 +342,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun syncReadingTimePolicy() {
+        sessionTracker.setInactivityTimeoutMs(prefs.readingInactivityTimeoutSec * 1000L)
+        val drained = sessionTracker.setTrackingEnabled(prefs.readingTimeTrackingEnabled)
+        val b = book
+        if (drained > 0L && b != null) {
+            db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         isUiVisible = true
+        syncReadingTimePolicy()
         sessionTracker.setForeground(true)
+        sessionTracker.recordUserActivity()
         if (::frameRoot.isInitialized) {
             applyTheme()
         }
@@ -476,6 +487,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             clipToPadding = false
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {
+                    if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
+                        sessionTracker.recordUserActivity()
+                    }
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL && controller.isPlaying) {
                         followAudio = false
                         updateFollowAudioChip()
@@ -2271,6 +2285,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun toggleChromeVisibility() {
+        sessionTracker.recordUserActivity()
         chromeVisible = !chromeVisible
         val vis = if (chromeVisible) View.VISIBLE else View.GONE
         topOverlayBar.visibility = vis
