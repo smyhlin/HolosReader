@@ -72,6 +72,11 @@ import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.AnnotationExporter
+import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.PublicationLocator
+import com.holos.reader.epub.PublicationLocatorResolver
+import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubSession
@@ -179,6 +184,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var book: BookRecord? = null
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
+    private var chapterAnnotationsByBlock: Map<Int, List<BookAnnotation>> = emptyMap()
+    private fun refreshChapterAnnotations() {
+        val b = book
+        chapterAnnotationsByBlock = if (b != null) db.listChapterAnnotations(b.id, chapterIndex).groupBy { it.blockIndex } else emptyMap()
+    }
     private var coverBitmap: Bitmap? = null
     private var chapterIndex: Int = 0
     private var currentChapterIsLinear = true
@@ -729,7 +739,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 AnnotationsDialog.showList(
                     activity = this, db = db, prefs = prefs, book = b,
                     onJump = { ann -> loadChapter(ann.spineIndex, scrollToBlock = ann.blockIndex, autoPlay = false, targetExcerpt = ann.quote) },
-                    onChanged = { blocksAdapter?.notifyDataSetChanged() },
+                    onChanged = { refreshChapterAnnotations(); blocksAdapter.notifyDataSetChanged() },
                     onExportMarkdown = {
                         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE); type = "text/markdown"
@@ -1547,8 +1557,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
-            val excerpt = currentBlocks.getOrNull(idx)?.text?.take(80) ?: chapterTitle
-            db.addBookmark(b.id, chapterIndex, idx, excerpt)
+            val blk = currentBlocks.getOrNull(idx)
+            val excerpt = blk?.text?.take(80) ?: chapterTitle
+            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+            val locJson = if (blk != null) PublicationLocatorResolver.capture(
+                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, blk.index, 0, excerpt.length,
+            ).toJson() else null
+            db.addBookmark(b.id, chapterIndex, idx, excerpt, locJson)
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
         }
@@ -1855,7 +1870,42 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (!preview) {
                 tv.setOnClickListener { toggleChromeVisibility() }
                 tv.setOnLongClickListener {
-                    startPlaybackAt(position)
+                    val b = book
+                    if (b == null || block.text.isBlank()) {
+                        startPlaybackAt(position)
+                    } else {
+                        val opts = arrayOf(
+                            tr("Слухати з цього абзацу", "Play from here"),
+                            tr("Виділити / додати нотатку", "Highlight / add note"),
+                        )
+                        AlertDialog.Builder(this@ReaderActivity)
+                            .setItems(opts) { _, which ->
+                                if (which == 0) {
+                                    startPlaybackAt(position)
+                                } else {
+                                    val quote = block.text.take(200)
+                                    AnnotationsDialog.showEditor(
+                                        activity = this@ReaderActivity,
+                                        prefs = prefs,
+                                        quote = quote,
+                                        onSave = { hex, note ->
+                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+                                            val loc = PublicationLocatorResolver.capture(
+                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
+                                            )
+                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                                            db.addAnnotation(BookAnnotation(
+                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
+                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
+                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
+                                            ))
+                                            refreshChapterAnnotations()
+                                            blocksAdapter.notifyDataSetChanged()
+                                        },
+                                    )
+                                }
+                            }.show()
+                    }
                     true
                 }
             }
@@ -2206,15 +2256,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if ((requestCode == REQ_EXPORT_ANNOTATIONS_MD || requestCode == REQ_EXPORT_ANNOTATIONS_JSON) && resultCode == RESULT_OK) {
             val uri = data?.data; val b = book
             if (uri != null && b != null) {
-                try {
-                    val anns = db.listAnnotations(b.id)
-                    val titles = db.queryToc(b.id).associate { it.spineIndex to it.title }
-                    val outText = if (requestCode == REQ_EXPORT_ANNOTATIONS_MD) AnnotationExporter.toMarkdown(b.title, b.author, anns, titles)
-                        else AnnotationExporter.toVersionedJson(b.title, b.author, b.contentSha256, anns)
-                    contentResolver.openOutputStream(uri)?.use { it.write(outText.toByteArray(Charsets.UTF_8)) }
-                    Toast.makeText(this, AppStrings.t(this, "Нотатки експортовано", "Annotations exported"), Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {
-                    Toast.makeText(this, AppStrings.t(this, "Помилка експорту", "Export failed"), Toast.LENGTH_SHORT).show()
+                val isMd = requestCode == REQ_EXPORT_ANNOTATIONS_MD
+                java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+                    val ok = try {
+                        val anns = db.listAnnotations(b.id)
+                        val titles = db.queryToc(b.id).associate { it.spineIndex to it.title }
+                        val outText = if (isMd) AnnotationExporter.toMarkdown(b.title, b.author, anns, titles)
+                            else AnnotationExporter.toVersionedJson(b.title, b.author, b.contentSha256, anns)
+                        val stream = contentResolver.openOutputStream(uri) ?: throw java.io.IOException("null_output_stream")
+                        stream.use { it.write(outText.toByteArray(Charsets.UTF_8)) }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            if (ok) AppStrings.t(this, "Нотатки експортовано", "Annotations exported")
+                            else AppStrings.t(this, "Помилка експорту", "Export failed"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
             }
             return
@@ -2253,8 +2315,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book; val blk = currentBlocks.getOrNull(position)
         val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
         if (b != null && blk != null) {
-            for (ann in db.listChapterAnnotations(b.id, chapterIndex)) {
-                if (ann.blockIndex == blk.index) {
+            for (ann in chapterAnnotationsByBlock[blk.index].orEmpty()) {
+                if (true) {
                     spans.add(HighlightTextView.AnnotationSpanHighlight(ann.startOffset, ann.endOffset, ann.color().fillArgb))
                 }
             }
