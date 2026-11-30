@@ -131,6 +131,31 @@ class EpubFidelityFixturesTest {
         }
     }
 
+
+    @Test
+    fun extractsEpub3NoteRefsResolvesBacklinksAndControlsFootnoteTtsQueue() {
+        val xhtml = """
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+              <p>Речення<a id="ref1" epub:type="noteref" href="#fn1">[1]</a> і бите<a epub:type="noteref" href="#missing">[2]</a>.</p>
+              <aside id="fn1" epub:type="footnote"><p>Вкладений абзац примітки.</p><p><a href="#ref1">↩</a></p></aside>
+            </body></html>
+        """.trimIndent()
+        val refs = PublisherNoteExtractor.extractNoteRefs(xhtml)
+        val targets = PublisherNoteExtractor.extractNoteTargets(xhtml)
+        assertEquals(2, refs.size)
+        val resolved = PublisherNoteExtractor.resolveNote(refs[0], targets)
+        assertTrue(resolved != null && resolved.text.contains("Вкладений абзац примітки.") && resolved.backlinkFragment == "ref1")
+        assertEquals(null, PublisherNoteExtractor.resolveNote(refs[1], targets))
+
+        val mixedBlocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Основний текст."),
+            ReaderBlock(1, BlockType.FOOTNOTE, "Примітка."),
+        )
+        assertEquals(1, PublisherNoteExtractor.filterSpeakableBlocks(mixedBlocks, includeFootnotesInQueue = false).size)
+        val notesOnlyPage = listOf(ReaderBlock(0, BlockType.FOOTNOTE, "Окрема сторінка приміток."))
+        assertEquals(1, PublisherNoteExtractor.filterSpeakableBlocks(notesOnlyPage, includeFootnotesInQueue = false).size)
+    }
+
     private fun containerXml(opfPath: String) = """
         <?xml version="1.0"?>
         <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
