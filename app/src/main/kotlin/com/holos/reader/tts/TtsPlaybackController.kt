@@ -797,6 +797,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         "Економія трафіку блокує стиснення без Opus у лімітованій мережі. Увімкніть Wi-Fi або оновіть сервер.",
                         "Data Saver blocks uncompressed PCM fallback on a metered network. Switch to Wi-Fi or update the server.",
                     )
+                    ReaderApiProblem.OPUS_STREAM_INTERRUPTED -> AppStrings.t(
+                        appContext,
+                        "Потік Ogg Opus перервано посеред відтворення. Перевірте з’єднання й спробуйте ще раз.",
+                        "The Ogg Opus stream was interrupted mid-playback. Check your connection and try again.",
+                    )
                     else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
                 }
                 listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
@@ -844,20 +849,18 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 val stressifier by lazy { HolosEngineHolder.getRemoteStressifier(appContext, pronunciations) }
                 val contextualSession = contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
-                var i = startIdx
-                while (i < blocks.size && isCurrent(gen, sessionCancel)) {
-                    val block = blocks[i]
-                    if (block.isSpeakable) {
-                        var speechFrames = 0L
-                        var pauseMs = 260
-                        fun feed(pcm: FloatArray) {
-                            request.check()
-                            check(consentStillCurrent())
-                            speechFrames += pcm.size
-                            offerBlocking(queue, Packet.Audio(i, pcm), gen, sessionCancel)
-                        }
+                RemoteLiveBlockRunner.run(
+                    generation = gen,
+                    isCurrent = { g -> isCurrent(g, sessionCancel) },
+                    consentStillCurrent = ::consentStillCurrent,
+                    cancel = request,
+                    blocks = blocks,
+                    startIdx = startIdx,
+                    sampleRate = rate,
+                    abLoopBounds = { abLoopStart to abLoopEnd },
+                    streamBlock = block@{ _, block, feed, setPauseMs ->
                         if (paced != null && emotion != null) {
-                            if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                            if (!awaitUnpaused(gen, sessionCancel)) return@block false
                             val resolve = contextualSession?.let { session ->
                                 { parts: List<PreparedStressPart> ->
                                     session.resolveParts(block.index, parts, capabilities.maxTextCodePoints, request, ::consentStillCurrent)
@@ -872,13 +875,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                     ((bytes[2 * frame + 1].toInt() shl 8) or (bytes[2 * frame].toInt() and 0xff)) / 32768f
                                 })
                             }
+                            true
                         } else {
                             val contextualSegments = contextualSession?.let {
-                                if (!awaitUnpaused(gen, sessionCancel)) return@Thread
+                                if (!awaitUnpaused(gen, sessionCancel)) return@block false
                                 it.resolve(block.index, block.text, capabilities.maxTextCodePoints,
                                     flashSr?.combinedPlan ?: adaptivePlan, request, ::consentStillCurrent)
                             }
-                            val delivered = api.streamBlock(
+                            api.streamBlock(
                                 capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                                 awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
                                 maySendText = ::consentStillCurrent,
@@ -886,33 +890,21 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 flashSr = flashSr,
                                 contextualSegments = contextualSegments,
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
-                                onPacedPause = { pauseMs = it },
+                                onPacedPause = setPauseMs,
                                 liveTransportPolicy = settings.liveTransportPolicy(),
-                                onRoleSwitchPause = {
-                                    if (isCurrent(gen, sessionCancel)) {
-                                        val rolePause = FloatArray((rate * 135) / 1000)
-                                        speechFrames += rolePause.size.toLong()
-                                        offerBlocking(queue, Packet.Audio(i, rolePause), gen, sessionCancel)
-                                    }
-                                },
-                                onPcm = ::feed,
+                                onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
+                                onPcm = feed,
                             )
-                            if (!delivered) return@Thread
                         }
-                        if (speechFrames > 0) {
-                            val pause = FloatArray(rate * pauseMs / 1000)
-                            producedSamplesAtomic.addAndGet(speechFrames + pause.size)
-                            offerBlocking(queue, Packet.Audio(i, pause), gen, sessionCancel)
-                            offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
-                        }
-                    }
-                    val loopStart = abLoopStart
-                    val loopEnd = abLoopEnd
-                    i = if (loopStart in blocks.indices && loopEnd >= loopStart && i >= loopEnd &&
-                        (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { NarrationPlan.isSpoken(blocks[it]) }
-                    ) loopStart else i + 1
-                }
-                if (isCurrent(gen, sessionCancel)) offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
+                    },
+                    onAudio = { blockIdx, samples -> offerBlocking(queue, Packet.Audio(blockIdx, samples), gen, sessionCancel) },
+                    onBlockComplete = { blockIdx, speechFrames, pause ->
+                        producedSamplesAtomic.addAndGet(speechFrames + pause.size)
+                        offerBlocking(queue, Packet.Audio(blockIdx, pause), gen, sessionCancel)
+                        offerBlocking(queue, Packet.BlockEnd(blockIdx, speechFrames), gen, sessionCancel)
+                    },
+                    onChapterEnd = { offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel) },
+                )
             } catch (error: Exception) {
                 fail(error)
             }
