@@ -20,6 +20,7 @@ import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -126,13 +127,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
-        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext)         } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
         ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtEncodingPreviewOverrideCancelAndRelink",
-        ) { TxtImportInstrumentedTests.txtEncodingPreviewOverrideCancelAndRelink(this) }
+        ) { TxtImportInstrumentedTests.txtEncodingPreviewOverrideCancelAndRelink(this) } + Case(
+            MarkdownImportInstrumentedTests::class.java.name,
+            "markdownImportOfflineBookmarkSearchReflowTtsAndReopen",
+        ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
