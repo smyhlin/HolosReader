@@ -15,7 +15,33 @@ import org.xml.sax.ext.DefaultHandler2
 
 private const val ATOM = "http://www.w3.org/2005/Atom"
 private const val OPENSEARCH = "http://a9.com/-/spec/opensearch/1.1/"
+private const val OPDS_NS = "http://opds-spec.org/2010/catalog"
+private const val THR_NS = "http://purl.org/syndication/thread/1.0"
+private const val DCTERMS_NS = "http://purl.org/dc/terms/"
 private const val ACQUISITION = "http://opds-spec.org/acquisition"
+private const val FACET = "http://opds-spec.org/facet"
+private const val IMAGE = "http://opds-spec.org/image"
+private const val THUMBNAIL = "http://opds-spec.org/image/thumbnail"
+
+internal data class OpdsFacet(
+    val group: String,
+    val title: String,
+    val href: URI,
+    val active: Boolean = false,
+    val count: Long? = null,
+)
+
+internal enum class OpdsUnsupportedReason {
+    PROTECTED_OR_INDIRECT,
+    PURCHASE,
+    LOAN,
+}
+
+internal data class OpdsUnsupportedEntry(
+    val title: String,
+    val authors: List<String>,
+    val reason: OpdsUnsupportedReason,
+)
 
 internal data class OpdsEntry(
     val title: String,
@@ -24,7 +50,13 @@ internal data class OpdsEntry(
     val catalog: URI?,
     val epub: URI?,
     val section: String? = null,
-)
+    val cover: URI? = null,
+    val series: String? = null,
+    val seriesPosition: String? = null,
+    val epubAlternates: List<URI> = emptyList(),
+) {
+    val allEpubLinks: List<URI> get() = if (epub == null) emptyList() else (listOf(epub) + epubAlternates).distinct()
+}
 
 internal data class OpdsFeed(
     val title: String,
@@ -33,6 +65,8 @@ internal data class OpdsFeed(
     val search: OpdsSearch?,
     val previous: URI? = null,
     val total: Long? = null,
+    val facets: List<OpdsFacet> = emptyList(),
+    val unsupported: List<OpdsUnsupportedEntry> = emptyList(),
 )
 
 internal sealed interface OpdsSearch {
@@ -53,34 +87,71 @@ internal object OpdsCatalog {
         val root = xml(bytes.inputStream(), url)
         require(root.namespace == ATOM && root.name in listOf("feed", "entry")) { "Expected an OPDS Atom feed or entry" }
         val publications = if (root.name == "entry") listOf(root) else root.children.filter { it.namespace == ATOM && it.name == "entry" }
+        val unsupported = mutableListOf<OpdsUnsupportedEntry>()
         val entries = publications.mapNotNull { entry ->
             val links = entry.links()
-            val epub = links.firstNotNullOfOrNull { link ->
-                link.href().takeIf {
-                    mime(link["type"]) in listOf("application/epub+zip", "application/x-epub+zip") &&
-                        (link.rel(ACQUISITION) || link.rel("$ACQUISITION/open-access"))
-                }
-            }
+            val directEpubs = links.filter { link ->
+                mime(link["type"]) in listOf("application/epub+zip", "application/x-epub+zip") &&
+                    (link.rel(ACQUISITION) || link.rel("$ACQUISITION/open-access")) &&
+                    !link.hasIndirectOrPrice()
+            }.sortedByDescending { it.rel("$ACQUISITION/open-access") }.mapNotNull { it.href() }.distinct()
+            val epub = directEpubs.firstOrNull()
             val catalog = links.firstNotNullOfOrNull { link ->
                 link.href().takeIf {
                     mime(link["type"]) in listOf("application/atom+xml", "application/opds+json") && !link.rel("self")
                 }
             }
-            if (catalog == null && epub == null) return@mapNotNull null
+            val title = entry.atom("title")?.value()?.ifBlank { "Untitled" } ?: "Untitled"
+            val authors = entry.children.filter { it.namespace == ATOM && it.name == "author" }
+                .mapNotNull { it.atom("name")?.value()?.takeIf(String::isNotBlank) }
+            if (catalog == null && epub == null) {
+                val reason = links.firstNotNullOfOrNull { link ->
+                    when {
+                        link.rel("$ACQUISITION/borrow") -> OpdsUnsupportedReason.LOAN
+                        link.rel("$ACQUISITION/buy") || link.rel("$ACQUISITION/subscribe") -> OpdsUnsupportedReason.PURCHASE
+                        link.hasIndirectOrPrice() -> OpdsUnsupportedReason.PROTECTED_OR_INDIRECT
+                        else -> null
+                    }
+                }
+                if (reason != null) unsupported += OpdsUnsupportedEntry(title, authors, reason)
+                return@mapNotNull null
+            }
+            val cover = links.firstNotNullOfOrNull { link ->
+                link.href().takeIf { link.rel(THUMBNAIL) && mime(link["type"])?.startsWith("image/") == true }
+            } ?: links.firstNotNullOfOrNull { link ->
+                link.href().takeIf { link.rel(IMAGE) && mime(link["type"])?.startsWith("image/") == true }
+            }
+            val series = entry.children.firstOrNull { it.namespace == DCTERMS_NS && it.name == "isPartOf" }
+                ?.value()?.takeIf(String::isNotBlank)
+                ?: entry.children.firstOrNull {
+                    it.namespace == ATOM && it.name == "category" &&
+                        it["scheme"]?.lowercase(Locale.ROOT)?.contains("series") == true
+                }?.let { (it["label"] ?: it["term"])?.trim()?.takeIf(String::isNotBlank) }
             OpdsEntry(
-                entry.atom("title")?.value()?.ifBlank { "Untitled" } ?: "Untitled",
-                entry.children.filter { it.namespace == ATOM && it.name == "author" }
-                    .mapNotNull { it.atom("name")?.value()?.takeIf(String::isNotBlank) },
-                (entry.atom("summary") ?: entry.atom("content"))?.value()?.takeIf(String::isNotBlank),
-                catalog,
-                epub,
+                title = title,
+                authors = authors,
+                summary = (entry.atom("summary") ?: entry.atom("content"))?.value()?.takeIf(String::isNotBlank),
+                catalog = catalog,
+                epub = epub,
+                cover = cover,
+                series = series,
+                epubAlternates = directEpubs.drop(1),
             )
         }
+        val facets = root.links().mapNotNull { link ->
+            if (!link.rel(FACET)) return@mapNotNull null
+            val href = link.href() ?: return@mapNotNull null
+            val facetTitle = link["title"]?.trim()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val group = link.nsAttr(OPDS_NS, "facetGroup")?.trim()?.takeIf(String::isNotBlank) ?: "Filter"
+            val active = link.nsAttr(OPDS_NS, "activeFacet").equals("true", ignoreCase = true)
+            val count = link.nsAttr(THR_NS, "count")?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+            OpdsFacet(group, facetTitle, href, active, count)
+        }
         return OpdsFeed(
-            root.atom("title")?.value().orEmpty(),
-            entries,
-            root.links().firstNotNullOfOrNull { if (it.rel("next")) it.href() else null },
-            root.links().firstNotNullOfOrNull { link ->
+            title = root.atom("title")?.value().orEmpty(),
+            entries = entries,
+            next = root.links().firstNotNullOfOrNull { if (it.rel("next")) it.href() else null },
+            search = root.links().firstNotNullOfOrNull { link ->
                 if (!link.rel("search")) return@firstNotNullOfOrNull null
                 when (mime(link["type"])) {
                     "application/opensearchdescription+xml" -> link.href()?.let(OpdsSearch::Description)
@@ -93,6 +164,8 @@ internal object OpdsCatalog {
                 }
             },
             previous = root.links().firstNotNullOfOrNull { if (it.rel("previous") || it.rel("prev")) it.href() else null },
+            facets = facets,
+            unsupported = unsupported,
         )
     }
 
@@ -131,14 +204,24 @@ internal object OpdsCatalog {
 
     private fun mime(type: String?): String? = type?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
 
-    private class Node(val namespace: String, val name: String, val base: URI?, val attributes: Map<String, String>) {
+    private class Node(
+        val namespace: String,
+        val name: String,
+        val base: URI?,
+        val attributes: Map<String, String>,
+        val namespacedAttributes: Map<Pair<String, String>, String> = emptyMap(),
+    ) {
         val pieces = mutableListOf<Any>()
         val children get() = pieces.filterIsInstance<Node>()
         operator fun get(name: String) = attributes[name]
+        fun nsAttr(ns: String, localName: String) = namespacedAttributes[ns to localName]
         fun atom(name: String): Node? = children.firstOrNull { it.namespace == ATOM && it.name == name }
         fun links() = children.filter { it.namespace == ATOM && it.name == "link" }
         fun href(): URI? = this["href"]?.let { resolveHttps(base, it) }
         fun rel(value: String) = this["rel"]?.split(Regex("\\s+"))?.contains(value) == true
+        fun hasIndirectOrPrice(): Boolean = children.any {
+            it.namespace == OPDS_NS && (it.name == "indirectAcquisition" || it.name == "price")
+        }
         fun value(): String = buildString {
             for (piece in pieces) append(if (piece is Node) piece.value() else piece)
         }.trim()
@@ -165,6 +248,8 @@ internal object OpdsCatalog {
                     if (declared == null) base else resolveHttps(base, declared),
                     (0 until attributes.length).filter { attributes.getURI(it).isEmpty() }
                         .associate { attributes.getLocalName(it) to attributes.getValue(it) },
+                    (0 until attributes.length).filter { attributes.getURI(it).isNotEmpty() }
+                        .associate { (attributes.getURI(it) to attributes.getLocalName(it)) to attributes.getValue(it) },
                 )
                 if (parent == null) root = node else parent.pieces.add(node)
                 stack.addLast(node)

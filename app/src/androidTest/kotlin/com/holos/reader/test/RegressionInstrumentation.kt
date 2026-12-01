@@ -35,6 +35,10 @@ class RegressionInstrumentation : Instrumentation() {
     private var fixtureCa: String? = null
     private var externalOpusOrigin: String? = null
     private var externalOpusToken: String? = null
+    private var externalOpdsOrigin: String? = null
+    private var externalOpdsUser: String? = null
+    private var externalOpdsPass: String? = null
+    private var externalOpdsExpiredPass: String? = null
     private var w11BenchmarkEpub: String? = null
     private var w11BenchmarkRuns: Int = 3
     private var w11DamagedEpub: String? = null
@@ -57,6 +61,10 @@ class RegressionInstrumentation : Instrumentation() {
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
+        externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
+        externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
+        externalOpdsExpiredPass = arguments?.getString("externalOpdsExpiredPass")?.takeIf { it.isNotBlank() }
         w11BenchmarkEpub = arguments?.getString("w11BenchmarkEpub")?.takeIf { it.isNotBlank() }
         w11BenchmarkRuns = arguments?.getString("w11BenchmarkRuns")?.toIntOrNull()?.coerceIn(1, 10) ?: 3
         w11DamagedEpub = arguments?.getString("w11DamagedEpub")?.takeIf { it.isNotBlank() }
@@ -166,7 +174,17 @@ class RegressionInstrumentation : Instrumentation() {
                     check(samples > 2400 && nonzero)
                 }
             })
-        } else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
+        } else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
+            withTemporaryFixtureTrust {
+                OpdsInstrumentedTests.verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials(
+                    targetContext,
+                    checkNotNull(externalOpdsOrigin),
+                    checkNotNull(externalOpdsUser),
+                    checkNotNull(externalOpdsPass),
+                    checkNotNull(externalOpdsExpiredPass),
+                )
+            }
+        }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {
                 ReaderOpusLiveInstrumentedTests.verifiesLiveOggOpusEndToEndAgainstServer(
                     targetContext, checkNotNull(externalOpusOrigin), externalOpusToken, expectFlash
