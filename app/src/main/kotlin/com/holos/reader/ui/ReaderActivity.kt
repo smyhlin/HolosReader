@@ -289,6 +289,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var warmTintView: View
     private var chapterTitle: String = ""
     private var currentBlocks: List<ReaderBlock> = emptyList()
+    private var currentAnchorToBlock: Map<String, Int> = emptyMap()
+    private var footnoteReturnBlockIndex: Int? = null
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -1190,7 +1192,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 refreshChapterAnnotations()
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentAnchorToBlock = anchorMap
                 currentChapterAnchors = anchorMap
+                footnoteReturnBlockIndex = null
                 remainingChapterChars = suffixChars
                 chapterTimeline = com.holos.reader.tts.ChapterTimeline(blocks)
                 currentChapterIsLinear = spineItem.linear
@@ -1532,6 +1536,74 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun findTappedLink(
+        tv: TextView,
+        block: ReaderBlock,
+        localX: Float,
+        localY: Float,
+    ): com.holos.reader.epub.InlineLink? {
+        if (block.links.isEmpty()) return null
+        val layout = tv.layout ?: return null
+        if (localX < 0f || localY < 0f) return null
+        val x = (localX - tv.totalPaddingLeft + tv.scrollX).coerceAtLeast(0f)
+        val y = (localY - tv.totalPaddingTop + tv.scrollY).toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(y)
+        val offset = layout.getOffsetForHorizontal(line, x)
+        return block.links.firstOrNull { offset in (it.start - 2)..(it.end + 2) }
+    }
+
+    private fun resolveInternalFragmentBlock(href: String): Int? {
+        val frag = href.substringAfter('#', "").trim()
+        if (frag.isEmpty()) return null
+        return currentAnchorToBlock[frag]
+            ?: currentAnchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
+            ?: currentBlocks.indexOfFirst { it.anchorId.equals(frag, ignoreCase = true) }.takeIf { it >= 0 }
+    }
+
+    private fun jumpToBlockWithPulse(targetIdx: Int) {
+        if (targetIdx !in currentBlocks.indices) return
+        pulseBlockIndex = targetIdx
+        pulseUntilMs = SystemClock.elapsedRealtime() + 2_200L
+        blocksAdapter.notifyDataSetChanged()
+        blocksListView.post {
+            blocksListView.setSelectionFromTop(targetIdx, d(24))
+        }
+        readerUiHandler.postDelayed({
+            if (pulseBlockIndex == targetIdx) {
+                pulseBlockIndex = -1
+                blocksAdapter.notifyDataSetChanged()
+            }
+        }, 2_250L)
+    }
+
+    private fun handleInlineLinkTap(link: com.holos.reader.epub.InlineLink, sourceBlockPosition: Int) {
+        val targetIdx = resolveInternalFragmentBlock(link.href)
+        if (link.isNoteRef) {
+            if (targetIdx == null) {
+                Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
+                return
+            }
+            val noteText = currentBlocks.getOrNull(targetIdx)?.text.orEmpty()
+            AlertDialog.Builder(this)
+                .setTitle(tr("Примітка", "Footnote"))
+                .setMessage(noteText)
+                .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                    footnoteReturnBlockIndex = sourceBlockPosition
+                    jumpToBlockWithPulse(targetIdx)
+                }
+                .setNegativeButton(tr("Закрити", "Close"), null)
+                .show()
+            return
+        }
+        val jumpTarget = targetIdx ?: if (link.isBacklink) footnoteReturnBlockIndex else null
+        if (jumpTarget != null) {
+            if (link.isBacklink) footnoteReturnBlockIndex = null
+            jumpToBlockWithPulse(jumpTarget)
+        } else {
+            Toast.makeText(this, tr("Посилання не знайдено", "Link target not found"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun buildBlockSpannable(
         block: ReaderBlock,
         position: Int,
@@ -1556,6 +1628,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (sp.style == SpanStyle.SUP || sp.style == SpanStyle.SUB) {
                 ssb.setSpan(RelativeSizeSpan(0.75f), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+        }
+        for (lk in block.links) {
+            val s = lk.start.coerceIn(0, ssb.length)
+            val e = lk.end.coerceIn(s, ssb.length)
+            if (e <= s) continue
+            ssb.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.setSpan(ForegroundColorSpan(p.accentBlue), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         if (prefs.bionicReading && block.type != BlockType.TABLE_ROW) {
             BionicTextHelper.applyBionic(ssb)
@@ -2052,6 +2131,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             tv.text = buildBlockSpannable(block, position, p, highlight = !preview)
             if (!preview) applyBlockHighlightToView(tv, position, p)
             tv.setTextColor(if (block.type == BlockType.CAPTION || block.type == BlockType.FOOTNOTE) p.secondaryText else p.primaryText)
+            tv.textDirection = when (block.dir) {
+                com.holos.reader.epub.TextDirectionHint.RTL -> View.TEXT_DIRECTION_RTL
+                com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
+                else -> View.TEXT_DIRECTION_FIRST_STRONG
+            }
             tv.gravity = if (block.type == BlockType.HEADING_1 || block.type == BlockType.CAPTION) Gravity.CENTER_HORIZONTAL else Gravity.START
             tv.background = if (block.type == BlockType.TABLE_ROW) UiTheme.rounded(p.cardBg, d(8).toFloat()) else null
             if (!preview) paintContinuePulse(tv, position, keepBackground = block.type == BlockType.TABLE_ROW)
@@ -2079,8 +2163,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
                 BlockType.TABLE_ROW -> {
                     tv.textSize = fontSize - 2f
-                    tv.typeface = Typeface.MONOSPACE
+                    tv.typeface = if (block.isTableHeader) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
                     tv.setPadding(d(10), d(6), d(10), d(6))
+                }
+                BlockType.LIST_ITEM -> {
+                    tv.textSize = fontSize
+                    tv.typeface = tf
+                    val indent = d(8 + block.listDepth.coerceIn(0, 4) * 16)
+                    tv.setPadding(indent, d(prefs.paragraphMarginDp), d(8), d(prefs.paragraphMarginDp))
                 }
                 BlockType.CAPTION, BlockType.FOOTNOTE -> {
                     tv.textSize = fontSize - 3f
@@ -2096,8 +2186,35 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
 
             if (!preview) {
-                tv.setOnTouchListener { _, ev -> when (ev.actionMasked) { android.view.MotionEvent.ACTION_DOWN -> { val loc = IntArray(2); blocksListView.getLocationOnScreen(loc); lastTapX = ev.rawX - loc[0]; lastTapY = ev.rawY - loc[1]; hasValidTouchTap = true }; android.view.MotionEvent.ACTION_CANCEL -> { hasValidTouchTap = false } }; false }
-                tv.setOnClickListener { handleReaderTap() }
+                var localTapX = -1f
+                var localTapY = -1f
+                tv.setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            val loc = IntArray(2)
+                            blocksListView.getLocationOnScreen(loc)
+                            lastTapX = ev.rawX - loc[0]
+                            lastTapY = ev.rawY - loc[1]
+                            localTapX = ev.x
+                            localTapY = ev.y
+                            hasValidTouchTap = true
+                        }
+                        android.view.MotionEvent.ACTION_CANCEL -> {
+                            hasValidTouchTap = false
+                            localTapX = -1f
+                            localTapY = -1f
+                        }
+                    }
+                    false
+                }
+                tv.setOnClickListener {
+                    val tappedLink = findTappedLink(tv, block, localTapX, localTapY)
+                    if (tappedLink != null) {
+                        handleInlineLinkTap(tappedLink, position)
+                    } else {
+                        handleReaderTap()
+                    }
+                }
                 tv.setOnLongClickListener {
                     val b = book
                     if (b == null || block.text.isBlank()) {

@@ -1,19 +1,23 @@
 package com.holos.reader.tts
 
+import com.holos.reader.epub.PublisherNoteExtractor
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import kotlin.math.roundToLong
 
 /**
- * Shared narration plan used by both offline rendering and cache validation (#42)
- * so decorative scene breaks (e.g. `* * *`) that normalize to silence are excluded consistently.
+ * Shared narration plan used by both offline rendering and cache validation (#42, #181)
+ * so decorative scene breaks (e.g. `* * *`) that normalize to silence and inline footnotes
+ * inside mixed chapters are excluded consistently without silencing dedicated notes chapters.
  */
 object NarrationPlan {
     internal fun isSpoken(block: ReaderBlock): Boolean =
         block.isSpeakable && UkrainianTextNormalizer.normalize(block.text).isNotBlank()
 
-    fun spokenBlockIds(blocks: List<ReaderBlock>): List<Int> =
-        blocks.filter(::isSpoken).map { it.index }
+    fun spokenBlockIds(blocks: List<ReaderBlock>, includeFootnotes: Boolean = false): List<Int> =
+        PublisherNoteExtractor.filterSpeakableBlocks(blocks, includeFootnotesInQueue = includeFootnotes)
+            .filter(::isSpoken)
+            .map { it.index }
 }
 
 /**
