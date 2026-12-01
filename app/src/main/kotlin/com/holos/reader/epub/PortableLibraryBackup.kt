@@ -229,6 +229,7 @@ object PortableLibraryBackup {
         "reduce_motion_enabled",
         "tap_zone_scroll_enabled",
         "chapter_swipe_enabled",
+        "fullscreen_status_overlay_enabled",
         "vol_key_scroll",
         "reading_time_tracking_enabled",
         "reading_inactivity_timeout_sec",
