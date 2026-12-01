@@ -180,6 +180,25 @@ data class PackageDiagnostics(
     val drmProtectedEntries: List<String> = emptyList(),
 )
 
+data class PublicationAccessibilityMetadata(
+    val accessModes: List<String> = emptyList(),
+    val accessModeSufficient: List<String> = emptyList(),
+    val accessibilityFeatures: List<String> = emptyList(),
+    val accessibilityHazards: List<String> = emptyList(),
+    val accessibilitySummary: String? = null,
+    val conformsTo: List<String> = emptyList(),
+    val certifiedBy: List<String> = emptyList(),
+) {
+    val hasAnyDeclaration: Boolean
+        get() = accessModes.isNotEmpty() ||
+            accessModeSufficient.isNotEmpty() ||
+            accessibilityFeatures.isNotEmpty() ||
+            accessibilityHazards.isNotEmpty() ||
+            !accessibilitySummary.isNullOrBlank() ||
+            conformsTo.isNotEmpty() ||
+            certifiedBy.isNotEmpty()
+}
+
 data class ParsedEpubMeta(
     val title: String,
     val author: String,
@@ -197,6 +216,7 @@ data class ParsedEpubMeta(
     val languages: List<String> = emptyList(),
     val collections: List<String> = emptyList(),
     val diagnostics: PackageDiagnostics = PackageDiagnostics(),
+    val accessibility: PublicationAccessibilityMetadata = PublicationAccessibilityMetadata(),
 )
 
 data class ParsedChapter(

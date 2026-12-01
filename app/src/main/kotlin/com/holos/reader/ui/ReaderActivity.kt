@@ -323,9 +323,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var followAudio = true
     private lateinit var returnNavChip: TextView
     private var showReturnNavChip = false
+    private var epubMeta: com.holos.reader.epub.ParsedEpubMeta? = null
     private var epubPageList: List<PrintPageEntry> = emptyList()
     private var epubLandmarks: List<LandmarkEntry> = emptyList()
     private var epubSpine: List<SpineItem> = emptyList()
+    private var topMenuBtn: View? = null
     private var currentChapterAnchors: Map<String, Int> = emptyMap()
     private lateinit var bottomDock: LinearLayout
     private lateinit var warmTintView: View
@@ -485,6 +487,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }.getOrNull()
             if (navMeta != null) runOnUiThread {
                 if (isFinishing || isDestroyed || book?.id != loaded.id) return@runOnUiThread
+                epubMeta = navMeta
                 epubPageList = navMeta.pageList
                 epubLandmarks = navMeta.landmarks
                 epubSpine = navMeta.spine
@@ -560,19 +563,57 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (prefs.volumeKeyScroll && ::blocksListView.isInitialized) {
+        if (::blocksListView.isInitialized && !isOverlaySheetVisible()) {
+            if (prefs.volumeKeyScroll) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                        blocksListView.smoothScrollBy((blocksListView.height * 0.80f).toInt(), 220)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_VOLUME_UP -> {
+                        blocksListView.smoothScrollBy(-(blocksListView.height * 0.80f).toInt(), 220)
+                        return true
+                    }
+                }
+            }
+            val modPrevNext = event != null && (event.isAltPressed || event.isCtrlPressed)
             when (keyCode) {
-                KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    blocksListView.smoothScrollBy((blocksListView.height * 0.80f).toInt(), 220)
+                KeyEvent.KEYCODE_PAGE_DOWN -> {
+                    blocksListView.smoothScrollBy((blocksListView.height * 0.85f).toInt(), 200)
                     return true
                 }
-                KeyEvent.KEYCODE_VOLUME_UP -> {
-                    blocksListView.smoothScrollBy(-(blocksListView.height * 0.80f).toInt(), 220)
+                KeyEvent.KEYCODE_PAGE_UP -> {
+                    blocksListView.smoothScrollBy(-(blocksListView.height * 0.85f).toInt(), 200)
+                    return true
+                }
+                KeyEvent.KEYCODE_LEFT_BRACKET -> {
+                    navigateAdjacentChapter(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_RIGHT_BRACKET -> {
+                    navigateAdjacentChapter(+1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> if (modPrevNext) {
+                    navigateAdjacentChapter(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> if (modPrevNext) {
+                    navigateAdjacentChapter(+1)
                     return true
                 }
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun navigateAdjacentChapter(delta: Int) {
+        val target = edgeChapter(delta)
+        if (target != null) {
+            navigateWithHistory(target)
+        } else {
+            notifyChapterBoundary(if (delta < 0) ChapterSwipeDirection.PREVIOUS else ChapterSwipeDirection.NEXT)
+        }
     }
 
     private var backInvokedCallback: Any? = null
@@ -654,7 +695,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             topBookmarkBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_bookmark, padDp = 8, tagName = "bm_icon") { toggleCurrentBookmark() }
             addView(topBookmarkBtn, LinearLayout.LayoutParams(0, d(48), 1f))
             addView(toolbarIcon("А́") { startActivity(Intent(this@ReaderActivity, StressEditorActivity::class.java)) }.apply { contentDescription = tr("Редактор наголосів", "Stress editor") }, LinearLayout.LayoutParams(0, d(48), 1f))
-            addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8, description = tr("Меню читання", "Reader menu")) { showReaderMenu() }, LinearLayout.LayoutParams(0, d(48), 1f))
+            topMenuBtn = UiTheme.iconView(this@ReaderActivity, R.drawable.ic_menu, padDp = 8, description = tr("Меню читання", "Reader menu")) { showReaderMenu() }
+            addView(topMenuBtn, LinearLayout.LayoutParams(0, d(48), 1f))
             addView(UiTheme.iconView(this@ReaderActivity, R.drawable.ic_close, padDp = 8, description = tr("Закрити книгу", "Close book")) { finish() }, LinearLayout.LayoutParams(0, d(48), 1f))
         }
 
@@ -671,9 +713,30 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             divider = null
             dividerHeight = 0
             isVerticalScrollBarEnabled = true
+            itemsCanFocus = true
             adapter = blocksAdapter
             setPadding(d(18), d(4), d(18), d(130))
             clipToPadding = false
+            setOnItemClickListener { _, view, position, _ ->
+                if (position in currentBlocks.indices) {
+                    val blk = currentBlocks[position]
+                    val imgPath = blk.imageEntryPath
+                    if (blk.type == BlockType.IMAGE && !blk.isDecorativeImage && imgPath != null) {
+                        showImageZoomDialog(
+                            entryPath = imgPath,
+                            altText = blk.text,
+                            returnBlockPosition = position,
+                            returnAnchorView = view,
+                        )
+                    } else if (blk.links.isNotEmpty()) {
+                        handleInlineLinkTap(blk.links.first(), position)
+                    }
+                } else if (position == currentBlocks.size) {
+                    nextLinearChapterIndex?.let { next ->
+                        loadChapter(next, autoPlay = controller.isPlaying && !controller.isPaused)
+                    }
+                }
+            }
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
@@ -738,19 +801,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             progress = 0
             visibility = View.GONE
         }
+        val buttonRoleDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = android.widget.Button::class.java.name
+            }
+        }
         followAudioChip = TextView(this).apply {
+            tag = "reader_follow_audio_chip"
             text = AppStrings.t(this@ReaderActivity, "До поточного озвучення", "Back to narration")
+            contentDescription = AppStrings.t(
+                this@ReaderActivity,
+                "Слідувати за озвученням, перейти до поточного абзацу",
+                "Follow audio, jump to active narration",
+            )
             textSize = 13f
             gravity = Gravity.CENTER
-            minHeight = d(44)
+            minHeight = d(48)
             setPadding(d(16), 0, d(16), 0)
+            isFocusable = true
+            accessibilityDelegate = buttonRoleDelegate
             visibility = View.GONE
             setOnClickListener {
-                followAudio = true
-                updateFollowAudioChip()
-                if (activeBlockIndex in currentBlocks.indices) {
-                    blocksListView.smoothScrollToPositionFromTop(activeBlockIndex, blocksListView.height / 3, 200)
-                }
+                setFollowAudioEnabled(true, announce = false)
             }
         }
         returnNavChip = TextView(this).apply {
@@ -764,8 +837,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minHeight = d(44)
+            minHeight = d(48)
             setPadding(d(16), 0, d(16), 0)
+            isFocusable = true
+            accessibilityDelegate = buttonRoleDelegate
             visibility = View.GONE
             setOnClickListener { moveThroughHistory(undo = true) }
         }
@@ -939,7 +1014,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 prefs.fontSizeSp = prefs.fontSizeSp + deltaSp
                 blocksAdapter.notifyDataSetChanged()
             }
-            override fun onDismiss() = Unit
+            override fun onDismiss() {
+                updateReaderCanvasAccessibilityForOverlays()
+                restoreReaderFocusAfterModal()
+            }
             override fun getCurrentBlocks(): List<ReaderBlock> = currentBlocks
             override fun getBookId(): String = book?.id ?: ""
             override fun getChapterIndex(): Int = chapterIndex
@@ -1006,6 +1084,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onSelectPrintPage = { entry -> navigateToPrintPage(entry) },
             onSelectLandmark = { entry -> navigateToLandmark(entry) },
             onJumpStartOfMainContent = { jumpToStartOfMainContent() },
+            onDismiss = {
+                updateReaderCanvasAccessibilityForOverlays()
+                restoreReaderFocusAfterModal()
+            },
         )
         frameRoot.addView(tocSheet.root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frameRoot)
@@ -1452,6 +1534,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isPlaying = controller.isPlaying,
             isPaused = controller.isPaused,
         )
+        updateReaderCanvasAccessibilityForOverlays()
     }
 
     private fun startPlaybackAt(blockIdx: Int) {
@@ -1644,6 +1727,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             if (isFinishing || isDestroyed || controller.currentSessionGeneration != callbackGeneration) return@runOnUiThread
             wordAnimator?.cancel()
+            val prevActive = activeBlockIndex
             activeBlockIndex = blockIndex
             activeWordStart = -1
             activeWordEnd = -1
@@ -1651,10 +1735,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             // Always persist checkpoint even when screen is locked; skip invisible ListView/bookmark work.
             saveProgress(blockIndex, com.holos.reader.tts.ProgressEvent.CHECKPOINT)
             if (!isUiVisible) return@runOnUiThread
-            blocksAdapter.notifyDataSetChanged()
-            // Smoothly keep active block in the middle third of the screen
+            // Update active block highlight in place when attached to avoid resetting TalkBack focus (#209)
             val first = blocksListView.firstVisiblePosition
             val last = blocksListView.lastVisiblePosition
+            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            fun refreshVisibleBlock(idx: Int) {
+                if (idx !in currentBlocks.indices) return
+                val child = blocksListView.getChildAt(idx - first) as? HighlightTextView ?: return
+                val blk = currentBlocks[idx]
+                if (blk.type == BlockType.IMAGE || blk.type == BlockType.HR) return
+                applyBlockHighlightToView(child, idx, p)
+                if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
+                    child.text = buildBlockSpannable(blk, idx, p)
+                }
+            }
+            if (blocksListView.childCount > 0) {
+                refreshVisibleBlock(prevActive)
+                refreshVisibleBlock(blockIndex)
+            } else {
+                blocksAdapter.notifyDataSetChanged()
+            }
+            // Smoothly keep active block in the middle third of the screen only when user enabled followAudio
             if (scrubberPreview.active == null && followAudio && (blockIndex < first + 1 || blockIndex > last - 1)) {
                 blocksListView.smoothScrollToPositionFromTop(blockIndex, blocksListView.height / 3, 250)
             }
@@ -1662,8 +1763,69 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun setFollowAudioEnabled(enabled: Boolean, announce: Boolean) {
+        followAudio = enabled
+        updateFollowAudioChip()
+        if (enabled && controller.isPlaying && activeBlockIndex in currentBlocks.indices) {
+            blocksListView.smoothScrollToPositionFromTop(activeBlockIndex, blocksListView.height / 3, 200)
+        }
+        if (announce) {
+            val label = ReaderAccessibilitySemantics.audioFollowActionLabel(enabled, AppStrings.isEnglish(this))
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+            if (::readerCanvas.isInitialized && !controller.isPlaying) {
+                readerCanvas.announceForAccessibility(label)
+            }
+        }
+    }
+
     private fun updateFollowAudioChip() {
         followAudioChip.visibility = if (!followAudio && controller.isPlaying) View.VISIBLE else View.GONE
+    }
+
+    private fun updateReaderCanvasAccessibilityForOverlays() {
+        if (!::readerCanvas.isInitialized) return
+        readerCanvas.importantForAccessibility = if (isOverlaySheetVisible()) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+    }
+
+    private fun restoreBlockAccessibilityFocus(targetBlockPosition: Int) {
+        if (!::blocksListView.isInitialized || isFinishing || isDestroyed) return
+        blocksListView.post {
+            if (isFinishing || isDestroyed) return@post
+            val childIdx = ReaderAccessibilitySemantics.resolveVisibleChildIndex(
+                targetAdapterPosition = targetBlockPosition,
+                firstVisiblePosition = blocksListView.firstVisiblePosition,
+                childCount = blocksListView.childCount,
+            )
+            val target = (if (childIdx >= 0) blocksListView.getChildAt(childIdx) else null) ?: blocksListView
+            target.requestFocus()
+            target.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            target.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+        }
+    }
+
+    private fun restoreReaderFocusAfterModal(preferredView: View? = null) {
+        if (isFinishing || isDestroyed) return
+        val target = preferredView?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }
+            ?: if (::blocksListView.isInitialized) {
+                val childIdx = ReaderAccessibilitySemantics.resolveVisibleChildIndex(
+                    targetAdapterPosition = viewportBlockIndex,
+                    firstVisiblePosition = blocksListView.firstVisiblePosition,
+                    childCount = blocksListView.childCount,
+                )
+                (if (childIdx >= 0) blocksListView.getChildAt(childIdx) else null) ?: blocksListView
+            } else {
+                null
+            }
+        target?.post {
+            if (isFinishing || isDestroyed) return@post
+            target.requestFocus()
+            target.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            target.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+        }
     }
 
     private fun estimateChapterAudioTiming(blockIdx: Int): Pair<Long, Long> =
@@ -1796,10 +1958,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     ParsedChapter(currentBlocks, currentAnchorToBlock),
                     targetIdx,
                 )
-                AlertDialog.Builder(this)
+                var jumpedToNote = false
+                UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                     .setTitle(tr("Примітка", "Footnote"))
                     .setMessage(noteText)
                     .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                        jumpedToNote = true
                         footnoteReturnBlockIndex = sourceBlockPosition
                         navigateWithHistory(
                             targetChapter = chapterIndex,
@@ -1811,11 +1975,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         jumpToBlockWithPulse(targetIdx)
                     }
                     .setNegativeButton(tr("Закрити", "Close"), null)
-                    .create()
+                    .showThemed()
                     .also { dlg ->
                         activeInlineNoteDialog = dlg
-                        dlg.setOnDismissListener { if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null }
-                        dlg.show()
+                        dlg.setOnDismissListener {
+                            if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null
+                            if (!jumpedToNote) restoreBlockAccessibilityFocus(sourceBlockPosition)
+                        }
                     }
                 return
             }
@@ -1845,10 +2011,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
                         return@runOnUiThread
                     }
-                    AlertDialog.Builder(this)
+                    var jumpedToNote = false
+                    UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                         .setTitle(tr("Примітка", "Footnote"))
                         .setMessage(noteText)
                         .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                            jumpedToNote = true
                             navigateWithHistory(
                                 targetChapter = resolved.spineIndex,
                                 targetBlock = targetIdx,
@@ -1858,11 +2026,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             )
                         }
                         .setNegativeButton(tr("Закрити", "Close"), null)
-                        .create()
+                        .showThemed()
                         .also { dlg ->
                             activeInlineNoteDialog = dlg
-                            dlg.setOnDismissListener { if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null }
-                            dlg.show()
+                            dlg.setOnDismissListener {
+                                if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null
+                                if (!jumpedToNote) restoreBlockAccessibilityFocus(sourceBlockPosition)
+                            }
                         }
                 }
             }
@@ -2318,6 +2488,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         setPadding(d(14), d(10), d(14), d(10))
                         background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), pal.divider, 1)
                         isFocusable = true
+                        accessibilityDelegate = object : View.AccessibilityDelegate() {
+                            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                                super.onInitializeAccessibilityNodeInfo(host, info)
+                                info.className = android.widget.Button::class.java.name
+                            }
+                        }
                     }
                     prevBtn = makeNavBtn(tr("← Попередня", "← Previous"), tr("Попередня ілюстрація", "Previous illustration"))
                     counterTv = TextView(this).apply {
@@ -2434,21 +2610,76 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val type = getItemViewType(position)
 
             if (type == 2) {
-                val btn = (convertView as? TextView) ?: TextView(this@ReaderActivity).apply {
-                    gravity = Gravity.CENTER
-                    textSize = 15f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setPadding(d(16), d(14), d(16), d(14))
+                val row = (convertView as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, d(8), 0, d(8))
                 }
+                row.removeAllViews()
+                val prev = previousLinearChapterIndex
                 val next = nextLinearChapterIndex
-                btn.isAccessibilityHeading = false
-                btn.text = if (next != null) tr("Наступний розділ →", "Next chapter →") else tr("Кінець книги", "End of book")
-                btn.background = UiTheme.rounded(p.cardBg, d(14).toFloat())
-                btn.setTextColor(p.primaryText)
-                btn.setOnClickListener {
-                    if (next != null) loadChapter(next, autoPlay = controller.isPlaying && !controller.isPaused)
+                fun makeChapterNavButton(label: String, desc: String, onClick: () -> Unit): TextView = TextView(this@ReaderActivity).apply {
+                    text = label
+                    contentDescription = desc
+                    gravity = Gravity.CENTER
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                    minHeight = d(48)
+                    setPadding(d(14), d(12), d(14), d(12))
+                    background = UiTheme.rounded(p.cardBg, d(14).toFloat())
+                    setTextColor(p.primaryText)
+                    isFocusable = true
+                    isAccessibilityHeading = false
+                    accessibilityDelegate = object : View.AccessibilityDelegate() {
+                        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                            super.onInitializeAccessibilityNodeInfo(host, info)
+                            info.className = android.widget.Button::class.java.name
+                        }
+                    }
+                    setOnClickListener { onClick() }
                 }
-                return btn
+                if (prev != null) {
+                    val prevBtn = makeChapterNavButton(
+                        tr("← Попередній розділ", "← Previous chapter"),
+                        tr("Попередній розділ", "Previous chapter"),
+                    ) {
+                        loadChapter(prev, autoPlay = controller.isPlaying && !controller.isPaused)
+                    }
+                    row.addView(
+                        prevBtn,
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                            if (next != null) rightMargin = d(8)
+                        },
+                    )
+                }
+                if (next != null) {
+                    val nextBtn = makeChapterNavButton(
+                        tr("Наступний розділ →", "Next chapter →"),
+                        tr("Наступний розділ", "Next chapter"),
+                    ) {
+                        loadChapter(next, autoPlay = controller.isPlaying && !controller.isPaused)
+                    }
+                    row.addView(nextBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                } else {
+                    val endTv = TextView(this@ReaderActivity).apply {
+                        text = tr("Кінець книги", "End of book")
+                        gravity = Gravity.CENTER
+                        textSize = 14f
+                        setTypeface(typeface, Typeface.BOLD)
+                        minHeight = d(48)
+                        setPadding(d(14), d(12), d(14), d(12))
+                        background = UiTheme.rounded(p.cardBg, d(14).toFloat())
+                        setTextColor(p.secondaryText)
+                        isAccessibilityHeading = false
+                    }
+                    row.addView(
+                        endTv,
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                            if (prev != null) leftMargin = d(8)
+                        },
+                    )
+                }
+                return row
             }
 
             val block = blocks[position]
@@ -2539,6 +2770,37 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 tv.stateDescription = textA11y.stateDescription
+            }
+            if (!preview && block.links.isNotEmpty()) {
+                val primaryLink = block.links.first()
+                val actionLabel = if (primaryLink.isNoteRef) {
+                    tr("Відкрити примітку", "Open note")
+                } else if (primaryLink.isBacklink) {
+                    tr("Повернутися до тексту", "Return to text")
+                } else {
+                    tr("Перейти за посиланням", "Follow link")
+                }
+                tv.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.addAction(
+                            AccessibilityNodeInfo.AccessibilityAction(
+                                AccessibilityNodeInfo.ACTION_CLICK,
+                                actionLabel,
+                            ),
+                        )
+                    }
+
+                    override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                        if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                            handleInlineLinkTap(primaryLink, position)
+                            return true
+                        }
+                        return super.performAccessibilityAction(host, action, args)
+                    }
+                }
+            } else {
+                tv.accessibilityDelegate = null
             }
             tv.setLineSpacing(0f, prefs.lineSpacingMult)
             tv.letterSpacing = prefs.letterSpacingEm
@@ -2712,6 +2974,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book ?: return
         tocSheet.updatePublicationNavigation(epubPageList, epubLandmarks, epubSpine)
         tocSheet.show(b, coverBitmap, chapterIndex, initialTab = tab)
+        updateReaderCanvasAccessibilityForOverlays()
     }
 
     private fun openSettingsSheet(tabIndex: Int = 0) {
@@ -2982,6 +3245,40 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshBookScrubberUi()
     }
 
+    private fun showBookInfoDialog() {
+        val b = book ?: return
+        val sizeBytes = db.getBookFile(b).length()
+        val cached = epubMeta
+        if (cached != null) {
+            BookInfoDialog.show(
+                activity = this,
+                theme = prefs.effectiveReaderTheme,
+                book = b,
+                fileSizeBytes = sizeBytes,
+                accessibilityMetadata = cached.accessibility,
+                onDismiss = { restoreReaderFocusAfterModal(topMenuBtn) },
+            )
+            return
+        }
+        bgExecutor.execute {
+            val parsed = runCatching {
+                epubSession?.borrowZip { z -> EpubStreamingParser.parsePackage(z, b.title) }
+            }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || book?.id != b.id) return@runOnUiThread
+                if (parsed != null) epubMeta = parsed
+                BookInfoDialog.show(
+                    activity = this,
+                    theme = prefs.effectiveReaderTheme,
+                    book = b,
+                    fileSizeBytes = sizeBytes,
+                    accessibilityMetadata = parsed?.accessibility,
+                    onDismiss = { restoreReaderFocusAfterModal(topMenuBtn) },
+                )
+            }
+        }
+    }
+
     private fun showReaderMenu() {
         val darkOn = UiTheme.palette(prefs.effectiveReaderTheme).isDark
         UiTheme.showIconMenuDialog(
@@ -2991,6 +3288,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             listOf(
                 IconMenuItem(R.drawable.ic_settings, tr("Налаштування читання", "Reading Settings"), tr("Шрифт, макет, тема, поведінка, TTS", "Font, layout, theme, behavior, TTS")) {
                     openSettingsSheet(0)
+                },
+                IconMenuItem(R.drawable.ic_info, tr("Інформація про книгу", "Book Info"), tr("Метадані та доступність видання", "Metadata and publisher accessibility")) {
+                    showBookInfoDialog()
+                },
+                IconMenuItem(R.drawable.ic_headphones, tr("Слідувати за озвученням", "Follow audio"), tr("Автопрокрутка тексту за озвученням", "Auto-scroll text with narration"), checked = followAudio) {
+                    setFollowAudioEnabled(!followAudio, announce = true)
                 },
                 IconMenuItem(R.drawable.ic_headphones, tr("Адаптивна озвучка", "Adaptive Narration"), tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogue (—)"), checked = prefs.adaptiveVoicesEnabled) {
                     miniPlayerPill.visibility = View.VISIBLE
@@ -3002,6 +3305,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         isPlaying = controller.isPlaying,
                         isPaused = controller.isPaused,
                     )
+                    updateReaderCanvasAccessibilityForOverlays()
                 },
                 IconMenuItem(R.drawable.ic_font, tr("Біонічне читання", "Bionic Reading"), tr("Жирний початок кожного слова", "Bold start of each word"), checked = prefs.bionicReading) {
                     prefs.bionicReading = !prefs.bionicReading
