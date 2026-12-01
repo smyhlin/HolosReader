@@ -51,9 +51,9 @@ class SqliteLibraryBackupStore internal constructor(
             BackupBookEntry(
                 id = b.id,
                 contentSha256 = b.contentSha256,
-                title = b.title,
-                author = b.author,
-                description = b.description,
+                title = b.importedTitle,
+                author = b.importedAuthor,
+                description = b.importedDescription,
                 language = b.language,
                 fileName = b.fileName,
                 chapterCount = b.chapterCount,
@@ -125,6 +125,43 @@ class SqliteLibraryBackupStore internal constructor(
     }
 
     override fun snapshotSafePreferences(): Map<String, Any> = prefs.exportSafePreferences()
+
+    override fun snapshotCollections(): List<LibraryCollection> =
+        LibraryOrganizationStore.listCollections(bookDb.readableDatabase)
+
+    override fun snapshotBookCollections(): List<BackupBookCollectionEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        return LibraryOrganizationStore.listAllBookCollectionRows(bookDb.readableDatabase).map { (cid, bid, addedAt) ->
+            BackupBookCollectionEntry(
+                collectionId = cid,
+                bookId = bid,
+                bookContentSha256 = booksById[bid]?.contentSha256,
+                addedAtMs = addedAt,
+            )
+        }
+    }
+
+    override fun snapshotUserMetadata(): List<BackupUserMetadataEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        return LibraryOrganizationStore.loadAllUserMetadata(bookDb.readableDatabase).values.map { meta ->
+            BackupUserMetadataEntry(
+                bookId = meta.bookId,
+                bookContentSha256 = booksById[meta.bookId]?.contentSha256,
+                titleOverride = meta.titleOverride,
+                authorOverride = meta.authorOverride,
+                descriptionOverride = meta.descriptionOverride,
+                seriesName = meta.seriesName,
+                seriesIndex = meta.seriesIndex,
+                seriesIndexCleared = meta.seriesIndexCleared,
+                importedSeriesName = meta.importedSeriesName,
+                importedSeriesIndex = meta.importedSeriesIndex,
+                updatedAtMs = meta.updatedAtMs,
+            )
+        }
+    }
+
+    override fun snapshotSavedViews(): List<SavedLibraryView> =
+        LibraryOrganizationStore.listSavedViews(bookDb.readableDatabase)
 
     override fun readPublicationBytes(bookId: String): ByteArray? {
         val rec = bookDb.getBook(bookId) ?: return null
@@ -213,6 +250,7 @@ class SqliteLibraryBackupStore internal constructor(
             db.delete("toc", null, null)
             db.delete("spine", null, null)
             db.delete("reading_activity", null, null)
+            LibraryOrganizationStore.clearAll(db)
             db.delete("books", null, null)
             runCatching { db.delete("book_search_fts", null, null) }
             runCatching { db.delete("book_search_blocks", null, null) }
@@ -382,6 +420,28 @@ class SqliteLibraryBackupStore internal constructor(
                     arrayOf<Any>(seconds, pages, dayKey),
                 )
             }
+        }
+
+        override fun listCollections(): List<LibraryCollection> =
+            LibraryOrganizationStore.listCollections(db)
+
+        override fun upsertCollection(collection: LibraryCollection) =
+            LibraryOrganizationStore.upsertCollection(db, collection)
+
+        override fun addBookToCollection(collectionId: String, bookId: String, addedAtMs: Long) =
+            LibraryOrganizationStore.addBooksToCollection(db, collectionId, listOf(bookId), addedAtMs)
+
+        override fun getUserMetadata(bookId: String): BookUserMetadata? =
+            LibraryOrganizationStore.getUserMetadata(db, bookId)
+
+        override fun upsertUserMetadata(meta: BookUserMetadata) =
+            LibraryOrganizationStore.upsertUserMetadata(db, meta)
+
+        override fun listSavedViews(): List<SavedLibraryView> =
+            LibraryOrganizationStore.listSavedViews(db)
+
+        override fun upsertSavedView(view: SavedLibraryView) {
+            LibraryOrganizationStore.saveView(db, view)
         }
 
         private fun queryBook(sql: String, args: Array<String>): BackupBookEntry? {

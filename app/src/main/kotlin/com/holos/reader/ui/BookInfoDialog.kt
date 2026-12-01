@@ -33,6 +33,8 @@ object BookInfoDialog {
         fileSizeBytes: Long,
         accessibilityMetadata: PublicationAccessibilityMetadata?,
         onDismiss: (() -> Unit)? = null,
+        onEditMetadata: (() -> Unit)? = null,
+        collectionNames: String? = null,
     ): AlertDialog {
         val en = AppStrings.isEnglish(activity)
         val p = UiTheme.palette(theme)
@@ -118,6 +120,14 @@ object BookInfoDialog {
             addMetaRow(tr("Опис", "Description"), book.description.trim())
         }
 
+        val seriesBadge = com.holos.reader.epub.SeriesIndexFormatter.formatSeriesBadge(book.seriesName, book.seriesIndex)
+        if (!seriesBadge.isNullOrBlank()) {
+            addMetaRow(tr("Серія", "Series"), seriesBadge)
+        }
+        if (!collectionNames.isNullOrBlank()) {
+            addMetaRow(tr("Колекції", "Collections"), collectionNames)
+        }
+
         // Section 2: Publisher-declared accessibility metadata
         addSectionHeading(tr("Доступність видання", "Publication accessibility"), topMarginDp = 16)
 
@@ -172,13 +182,14 @@ object BookInfoDialog {
             addView(content, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
 
-        val dialog = UiTheme.showThemedDialog(
-            UiTheme.dialogBuilder(activity, theme)
-                .setTitle(dialogTitle)
-                .setView(scroll)
-                .setPositiveButton(tr("Закрити", "Close"), null),
-            theme,
-        )
+        val builder = UiTheme.dialogBuilder(activity, theme)
+            .setTitle(dialogTitle)
+            .setView(scroll)
+            .setPositiveButton(tr("Закрити", "Close"), null)
+        if (onEditMetadata != null) {
+            builder.setNeutralButton(tr("Редагувати", "Edit")) { _, _ -> onEditMetadata() }
+        }
+        val dialog = UiTheme.showThemedDialog(builder, theme)
 
         dialog.setOnDismissListener {
             onDismiss?.invoke()

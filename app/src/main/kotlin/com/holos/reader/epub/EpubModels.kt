@@ -36,6 +36,15 @@ data class BookRecord(
     val parserVersion: Int = 3,
     val sourceSha256: String? = null,
     val sourceCharset: String? = null,
+    val importedTitle: String = title,
+    val importedAuthor: String = author,
+    val importedDescription: String = description,
+    val seriesName: String? = null,
+    val seriesIndex: Double? = null,
+    val importedSeriesName: String? = null,
+    val importedSeriesIndex: Double? = null,
+    val hasUserMetadataEdits: Boolean = false,
+    val collectionIds: List<String> = emptyList(),
 ) {
     val progressPercent: Int
         get() {
@@ -218,6 +227,8 @@ data class ParsedEpubMeta(
     val contributors: List<ContributorEntry> = emptyList(),
     val languages: List<String> = emptyList(),
     val collections: List<String> = emptyList(),
+    val seriesName: String? = null,
+    val seriesIndex: Double? = null,
     val diagnostics: PackageDiagnostics = PackageDiagnostics(),
     val accessibility: PublicationAccessibilityMetadata = PublicationAccessibilityMetadata(),
 )

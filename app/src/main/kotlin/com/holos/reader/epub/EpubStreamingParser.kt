@@ -47,9 +47,13 @@ object EpubStreamingParser {
             val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
             val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
 
-            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collections, and EPUB Accessibility 1.1 metadata (#209)
+            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata (#191),
+            // OPF 2 <meta name="calibre:series" .../>, and EPUB Accessibility 1.1 metadata (#209)
             val refinesById = HashMap<String, MutableMap<String, String>>()
             val collections = ArrayList<String>()
+            val collectionEntries = ArrayList<Pair<String?, String>>()
+            var calibreSeries: String? = null
+            var calibreSeriesIndex: String? = null
             val accessModes = ArrayList<String>()
             val accessModeSufficient = ArrayList<String>()
             val accessibilityFeatures = ArrayList<String>()
@@ -84,16 +88,24 @@ object EpubStreamingParser {
                         map.putIfAbsent(prop, value)
                     } else if (prop == "belongs-to-collection") {
                         collections.add(value)
+                        val idAttr = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                        collectionEntries.add(idAttr to value)
                     } else {
                         recordA11yProperty(prop, value)
                     }
                 }
             }
-            // Also accept EPUB 2 / legacy self-closing <meta name="schema:..." content="..."/> and <link rel="dcterms:conformsTo" href="..."/>
+            // Also accept EPUB 2 / legacy self-closing <meta name="schema:..." content="..."/>, Calibre series, and <link rel="dcterms:conformsTo" href="..."/>
             scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
                 val name = fastAttr(attrs, "name")?.trim()?.lowercase() ?: return@scanTags
-                val content = fastAttr(attrs, "content")?.trim()?.takeIf { it.isNotEmpty() } ?: return@scanTags
-                recordA11yProperty(name, content)
+                val content = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: return@scanTags
+                if (name == "calibre:series" && calibreSeries == null) {
+                    calibreSeries = content
+                } else if (name == "calibre:series_index" && calibreSeriesIndex == null) {
+                    calibreSeriesIndex = content
+                } else {
+                    recordA11yProperty(name, content)
+                }
             }
             scanTags(metaChunk, 0, metaChunk.length, "link") { attrs ->
                 val rel = fastAttr(attrs, "rel")?.trim()?.lowercase() ?: return@scanTags
@@ -102,6 +114,14 @@ object EpubStreamingParser {
                     addUnique(conformsTo, href)
                 }
             }
+            val preferredSeriesEntry = collectionEntries.firstOrNull { (idAttr, _) ->
+                idAttr != null && refinesById[idAttr]?.get("collection-type").equals("series", ignoreCase = true)
+            } ?: collectionEntries.firstOrNull()
+            val parsedSeriesName = preferredSeriesEntry?.second ?: calibreSeries
+            val parsedSeriesIndex = preferredSeriesEntry?.first
+                ?.let { refinesById[it]?.get("group-position") }
+                ?.let { SeriesIndexFormatter.parse(it) }
+                ?: SeriesIndexFormatter.parse(calibreSeriesIndex)
             val publicationAccessibility = PublicationAccessibilityMetadata(
                 accessModes = accessModes,
                 accessModeSufficient = accessModeSufficient,
@@ -295,6 +315,8 @@ object EpubStreamingParser {
                 contributors = contributors,
                 languages = languages,
                 collections = collections,
+                seriesName = parsedSeriesName,
+                seriesIndex = parsedSeriesIndex,
                 diagnostics = PackageDiagnostics(
                     selectedRootfile = opfPath,
                     renditionRootfiles = renditionRootfiles,
