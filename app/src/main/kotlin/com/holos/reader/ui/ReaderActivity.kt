@@ -317,6 +317,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var chapterLoadPending = false
     private lateinit var chapterPullLayout: ChapterPullLayout
     private var pendingPullEntrance: PullDirection? = null
+    private var pendingHorizontalEntrance: ChapterSwipeDirection? = null
     private var isUiVisible: Boolean = false
     private lateinit var followAudioChip: TextView
     private var followAudio = true
@@ -720,7 +721,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             setOnClickListener { moveThroughHistory(undo = true) }
         }
         chapterPullLayout = ChapterPullLayout(this).apply {
+            tag = "reader_chapter_pull_layout"
             pullEnabled = { contentCommitted && !chapterLoadPending }
+            horizontalSwipeEnabled = {
+                prefs.chapterSwipeEnabled &&
+                    contentCommitted &&
+                    !chapterLoadPending &&
+                    scrubberPreview.active == null &&
+                    !isOverlaySheetVisible()
+            }
+            isHorizontalSwipeRtl = { isReaderContentRtl() }
+            hasActiveTextSelection = { hasActiveReaderTextSelection() }
+            reduceMotionProvider = { prefs.shouldReduceMotion(this@ReaderActivity) }
             bottomInsetProvider = {
                 val progressHeight = if (chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
                 (bottomDock.height - footerCounterTv.height - progressHeight).coerceAtLeast(0).toFloat()
@@ -736,6 +748,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     pendingPullEntrance = PullDirection.BOTTOM
                     navigateWithHistory(nextIdx)
                 }
+            }
+            onHorizontalPreviousChapter = {
+                edgeChapter(-1)?.let { prevIdx ->
+                    sessionTracker.recordUserActivity()
+                    pendingHorizontalEntrance = ChapterSwipeDirection.PREVIOUS
+                    navigateWithHistory(prevIdx)
+                }
+            }
+            onHorizontalNextChapter = {
+                edgeChapter(1)?.let { nextIdx ->
+                    sessionTracker.recordUserActivity()
+                    pendingHorizontalEntrance = ChapterSwipeDirection.NEXT
+                    navigateWithHistory(nextIdx)
+                }
+            }
+            onHorizontalBoundaryReached = { dir ->
+                notifyChapterBoundary(dir)
             }
             addView(blocksListView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
@@ -1275,6 +1304,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         pendingPullEntrance = null
                         chapterPullLayout.animateChapterEntrance(dir)
                     }
+                    pendingHorizontalEntrance?.let { dir ->
+                        pendingHorizontalEntrance = null
+                        chapterPullLayout.animateHorizontalChapterEntrance(dir)
+                    }
                 }
                 if (::audioSheet.isInitialized) audioSheet.onChapterCommitted(chapterTimeline)
                 val openingFresh = !contentCommitted
@@ -1437,6 +1470,45 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun edgeChapter(direction: Int): Int? {
         if (!contentCommitted || chapterLoadPending) return null
         return if (direction < 0) previousLinearChapterIndex else nextLinearChapterIndex
+    }
+
+    private fun isOverlaySheetVisible(): Boolean =
+        (::tocSheet.isInitialized && tocSheet.isVisible()) ||
+            (::audioSheet.isInitialized && audioSheet.isVisible())
+
+    private fun hasActiveReaderTextSelection(): Boolean {
+        if (!::blocksListView.isInitialized) return false
+        for (i in 0 until blocksListView.childCount) {
+            val child = blocksListView.getChildAt(i)
+            if (child is TextView && child.hasSelection()) return true
+        }
+        return false
+    }
+
+    private fun isReaderContentRtl(): Boolean {
+        if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+            return true
+        }
+        val sample = currentBlocks.take(12)
+        val rtlCount = sample.count { it.dir == com.holos.reader.epub.TextDirectionHint.RTL }
+        val ltrCount = sample.count { it.dir == com.holos.reader.epub.TextDirectionHint.LTR }
+        return rtlCount > 0 && rtlCount >= ltrCount
+    }
+
+    private fun notifyChapterBoundary(direction: ChapterSwipeDirection) {
+        if (direction == ChapterSwipeDirection.NONE) return
+        val msg = when (direction) {
+            ChapterSwipeDirection.PREVIOUS -> tr("Початок книги", "Beginning of book")
+            ChapterSwipeDirection.NEXT -> tr("Кінець книги", "End of book")
+            ChapterSwipeDirection.NONE -> return
+        }
+        if (prefs.hapticFeedback && ::blocksListView.isInitialized) {
+            blocksListView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        }
+        if (::chapterPullLayout.isInitialized) {
+            chapterPullLayout.announceForAccessibility(msg)
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun jumpChapter(targetIndex: Int, autoPlay: Boolean) {
