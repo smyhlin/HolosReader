@@ -1168,8 +1168,8 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt)", "From local file (.epub, .fb2, .txt)"),
-                    AppStrings.t(this, "Обрати EPUB, FB2, FB2.ZIP або TXT на пристрої", "Pick EPUB, FB2, FB2.ZIP, or TXT files"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .html)", "From local file (.epub, .fb2, .txt, .html)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2, TXT або HTML на пристрої", "Pick EPUB, FB2, TXT, or HTML files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -1185,7 +1185,7 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2 і TXT з папки", "Batch import EPUB, FB2, and TXT files from a folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2, TXT і HTML з папки (з локальними ілюстраціями)", "Batch import EPUB, FB2, TXT, and HTML files from a folder (with local images)")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
