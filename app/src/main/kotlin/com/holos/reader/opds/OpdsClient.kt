@@ -32,8 +32,10 @@ internal class OpdsRequest {
         }
     }
 
+    fun isCancelled(): Boolean = cancelled.get() || Thread.currentThread().isInterrupted
+
     fun check(deadline: Long) {
-        if (cancelled.get() || Thread.currentThread().isInterrupted) throw InterruptedIOException("OPDS request cancelled")
+        if (isCancelled()) throw InterruptedIOException("OPDS request cancelled")
         if (System.nanoTime() - deadline >= 0) throw java.net.SocketTimeoutException("OPDS request timed out")
     }
 
@@ -93,6 +95,9 @@ internal class OpdsClient(
         for ((index, url) in urls.withIndex()) {
             try {
                 return acquire(url, request, consume)
+            } catch (error: java.net.SocketTimeoutException) {
+                if (request.isCancelled() || index == urls.lastIndex) throw error
+                lastError = error
             } catch (error: InterruptedIOException) {
                 throw error
             } catch (error: OpdsHttpException) {
@@ -167,9 +172,10 @@ internal class OpdsClient(
                         } else null
                         throw OpdsHttpException(status, authDoc)
                     }
-                    if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
+                    val expectedLength = connection.contentLengthLong
+                    if (expectedLength > maxBytes) throw OpdsLimitException()
                     connection.inputStream.use {
-                        return consume(BoundedInput(it, maxBytes, deadline, request), url,
+                        return consume(BoundedInput(it, maxBytes, deadline, request, expectedLength), url,
                             if (url == start) response else response.copy(etag = null, lastModified = null))
                     }
                 }
@@ -186,21 +192,28 @@ internal class OpdsClient(
         private val maxBytes: Long,
         private val deadline: Long,
         private val request: OpdsRequest,
+        private val expectedLength: Long = -1L,
     ) : FilterInputStream(input) {
         private var total = 0L
 
         override fun read(): Int {
             request.check(deadline)
             val value = `in`.read()
-            if (value != -1) count(1)
+            if (value != -1) count(1) else verifyComplete()
             return value
         }
 
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
             request.check(deadline)
             val size = `in`.read(bytes, offset, length)
-            if (size > 0) count(size.toLong())
+            if (size > 0) count(size.toLong()) else if (size == -1) verifyComplete()
             return size
+        }
+
+        private fun verifyComplete() {
+            if (expectedLength >= 0L && total < expectedLength) {
+                throw java.io.EOFException("Truncated OPDS response ($total of $expectedLength bytes)")
+            }
         }
 
         override fun skip(n: Long): Long {

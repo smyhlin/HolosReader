@@ -184,15 +184,82 @@ class OpdsResilienceAndAuthTest {
         assertNull(OpdsAuthDocument.parse("not json"))
     }
 
+    @Test
+    fun acquireAnyFallsBackOnSocketTimeoutButAbortsOnExplicitCancel() {
+        val primary = URI("https://catalog.test/books/slow-primary.epub")
+        val mirror = URI("https://catalog.test/books/mirror.epub")
+        val payload = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+        val timeoutClient = OpdsClient(source) { uri ->
+            if (uri == primary) throw java.net.SocketTimeoutException("primary stalled")
+            Response(uri, code = 200, body = payload)
+        }
+        val downloaded = timeoutClient.acquireAny(listOf(primary, mirror)) { it.readBytes() }
+        assertArrayEquals(payload, downloaded)
+
+        var mirrorCalled = false
+        val request = OpdsRequest()
+        val cancelledClient = OpdsClient(source) { uri ->
+            if (uri == primary) {
+                request.cancel()
+                throw java.net.SocketTimeoutException("cancelled while reading")
+            }
+            mirrorCalled = true
+            Response(uri, code = 200, body = payload)
+        }
+        assertThrows(java.io.InterruptedIOException::class.java) {
+            cancelledClient.acquireAny(listOf(primary, mirror), request) { it.readBytes() }
+        }
+        assertFalse(mirrorCalled)
+    }
+
+    @Test
+    fun acquireRejectsTruncatedStreamWhenContentLengthExceedsDeliveredBytes() {
+        val truncated = URI("https://catalog.test/books/truncated.epub")
+        val partial = byteArrayOf(0x50, 0x4b, 0x03, 0x04, 0x14, 0x00)
+        val client = OpdsClient(source) { uri ->
+            Response(uri, code = 200, body = partial, declaredLength = 4096L)
+        }
+        assertThrows(java.io.EOFException::class.java) {
+            client.acquire(truncated) { it.readBytes() }
+        }
+    }
+
+    @Test
+    fun atomFeedHandlesMissingMetadataAndNativeServer20AuthDocument() {
+        val feed = OpdsCatalog.feed("""
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/books/nameless.epub"/>
+              </entry>
+            </feed>
+        """.trimIndent().byteInputStream(), source)
+        assertEquals("", feed.title)
+        val entry = feed.entries.single()
+        assertEquals("Untitled", entry.title)
+        assertTrue(entry.authors.isEmpty())
+        assertNull(entry.summary)
+        assertEquals(URI("https://catalog.test/books/nameless.epub"), entry.epub)
+
+        val nativeAuth = OpdsAuthDocument.parse(
+            """{"error":"unauthorized","id":"urn:holos:opds:auth","title":"Holos Library","authentication":[{"type":"http://opds-spec.org/auth/basic"}]}"""
+        )
+        assertNotNull(nativeAuth)
+        assertEquals("Holos Library", nativeAuth?.title)
+        assertTrue(nativeAuth?.supportsBasic == true)
+        assertTrue(nativeAuth?.unsupportedFlows.orEmpty().isEmpty())
+    }
+
     private class Response(
         uri: URI,
         private val code: Int = 200,
         private val contentType: String? = null,
         private val body: ByteArray = byteArrayOf(),
         private val errorBody: ByteArray = byteArrayOf(),
+        private val declaredLength: Long = -1L,
     ) : HttpsURLConnection(uri.toURL()) {
         override fun getResponseCode() = code
         override fun getContentType() = contentType
+        override fun getContentLengthLong() = declaredLength
         override fun getInputStream() = ByteArrayInputStream(body)
         override fun getErrorStream() = if (errorBody.isEmpty()) null else ByteArrayInputStream(errorBody)
         override fun disconnect() = Unit

@@ -3,11 +3,15 @@ package com.holos.reader.opds
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.holos.reader.epub.AnnotationColor
+import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.ReadingStatus
 import com.holos.reader.epub.EpubStreamingParser
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URI
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
@@ -211,42 +215,92 @@ object OpdsInstrumentedTests {
             check(cover2.isFile && cover2.length() > 0L) { "Book 2 cover file is empty" }
             equal(initialCount + 2, db.listBooks().size, "Library count after 2 acquisitions")
 
-            // 5. Open Book 1, record reading status, position, and bookmark.
-            val book1File = db.getBookFile(b1)
-            val parsed1 = EpubStreamingParser.parsePackage(book1File)
-            check(parsed1.spine.isNotEmpty()) { "Book 1 has empty spine" }
-            val ch0 = EpubStreamingParser.parseChapterBlocks(book1File, parsed1.spine.first())
-            check(ch0.isNotEmpty()) { "Book 1 chapter 0 has no text blocks" }
-            db.updateStatus(listOf(b1.id), ReadingStatus.READING)
-            db.updateProgress(b1.id, 0, 1)
-            db.addBookmark(b1.id, 0, 1, "OPDS test bookmark")
+            // 5. Open Book 2 (paginated + fallback-linked title), record reading status, nonzero progress, bookmark, and note.
+            val book2File = db.getBookFile(b2)
+            val parsed2 = EpubStreamingParser.parsePackage(book2File)
+            check(parsed2.spine.isNotEmpty()) { "Book 2 has empty spine" }
+            val ch0 = EpubStreamingParser.parseChapterBlocks(book2File, parsed2.spine.first())
+            check(ch0.isNotEmpty()) { "Book 2 chapter 0 has no text blocks" }
+            db.updateStatus(listOf(b2.id), ReadingStatus.READING)
+            db.updateProgress(b2.id, 0, 1)
+            db.addBookmark(b2.id, 0, 1, "OPDS test bookmark")
+            val noteId = db.addAnnotation(
+                BookAnnotation(
+                    bookId = b2.id,
+                    kind = AnnotationKind.NOTE,
+                    colorHex = AnnotationColor.YELLOW.hex,
+                    noteText = "OPDS personal reading note",
+                    quote = ch0.first().text.take(40).ifBlank { "Excerpt" },
+                    spineIndex = 0,
+                    blockIndex = 0,
+                    startOffset = 0,
+                    endOffset = ch0.first().text.length.coerceAtMost(10).coerceAtLeast(1),
+                ),
+            )
+            check(noteId > 0L) { "Failed to seed note annotation" }
 
-            // 6. Duplicate acquisition: must deduplicate and preserve status, position, bookmark, and cover.
-            val dup = client.acquireAny(book1Entry.allEpubLinks) { input ->
-                db.importAcquiredEpubWithStatus(input, book1Entry.title)
-            }
-            equal(BookDatabase.ImportStatus.DUPLICATE, dup.status, "Duplicate acquisition status")
-            equal(b1.id, dup.book.id, "Duplicate acquisition preserved book ID")
-            equal(initialCount + 2, db.listBooks().size, "Duplicate acquisition must not create extra library row")
-            val reloaded1 = checkNotNull(db.getBook(b1.id))
-            equal(ReadingStatus.READING, reloaded1.status, "Duplicate preserved reading status")
-            equal(1, reloaded1.lastBlockIndex, "Duplicate preserved reading position")
-            check(db.listBookmarks(b1.id).any { it.excerpt == "OPDS test bookmark" }) { "Duplicate preserved bookmark" }
-            check(db.getCoverFile(reloaded1)?.isFile == true) { "Duplicate preserved cover" }
-
-            // 7. Interrupted download: must fail cleanly with zero leftover .part files and unchanged library count.
+            // 6. Mid-stream drop on a different authorized download, then cancel & retry via client flow.
             val interruptedUri = feedUri.resolve("/opds/interrupted.epub")
             val interruptedFailed = try {
                 client.acquire(interruptedUri) { input -> db.importAcquiredEpubWithStatus(input, "Interrupted") }
                 false
-            } catch (_: Exception) {
+            } catch (_: IOException) {
                 true
             }
-            check(interruptedFailed) { "Interrupted EPUB download must fail" }
+            check(interruptedFailed) { "Interrupted EPUB download must fail with IOException" }
             equal(initialCount + 2, db.listBooks().size, "Interrupted download must not add library row")
-            val booksDir = File(context.filesDir, "books")
-            val leftovers = booksDir.listFiles { f -> f.name.endsWith(".part") }.orEmpty()
-            check(leftovers.isEmpty()) { "Interrupted download left .part files: ${leftovers.map { it.name }}" }
+            assertZeroPartLeftovers(context)
+
+            // Slow download cancelled mid-flight via OpdsRequest.cancel(), then retried cleanly.
+            val slowUri = feedUri.resolve("/opds/slow-retry.epub")
+            val cancelReq = OpdsRequest()
+            val cancelThread = Thread({
+                Thread.sleep(150)
+                cancelReq.cancel()
+            }, "A15CancelTrigger")
+            cancelThread.start()
+            val cancelledCleanly = try {
+                client.acquire(slowUri, cancelReq) { input -> db.importAcquiredEpubWithStatus(input, "Cancelled") }
+                false
+            } catch (_: InterruptedIOException) {
+                true
+            } catch (_: IOException) {
+                cancelReq.isCancelled()
+            }
+            cancelThread.join(3_000)
+            check(cancelledCleanly) { "User-cancelled download must abort cleanly" }
+            equal(initialCount + 2, db.listBooks().size, "Cancelled download must not add library row")
+            assertZeroPartLeftovers(context)
+
+            // Retry the same slow/missing-metadata title via normal client flow.
+            var book3Id: String? = null
+            val retryEntry = page2.entries.firstOrNull { it.epub != null && it.title != book2Entry.title }
+            val retryLinks = retryEntry?.allEpubLinks ?: listOf(feedUri.resolve("/opds/retry-ok.epub"))
+            val retryTitle = retryEntry?.title ?: "Untitled"
+            val imported3 = client.acquireAny(retryLinks) { input ->
+                db.importAcquiredEpubWithStatus(input, retryTitle)
+            }
+            equal(BookDatabase.ImportStatus.CREATED, imported3.status, "Retry acquisition status")
+            book3Id = imported3.book.id
+            equal(initialCount + 3, db.listBooks().size, "Library count after retry acquisition")
+            assertZeroPartLeftovers(context)
+
+            // 7. Reacquire seeded Book 2 under pagination with fallback link: assert 100% state preserved and zero duplicates.
+            val dup = client.acquireAny(book2Entry.allEpubLinks) { input ->
+                db.importAcquiredEpubWithStatus(input, book2Entry.title)
+            }
+            equal(BookDatabase.ImportStatus.DUPLICATE, dup.status, "Duplicate acquisition status")
+            equal(b2.id, dup.book.id, "Duplicate acquisition preserved book ID")
+            equal(initialCount + 3, db.listBooks().size, "Duplicate acquisition must not create extra library row")
+            val reloaded2 = checkNotNull(db.getBook(b2.id))
+            equal(ReadingStatus.READING, reloaded2.status, "Duplicate preserved reading status")
+            equal(1, reloaded2.lastBlockIndex, "Duplicate preserved reading position")
+            check(db.listBookmarks(b2.id).any { it.excerpt == "OPDS test bookmark" }) { "Duplicate preserved bookmark" }
+            check(db.listAnnotations(b2.id).any { it.kind == AnnotationKind.NOTE && it.noteText == "OPDS personal reading note" }) {
+                "Duplicate preserved note"
+            }
+            check(db.getCoverFile(reloaded2)?.isFile == true) { "Duplicate preserved cover" }
+            assertZeroPartLeftovers(context)
 
             // 8. Simulate restart + offline reopen (fresh BookDatabase instance, no network client).
             db.close()
@@ -254,32 +308,28 @@ object OpdsInstrumentedTests {
             try {
                 val persisted1 = checkNotNull(restartedDb.getBook(b1.id)) { "Book 1 missing after restart" }
                 val persisted2 = checkNotNull(restartedDb.getBook(b2.id)) { "Book 2 missing after restart" }
+                val persisted3 = checkNotNull(restartedDb.getBook(book3Id)) { "Retry Book 3 missing after restart" }
                 equal(b1.contentSha256, persisted1.contentSha256, "Book 1 SHA-256 persisted across restart")
                 equal(b2.contentSha256, persisted2.contentSha256, "Book 2 SHA-256 persisted across restart")
-                equal(ReadingStatus.READING, persisted1.status, "Book 1 status persisted across restart")
-                equal(1, persisted1.lastBlockIndex, "Book 1 position persisted across restart")
-                check(restartedDb.listBookmarks(b1.id).any { it.excerpt == "OPDS test bookmark" }) { "Bookmark persisted across restart" }
+                equal(ReadingStatus.READING, persisted2.status, "Book 2 status persisted across restart")
+                equal(1, persisted2.lastBlockIndex, "Book 2 position persisted across restart")
+                check(restartedDb.listBookmarks(b2.id).any { it.excerpt == "OPDS test bookmark" }) { "Bookmark persisted across restart" }
+                check(restartedDb.listAnnotations(b2.id).any { it.kind == AnnotationKind.NOTE && it.noteText == "OPDS personal reading note" }) {
+                    "Note persisted across restart"
+                }
                 check(restartedDb.getCoverFile(persisted1)?.length() == cover1.length()) { "Book 1 cover persisted across restart" }
                 check(restartedDb.getCoverFile(persisted2)?.length() == cover2.length()) { "Book 2 cover persisted across restart" }
 
                 // Reopen offline directly from local EPUB storage.
-                val offlineFile = restartedDb.getBookFile(persisted1)
+                val offlineFile = restartedDb.getBookFile(persisted2)
                 val offlinePkg = EpubStreamingParser.parsePackage(offlineFile)
                 val offlineCh = EpubStreamingParser.parseChapterBlocks(offlineFile, offlinePkg.spine.first())
                 check(offlineCh.isNotEmpty()) { "Offline reopen failed to parse chapter blocks" }
 
                 // 9. Zero leaked credentials in SharedPreferences, SQLite records, or basic auth tokens.
-                val basicToken = Base64.getEncoder().encodeToString("$username:$validPassword".toByteArray(Charsets.UTF_8))
-                val expiredToken = Base64.getEncoder().encodeToString("$username:$expiredPassword".toByteArray(Charsets.UTF_8))
-                val secrets = listOf(validPassword, expiredPassword, basicToken, expiredToken)
-                val prefsDump = context.getSharedPreferences("opds_catalogs", Context.MODE_PRIVATE).all.toString()
-                for (secret in secrets) {
-                    check(!prefsDump.contains(secret)) { "Secret leaked into opds_catalogs SharedPreferences" }
-                    check(!persisted1.toString().contains(secret)) { "Secret leaked into Book 1 record" }
-                    check(!persisted2.toString().contains(secret)) { "Secret leaked into Book 2 record" }
-                }
+                assertZeroCredentialLeaks(context, username, validPassword, expiredPassword, listOf(persisted1, persisted2, persisted3))
             } finally {
-                val ids = listOfNotNull(book1Id, book2Id)
+                val ids = listOfNotNull(book1Id, book2Id, book3Id)
                 if (ids.isNotEmpty()) runCatching { restartedDb.deleteBooks(ids) }
                 restartedDb.close()
             }
@@ -288,6 +338,177 @@ object OpdsInstrumentedTests {
             if (ids.isNotEmpty()) runCatching { db.deleteBooks(ids) }
             runCatching { db.close() }
             throw t
+        }
+    }
+
+    fun verifiesNativeServer20OpdsResilienceAndPreservedState(
+        context: Context,
+        originUrl: String,
+        username: String,
+        validPassword: String,
+        expiredPassword: String,
+        dropUrl: String,
+    ) {
+        val feedUri = requireHttps(URI(originUrl))
+        val dropUri = requireHttps(URI(dropUrl))
+
+        // 1. Embedded credentials rejected.
+        val embeddedFailed = try {
+            requireHttps(URI("https://$username:$validPassword@${feedUri.host}:${feedUri.port}${feedUri.rawPath}"))
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        check(embeddedFailed) { "Embedded credentials must be rejected" }
+
+        // 2. Unauthenticated & expired Basic auth -> 401 + native Server #20 OPDS Auth Document.
+        val unauth = try {
+            OpdsClient(feedUri).feed(feedUri)
+            error("Native Server #20 unauthenticated request must return 401")
+        } catch (e: OpdsHttpException) { e }
+        equal(401, unauth.status, "Native Server #20 unauthenticated status")
+        check(unauth.authDocument?.supportsBasic == true) { "Native Server #20 missing Basic Auth Document" }
+
+        val expired = try {
+            OpdsClient(feedUri, username, expiredPassword).feed(feedUri)
+            error("Native Server #20 expired credentials must return 401")
+        } catch (e: OpdsHttpException) { e }
+        equal(401, expired.status, "Native Server #20 expired status")
+        check(expired.authDocument?.supportsBasic == true) { "Native Server #20 expired missing Basic Auth Document" }
+        check(!expired.message.orEmpty().contains(expiredPassword)) { "Expired password leaked in exception" }
+
+        // 3. Valid Basic auth -> Page 1 -> rel="next" -> Page 2.
+        val client = OpdsClient(feedUri, username, validPassword)
+        val page1 = client.feed(feedUri)
+        check(page1.entries.size >= 2) { "Native Server #20 page 1 expected >=2 entries, got ${page1.entries.size}" }
+        val nextUrl = checkNotNull(page1.next) { "Native Server #20 page 1 missing next link" }
+        val page2 = client.feed(nextUrl)
+        check(page2.previous != null) { "Native Server #20 page 2 missing previous link" }
+        val missingMetaEntry = page1.entries.firstOrNull { it.authors.isEmpty() && it.epub != null }
+            ?: page2.entries.firstOrNull { it.authors.isEmpty() && it.epub != null }
+            ?: error("Native Server #20 missing-metadata entry not found")
+        val targetPage2Entry = page2.entries.first { it.epub != null }
+        val otherEntry = page1.entries.first { it.epub != null && it.epub != missingMetaEntry.epub }
+
+        val db = BookDatabase(context)
+        val createdIds = mutableListOf<String>()
+        try {
+            val initialCount = db.listBooks().size
+
+            // 4. Acquire Page 2 title and seed personal state (bookmark + nonzero progress + note).
+            val seeded = client.acquireAny(targetPage2Entry.allEpubLinks) { input ->
+                db.importAcquiredEpubWithStatus(input, targetPage2Entry.title)
+            }
+            equal(BookDatabase.ImportStatus.CREATED, seeded.status, "Native seeded initial status")
+            val seededBook = seeded.book
+            createdIds += seededBook.id
+            db.updateStatus(listOf(seededBook.id), ReadingStatus.READING)
+            db.updateProgress(seededBook.id, 0, 1)
+            db.addBookmark(seededBook.id, 0, 1, "Native Server #20 bookmark")
+            db.addAnnotation(
+                BookAnnotation(
+                    bookId = seededBook.id,
+                    kind = AnnotationKind.NOTE,
+                    colorHex = AnnotationColor.GREEN.hex,
+                    noteText = "Native Server #20 personal note",
+                    quote = "Paragraph",
+                    spineIndex = 0,
+                    blockIndex = 1,
+                    startOffset = 0,
+                    endOffset = 9,
+                ),
+            )
+
+            // 5. Mid-stream connection drop on a different download -> zero .part leftovers -> retry succeeds.
+            val dropFailed = try {
+                client.acquire(dropUri) { input -> db.importAcquiredEpubWithStatus(input, "DroppedNative") }
+                false
+            } catch (_: IOException) {
+                true
+            }
+            check(dropFailed) { "Mid-stream drop against native Server #20 must fail" }
+            equal(initialCount + 1, db.listBooks().size, "Mid-stream drop must not add row")
+            assertZeroPartLeftovers(context)
+
+            val retried = client.acquireAny(otherEntry.allEpubLinks) { input ->
+                db.importAcquiredEpubWithStatus(input, otherEntry.title)
+            }
+            equal(BookDatabase.ImportStatus.CREATED, retried.status, "Retry against native Server #20 status")
+            createdIds += retried.book.id
+
+            // 6. Acquire missing-metadata EPUB from native Server #20.
+            val missingImported = client.acquireAny(missingMetaEntry.allEpubLinks) { input ->
+                db.importAcquiredEpubWithStatus(input, missingMetaEntry.title)
+            }
+            equal(BookDatabase.ImportStatus.CREATED, missingImported.status, "Missing-metadata native import status")
+            createdIds += missingImported.book.id
+            check(missingImported.book.title.isNotBlank()) { "Missing-metadata book must have fallback title" }
+
+            // 7. Reacquire seeded Page 2 title with fallback link [dropUri -> nativeUrl]: assert 100% preservation + zero duplicates.
+            val fallbackList = listOf(dropUri, checkNotNull(targetPage2Entry.epub))
+            val dup = client.acquireAny(fallbackList) { input ->
+                db.importAcquiredEpubWithStatus(input, targetPage2Entry.title)
+            }
+            equal(BookDatabase.ImportStatus.DUPLICATE, dup.status, "Native reacquire status")
+            equal(seededBook.id, dup.book.id, "Native reacquire book ID")
+            equal(initialCount + 3, db.listBooks().size, "Native reacquire must not create duplicate row")
+            assertZeroPartLeftovers(context)
+
+            // 8. Restart DB + verify 100% preserved state + zero credential leaks.
+            db.close()
+            val restarted = BookDatabase(context)
+            try {
+                val persisted = checkNotNull(restarted.getBook(seededBook.id))
+                equal(ReadingStatus.READING, persisted.status, "Native persisted status")
+                equal(1, persisted.lastBlockIndex, "Native persisted progress")
+                check(restarted.listBookmarks(seededBook.id).any { it.excerpt == "Native Server #20 bookmark" }) {
+                    "Native bookmark preserved"
+                }
+                check(restarted.listAnnotations(seededBook.id).any { it.kind == AnnotationKind.NOTE && it.noteText == "Native Server #20 personal note" }) {
+                    "Native note preserved"
+                }
+                assertZeroCredentialLeaks(
+                    context, username, validPassword, expiredPassword,
+                    createdIds.mapNotNull { restarted.getBook(it) },
+                )
+            } finally {
+                if (createdIds.isNotEmpty()) runCatching { restarted.deleteBooks(createdIds) }
+                restarted.close()
+            }
+        } catch (t: Throwable) {
+            if (createdIds.isNotEmpty()) runCatching { db.deleteBooks(createdIds) }
+            runCatching { db.close() }
+            throw t
+        }
+    }
+
+    private fun assertZeroPartLeftovers(context: Context) {
+        val booksDir = File(context.filesDir, "books")
+        val coversDir = File(context.filesDir, "covers")
+        val bookParts = booksDir.listFiles { f -> f.name.endsWith(".part") }.orEmpty()
+        val coverParts = coversDir.listFiles { f -> f.name.endsWith(".part") }.orEmpty()
+        check(bookParts.isEmpty()) { "Leftover .part files in books/: ${bookParts.map { it.name }}" }
+        check(coverParts.isEmpty()) { "Leftover .part files in covers/: ${coverParts.map { it.name }}" }
+    }
+
+    private fun assertZeroCredentialLeaks(
+        context: Context,
+        username: String,
+        validPassword: String,
+        expiredPassword: String,
+        records: List<Any>,
+    ) {
+        val basicToken = Base64.getEncoder().encodeToString("$username:$validPassword".toByteArray(Charsets.UTF_8))
+        val expiredToken = Base64.getEncoder().encodeToString("$username:$expiredPassword".toByteArray(Charsets.UTF_8))
+        val secrets = listOf(validPassword, expiredPassword, basicToken, expiredToken)
+        val prefsDump = context.getSharedPreferences("opds_catalogs", Context.MODE_PRIVATE).all.toString()
+        val dbBytes = context.getDatabasePath("holos_reader.db").takeIf { it.isFile }?.readBytes()?.toString(Charsets.ISO_8859_1).orEmpty()
+        for (secret in secrets) {
+            check(!prefsDump.contains(secret)) { "Secret leaked into opds_catalogs SharedPreferences" }
+            check(!dbBytes.contains(secret)) { "Secret leaked into holos_reader.db SQLite file" }
+            for (rec in records) {
+                check(!rec.toString().contains(secret)) { "Secret leaked into BookRecord" }
+            }
         }
     }
 
