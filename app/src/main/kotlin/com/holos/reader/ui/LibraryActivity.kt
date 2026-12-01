@@ -94,6 +94,8 @@ class LibraryActivity : Activity() {
     private var narrationSetupNeeded = false
     private var articleDialog: AlertDialog? = null
     private var rtfPreviewDialog: AlertDialog? = null
+    internal var txtPreviewDialog: AlertDialog? = null
+        private set
     private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
@@ -352,6 +354,7 @@ class LibraryActivity : Activity() {
         narrationChoiceDialog?.dismiss()
         articleDialog?.dismiss()
         rtfPreviewDialog?.dismiss()
+        txtPreviewDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -1170,8 +1173,8 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .rtf)", "From local file (.epub, .fb2, .txt, .rtf)"),
-                    AppStrings.t(this, "Обрати EPUB, FB2, FB2.ZIP, TXT або RTF на пристрої", "Pick EPUB, FB2, FB2.ZIP, TXT, or RTF files"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .md, .html, .rtf)", "From local file (.epub, .fb2, .txt, .md, .html, .rtf)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2, TXT, MD, HTML або RTF на пристрої", "Pick EPUB, FB2, TXT, MD, HTML, or RTF files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -1187,7 +1190,7 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2, TXT і RTF з папки", "Batch import EPUB, FB2, TXT, and RTF files from a folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2, TXT, MD, HTML і RTF з папки (з локальними ілюстраціями)", "Batch import EPUB, FB2, TXT, MD, HTML, and RTF files from a folder (with local images)")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
@@ -1302,6 +1305,25 @@ class LibraryActivity : Activity() {
                 if (!importSession.confirmRtfImport(draft)) showImportBusy()
             }
             .showThemed()
+    }
+
+    private fun showTxtPreview(draft: LibraryImportSession.TxtImportDraft) {
+        if (txtPreviewDialog?.isShowing == true) return
+        txtPreviewDialog = showTxtEncodingPreviewDialog(
+            activity = this,
+            theme = prefs.theme,
+            draft = draft,
+            onCancel = {
+                txtPreviewDialog = null
+                importSession.discardTxtDraft(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            },
+            onConfirm = { charsetOverride ->
+                importSession.confirmTxtImport(draft, charsetOverride).also { started ->
+                    if (started) txtPreviewDialog = null else showImportBusy()
+                }
+            },
+        )
     }
 
     private fun webErrorText(error: WebImportException): String = when (error.problem) {
@@ -1943,11 +1965,13 @@ class LibraryActivity : Activity() {
         if (outcome == null) {
             importSession.articleDraft?.let(::showArticleReview)
             importSession.rtfDraft?.let(::showRtfImportPreview)
+            importSession.txtDraft?.let(::showTxtPreview)
             return
         }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.txtPreview != null && !outcome.cancelled -> showTxtPreview(outcome.txtPreview)
             outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
             outcome.rtfPreview != null && !outcome.cancelled -> showRtfImportPreview(importSession.reviewRtf(outcome.rtfPreview))
             outcome.webError != null -> {
