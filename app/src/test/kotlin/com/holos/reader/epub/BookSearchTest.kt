@@ -25,6 +25,19 @@ class BookSearchTest {
             BookSearchNormalizer.findAllMatches("кіт і кит", "кит")[0].first,
             BookSearchNormalizer.findAllMatches("кіт і кит", "кит")[0].last + 1,
         ))
+
+        // Allocation-light normalizeTextOnly must match normalizeWithMapping().text byte-for-byte
+        val paritySamples = listOf(raw, "Стовідсотко\u0301ва", "Маячо\u0301к", "За\u0301мок і Замо\u0301к", "İSTANBUL ҐАНОК ЄВРОПА ЇЖАК")
+        for (sample in paritySamples) {
+            assertEquals(
+                BookSearchNormalizer.normalizeWithMapping(sample, ignoreCombiningAcute = true).text,
+                BookSearchNormalizer.normalizeTextOnly(sample, ignoreCombiningAcute = true),
+            )
+            assertEquals(
+                BookSearchNormalizer.normalizeWithMapping(sample, ignoreCombiningAcute = false).text,
+                BookSearchNormalizer.normalizeTextOnly(sample, ignoreCombiningAcute = false),
+            )
+        }
     }
 
     @Test

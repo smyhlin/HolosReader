@@ -227,7 +227,7 @@ class RemoteSaveService : Service() {
         val saveFailure = error as? ReaderSaveException
         val outcome = when {
             handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
-            handle.cancelled.get() || error is InterruptedIOException -> RemoteSaveTerminal.CANCELLED
+            handle.cancelled.get() || (error is InterruptedIOException && error !is java.net.SocketTimeoutException) -> RemoteSaveTerminal.CANCELLED
             result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
             else -> RemoteSaveTerminal.FAILED
         }
@@ -397,8 +397,10 @@ class RemoteSaveService : Service() {
         internal fun removeObserver(listener: (RemoteSaveStatus?) -> Unit) =
             coordinator.removeObserver(listener)
 
-        internal fun markResultPresented(operationId: String) =
+        internal fun markResultPresented(operationId: String) {
             coordinator.markResultPresented(operationId)
+            application?.getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIFICATION_ID)
+        }
 
         internal fun start(context: Context, request: Request, permissionHost: Activity? = null): String? {
             val appContext = context.applicationContext

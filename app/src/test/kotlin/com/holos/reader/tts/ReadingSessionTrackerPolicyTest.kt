@@ -69,4 +69,35 @@ class ReadingSessionTrackerPolicyTest {
         now += 45_000L
         assertEquals(45L, tracker.flushSeconds())
     }
+
+    @Test
+    fun disablingTrackingMidAudioSessionFlushesOnlyPreDisableSecondsAndStopsBackgroundAccrual() {
+        var now = 100_000L
+        val tracker = ReadingSessionTracker(clockMs = { now }, inactivityTimeoutMs = 300_000L)
+        tracker.setForeground(false)
+        tracker.setAudioPlaying(true)
+        now += 35_000L
+        val drained = tracker.setTrackingEnabled(false)
+        assertEquals(35L, drained)
+        assertFalse(tracker.isAccountingActive)
+        now += 40_000L
+        tracker.setAudioPlaying(false)
+        assertEquals(0L, tracker.flushSeconds())
+    }
+
+    @Test
+    fun drainedAudioTrackRefillExcludesBufferingWhileActivePcmKeepsAccounting() {
+        var now = 200_000L
+        val tracker = ReadingSessionTracker(clockMs = { now }, inactivityTimeoutMs = 60_000L)
+        tracker.setForeground(false)
+        tracker.setAudioPlaying(true)
+        now += 20_000L
+        tracker.setAudioBuffering(true)
+        assertFalse(tracker.isAccountingActive)
+        now += 15_000L
+        tracker.setAudioBuffering(false)
+        assertTrue(tracker.isAccountingActive)
+        now += 10_000L
+        assertEquals(30L, tracker.flushSeconds())
+    }
 }

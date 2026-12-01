@@ -171,6 +171,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var bottomSunBtn: ImageView
     private lateinit var bottomFontBtn: TextView
     private val livePrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "reading_time_tracking_enabled" || key == "reading_inactivity_timeout_sec" || key == null) {
+            syncReadingTimePolicy()
+        }
         runOnUiThread {
             if (::frameRoot.isInitialized && !isFinishing && !isDestroyed) {
                 applyTheme()
@@ -441,6 +444,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         sessionTracker.recordUserActivity()
         if (::frameRoot.isInitialized) {
             applyTheme()
+        }
+        if (::audioSheet.isInitialized) {
+            audioSheet.onActivityResumed()
         }
     }
 
@@ -718,6 +724,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         // Expandable Lyrics-Style Audio Bottom Sheet
         audioSheet = AudioSheetController(this, prefs, object : AudioSheetController.Callbacks {
+            override fun isUiVisible(): Boolean = isUiVisible
             override fun onPlayPause() = togglePlayPause()
             override fun onJumpBlock(delta: Int) = jumpBlock(delta)
             override fun onSeekBlock(blockIndex: Int) = startPlaybackAt(blockIndex)
@@ -1346,8 +1353,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     // --- TtsPlaybackController.Listener ---
 
+    override fun onAudioBufferingChanged(generation: Long, isBuffering: Boolean) {
+        if (controller.currentSessionGeneration == generation) {
+            sessionTracker.setAudioBuffering(isBuffering)
+        }
+    }
+
     override fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String) {
         val isPreparing = statusText.contains("Підготовка") || statusText.contains("Preparing")
+        if (!isPlaying || isPaused) {
+            sessionTracker.setAudioBuffering(false)
+        }
         sessionTracker.setAudioPlaying(isPlaying && !isPaused && !isPreparing)
         val callbackGeneration = controller.currentSessionGeneration
         runOnUiThread {
@@ -1511,6 +1527,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onChapterFinished(stopForSleepTimer: Boolean) {
+        sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
         val finishedAtMs = SystemClock.elapsedRealtime()
         val generation = controller.currentSessionGeneration
@@ -1536,6 +1553,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onError(message: String) {
+        sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
         runOnUiThread {
             ReaderAudioService.stop(this)
@@ -3075,6 +3093,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             return super.onTouchEvent(event)
         }
+    }
+
+    internal fun isChapterCommittedForTest(expectedChapter: Int): Boolean =
+        contentCommitted && !chapterLoadPending && chapterIndex == expectedChapter &&
+            ::blocksListView.isInitialized && blocksListView.childCount > 0
+
+    internal fun getBlocksListViewForTest(): ListView = blocksListView
+
+    internal fun jumpToSearchHitForTest(hit: com.holos.reader.epub.BookSearchHit) {
+        activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
+        loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
     }
 
     companion object {

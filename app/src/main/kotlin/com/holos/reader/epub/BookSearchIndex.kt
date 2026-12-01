@@ -218,7 +218,7 @@ object BookSearchIndex {
                             if (invalidated()) break
                             for (b in blocks) {
                                 if (b.text.isBlank()) continue
-                                val norm = BookSearchNormalizer.normalizeWithMapping(b.text, ignoreCombiningAcute = true).text
+                                val norm = BookSearchNormalizer.normalizeTextOnly(b.text, ignoreCombiningAcute = true)
                                 blockStmt.clearBindings()
                                 blockStmt.bindString(1, bookId)
                                 blockStmt.bindLong(2, ch.toLong())

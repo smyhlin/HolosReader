@@ -37,6 +37,18 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object BookSearchDialog {
 
+    internal class DialogHandle(
+        val dialog: AlertDialog,
+        val input: EditText,
+        val acuteBox: CheckBox,
+        val indexStatusTv: TextView,
+        val statusTv: TextView,
+        val retryBtn: Button,
+        val loadMoreBtn: Button,
+        val listView: ListView,
+        val hitsProvider: () -> List<BookSearchHit>,
+    )
+
     fun show(
         activity: Activity,
         db: BookDatabase,
@@ -45,6 +57,27 @@ object BookSearchDialog {
         sessionProvider: () -> EpubSession?,
         onSelectHit: (BookSearchHit) -> Unit,
     ) {
+        showInternal(
+            activity = activity,
+            db = db,
+            prefs = prefs,
+            book = book,
+            sessionProvider = sessionProvider,
+            onSelectHit = onSelectHit,
+        )
+    }
+
+    internal fun showInternal(
+        activity: Activity,
+        db: BookDatabase,
+        prefs: ReaderPreferences,
+        book: BookRecord,
+        sessionProvider: () -> EpubSession?,
+        onSelectHit: (BookSearchHit) -> Unit,
+        debounceMs: Long = 220L,
+        beforeQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
+        afterQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
+    ): DialogHandle {
         val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
@@ -59,6 +92,9 @@ object BookSearchDialog {
         val hits = ArrayList<BookSearchHit>()
         var currentQuery = ""
         var ignoreAcute = true
+        var debouncePending = false
+        var lastFailedAppend = false
+        var lastIndexedChaptersReported = -1
 
         val indexStatusTv = TextView(activity).apply {
             textSize = 11f
@@ -167,16 +203,24 @@ object BookSearchDialog {
                 pagination.invalidateImmediate()
                 hits.clear()
                 loadMoreBtn.visibility = View.GONE
+                loadMoreBtn.isEnabled = true
                 statusTv.text = ""
                 adapter.notifyDataSetChanged()
                 return
             }
             val queryIgnoreAcute = ignoreAcute
             val gen = pagination.beginQuery(q, queryIgnoreAcute, append) ?: return
-            if (!append) loadMoreBtn.visibility = View.GONE
+            if (!append) {
+                loadMoreBtn.visibility = View.GONE
+                loadMoreBtn.isEnabled = true
+            } else {
+                loadMoreBtn.isEnabled = false
+            }
             val cursorRow = if (append) pagination.nextCursorRowId else 0L
             val cursorOff = if (append) pagination.nextCursorCharOffset else -1
             queryWorker.execute {
+                if (cancelled.get() || pagination.currentGeneration() != gen) return@execute
+                beforeQueryHook?.invoke(q, queryIgnoreAcute, append)
                 if (cancelled.get() || pagination.currentGeneration() != gen) return@execute
                 val result = runCatching {
                     BookSearchIndex.searchPage(
@@ -191,10 +235,14 @@ object BookSearchDialog {
                         afterCharOffset = cursorOff,
                     )
                 }
+                afterQueryHook?.invoke(q, queryIgnoreAcute, append)
                 mainHandler.post {
                     if (cancelled.get() || pagination.currentGeneration() != gen) return@post
                     val err = result.exceptionOrNull()
                     if (err != null) {
+                        pagination.failQuery(gen)
+                        lastFailedAppend = append
+                        loadMoreBtn.isEnabled = true
                         statusTv.text = tr("Помилка пошуку: ${err.message ?: "SQLite"}", "Search error: ${err.message ?: "SQLite"}")
                         retryBtn.visibility = View.VISIBLE
                         return@post
@@ -205,6 +253,7 @@ object BookSearchDialog {
                     }
                     if (!append) hits.clear()
                     hits.addAll(page.hits)
+                    loadMoreBtn.isEnabled = true
                     loadMoreBtn.visibility = if (pagination.hasMore) View.VISIBLE else View.GONE
                     statusTv.text = if (hits.isEmpty()) {
                         tr("Нічого не знайдено", "No matches found")
@@ -215,9 +264,12 @@ object BookSearchDialog {
                 }
             }
         }
-        retryBtn.setOnClickListener { runQuery(currentQuery, append = false) }
+        retryBtn.setOnClickListener { runQuery(currentQuery, append = lastFailedAppend) }
 
-        val debounceRunnable = Runnable { runQuery(currentQuery, append = false) }
+        val debounceRunnable = Runnable {
+            debouncePending = false
+            runQuery(currentQuery, append = false)
+        }
 
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -225,14 +277,30 @@ object BookSearchDialog {
             override fun afterTextChanged(s: Editable?) {
                 currentQuery = s?.toString().orEmpty()
                 pagination.invalidateImmediate()
+                hits.clear()
                 loadMoreBtn.visibility = View.GONE
+                loadMoreBtn.isEnabled = true
+                retryBtn.visibility = View.GONE
+                if (currentQuery.trim().length < 2) {
+                    statusTv.text = ""
+                }
+                adapter.notifyDataSetChanged()
                 mainHandler.removeCallbacks(debounceRunnable)
-                mainHandler.postDelayed(debounceRunnable, 220L)
+                debouncePending = true
+                mainHandler.postDelayed(debounceRunnable, debounceMs)
             }
         })
 
         acuteBox.setOnCheckedChangeListener { _, checked ->
             ignoreAcute = checked
+            mainHandler.removeCallbacks(debounceRunnable)
+            debouncePending = false
+            pagination.invalidateImmediate()
+            hits.clear()
+            loadMoreBtn.visibility = View.GONE
+            loadMoreBtn.isEnabled = true
+            retryBtn.visibility = View.GONE
+            adapter.notifyDataSetChanged()
             runQuery(currentQuery, append = false)
         }
 
@@ -249,6 +317,7 @@ object BookSearchDialog {
 
         dialog.setOnDismissListener {
             cancelled.set(true)
+            debouncePending = false
             mainHandler.removeCallbacks(debounceRunnable)
             indexWorker.shutdownNow()
             queryWorker.shutdownNow()
@@ -262,7 +331,7 @@ object BookSearchDialog {
                 }
                 return@execute
             }
-            val progress = try {
+            try {
                 BookSearchIndex.indexBookIncremental(
                     db = db.writableDatabase,
                     bookId = book.id,
@@ -285,10 +354,12 @@ object BookSearchDialog {
                     onProgress = { prog ->
                         mainHandler.post {
                             if (!cancelled.get()) {
-                                indexStatusTv.text = if (prog.missingChapters > 0 && prog.indexedChapters >= prog.totalChapters) {
+                                val finishedAll = prog.complete || prog.indexedChapters >= prog.totalChapters
+                                indexStatusTv.text = if (prog.missingChapters > 0 && finishedAll) {
                                     tr(
-                                        "Індекс неповний: відсутніх розділів — ${prog.missingChapters}",
-                                        "Incomplete index: ${prog.missingChapters} missing chapter(s)",
+                                        "Індекс неповний (${prog.indexedChapters}/${prog.totalChapters}, пропущено ${prog.missingChapters})",
+                                        "Index incomplete (${prog.indexedChapters}/${prog.totalChapters}, missing ${prog.missingChapters})",
+
                                     )
                                 } else if (prog.error != null) {
                                     tr("Помилка індексації: ${prog.error}", "Indexing error: ${prog.error}")
@@ -297,7 +368,11 @@ object BookSearchDialog {
                                 } else {
                                     tr("Індексація: ${prog.indexedChapters} / ${prog.totalChapters}…", "Indexing: ${prog.indexedChapters} / ${prog.totalChapters}…")
                                 }
-                                if (currentQuery.trim().length >= 2 && (prog.complete || hits.isEmpty())) {
+                                val advanced = prog.indexedChapters > lastIndexedChaptersReported
+                                lastIndexedChaptersReported = prog.indexedChapters
+                                if (!debouncePending && currentQuery.trim().length >= 2 &&
+                                    (hits.isEmpty() || (advanced && finishedAll && hits.size <= BookSearchIndex.DEFAULT_PAGE_SIZE))
+                                ) {
                                     runQuery(currentQuery, append = false)
                                 }
                             }
@@ -305,17 +380,21 @@ object BookSearchDialog {
                     },
                 )
             } catch (_: Exception) {
-                null
-            }
-            if (progress != null && progress.complete && !cancelled.get()) {
-                mainHandler.post {
-                    if (!cancelled.get() && currentQuery.trim().length >= 2) {
-                        runQuery(currentQuery, append = false)
-                    }
-                }
+                // Handled by indexBookIncremental progress callback or cancellation
             }
         }
 
         dialog.show()
+        return DialogHandle(
+            dialog = dialog,
+            input = input,
+            acuteBox = acuteBox,
+            indexStatusTv = indexStatusTv,
+            statusTv = statusTv,
+            retryBtn = retryBtn,
+            loadMoreBtn = loadMoreBtn,
+            listView = listView,
+            hitsProvider = { hits.toList() },
+        )
     }
 }

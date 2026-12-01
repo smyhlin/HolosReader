@@ -18,6 +18,8 @@ internal class SearchPaginationGuard(initialIgnoreAcute: Boolean = true) {
         private set
     var cursorIgnoreAcute: Boolean = initialIgnoreAcute
         private set
+    var appendInFlight: Boolean = false
+        private set
 
     fun invalidateImmediate() {
         generation.incrementAndGet()
@@ -25,6 +27,7 @@ internal class SearchPaginationGuard(initialIgnoreAcute: Boolean = true) {
         nextCursorCharOffset = -1
         hasMore = false
         cursorQuery = ""
+        appendInFlight = false
     }
 
     fun currentGeneration(): Long = generation.get()
@@ -37,14 +40,23 @@ internal class SearchPaginationGuard(initialIgnoreAcute: Boolean = true) {
             nextCursorCharOffset = -1
             hasMore = false
             cursorQuery = ""
+            appendInFlight = false
             return gen
         }
-        if (!hasMore || q != cursorQuery || ignoreAcute != cursorIgnoreAcute) return null
+        if (appendInFlight || !hasMore || q != cursorQuery || ignoreAcute != cursorIgnoreAcute) return null
+        appendInFlight = true
         return generation.incrementAndGet()
+    }
+
+    fun failQuery(gen: Long) {
+        if (generation.get() == gen) {
+            appendInFlight = false
+        }
     }
 
     fun commitPage(gen: Long, query: String, ignoreAcute: Boolean, nextRow: Long, nextOffset: Int, more: Boolean): Boolean {
         if (generation.get() != gen) return false
+        appendInFlight = false
         nextCursorRowId = nextRow
         nextCursorCharOffset = nextOffset
         hasMore = more
