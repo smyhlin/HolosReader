@@ -359,6 +359,7 @@ object BookSearchDialog {
                                     tr(
                                         "Індекс неповний (${prog.indexedChapters}/${prog.totalChapters}, пропущено ${prog.missingChapters})",
                                         "Index incomplete (${prog.indexedChapters}/${prog.totalChapters}, missing ${prog.missingChapters})",
+
                                     )
                                 } else if (prog.error != null) {
                                     tr("Помилка індексації: ${prog.error}", "Indexing error: ${prog.error}")

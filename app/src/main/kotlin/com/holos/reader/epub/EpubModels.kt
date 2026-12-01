@@ -138,6 +138,21 @@ data class ReaderBlock(
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
 }
 
+data class ContributorEntry(
+    val name: String,
+    val role: String? = null,
+)
+
+data class PackageDiagnostics(
+    val selectedRootfile: String = "",
+    val renditionRootfiles: List<String> = emptyList(),
+    val fallbackResolutions: Map<String, String> = emptyMap(),
+    val fallbackCycles: List<String> = emptyList(),
+    val missingFallbacks: List<String> = emptyList(),
+    val hasEncryptionXml: Boolean = false,
+    val drmProtectedEntries: List<String> = emptyList(),
+)
+
 data class ParsedEpubMeta(
     val title: String,
     val author: String,
@@ -148,6 +163,13 @@ data class ParsedEpubMeta(
     val toc: List<TocEntry>,
     val pageList: List<PrintPageEntry> = emptyList(),
     val landmarks: List<LandmarkEntry> = emptyList(),
+    val identifiers: List<String> = emptyList(),
+    val uniqueIdentifier: String? = null,
+    val alternateTitles: List<String> = emptyList(),
+    val contributors: List<ContributorEntry> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val collections: List<String> = emptyList(),
+    val diagnostics: PackageDiagnostics = PackageDiagnostics(),
 )
 
 data class ParsedChapter(
