@@ -61,6 +61,7 @@ class TocSheetController(
     private val onSelectPrintPage: ((PrintPageEntry) -> Unit)? = null,
     private val onSelectLandmark: ((LandmarkEntry) -> Unit)? = null,
     private val onJumpStartOfMainContent: (() -> Unit)? = null,
+    private val onDismiss: (() -> Unit)? = null,
 ) {
     companion object {
         const val TAB_CONTENTS = 0
@@ -546,6 +547,9 @@ class TocSheetController(
         searchInput.setText("")
         updateOptionalTabVisibility()
         applyPalette()
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            root.accessibilityPaneTitle = tr("Зміст і навігація", "Contents and navigation")
+        }
         root.visibility = View.VISIBLE
         val safeTab = when (initialTab) {
             TAB_PAGES -> if (hasPagesTab()) TAB_PAGES else TAB_CONTENTS
@@ -557,9 +561,11 @@ class TocSheetController(
     }
 
     fun hide() {
+        val wasVisible = root.visibility == View.VISIBLE
         invalidateSearch()
         hideKeyboard()
         root.visibility = View.GONE
+        if (wasVisible) onDismiss?.invoke()
     }
 
     fun destroy() {

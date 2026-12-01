@@ -308,6 +308,7 @@ object UiTheme {
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(d(16), d(16), d(16), d(12))
+            if (Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = title
         }
 
         col.addView(TextView(activity).apply {

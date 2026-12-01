@@ -1506,16 +1506,23 @@ class LibraryActivity : Activity() {
 
     private fun showSelectedDetailsDialog() {
         val b = selectedIds.firstOrNull()?.let { db.getBook(it) } ?: return
-        val sizeMb = db.getBookFile(b).length() / (1024.0 * 1024.0)
-        val msg = tr(
-            "Назва: ${b.title}\nАвтор: ${b.author}\nРозділів: ${b.chapterCount}\nПрогрес: ${b.progressPercent}% (розд. ${b.lastChapterIndex + 1})\nСтатус: ${b.status.label(false)}\nТеги: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "Розмір файлу: %.2f МБ", sizeMb),
-            "Title: ${b.title}\nAuthor: ${b.author}\nChapters: ${b.chapterCount}\nProgress: ${b.progressPercent}% (ch. ${b.lastChapterIndex + 1})\nStatus: ${b.status.name}\nTags: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "File size: %.2f MB", sizeMb),
-        )
-        UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Деталі книги", "Book Details"))
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
-            .showThemed()
+        val file = db.getBookFile(b)
+        val sizeBytes = file.length()
+        worker.execute {
+            val a11yMeta = runCatching {
+                if (file.exists()) com.holos.reader.epub.EpubStreamingParser.parsePackage(file).accessibility else null
+            }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                BookInfoDialog.show(
+                    activity = this,
+                    theme = prefs.theme,
+                    book = b,
+                    fileSizeBytes = sizeBytes,
+                    accessibilityMetadata = a11yMeta,
+                )
+            }
+        }
     }
 
     private fun deleteSelectedBooks() {
