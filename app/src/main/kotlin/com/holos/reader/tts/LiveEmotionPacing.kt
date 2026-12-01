@@ -40,7 +40,6 @@ internal class LiveEmotionPacing(
 
     fun prefetch(texts: List<String>, stillRelevant: () -> Boolean = { true }) {
         if (shouldStop() || !stillRelevant()) return
-        if (!isWarm() && !canStartColdInit()) return
         if (!inFlight.compareAndSet(false, true)) return
         val text = synchronized(cache) {
             texts.firstOrNull { it.isNotBlank() && it !in cache }
@@ -56,6 +55,7 @@ internal class LiveEmotionPacing(
                 try {
                     if (shouldStop() || !stillRelevant()) return@execute
                     if (!isWarm() && !canStartColdInit()) return@execute
+                    if (shouldStop() || !stillRelevant()) return@execute
                     val emotion = classify(text)
                     synchronized(cache) {
                         if (shouldStop() || !stillRelevant()) return@execute
