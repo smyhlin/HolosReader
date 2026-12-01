@@ -106,8 +106,8 @@ object HolosSafeSynthesizer {
         val switchPause = FloatArray((engine.sampleRate * LANG_SWITCH_PAUSE_MS) / 1000)
 
         val hasExplicitMarkup = inlineLangSpans.isNotEmpty() ||
-            (blockLang != null && SupertonicLanguageSplitter.resolveSupportedSupertonicLang(blockLang) != "uk") ||
-            (blockLang == null && bookLang != null && SupertonicLanguageSplitter.resolveSupportedSupertonicLang(bookLang) != "uk")
+            SupertonicLanguageSplitter.resolveEffectiveBaseLang(blockLang, bookLang) != "uk" ||
+            (blockLang != null && SupertonicLanguageSplitter.normalizePrimaryLang(blockLang) != "uk")
 
         if (hasExplicitMarkup) {
             val spans = traceTts(TtsTraceStage.TEXT) {

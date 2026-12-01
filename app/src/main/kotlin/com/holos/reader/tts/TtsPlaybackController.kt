@@ -585,7 +585,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             var speechFrames = 0L
                             try {
                                 if (voicePlan.enabled) {
-                                    val segments = AdaptiveVoiceRouter.segmentParagraph(block.text)
+                                    val segments = AdaptiveVoiceRouter.segmentParagraphWithSpans(block.text, block.langSpans)
                                     for ((segIdx, seg) in segments.withIndex()) {
                                         if (!isCurrent(gen, sessionCancel)) return@Thread
                                         val route = roleEngines.route(seg.role)
@@ -603,6 +603,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             readyEmotion = pacing,
                                             streamLiveFlashSr = true,
                                             blockLang = block.lang,
+                                            inlineLangSpans = seg.langSpans,
                                             bookLang = bookLanguage,
                                         ) { chunk ->
                                             val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)

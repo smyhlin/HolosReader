@@ -14,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
@@ -181,7 +182,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) }
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+            MixedLanguageRoutingInstrumentedTests::class.java.name,
+            "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

@@ -943,6 +943,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun getCurrentBlocks(): List<ReaderBlock> = currentBlocks
             override fun getBookId(): String = book?.id ?: ""
             override fun getChapterIndex(): Int = chapterIndex
+            override fun getBookLanguage(): String? = book?.language
             override fun onAbLoopChanged(startBlock: Int, endBlock: Int) {
                 controller.setAbLoop(startBlock, endBlock)
             }
@@ -1470,6 +1471,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val gen = controller.startFrom(
             currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
             remoteCacheBook = book?.let { it.id to chapterIndex },
+            bookLanguage = book?.language,
         )
         if (gen > 0L) {
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
