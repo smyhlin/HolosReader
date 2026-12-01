@@ -1,5 +1,6 @@
 package com.holos.reader.ui
 
+import android.app.AlertDialog
 import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
@@ -7,7 +8,9 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ListView
+import android.widget.Spinner
 import android.widget.TextView
+import java.nio.charset.Charset
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.BookSearchIndex
@@ -325,6 +328,175 @@ object TxtImportInstrumentedTests {
             activity?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
             runCatching { db.deleteBooks(listOf(bookId)) }
             markerFile.delete()
+        }
+    }
+
+    /**
+     * End-to-end AVD verification for B04 (#202):
+     * 1. ACTION_VIEW `.txt` -> bounded preview dialog -> Cancel leaves library intact.
+     * 2. ACTION_VIEW `.txt` -> manual `charsetOverride` (`KOI8-U`) -> preview updates -> Import confirms.
+     * 3. Preserved `META-INF/holos-source.txt`, `sourceCharset`, `sourceSha256`, `derivedSha256`, and `p-1` anchor.
+     * 4. Repeated import deduplicates; different interpretation (`windows-1251`) of the same bytes creates a distinct book.
+     * 5. Relink of detached `KOI8-U` book automatically reuses persisted `sourceCharset` and reproduces exact identity.
+     */
+    fun txtEncodingPreviewOverrideCancelAndRelink(instrumentation: Instrumentation) {
+        val target = instrumentation.targetContext
+        val db = BookDatabase(target)
+        val prefs = ReaderPreferences(target)
+        val originalLang = prefs.appLanguage
+        val originalAutoOpen = prefs.openLastBookOnStart
+        val rawText = "Слово 1\n\nПривіт світ! Їжак і ґава у гаю.\n"
+        val rawBytes = rawText.toByteArray(Charset.forName("KOI8-U"))
+        val tempTxt = File(target.cacheDir, "b04_ambiguous_${System.currentTimeMillis()}.txt")
+        tempTxt.writeBytes(rawBytes)
+        val uri = Uri.fromFile(tempTxt)
+
+        val createdIds = mutableListOf<String>()
+        var library: LibraryActivity? = null
+        try {
+            prefs.appLanguage = "en"
+            prefs.openLastBookOnStart = false
+            val initialIds = db.listBooks().map { it.id }.toSet()
+
+            // 1. Launch LibraryActivity with ACTION_VIEW -> preview dialog -> Cancel leaves library intact
+            val viewIntent = Intent(Intent.ACTION_VIEW, uri, target, LibraryActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            library = instrumentation.startActivitySync(viewIntent) as LibraryActivity
+            val lib = checkNotNull(library)
+
+            waitUntil(timeoutMs = 10_000L, diag = { "waiting for preview dialog (cancel phase)" }) {
+                var showing = false
+                onMain(instrumentation) {
+                    showing = lib.txtPreviewDialog?.isShowing == true
+                }
+                showing
+            }
+            onMain(instrumentation) {
+                val dlg = checkNotNull(lib.txtPreviewDialog)
+                val cancelBtn = dlg.getButton(AlertDialog.BUTTON_NEGATIVE)
+                check(cancelBtn != null) { "Cancel button missing in TXT preview dialog" }
+                cancelBtn.performClick()
+            }
+            waitUntil(timeoutMs = 5_000L, diag = { "waiting for preview dialog dismiss after cancel" }) {
+                var dismissed = false
+                onMain(instrumentation) {
+                    dismissed = lib.txtPreviewDialog == null || lib.txtPreviewDialog?.isShowing == false
+                }
+                dismissed
+            }
+            val afterCancelIds = db.listBooks().map { it.id }.toSet()
+            check(afterCancelIds == initialIds) {
+                "Cancelling TXT preview must leave library intact (before=${initialIds.size}, after=${afterCancelIds.size})"
+            }
+
+            // 2. Re-open preview -> select manual KOI8-U override -> verify preview text -> Confirm import
+            onMain(instrumentation) {
+                val retryIntent = Intent(Intent.ACTION_VIEW, uri, target, LibraryActivity::class.java)
+                instrumentation.callActivityOnNewIntent(lib, retryIntent)
+            }
+            waitUntil(timeoutMs = 10_000L, diag = { "waiting for preview dialog (override phase)" }) {
+                var showing = false
+                onMain(instrumentation) {
+                    showing = lib.txtPreviewDialog?.isShowing == true
+                }
+                showing
+            }
+            val koi8Index = TxtImporter.PREVIEW_CHARSET_OPTIONS.indexOfFirst { it.charsetName == "KOI8-U" }
+            check(koi8Index > 0) { "KOI8-U option missing from PREVIEW_CHARSET_OPTIONS" }
+            onMain(instrumentation) {
+                val dlg = checkNotNull(lib.txtPreviewDialog)
+                val spinner = dlg.window?.decorView?.findViewWithTag<Spinner>("txt_preview_charset_spinner")
+                    ?: error("txt_preview_charset_spinner not found")
+                spinner.setSelection(koi8Index, false)
+                spinner.onItemSelectedListener?.onItemSelected(spinner, spinner.selectedView, koi8Index, koi8Index.toLong())
+            }
+            waitUntil(timeoutMs = 5_000L, diag = { "waiting for KOI8-U preview text update" }) {
+                var ok = false
+                onMain(instrumentation) {
+                    val dlg = lib.txtPreviewDialog
+                    val tv = dlg?.window?.decorView?.findViewWithTag<TextView>("txt_preview_text")
+                    val txt = tv?.text?.toString().orEmpty()
+                    ok = txt.contains("Привіт світ! Їжак і ґава у гаю.")
+                }
+                ok
+            }
+            onMain(instrumentation) {
+                val dlg = checkNotNull(lib.txtPreviewDialog)
+                val confirmBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                check(confirmBtn != null && confirmBtn.isEnabled) { "Confirm button missing or disabled" }
+                confirmBtn.performClick()
+            }
+
+            // Wait for DB to contain the newly imported KOI8-U book
+            var koi8Book: BookRecord? = null
+            waitUntil(timeoutMs = 10_000L, diag = { "waiting for KOI8-U book commit" }) {
+                val added = db.listBooks().filter { it.id !in initialIds }
+                if (added.isNotEmpty()) {
+                    koi8Book = added.first()
+                    true
+                } else {
+                    false
+                }
+            }
+            val importedKoi8 = checkNotNull(koi8Book)
+            createdIds.add(importedKoi8.id)
+
+            // 3. Verify preserved bytes, identities, and visible paragraph anchors
+            check(importedKoi8.sourceCharset == "KOI8-U") {
+                "Expected sourceCharset=KOI8-U, got ${importedKoi8.sourceCharset}"
+            }
+            val srcSha = checkNotNull(importedKoi8.sourceSha256) { "Expected sourceSha256 persisted" }
+            val expectedDerived = TxtImporter.derivedIdentitySha256(srcSha, "KOI8-U")
+            check(importedKoi8.contentSha256 == expectedDerived) {
+                "Expected derived contentSha256=$expectedDerived, got ${importedKoi8.contentSha256}"
+            }
+            val epubFile = db.getBookFile(importedKoi8)
+            ZipFile(epubFile).use { zip ->
+                val srcEntry = checkNotNull(zip.getEntry(TxtImporter.SOURCE_ENTRY_PATH))
+                val stored = zip.getInputStream(srcEntry).readBytes()
+                check(stored.contentEquals(rawBytes)) { "META-INF/holos-source.txt bytes mismatch" }
+            }
+            val parsedMeta = EpubStreamingParser.parsePackage(epubFile)
+            ZipFile(epubFile).use { zip ->
+                val ch1 = EpubStreamingParser.parseChapterWithAnchors(zip, parsedMeta.spine.first())
+                check(ch1.anchorToBlock.containsKey("p-1")) { "Expected paragraph anchor p-1" }
+                check(ch1.blocks.any { it.text.contains("Привіт світ! Їжак і ґава у гаю.") }) {
+                    "Expected decoded KOI8-U paragraph text in chapter"
+                }
+            }
+
+            // 4. Repeated import deduplicates; different interpretation creates distinct book
+            val repeatResult = db.importFromUriWithStatus(uri, tempTxt.name, charsetOverride = "KOI8-U")
+            check(repeatResult.status == BookDatabase.ImportStatus.DUPLICATE && repeatResult.book.id == importedKoi8.id) {
+                "Repeated import with same charset must deduplicate (got ${repeatResult.status}, id=${repeatResult.book.id})"
+            }
+            val cp1251Result = db.importFromUriWithStatus(uri, tempTxt.name, charsetOverride = "windows-1251")
+            createdIds.add(cp1251Result.book.id)
+            check(cp1251Result.status == BookDatabase.ImportStatus.CREATED) {
+                "Different interpretation of same bytes must create distinct book (got ${cp1251Result.status})"
+            }
+            check(cp1251Result.book.id != importedKoi8.id)
+            check(cp1251Result.book.sourceSha256 == importedKoi8.sourceSha256)
+            check(cp1251Result.book.contentSha256 != importedKoi8.contentSha256)
+            check(cp1251Result.book.sourceCharset == "windows-1251")
+
+            // 5. Detach and relink KOI8-U book without explicit override (reuses persisted sourceCharset)
+            check(epubFile.delete()) { "Failed to detach local EPUB for relink test" }
+            check(db.isDetached(importedKoi8)) { "Expected book to be detached" }
+            val relinked = db.relinkBookFile(importedKoi8.id, uri)
+            check(!db.isDetached(relinked)) { "Expected relinked book file to exist" }
+            check(relinked.contentSha256 == importedKoi8.contentSha256)
+            check(relinked.sourceCharset == "KOI8-U")
+            ZipFile(db.getBookFile(relinked)).use { zip ->
+                val stored = zip.getInputStream(checkNotNull(zip.getEntry(TxtImporter.SOURCE_ENTRY_PATH))).readBytes()
+                check(stored.contentEquals(rawBytes)) { "Relinked META-INF/holos-source.txt bytes mismatch" }
+            }
+        } finally {
+            library?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
+            if (createdIds.isNotEmpty()) runCatching { db.deleteBooks(createdIds.distinct()) }
+            prefs.appLanguage = originalLang
+            prefs.openLastBookOnStart = originalAutoOpen
+            tempTxt.delete()
         }
     }
 }

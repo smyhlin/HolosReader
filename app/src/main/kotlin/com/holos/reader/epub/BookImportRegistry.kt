@@ -27,6 +27,8 @@ object BookImportRegistry {
         val contentSha256: String,
         val displayTitleFallback: String?,
         val ownsEpubFile: Boolean,
+        val sourceSha256: String = contentSha256,
+        val sourceCharset: String? = null,
     )
 
     val PICKER_MIME_TYPES: Array<String> = arrayOf(
@@ -37,6 +39,10 @@ object BookImportRegistry {
         "text/plain",
         "text/markdown",
         "text/x-markdown",
+        "text/html",
+        "application/xhtml+xml",
+        "application/rtf",
+        "text/rtf",
         "text/xml",
         "application/xml",
         "application/zip",
@@ -46,16 +52,22 @@ object BookImportRegistry {
 
     /**
      * Used during recursive folder import (`ACTION_OPEN_DOCUMENT_TREE`) so we import
-     * `.epub`, `.fb2`, and `.fb2.zip` files without tripping over unrelated `.zip` archives.
+     * `.epub`, `.fb2`, `.fb2.zip`, `.txt`, and `.text` files without tripping over unrelated `.zip` archives.
      */
     fun isSupportedFolderImportFile(displayName: String, mimeType: String?): Boolean {
         val lower = displayName.lowercase(Locale.ROOT)
-        if (lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".fb2.zip") ||
-            lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".markdown")
+        if (
+            lower.endsWith(".epub") ||
+            lower.endsWith(".fb2") ||
+            lower.endsWith(".fb2.zip") ||
+            lower.endsWith(".txt") ||
+            lower.endsWith(".text") ||
+            lower.endsWith(".md") ||
+            lower.endsWith(".markdown")
         ) {
             return true
         }
-        val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        val mime = normalizeMime(mimeType)
         return mime == "application/epub+zip" ||
             mime == "application/x-epub+zip" ||
             mime == "application/x-fictionbook+xml" ||
@@ -72,12 +84,23 @@ object BookImportRegistry {
             lower.endsWith(".fb2.zip") -> displayName.dropLast(8)
             lower.endsWith(".fb2") -> displayName.dropLast(4)
             lower.endsWith(".epub") -> displayName.dropLast(5)
+            lower.endsWith(".text") -> displayName.dropLast(5)
             lower.endsWith(".txt") -> displayName.dropLast(4)
             lower.endsWith(".markdown") -> displayName.dropLast(9)
             lower.endsWith(".md") -> displayName.dropLast(3)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
+    }
+
+    fun isTextImportCandidate(
+        file: File,
+        displayName: String?,
+        mimeType: String? = null,
+    ): Boolean = try {
+        detectFormat(file, displayName, mimeType) == Format.TXT
+    } catch (_: Exception) {
+        false
     }
 
     /**
@@ -94,8 +117,10 @@ object BookImportRegistry {
         rawSha256: String,
         displayName: String?,
         packagedEpubTarget: File,
+        mimeType: String? = null,
+        charsetOverride: String? = null,
     ): PreparedImport {
-        val format = detectFormat(stagedRawFile, displayName)
+        val format = detectFormat(stagedRawFile, displayName, mimeType)
         return when (format) {
             Format.EPUB -> PreparedImport(
                 format = Format.EPUB,
@@ -103,6 +128,7 @@ object BookImportRegistry {
                 contentSha256 = rawSha256,
                 displayTitleFallback = stripKnownExtension(displayName),
                 ownsEpubFile = false,
+                sourceSha256 = rawSha256,
             )
             Format.FB2 -> {
                 val source = Fb2Importer.readRawFb2File(stagedRawFile)
@@ -113,6 +139,7 @@ object BookImportRegistry {
                     contentSha256 = packaged.sourceSha256,
                     displayTitleFallback = stripKnownExtension(displayName),
                     ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
                 )
             }
             Format.FB2_ZIP -> {
@@ -124,17 +151,25 @@ object BookImportRegistry {
                     contentSha256 = packaged.sourceSha256,
                     displayTitleFallback = stripKnownExtension(displayName),
                     ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
                 )
             }
             Format.TXT -> {
                 val source = TxtImporter.readRawTxtFile(stagedRawFile)
-                val packaged = TxtImporter.packageToEpub(source, displayName, packagedEpubTarget)
+                val packaged = TxtImporter.packageToEpub(
+                    source = source,
+                    displayName = displayName,
+                    outFile = packagedEpubTarget,
+                    charsetOverride = charsetOverride,
+                )
                 PreparedImport(
                     format = Format.TXT,
                     epubFile = packagedEpubTarget,
-                    contentSha256 = packaged.sourceSha256,
+                    contentSha256 = packaged.derivedSha256,
                     displayTitleFallback = stripKnownExtension(displayName),
                     ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
+                    sourceCharset = packaged.charsetName,
                 )
             }
             Format.MARKDOWN -> {
@@ -151,7 +186,7 @@ object BookImportRegistry {
         }
     }
 
-    fun detectFormat(file: File, displayName: String?): Format {
+    fun detectFormat(file: File, displayName: String?, mimeType: String? = null): Format {
         val header = readHeaderBytes(file, 512)
         val isZip = header.size >= 4 &&
             header[0] == 0x50.toByte() &&
@@ -170,9 +205,9 @@ object BookImportRegistry {
             return Format.FB2_ZIP
         }
 
+        if (looksLikeFb2Xml(header)) return Format.FB2
         val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
         if (lowerName.endsWith(".fb2")) return Format.FB2
-        if (looksLikeFb2Xml(header)) return Format.FB2
         if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown") || lowerName.endsWith(".mdown") || lowerName.endsWith(".mkd")) {
             return Format.MARKDOWN
         }
@@ -180,8 +215,12 @@ object BookImportRegistry {
         if (lowerName.endsWith(".fb2.zip") || lowerName.endsWith(".zip")) {
             throw Fb2ImportException("File is not a valid ZIP archive.")
         }
+        if (normalizeMime(mimeType) == "text/plain") return Format.TXT
         return Format.EPUB
     }
+
+    private fun normalizeMime(mimeType: String?): String =
+        mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
 
     private fun looksLikeEpubZip(file: File): Boolean = try {
         ZipFile(file).use { zip ->
