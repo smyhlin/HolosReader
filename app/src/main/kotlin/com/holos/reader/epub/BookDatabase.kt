@@ -502,9 +502,27 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
-    internal fun importBatchFile(uri: Uri, displayName: String?, result: BatchImportResult) {
+    internal fun importHtmlFileWithDirectory(
+        htmlFile: File,
+        rootDir: File = htmlFile.parentFile ?: htmlFile,
+        displayName: String? = htmlFile.name,
+        options: HtmlImporter.HtmlImportOptions = HtmlImporter.HtmlImportOptions(),
+    ): BookRecord = stageImport(
+        displayName = displayName,
+        htmlResourceResolver = FileDirectoryResourceResolver(rootDir = rootDir, baseDir = htmlFile.parentFile ?: rootDir),
+        htmlOptions = options,
+    ) { target ->
+        htmlFile.inputStream().use { copyEpubBoundedWithSha256(it, target) }
+    }.book
+
+    internal fun importBatchFile(
+        uri: Uri,
+        displayName: String?,
+        result: BatchImportResult,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+    ) {
         try {
-            result.record(importUri(uri, displayName).status)
+            result.record(importUri(uri, displayName, htmlResourceResolver = htmlResourceResolver).status)
         } catch (_: InterruptedIOException) {
             result.cancelled = true
         } catch (error: Exception) {
@@ -517,9 +535,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         displayName: String?,
         charsetOverride: String? = null,
         mimeType: String? = null,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
     ): ImportedBook {
         val resolvedMime = mimeType ?: runCatching { appCtx.contentResolver.getType(uri) }.getOrNull()
-        return stageImport(displayName, resolvedMime, charsetOverride) { copyUriBoundedWithSha256(uri, it) }
+        return stageImport(
+            displayName = displayName,
+            mimeType = resolvedMime,
+            charsetOverride = charsetOverride,
+            htmlResourceResolver = htmlResourceResolver,
+        ) { copyUriBoundedWithSha256(uri, it) }
     }
 
     internal fun importAcquiredEpub(input: java.io.InputStream, displayName: String?): BookRecord =
@@ -536,6 +560,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         displayName: String?,
         mimeType: String? = null,
         charsetOverride: String? = null,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+        htmlOptions: HtmlImporter.HtmlImportOptions = HtmlImporter.HtmlImportOptions(),
         copy: (File) -> String,
     ): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)
@@ -557,6 +583,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 packagedEpubTarget = stagedPackaged,
                 mimeType = mimeType,
                 charsetOverride = charsetOverride,
+                htmlResourceResolver = htmlResourceResolver,
+                htmlOptions = htmlOptions,
             )
         } catch (t: Throwable) {
             stagedRaw.delete()
@@ -585,7 +613,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     internal fun importFromDirectoryTree(treeUri: Uri, onProgress: (Int, String?) -> Unit = { _, _ -> }): BatchImportResult {
         val result = BatchImportResult()
         try {
-            importDirectoryRecursive(treeUri, DocumentsContract.getTreeDocumentId(treeUri), 0, result, onProgress)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            importDirectoryRecursive(treeUri, rootDocId, rootDocId, emptyList(), 0, result, onProgress)
         } catch (_: InterruptedIOException) {
             result.cancelled = true
         } catch (error: Exception) {
@@ -594,7 +623,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return result
     }
 
-    private fun importDirectoryRecursive(treeUri: Uri, parentDocId: String, depth: Int, result: BatchImportResult, onProgress: (Int, String?) -> Unit) {
+    private fun importDirectoryRecursive(
+        treeUri: Uri,
+        rootDocId: String,
+        parentDocId: String,
+        currentDirSegments: List<String>,
+        depth: Int,
+        result: BatchImportResult,
+        onProgress: (Int, String?) -> Unit,
+    ) {
         checkImportCancelled()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val cols = arrayOf(
@@ -613,7 +650,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     try {
                         check(depth < 6) { "Maximum folder depth reached" }
-                        importDirectoryRecursive(treeUri, childId, depth + 1, result, onProgress)
+                        importDirectoryRecursive(treeUri, rootDocId, childId, currentDirSegments + name, depth + 1, result, onProgress)
                     } catch (error: InterruptedIOException) {
                         throw error
                     } catch (error: Exception) {
@@ -621,8 +658,14 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     }
                 } else if (BookImportRegistry.isSupportedFolderImportFile(name, mime)) {
                     val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val htmlResolver = SafHtmlResourceResolver(
+                        contentResolver = appCtx.contentResolver,
+                        treeUri = treeUri,
+                        rootDocId = rootDocId,
+                        currentDirSegments = currentDirSegments,
+                    )
                     onProgress(result.processed, name)
-                    importBatchFile(fileUri, name, result)
+                    importBatchFile(fileUri, name, result, htmlResourceResolver = htmlResolver)
                     checkImportCancelled()
                     onProgress(result.processed, name)
                 }

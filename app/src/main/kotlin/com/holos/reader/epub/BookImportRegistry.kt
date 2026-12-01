@@ -19,6 +19,7 @@ object BookImportRegistry {
         FB2_ZIP,
         TXT,
         MARKDOWN,
+        HTML,
     }
 
     data class PreparedImport(
@@ -63,7 +64,10 @@ object BookImportRegistry {
             lower.endsWith(".txt") ||
             lower.endsWith(".text") ||
             lower.endsWith(".md") ||
-            lower.endsWith(".markdown")
+            lower.endsWith(".markdown") ||
+            lower.endsWith(".html") ||
+            lower.endsWith(".htm") ||
+            lower.endsWith(".xhtml")
         ) {
             return true
         }
@@ -74,7 +78,9 @@ object BookImportRegistry {
             mime == "application/fb2+xml" ||
             mime == "text/plain" ||
             mime == "text/markdown" ||
-            mime == "text/x-markdown"
+            mime == "text/x-markdown" ||
+            mime == "text/html" ||
+            mime == "application/xhtml+xml"
     }
 
     fun stripKnownExtension(displayName: String?): String? {
@@ -88,6 +94,9 @@ object BookImportRegistry {
             lower.endsWith(".txt") -> displayName.dropLast(4)
             lower.endsWith(".markdown") -> displayName.dropLast(9)
             lower.endsWith(".md") -> displayName.dropLast(3)
+            lower.endsWith(".xhtml") -> displayName.dropLast(6)
+            lower.endsWith(".html") -> displayName.dropLast(5)
+            lower.endsWith(".htm") -> displayName.dropLast(4)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
@@ -119,6 +128,8 @@ object BookImportRegistry {
         packagedEpubTarget: File,
         mimeType: String? = null,
         charsetOverride: String? = null,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+        htmlOptions: HtmlImporter.HtmlImportOptions = HtmlImporter.HtmlImportOptions(),
     ): PreparedImport {
         val format = detectFormat(stagedRawFile, displayName, mimeType)
         return when (format) {
@@ -183,6 +194,23 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
+            Format.HTML -> {
+                val source = HtmlImporter.readRawHtmlFile(stagedRawFile)
+                val packaged = HtmlImporter.packageToEpub(
+                    source = source,
+                    displayName = displayName,
+                    outputEpubFile = packagedEpubTarget,
+                    resourceResolver = htmlResourceResolver,
+                    options = htmlOptions,
+                )
+                PreparedImport(
+                    format = Format.HTML,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.bundleSha256,
+                    displayTitleFallback = stripKnownExtension(displayName),
+                    ownsEpubFile = true,
+                )
+            }
         }
     }
 
@@ -211,7 +239,9 @@ object BookImportRegistry {
         if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown") || lowerName.endsWith(".mdown") || lowerName.endsWith(".mkd")) {
             return Format.MARKDOWN
         }
+        if (lowerName.endsWith(".html") || lowerName.endsWith(".htm") || lowerName.endsWith(".xhtml")) return Format.HTML
         if (lowerName.endsWith(".txt") || lowerName.endsWith(".text")) return Format.TXT
+        if (looksLikeHtmlDocument(header)) return Format.HTML
         if (lowerName.endsWith(".fb2.zip") || lowerName.endsWith(".zip")) {
             throw Fb2ImportException("File is not a valid ZIP archive.")
         }
@@ -250,6 +280,22 @@ object BookImportRegistry {
         }
         return probe.contains("<FictionBook", ignoreCase = true) ||
             probe.contains("gribuser.ru/xml/fictionbook", ignoreCase = true)
+    }
+
+    private fun looksLikeHtmlDocument(header: ByteArray): Boolean {
+        if (header.isEmpty()) return false
+        val probe = when {
+            header.size >= 2 && header[0] == 0xFF.toByte() && header[1] == 0xFE.toByte() ->
+                String(header, 2, header.size - 2, Charsets.UTF_16LE)
+            header.size >= 2 && header[0] == 0xFE.toByte() && header[1] == 0xFF.toByte() ->
+                String(header, 2, header.size - 2, Charsets.UTF_16BE)
+            header.size >= 3 && header[0] == 0xEF.toByte() && header[1] == 0xBB.toByte() && header[2] == 0xBF.toByte() ->
+                String(header, 3, header.size - 3, Charsets.UTF_8)
+            else -> String(header, Charsets.ISO_8859_1)
+        }.trimStart()
+        return probe.contains("<!DOCTYPE html", ignoreCase = true) ||
+            probe.contains("<html", ignoreCase = true) ||
+            (probe.contains("<head", ignoreCase = true) && probe.contains("<body", ignoreCase = true))
     }
 
     private fun readHeaderBytes(file: File, maxLen: Int): ByteArray {

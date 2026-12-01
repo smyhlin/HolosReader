@@ -56,6 +56,7 @@
                 <data android:mimeType="text/markdown" />
                 <data android:mimeType="text/x-markdown" />
                 <data android:mimeType="text/html" />
+                <data android:mimeType="application/xhtml+xml" />
                 <data android:mimeType="application/rtf" />
                 <data android:mimeType="text/rtf" />
             </intent-filter>
