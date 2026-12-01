@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UserStressOverrides
+import com.holos.reader.remote.EffectiveLiveTransport
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.PreparedStressPart
@@ -73,6 +74,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         fun onLongResumeRewind(generation: Long) {}
         /** Generation-scoped AudioTrack refill buffering state (#172). */
         fun onAudioBufferingChanged(generation: Long, isBuffering: Boolean) {}
+        /** Effective remote streaming codec/profile for the active playback operation (#152). */
+        fun onEffectiveTransportChanged(transport: EffectiveLiveTransport?) {}
+        /** Explicit consent required before PCM16 fallback under forced Data Saver on a metered network (#152). */
+        fun onMeteredPcmFallbackConsentRequired(blockIndex: Int, voiceName: String, sampleRate: Int) {}
     }
 
     data class OfflineBlockIndex(
@@ -174,6 +179,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     }
     @Volatile
     private var sleepFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile
+    internal var lastEffectiveTransport: EffectiveLiveTransport? = null
     internal val focusGate = PlaybackFocusGate()
     val currentSessionGeneration: Long get() = sessionGen.get()
 
@@ -254,6 +261,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         requireFocusGrant: Boolean = false,
         remoteCacheBook: Pair<String, Int>? = null,
         bookLanguage: String? = null,
+        allowMeteredPcmFallbackOnce: Boolean = false,
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
         val startingEndpoint = startingSettings.forNarration()
@@ -416,6 +424,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 startRemotePipeline(
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
                     checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary, contextualStress,
+                    allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
                 )
                 return@Thread
             }
@@ -773,7 +782,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         chapter: Int?,
         primary: String?,
         contextualStress: ReaderContextualStressProfile?,
+        allowMeteredPcmFallbackOnce: Boolean = false,
     ) {
+        val activeStreamBlockIndex = AtomicInteger(startIdx)
+        var effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull()
+            ?: settings.overview()?.voice?.name
+            ?: "server"
+        var effectiveSampleRate = if (flashSr != null) READER_FLASH_SR_RATE
+            else adaptivePlan?.liveRate ?: settings.overview()?.voice?.sampleRate ?: 24000
         fun consentStillCurrent(): Boolean =
             settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
                 settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
@@ -789,7 +805,22 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 if (sessionGen.get() != gen) return@post
                 playingFlag.set(false)
                 pausedFlag.set(false)
+                lastEffectiveTransport = null
+                listener?.onEffectiveTransportChanged(null)
                 val e = error as? ReaderApiException
+                if (e?.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED) {
+                    listener?.onPlaybackStateChanged(
+                        false,
+                        false,
+                        AppStrings.t(appContext, "Потрібна згода на PCM", "PCM consent required"),
+                    )
+                    listener?.onMeteredPcmFallbackConsentRequired(
+                        activeStreamBlockIndex.get(),
+                        effectiveVoiceLabel,
+                        effectiveSampleRate,
+                    )
+                    return@post
+                }
                 val detail = if (emotion != null && ((e?.httpStatus == 422 && e.problem == ReaderApiProblem.SERVER) ||
                     e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
                     AppStrings.t(appContext,
@@ -861,6 +892,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         val rate = if (paced != null) EMOTION_LAB_RATE else
             if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
+        effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull() ?: capabilities.live.voice
+        effectiveSampleRate = rate
         perfModeTag = "REMOTE"
         perfEmotionOn = emotion != null
         perfFlashSrOn = flashSr != null
@@ -882,7 +915,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     startIdx = startIdx,
                     sampleRate = rate,
                     abLoopBounds = { abLoopStart to abLoopEnd },
-                    streamBlock = block@{ _, block, feed, setPauseMs ->
+                    streamBlock = block@{ blockIdx, block, feed, setPauseMs ->
+                        activeStreamBlockIndex.set(blockIdx)
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@block false
                             val resolve = contextualSession?.let { session ->
@@ -916,6 +950,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 onPacedPause = setPauseMs,
                                 liveTransportPolicy = settings.liveTransportPolicy(),
+                                allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+                                onEffectiveTransport = { transport ->
+                                    if (isCurrent(gen, sessionCancel)) {
+                                        lastEffectiveTransport = transport
+                                        listener?.onEffectiveTransportChanged(transport)
+                                    }
+                                },
                                 onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
                                 onPcm = feed,
                             )
@@ -1741,6 +1782,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         consumerThread = null
         syncThread = null
         playingFlag.set(false)
+        lastEffectiveTransport = null
+        listener?.onEffectiveTransportChanged(null)
     }
 
     private fun playableReserveMs(sampleRate: Int): Long {

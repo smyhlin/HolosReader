@@ -53,8 +53,9 @@ class ReaderOpusPostStartRecoveryTest {
         assertTrue("Expected reference fixture to emit real PCM frames", expectedPcm.size == 1764)
 
         for ((policy, metered) in listOf(
-            LiveTransportPolicy.FORCE_OPUS_DATA_SAVER to true,
-            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to false,
+            LiveTransportPolicy.DATA_SAVER to true,
+            LiveTransportPolicy.DATA_SAVER to false,
+            LiveTransportPolicy.AUTOMATIC to true,
         )) {
             val fixture = CountedServerFixture(
                 listOf(
@@ -102,9 +103,9 @@ class ReaderOpusPostStartRecoveryTest {
             "CORRUPT_OGG_PAGE_BYTES_1234567890".toByteArray(Charsets.US_ASCII)
 
         for ((policy, metered) in listOf(
-            LiveTransportPolicy.FORCE_OPUS_DATA_SAVER to true,
-            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to true,
-            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to false,
+            LiveTransportPolicy.DATA_SAVER to true,
+            LiveTransportPolicy.DATA_SAVER to false,
+            LiveTransportPolicy.AUTOMATIC to true,
         )) {
             val fixture = CountedServerFixture(
                 listOf(
@@ -153,8 +154,9 @@ class ReaderOpusPostStartRecoveryTest {
         val validShortRetry = buildOggOpusStream(preSkip, packetFrames48k, listOf(1), includeEos = true)
 
         for ((policy, metered) in listOf(
-            LiveTransportPolicy.FORCE_OPUS_DATA_SAVER to true,
-            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to false,
+            LiveTransportPolicy.DATA_SAVER to true,
+            LiveTransportPolicy.DATA_SAVER to false,
+            LiveTransportPolicy.AUTOMATIC to true,
         )) {
             val fixture = CountedServerFixture(
                 listOf(
@@ -216,7 +218,7 @@ class ReaderOpusPostStartRecoveryTest {
                     stressify = { it },
                     awaitPlayback = { true },
                     maySendText = { true },
-                    liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                    liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
                     isMeteredNetwork = { true },
                     deviceHasOpusDecoder = { true },
                     onPcm = { emitted += it.size },
@@ -229,10 +231,10 @@ class ReaderOpusPostStartRecoveryTest {
             assertTrue(fixture.allClosed())
         }
 
-        // Unmetered + FORCE_OPUS_DATA_SAVER and Metered + PREFER_OPUS_FALLBACK_PCM -> PCM fallback allowed
+        // Unmetered + DATA_SAVER and Metered + AUTOMATIC -> PCM fallback allowed
         for ((policy, metered) in listOf(
-            LiveTransportPolicy.FORCE_OPUS_DATA_SAVER to false,
-            LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM to true,
+            LiveTransportPolicy.DATA_SAVER to false,
+            LiveTransportPolicy.AUTOMATIC to true,
         )) {
             val fixture = CountedServerFixture(
                 listOf(
@@ -323,7 +325,7 @@ class ReaderOpusPostStartRecoveryTest {
                         awaitPlayback = { true },
                         maySendText = { true },
                         onPacedPause = setPauseMs,
-                        liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                        liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
                         isMeteredNetwork = { true },
                         deviceHasOpusDecoder = { true },
                         onPcm = feed,
@@ -383,7 +385,7 @@ class ReaderOpusPostStartRecoveryTest {
                             awaitPlayback = { true },
                             maySendText = { true },
                             onPacedPause = setPauseMs,
-                            liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
                             isMeteredNetwork = { true },
                             deviceHasOpusDecoder = { true },
                             onPcm = feed,
@@ -455,7 +457,7 @@ class ReaderOpusPostStartRecoveryTest {
                         awaitPlayback = { activeGeneration.get() == staleGen },
                         maySendText = { true },
                         onPacedPause = setPauseMs,
-                        liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                        liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
                         isMeteredNetwork = { true },
                         deviceHasOpusDecoder = { true },
                         onPcm = { chunk ->
@@ -484,6 +486,273 @@ class ReaderOpusPostStartRecoveryTest {
         assertTrue(fixture.allClosed())
     }
 
+    @Test
+    fun meteredPcmOnlyUnderDataSaverBlocksZeroPostsUntilExplicitConsentThenRunsOnlyPermittedOperation() {
+        val pcmOnlyVoice = opusVoice.copy(supportsOggOpus = false, opusProfile = null)
+        val pcmOnlyCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pcmOnlyVoice, offline = null)
+        val pcmBytes = ByteArray(240 * 2) { i -> if (i % 2 == 0) 0x10 else 0x01 }
+
+        // 1. Chapter Play: deny/cancel (allowMeteredPcmFallback = false) -> 0 synth POSTs
+        val playFixture = CountedServerFixture(listOf(CountedReply.pcm(pcmBytes)))
+        val playApi = ReaderApiV1(origin = origin, token = null, connect = playFixture::open)
+        val blockedPlay = assertThrows(ReaderApiException::class.java) {
+            playApi.streamBlock(
+                capabilities = pcmOnlyCaps,
+                text = "Перший абзац розділу.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                allowMeteredPcmFallback = false,
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blockedPlay.problem)
+        assertEquals(0, playFixture.opusRequests)
+        assertEquals(0, playFixture.pcmRequests)
+
+        // Accept consent for chapter Play once -> exactly 1 PCM POST runs and discloses approved metered fallback
+        var playTransport: EffectiveLiveTransport? = null
+        var playFrames = 0
+        assertTrue(
+            playApi.streamBlock(
+                capabilities = pcmOnlyCaps,
+                text = "Перший абзац розділу.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                allowMeteredPcmFallback = true,
+                onEffectiveTransport = { playTransport = it },
+                onPcm = { playFrames += it.size },
+            ),
+        )
+        assertEquals(0, playFixture.opusRequests)
+        assertEquals(1, playFixture.pcmRequests)
+        assertEquals(240, playFrames)
+        assertEquals(LiveAudioFormat.PCM_S16LE, playTransport?.format)
+        assertTrue(playTransport?.fellBackToPcm == true)
+        assertTrue(playTransport?.userApprovedMeteredFallback == true)
+
+        // 2. Voice preview remains independently blocked (0 synth POSTs) until explicitly consented for preview
+        val previewFixture = CountedServerFixture(listOf(CountedReply.pcm(pcmBytes)))
+        val previewApi = ReaderApiV1(origin = origin, token = null, connect = previewFixture::open)
+        val blockedPreview = assertThrows(ReaderApiException::class.java) {
+            previewApi.streamBlock(
+                capabilities = pcmOnlyCaps,
+                text = "Зразок голосу для перевірки.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                allowMeteredPcmFallback = false,
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blockedPreview.problem)
+        assertEquals(0, previewFixture.opusRequests)
+        assertEquals(0, previewFixture.pcmRequests)
+
+        // Accept consent for preview -> exactly 1 PCM POST runs
+        var previewTransport: EffectiveLiveTransport? = null
+        assertTrue(
+            previewApi.streamBlock(
+                capabilities = pcmOnlyCaps,
+                text = "Зразок голосу для перевірки.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                allowMeteredPcmFallback = true,
+                onEffectiveTransport = { previewTransport = it },
+                onPcm = {},
+            ),
+        )
+        assertEquals(0, previewFixture.opusRequests)
+        assertEquals(1, previewFixture.pcmRequests)
+        assertTrue(previewTransport?.userApprovedMeteredFallback == true)
+    }
+
+    @Test
+    fun perVoiceLimitedServerSeparatesOpusVoiceFromPcmOnlyVoiceUnderDataSaverAndAutomatic() {
+        val opusStream = buildOggOpusStream(312, 960, listOf(1, 2))
+        val pcmBytes = ByteArray(240 * 2) { i -> if (i % 2 == 0) 0x20 else 0x02 }
+        val voiceA = opusVoice.copy(voice = "voice-a", supportsOggOpus = true)
+        val voiceB = opusVoice.copy(voice = "voice-b", supportsOggOpus = false, opusProfile = null)
+
+        val capsA = ReaderCapabilities(maxTextCodePoints = 2000, live = voiceA, offline = null)
+        val capsB = ReaderCapabilities(maxTextCodePoints = 2000, live = voiceB, offline = null)
+
+        // Voice A (Opus-capable) streams Opus under metered DATA_SAVER
+        val fixtureA = CountedServerFixture(listOf(CountedReply.opus(opusStream)))
+        val apiA = ReaderApiV1(
+            origin = origin, token = null,
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+            connect = fixtureA::open,
+        )
+        var transportA: EffectiveLiveTransport? = null
+        assertTrue(
+            apiA.streamBlock(
+                capabilities = capsA, text = "Голос А.", speed = 1.0f, cancel = ReaderRequestCancellation(),
+                stressify = { it }, awaitPlayback = { true }, maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                onEffectiveTransport = { transportA = it },
+                onPcm = {},
+            ),
+        )
+        assertEquals(1, fixtureA.opusRequests)
+        assertEquals(0, fixtureA.pcmRequests)
+        assertEquals(LiveAudioFormat.OGG_OPUS, transportA?.format)
+
+        // Voice B (PCM-only) under metered DATA_SAVER blocks with 0 synth POSTs
+        val fixtureB = CountedServerFixture(listOf(CountedReply.pcm(pcmBytes)))
+        val apiB = ReaderApiV1(origin = origin, token = null, connect = fixtureB::open)
+        val blockedB = assertThrows(ReaderApiException::class.java) {
+            apiB.streamBlock(
+                capabilities = capsB, text = "Голос Б.", speed = 1.0f, cancel = ReaderRequestCancellation(),
+                stressify = { it }, awaitPlayback = { true }, maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blockedB.problem)
+        assertEquals(0, fixtureB.opusRequests)
+        assertEquals(0, fixtureB.pcmRequests)
+
+        // Voice B under metered AUTOMATIC falls back to PCM and discloses fellBackToPcm = true
+        var transportB: EffectiveLiveTransport? = null
+        assertTrue(
+            apiB.streamBlock(
+                capabilities = capsB, text = "Голос Б.", speed = 1.0f, cancel = ReaderRequestCancellation(),
+                stressify = { it }, awaitPlayback = { true }, maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                onEffectiveTransport = { transportB = it },
+                onPcm = {},
+            ),
+        )
+        assertEquals(0, fixtureB.opusRequests)
+        assertEquals(1, fixtureB.pcmRequests)
+        assertEquals(LiveAudioFormat.PCM_S16LE, transportB?.format)
+        assertTrue(transportB?.fellBackToPcm == true)
+    }
+
+    @Test
+    fun networkCostSwitchDuringPlaybackHandsOffAtPassageBoundaryWithZeroReplayOrOmittedFrames() {
+        val preSkip = 312
+        val packetFrames48k = 960
+        val opusStream = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2, 3))
+        val expectedOpusPcm = decodeReferencePcm24k(opusStream)
+        val pcmSamples0 = FloatArray(600) { i -> ((i % 40) - 20) / 100f }
+        val pcmSamples2 = FloatArray(720) { i -> ((i % 50) - 25) / 100f }
+        fun floatsToPcm16(samples: FloatArray): ByteArray {
+            val out = ByteArray(samples.size * 2)
+            for (i in samples.indices) {
+                val s = (samples[i] * 32768f).toInt().coerceIn(-32768, 32767)
+                out[i * 2] = (s and 0xFF).toByte()
+                out[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+
+        val fixture = CountedServerFixture(
+            listOf(
+                CountedReply.pcm(floatsToPcm16(pcmSamples0)),
+                CountedReply.opus(opusStream),
+                CountedReply.pcm(floatsToPcm16(pcmSamples2)),
+            ),
+        )
+        val api = ReaderApiV1(
+            origin = origin,
+            token = null,
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+            connect = fixture::open,
+        )
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Перший абзац на Wi-Fi."),
+            ReaderBlock(1, BlockType.PARAGRAPH, "Другий абзац на мобільній мережі."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "Третій абзац знову на Wi-Fi."),
+        )
+        var currentCost = NetworkCost.UNMETERED_WIFI
+        val transports = mutableListOf<EffectiveLiveTransport>()
+        val framesByBlock = linkedMapOf<Int, MutableList<Float>>()
+        val completed = mutableListOf<Pair<Int, Long>>()
+
+        RemoteLiveBlockRunner.run(
+            generation = 1L,
+            isCurrent = { true },
+            consentStillCurrent = { true },
+            cancel = ReaderRequestCancellation(),
+            blocks = blocks,
+            startIdx = 0,
+            sampleRate = 24_000,
+            abLoopBounds = { -1 to -1 },
+            streamBlock = { _, block, feed, setPauseMs ->
+                api.streamBlock(
+                    capabilities = caps,
+                    text = block.text,
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation(),
+                    stressify = { it },
+                    awaitPlayback = { true },
+                    maySendText = { true },
+                    onPacedPause = setPauseMs,
+                    liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                    networkCost = { currentCost },
+                    deviceHasOpusDecoder = { true },
+                    onEffectiveTransport = { transports.add(it) },
+                    onPcm = { chunk ->
+                        feed(chunk)
+                        // Switch network cost mid-block 0 -> must NOT disrupt block 0, takes effect at block 1 boundary.
+                        if (block.index == 0) currentCost = NetworkCost.METERED
+                        // Switch back to Wi-Fi mid-block 1 -> takes effect at block 2 boundary.
+                        if (block.index == 1) currentCost = NetworkCost.UNMETERED_WIFI
+                    },
+                )
+            },
+            onAudio = { idx, samples ->
+                framesByBlock.getOrPut(idx) { ArrayList() }.addAll(samples.toList())
+            },
+            onBlockComplete = { idx, speechFrames, _ ->
+                completed.add(idx to speechFrames)
+            },
+            onChapterEnd = {},
+        )
+
+        assertEquals(2, fixture.pcmRequests)
+        assertEquals(1, fixture.opusRequests)
+        assertEquals(
+            listOf(LiveAudioFormat.PCM_S16LE, LiveAudioFormat.OGG_OPUS, LiveAudioFormat.PCM_S16LE),
+            transports.map { it.format },
+        )
+        assertEquals(
+            listOf(0 to pcmSamples0.size.toLong(), 1 to expectedOpusPcm.size.toLong(), 2 to pcmSamples2.size.toLong()),
+            completed,
+        )
+        assertArrayEquals(expectedOpusPcm, framesByBlock.getValue(1).take(expectedOpusPcm.size).toFloatArray(), 1e-6f)
+        assertTrue(fixture.allClosed())
+    }
     // --- Local RFC 3533/7845 Ogg Opus fixture helpers ---
 
     private fun decodeReferencePcm24k(oggBytes: ByteArray): FloatArray {
