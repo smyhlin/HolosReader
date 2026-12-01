@@ -58,4 +58,55 @@ class FlashSrPcmStreamTest {
         stream.finish()
         assertTrue(cancelled)
     }
+
+    @Test
+    fun interiorSamplesUseWetDirectlyAndSeamsRemainContinuousAcrossWindows() {
+        val input = source(75_123)
+        val chunks = mutableListOf<FloatArray>()
+        val drySnapshots = mutableListOf<FloatArray>()
+        val stream = FlashSrPcmStream(
+            inputRate = rate,
+            isCancelled = { false },
+            enhanceWithDry = { _, dry ->
+                drySnapshots += dry.copyOf()
+                FloatArray(dry.size) { i -> dry[i] + 0.12f }
+            },
+        ) { pcm, _ ->
+            chunks += pcm
+        }
+        stream.push(input)
+        stream.finish()
+
+        val reference = dry(input)
+        assertEquals(reference.size, chunks.sumOf { it.size })
+        val blendFrames = 48_000 * 8 / 1000 // 384
+        // Window 0 seam & interior checks
+        assertEquals(reference[0], chunks[0][0], 1e-6f)
+        assertEquals(reference[blendFrames] + 0.12f, chunks[0][blendFrames], 1e-6f)
+        assertEquals(reference[48_000 - blendFrames - 1] + 0.12f, chunks[0][48_000 - blendFrames - 1], 1e-6f)
+        assertEquals(reference[47_999], chunks[0].last(), 1e-6f)
+        // Window 1 starts cleanly at dry reference sample 48_000 (deterministic seam continuity)
+        assertEquals(reference[48_000], chunks[1][0], 1e-6f)
+        assertEquals(reference[48_000 + blendFrames] + 0.12f, chunks[1][blendFrames], 1e-6f)
+    }
+
+    @Test
+    fun nonFiniteWetSliceFallsBackToDryWithoutCorruptingFrameCount() {
+        val input = source(26_000)
+        val chunks = mutableListOf<FloatArray>()
+        val stream = FlashSrPcmStream(
+            inputRate = rate,
+            isCancelled = { false },
+            enhanceWithDry = { _, dry ->
+                dry.copyOf().also { it[100] = Float.NaN }
+            },
+        ) { pcm, _ ->
+            chunks += pcm
+        }
+        stream.push(input)
+        stream.finish()
+        val reference = dry(input)
+        assertEquals(reference.size, chunks.sumOf { it.size })
+        assertArrayEquals(reference, chunks.flatMap { it.asIterable() }.toFloatArray(), 1e-6f)
+    }
 }
