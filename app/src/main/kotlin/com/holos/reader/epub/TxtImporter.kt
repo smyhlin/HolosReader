@@ -36,7 +36,29 @@ object TxtImporter {
     const val SOURCE_ENTRY_PATH = "META-INF/holos-source.txt"
     const val SOURCE_META_ENTRY_PATH = "META-INF/holos-source-meta.json"
 
+    const val PREVIEW_MAX_BYTES: Int = 64 * 1024
+    const val PREVIEW_MAX_CHARS: Int = 1_600
+
     private const val DETECTION_SAMPLE_BYTES = 65_536
+
+    data class EncodingOption(
+        val charsetName: String?,
+        val labelUk: String,
+        val labelEn: String,
+    ) {
+        fun label(en: Boolean): String = if (en) labelEn else labelUk
+    }
+
+    val PREVIEW_CHARSET_OPTIONS: List<EncodingOption> = listOf(
+        EncodingOption(null, "Автовизначення", "Auto-detect"),
+        EncodingOption("UTF-8", "UTF-8", "UTF-8"),
+        EncodingOption("UTF-16LE", "UTF-16LE", "UTF-16LE"),
+        EncodingOption("UTF-16BE", "UTF-16BE", "UTF-16BE"),
+        EncodingOption("windows-1251", "Windows-1251 (Кирилиця)", "Windows-1251 (Cyrillic)"),
+        EncodingOption("KOI8-U", "KOI8-U (Українська)", "KOI8-U (Ukrainian)"),
+        EncodingOption("windows-1252", "Windows-1252 (Західна)", "Windows-1252 (Western)"),
+        EncodingOption("ISO-8859-1", "ISO-8859-1 (Latin-1)", "ISO-8859-1 (Latin-1)"),
+    )
 
     private val SUPPORTED_ENCODINGS = mapOf(
         "utf-8" to "UTF-8",
@@ -122,15 +144,229 @@ object TxtImporter {
         val hadBom: Boolean,
     )
 
+    data class EncodingPreview(
+        val detectedCharset: String,
+        val selectedCharset: String,
+        val isManualOverride: Boolean,
+        val hadBom: Boolean,
+        val isAmbiguous: Boolean,
+        val previewText: String,
+        val sampleLineCount: Int,
+        val estimatedChapterCount: Int,
+        val byteSize: Long,
+        val truncated: Boolean,
+        val decodeError: String? = null,
+    )
+
     data class PackagedTxtResult(
         val sourceSha256: String,
+        val derivedSha256: String,
         val charsetName: String,
+        val charsetOverrideApplied: Boolean,
         val title: String,
         val language: String,
         val chapterCount: Int,
         val lineCount: Int,
         val paragraphCount: Int,
     )
+
+    fun resolveCanonicalCharset(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return resolveCharsetName(raw)
+    }
+
+    fun derivedIdentitySha256(sourceSha256: String, charsetName: String): String {
+        val canonical = resolveCharsetName(charsetName) ?: charsetName
+        return sha256Hex("holos:txt:v1:$sourceSha256:$canonical".toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * Reads at most [maxSampleBytes] from [file] and returns a bounded encoding preview.
+     * When [charsetOverride] is supplied and fails strict decoding, returns an [EncodingPreview]
+     * with [EncodingPreview.decodeError] populated so the caller can let the user switch encodings.
+     */
+    fun previewFile(
+        file: File,
+        charsetOverride: String? = null,
+        maxSampleBytes: Int = PREVIEW_MAX_BYTES,
+        maxPreviewChars: Int = PREVIEW_MAX_CHARS,
+    ): EncodingPreview {
+        if (!file.exists() || !file.isFile) {
+            throw TxtImportException("Text file does not exist.")
+        }
+        val totalBytes = file.length()
+        if (totalBytes <= 0L) {
+            throw TxtImportException("Text file is empty.")
+        }
+        if (totalBytes > MAX_TXT_BYTES) {
+            throw TxtImportException(
+                "Text file exceeds the ${MAX_TXT_BYTES / (1024 * 1024)} MB limit.",
+            )
+        }
+        val sampleLimit = minOf(totalBytes, maxSampleBytes.toLong()).toInt().coerceAtLeast(1)
+        val truncated = totalBytes > sampleLimit.toLong()
+        val rawSample = ByteArray(sampleLimit)
+        file.inputStream().use { input ->
+            var read = 0
+            while (read < sampleLimit) {
+                val n = input.read(rawSample, read, sampleLimit - read)
+                if (n <= 0) break
+                read += n
+            }
+            if (read <= 0) throw TxtImportException("Text file is empty.")
+            val bounded = if (read == rawSample.size) rawSample else rawSample.copyOf(read)
+            return previewBytes(
+                sampleBytes = bounded,
+                totalByteSize = totalBytes,
+                truncated = truncated,
+                charsetOverride = charsetOverride,
+                maxPreviewChars = maxPreviewChars,
+            )
+        }
+    }
+
+    fun previewBytes(
+        sampleBytes: ByteArray,
+        totalByteSize: Long = sampleBytes.size.toLong(),
+        truncated: Boolean = false,
+        charsetOverride: String? = null,
+        maxPreviewChars: Int = PREVIEW_MAX_CHARS,
+    ): EncodingPreview {
+        val autoSample = trimTruncatedSampleForAutoDetect(sampleBytes, truncated)
+        val autoDecoded = decodeBytes(autoSample, charsetOverride = null)
+        val ambiguous = !autoDecoded.hadBom &&
+            autoDecoded.charsetName in LEGACY_CANDIDATES &&
+            isLegacySampleAmbiguous(autoSample)
+
+        val manualOverride = !charsetOverride.isNullOrBlank()
+        val effectiveCanonical = if (manualOverride) {
+            resolveCharsetName(charsetOverride)
+                ?: return EncodingPreview(
+                    detectedCharset = autoDecoded.charsetName,
+                    selectedCharset = charsetOverride.trim(),
+                    isManualOverride = true,
+                    hadBom = autoDecoded.hadBom,
+                    isAmbiguous = ambiguous,
+                    previewText = "",
+                    sampleLineCount = 0,
+                    estimatedChapterCount = 0,
+                    byteSize = totalByteSize,
+                    truncated = truncated,
+                    decodeError = "Unsupported text encoding: $charsetOverride",
+                )
+        } else {
+            autoDecoded.charsetName
+        }
+
+        val activeDecoded = if (!manualOverride) {
+            autoDecoded
+        } else {
+            try {
+                val overrideSample = trimTruncatedSampleForCharset(sampleBytes, truncated, effectiveCanonical)
+                decodeBytes(overrideSample, charsetOverride = effectiveCanonical)
+            } catch (e: TxtImportException) {
+                return EncodingPreview(
+                    detectedCharset = autoDecoded.charsetName,
+                    selectedCharset = effectiveCanonical,
+                    isManualOverride = true,
+                    hadBom = autoDecoded.hadBom,
+                    isAmbiguous = ambiguous,
+                    previewText = "",
+                    sampleLineCount = 0,
+                    estimatedChapterCount = 0,
+                    byteSize = totalByteSize,
+                    truncated = truncated,
+                    decodeError = e.message ?: "Failed to decode text with encoding $effectiveCanonical.",
+                )
+            }
+        }
+
+        val normalized = activeDecoded.text.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalized.split('\n')
+        val blocks = parseBlocks(lines)
+        val headingCount = blocks.count { it is TextBlock.Heading }
+        val estimatedChapters = if (headingCount == 0) 1 else minOf(headingCount, MAX_CHAPTERS)
+        val excerpt = if (normalized.length > maxPreviewChars) {
+            normalized.substring(0, maxPreviewChars).trimEnd() + "…"
+        } else {
+            normalized
+        }
+
+        return EncodingPreview(
+            detectedCharset = autoDecoded.charsetName,
+            selectedCharset = activeDecoded.charsetName,
+            isManualOverride = manualOverride,
+            hadBom = activeDecoded.hadBom,
+            isAmbiguous = ambiguous,
+            previewText = excerpt,
+            sampleLineCount = lines.size,
+            estimatedChapterCount = estimatedChapters,
+            byteSize = totalByteSize,
+            truncated = truncated,
+            decodeError = null,
+        )
+    }
+
+    private fun trimTruncatedSampleForAutoDetect(bytes: ByteArray, truncated: Boolean): ByteArray {
+        if (!truncated || bytes.size < 4) return bytes
+        val hasUtf16Bom = (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+            (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
+        if (hasUtf16Bom) {
+            return if (bytes.size % 2 == 0) bytes else bytes.copyOf(bytes.size - 1)
+        }
+        return trimTrailingIncompleteUtf8(bytes)
+    }
+
+    private fun trimTruncatedSampleForCharset(bytes: ByteArray, truncated: Boolean, canonical: String): ByteArray {
+        if (!truncated || bytes.size < 4) return bytes
+        return when (canonical) {
+            "UTF-8" -> trimTrailingIncompleteUtf8(bytes)
+            "UTF-16", "UTF-16LE", "UTF-16BE" -> if (bytes.size % 2 == 0) bytes else bytes.copyOf(bytes.size - 1)
+            else -> bytes
+        }
+    }
+
+    private fun trimTrailingIncompleteUtf8(bytes: ByteArray): ByteArray {
+        var end = bytes.size
+        var cont = 0
+        while (end > 0 && cont < 3 && (bytes[end - 1].toInt() and 0xC0) == 0x80) {
+            end--
+            cont++
+        }
+        if (end > 0) {
+            val lead = bytes[end - 1].toInt() and 0xFF
+            val expectedTotal = when {
+                (lead and 0x80) == 0 -> 1
+                (lead and 0xE0) == 0xC0 -> 2
+                (lead and 0xF0) == 0xE0 -> 3
+                (lead and 0xF8) == 0xF0 -> 4
+                else -> 1
+            }
+            val actualTotal = cont + 1
+            if (actualTotal < expectedTotal) {
+                end--
+            } else {
+                return bytes
+            }
+        }
+        return if (end in 1 until bytes.size) bytes.copyOf(end) else bytes
+    }
+
+    private fun isLegacySampleAmbiguous(rawBytes: ByteArray): Boolean {
+        val sampleLen = minOf(rawBytes.size, DETECTION_SAMPLE_BYTES)
+        var nonAscii = 0
+        for (i in 0 until sampleLen) {
+            if ((rawBytes[i].toInt() and 0x80) != 0) nonAscii++
+        }
+        if (nonAscii == 0) return false
+        val scores = LEGACY_CANDIDATES.mapNotNull { candidate ->
+            val cs = runCatching { Charset.forName(candidate) }.getOrNull() ?: return@mapNotNull null
+            scoreLegacyEncoding(rawBytes, sampleLen, cs, candidate)
+        }.sortedDescending()
+        if (scores.size < 2) return false
+        val margin = scores[0] - scores[1]
+        return nonAscii < 48 || margin <= maxOf(24L, nonAscii.toLong())
+    }
 
     private sealed class TextBlock(val startLine: Int) {
         class Heading(val title: String, startLine: Int) : TextBlock(startLine)
@@ -291,11 +527,15 @@ object TxtImporter {
         val title = deriveTitle(displayName, blocks)
         val language = detectLanguage(normalized)
         val chapters = buildChapters(blocks, title)
+        val derivedSha256 = derivedIdentitySha256(source.sourceSha256, decoded.charsetName)
+        val overrideApplied = !charsetOverride.isNullOrBlank()
 
         writeDeterministicEpub(
             outFile = outFile,
             source = source,
+            derivedSha256 = derivedSha256,
             charsetName = decoded.charsetName,
+            charsetOverrideApplied = overrideApplied,
             displayName = displayName,
             title = title,
             language = language,
@@ -305,7 +545,9 @@ object TxtImporter {
 
         return PackagedTxtResult(
             sourceSha256 = source.sourceSha256,
+            derivedSha256 = derivedSha256,
             charsetName = decoded.charsetName,
+            charsetOverrideApplied = overrideApplied,
             title = title,
             language = language,
             chapterCount = chapters.size,
@@ -703,7 +945,9 @@ object TxtImporter {
     private fun writeDeterministicEpub(
         outFile: File,
         source: ExtractedTxtSource,
+        derivedSha256: String,
         charsetName: String,
+        charsetOverrideApplied: Boolean,
         displayName: String?,
         title: String,
         language: String,
@@ -729,7 +973,8 @@ object TxtImporter {
         val opfXml = """<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="uid">urn:holos:txt:${source.sourceSha256}</dc:identifier>
+    <dc:identifier id="uid">urn:holos:txt:$derivedSha256</dc:identifier>
+    <dc:source>urn:holos:source:sha256:${source.sourceSha256}</dc:source>
     <dc:title>$escapedTitle</dc:title>
     <dc:language>$escapedLang</dc:language>
   </metadata>
@@ -754,7 +999,9 @@ $spineXml  </spine>
             append('{')
             append(""""sourceFormat":"txt",""")
             append(""""sourceSha256":${jsonString(source.sourceSha256)},""")
+            append(""""derivedSha256":${jsonString(derivedSha256)},""")
             append(""""charset":${jsonString(charsetName)},""")
+            append(""""charsetOverride":$charsetOverrideApplied,""")
             append(""""originalFileName":${jsonString(displayName ?: "")},""")
             append(""""chapterCount":${chapters.size},""")
             append(""""lineCount":$lineCount""")
