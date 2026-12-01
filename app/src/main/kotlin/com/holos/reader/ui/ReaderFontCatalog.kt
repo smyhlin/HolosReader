@@ -70,6 +70,14 @@ internal object ReaderFontCatalog {
             platformFallback = PlatformFamily.SERIF,
         ),
         FontOption(
+            key = "OPEN_SANS",
+            labelUk = "Open Sans (читабельний без засічок)",
+            labelEn = "Open Sans (Clean Sans)",
+            regularAsset = "fonts/OpenSans-Regular.ttf",
+            boldAsset = "fonts/OpenSans-Bold.ttf",
+            platformFallback = PlatformFamily.SANS,
+        ),
+        FontOption(
             key = "CARLITO",
             labelUk = "Carlito (м’який без засічок)",
             labelEn = "Carlito (Soft Sans)",
