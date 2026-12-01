@@ -249,6 +249,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         offlineWavFile: File? = null,
         requireFocusGrant: Boolean = false,
         remoteCacheBook: Pair<String, Int>? = null,
+        bookLanguage: String? = null,
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
         val startingEndpoint = startingSettings.forNarration()
@@ -601,6 +602,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             flashSr = flashSr,
                                             readyEmotion = pacing,
                                             streamLiveFlashSr = true,
+                                            blockLang = block.lang,
+                                            bookLang = bookLanguage,
                                         ) { chunk ->
                                             val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
                                             speechFrames += output.size.toLong()
@@ -626,6 +629,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                         flashSr = flashSr,
                                         readyEmotion = pacing,
                                         streamLiveFlashSr = true,
+                                        blockLang = block.lang,
+                                        inlineLangSpans = block.langSpans,
+                                        bookLang = bookLanguage,
                                     ) { chunk ->
                                         speechFrames += chunk.size.toLong()
                                         offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)

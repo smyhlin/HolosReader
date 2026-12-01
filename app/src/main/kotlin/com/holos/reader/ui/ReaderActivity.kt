@@ -74,6 +74,8 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.AnnotationExporter
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.ChapterAnnotationResolver
+import com.holos.reader.epub.ChapterAnnotationState
 import com.holos.reader.epub.LocatorResolution
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.PublicationLocatorResolver
@@ -83,7 +85,11 @@ import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubSession
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.holos.reader.epub.EpubNavigationHelper
 import com.holos.reader.epub.EpubStreamingParser
+import com.holos.reader.epub.LandmarkEntry
+import com.holos.reader.epub.ParsedChapter
+import com.holos.reader.epub.PrintPageEntry
 import com.holos.reader.epub.ReaderAccessibilitySemantics
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpanStyle
@@ -191,7 +197,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var book: BookRecord? = null
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
-    private var chapterAnnotationsByBlock: Map<Int, List<BookAnnotation>> = emptyMap()
+    private val chapterAnnotationsState = ChapterAnnotationState()
+    private val annotationRefreshGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var lastTapX: Float = -1f
     private var lastTapY: Float = -1f
     private var hasValidTouchTap: Boolean = false
@@ -229,7 +236,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book ?: return
         val loc = locatorJson?.let { PublicationLocator.fromJson(it) }
         if (loc == null) {
-            loadChapter(fallbackSpine, scrollToBlock = fallbackBlock, autoPlay = false, targetExcerpt = fallbackQuote)
+            navigateWithHistory(fallbackSpine, targetBlock = fallbackBlock, targetExcerpt = fallbackQuote, offerReturnChip = true)
             return
         }
         val spine = db.getAllSpineHrefs(b.id).mapIndexed { idx, href -> SpineItem(idx, "s$idx", href, "application/xhtml+xml") }
@@ -243,26 +250,64 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         when (res) {
             is LocatorResolution.Exact -> {
                 if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
-                loadChapter(res.spineIndex, scrollToBlock = res.blockIndex, autoPlay = false, targetExcerpt = quoteHint)
+                navigateWithHistory(res.spineIndex, targetBlock = res.blockIndex, targetExcerpt = quoteHint, offerReturnChip = true)
             }
             is LocatorResolution.Relocated -> {
                 if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
-                loadChapter(res.spineIndex, scrollToBlock = res.blockIndex, autoPlay = false, targetExcerpt = quoteHint)
+                navigateWithHistory(res.spineIndex, targetBlock = res.blockIndex, targetExcerpt = quoteHint, offerReturnChip = true)
             }
             is LocatorResolution.Ambiguous -> {
                 Toast.makeText(this, tr("Знайдено кілька збігів позиції; відкрито перший.", "Multiple locator matches; jumped to first."), Toast.LENGTH_SHORT).show()
                 val first = res.candidates.firstOrNull()
-                loadChapter(first?.spineIndex ?: fallbackSpine, scrollToBlock = first?.blockIndex ?: fallbackBlock, autoPlay = false, targetExcerpt = quoteHint)
+                navigateWithHistory(first?.spineIndex ?: fallbackSpine, targetBlock = first?.blockIndex ?: fallbackBlock, targetExcerpt = quoteHint, offerReturnChip = true)
             }
             is LocatorResolution.Unresolved -> {
                 Toast.makeText(this, tr("Точну позицію не знайдено; використано резервний блок.", "Exact locator unresolved; using fallback block."), Toast.LENGTH_SHORT).show()
-                loadChapter(fallbackSpine, scrollToBlock = fallbackBlock, autoPlay = false, targetExcerpt = quoteHint)
+                navigateWithHistory(fallbackSpine, targetBlock = fallbackBlock, targetExcerpt = quoteHint, offerReturnChip = true)
             }
         }
     }
     private fun refreshChapterAnnotations() {
         val b = book
-        chapterAnnotationsByBlock = if (b != null) db.listChapterAnnotations(b.id, chapterIndex).groupBy { it.blockIndex } else emptyMap()
+        if (b == null) {
+            chapterAnnotationsState.clear()
+            return
+        }
+        val targetBookId = b.id
+        val targetSha = b.contentSha256
+        val targetSpine = chapterIndex
+        val blocksSnapshot = currentBlocks
+        val expectedChapterGen = chapterLoadGen.get()
+        val refreshGen = annotationRefreshGen.incrementAndGet()
+        bgExecutor.execute {
+            val spine = db.getAllSpineHrefs(targetBookId).mapIndexed { i, h ->
+                SpineItem(i, "s$i", h, "application/xhtml+xml")
+            }
+            val allAnns = db.listAnnotations(targetBookId)
+            val resolved = ChapterAnnotationResolver.resolveForChapter(
+                bookId = targetBookId,
+                contentSha256 = targetSha,
+                spine = spine,
+                targetSpineIndex = targetSpine,
+                blocks = blocksSnapshot,
+                allBookAnnotations = allAnns,
+            )
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val committed = chapterAnnotationsState.tryCommit(
+                    bookId = targetBookId,
+                    spineIndex = targetSpine,
+                    chapterGen = expectedChapterGen,
+                    expectedChapterGen = chapterLoadGen.get(),
+                    refreshGen = refreshGen,
+                    expectedRefreshGen = annotationRefreshGen.get(),
+                    resolved = resolved,
+                )
+                if (committed && ::blocksAdapter.isInitialized) {
+                    blocksAdapter.notifyDataSetChanged()
+                }
+            }
+        }
     }
     private var coverBitmap: Bitmap? = null
     private var chapterIndex: Int = 0
@@ -275,10 +320,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var isUiVisible: Boolean = false
     private lateinit var followAudioChip: TextView
     private var followAudio = true
+    private lateinit var returnNavChip: TextView
+    private var showReturnNavChip = false
+    private var epubPageList: List<PrintPageEntry> = emptyList()
+    private var epubLandmarks: List<LandmarkEntry> = emptyList()
+    private var epubSpine: List<SpineItem> = emptyList()
+    private var currentChapterAnchors: Map<String, Int> = emptyMap()
     private lateinit var bottomDock: LinearLayout
     private lateinit var warmTintView: View
     private var chapterTitle: String = ""
     private var currentBlocks: List<ReaderBlock> = emptyList()
+    private var currentAnchorToBlock: Map<String, Int> = emptyMap()
+    private var footnoteReturnBlockIndex: Int? = null
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -403,6 +456,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         computeBookPageMap(loaded, epubSession!!)
         loadChapter(chapterIndex, scrollToBlock = restoredBlock, autoPlay = false)
         bgExecutor.execute {
+            val navMeta = runCatching {
+                epubSession?.borrowZip { z -> EpubStreamingParser.parsePackage(z, loaded.title) }
+            }.getOrNull()
+            if (navMeta != null) runOnUiThread {
+                if (isFinishing || isDestroyed || book?.id != loaded.id) return@runOnUiThread
+                epubPageList = navMeta.pageList
+                epubLandmarks = navMeta.landmarks
+                epubSpine = navMeta.spine
+                if (::tocSheet.isInitialized) {
+                    tocSheet.updatePublicationNavigation(epubPageList, epubLandmarks, epubSpine)
+                }
+                if (contentCommitted) {
+                    updatePageFooter(viewportBlockIndex, blocksListView.childCount.coerceAtLeast(1))
+                }
+            }
             val bitmap = db.getCoverFile(loaded)?.let { BitmapDecode.decodeFileBounded(it.absolutePath, 720) }
             if (bitmap != null) runOnUiThread {
                 if (isFinishing || isDestroyed || book?.id != loaded.id) return@runOnUiThread
@@ -567,6 +635,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         blocksAdapter = BlocksAdapter()
         blocksListView = ListView(this).apply {
+            tag = "reader_blocks_list"
             divider = null
             dividerHeight = 0
             isVerticalScrollBarEnabled = true
@@ -590,15 +659,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 }
                 override fun onScroll(view: AbsListView?, firstVisibleItem: Int, visibleItemCount: Int, totalItemCount: Int) {
-                    if (contentCommitted && !suppressViewportScroll && scrubberPreview.active == null && totalItemCount > 0 && currentBlocks.isNotEmpty()) {
+                    val fitsInViewport = firstVisibleItem == 0 && visibleItemCount >= totalItemCount && totalItemCount > 0
+                    if (contentCommitted && !suppressViewportScroll && !fitsInViewport && scrubberPreview.active == null && totalItemCount > 0 && currentBlocks.isNotEmpty()) {
                         viewportBlockIndex = firstVisibleItem.coerceIn(0, currentBlocks.lastIndex)
                     }
-                    updatePageFooter(firstVisibleItem, visibleItemCount)
+                    val anchorForFooter = if (suppressViewportScroll || fitsInViewport) viewportBlockIndex else firstVisibleItem
+                    updatePageFooter(anchorForFooter, visibleItemCount)
                 }
             })
         }
 
         footerCounterTv = TextView(this).apply {
+            tag = "reader_footer_counter"
             textSize = 11f
             gravity = Gravity.END
             isClickable = true
@@ -630,6 +702,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     blocksListView.smoothScrollToPositionFromTop(activeBlockIndex, blocksListView.height / 3, 200)
                 }
             }
+        }
+        returnNavChip = TextView(this).apply {
+            tag = "reader_return_nav_chip"
+            text = AppStrings.t(this@ReaderActivity, "↩ Назад", "↩ Back")
+            contentDescription = AppStrings.t(
+                this@ReaderActivity,
+                "Повернутися до попередньої позиції",
+                "Return to previous position",
+            )
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = d(44)
+            setPadding(d(16), 0, d(16), 0)
+            visibility = View.GONE
+            setOnClickListener { moveThroughHistory(undo = true) }
         }
         chapterPullLayout = ChapterPullLayout(this).apply {
             pullEnabled = { contentCommitted && !chapterLoadPending }
@@ -672,6 +760,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = d(8)
+            })
+            addView(returnNavChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                bottomMargin = d(12)
+                rightMargin = d(12)
             })
             addView(scrubberPreviewList, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(scrubberPreviewStatus, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -785,14 +877,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             prefs = prefs,
             onSelectChapter = { entry ->
                 val total = book?.chapterCount ?: 0
-                if (entry.spineIndex !in 0 until total) {
+                if (!EpubNavigationHelper.isValidNavigationTarget(entry.spineIndex, total)) {
                     Toast.makeText(this, AppStrings.t(this, "Розділ недоступний у файлі книги", "Chapter unavailable in EPUB"), Toast.LENGTH_SHORT).show()
                 } else {
-                    loadChapter(
-                        entry.spineIndex,
-                        scrollToBlock = 0,
-                        autoPlay = controller.isPlaying && !controller.isPaused,
+                    navigateWithHistory(
+                        targetChapter = entry.spineIndex,
+                        targetBlock = 0,
                         targetFragment = entry.effectiveFragment(),
+                        offerReturnChip = true,
                     )
                 }
             },
@@ -809,7 +901,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     sessionProvider = { epubSession },
                     onSelectHit = { hit ->
                         activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
-                        loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
+                        navigateWithHistory(hit.spineIndex, targetBlock = hit.blockIndex, targetExcerpt = hit.locator.quote, offerReturnChip = true)
                     },
                 )
             },
@@ -833,6 +925,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     },
                 )
             },
+            onSelectPrintPage = { entry -> navigateToPrintPage(entry) },
+            onSelectLandmark = { entry -> navigateToLandmark(entry) },
+            onJumpStartOfMainContent = { jumpToStartOfMainContent() },
         )
         frameRoot.addView(tocSheet.root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frameRoot)
@@ -919,6 +1014,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         footerCounterTv.setTextColor(p.secondaryText)
         followAudioChip.setTextColor(p.primaryText)
         followAudioChip.background = UiTheme.rounded(p.cardBg, d(22).toFloat(), p.accentBlue, d(1))
+        returnNavChip.setTextColor(p.primaryText)
+        returnNavChip.background = UiTheme.rounded(p.cardBg, d(22).toFloat(), p.accentBlue, d(1))
 
         miniPlayerPill.background = UiTheme.rounded(p.cardBg, d(24).toFloat())
         miniTitleTv.setTextColor(p.primaryText)
@@ -1105,6 +1202,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.takeUnless { it.missingResource }?.blocks
+            val resolvedAnnotations = if (blocks != null) {
+                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+                    SpineItem(i, "s$i", h, "application/xhtml+xml")
+                }
+                val allAnns = db.listAnnotations(b.id)
+                ChapterAnnotationResolver.resolveForChapter(
+                    bookId = b.id,
+                    contentSha256 = b.contentSha256,
+                    spine = spine,
+                    targetSpineIndex = targetChapter,
+                    blocks = blocks,
+                    allBookAnnotations = allAnns,
+                )
+            } else emptyMap()
             val anchorMap = parsedChapter?.anchorToBlock ?: emptyMap()
             val suffixChars = LongArray((blocks?.size ?: 0) + 1)
             if (blocks != null) {
@@ -1133,9 +1244,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 followAudio = true
                 updateFollowAudioChip()
                 chapterIndex = targetChapter
-                refreshChapterAnnotations()
+                val commitRefreshGen = annotationRefreshGen.incrementAndGet()
+                chapterAnnotationsState.tryCommit(
+                    bookId = b.id,
+                    spineIndex = targetChapter,
+                    chapterGen = loadGen,
+                    expectedChapterGen = chapterLoadGen.get(),
+                    refreshGen = commitRefreshGen,
+                    expectedRefreshGen = commitRefreshGen,
+                    resolved = resolvedAnnotations,
+                )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentAnchorToBlock = anchorMap
+                currentChapterAnchors = anchorMap
+                footnoteReturnBlockIndex = null
                 remainingChapterChars = suffixChars
                 chapterTimeline = com.holos.reader.tts.ChapterTimeline(blocks)
                 currentChapterIsLinear = spineItem.linear
@@ -1163,12 +1286,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 miniChapterTv.text = chapterTitle
                 chapterProgressBar.progress = (((chapterIndex + 1) * 100) / b.chapterCount.coerceAtLeast(1)).coerceIn(0, 100)
 
-                val fragmentBlock = if (!targetFragment.isNullOrBlank()) {
-                    anchorMap[targetFragment]
-                        ?: anchorMap.entries.firstOrNull { it.key.equals(targetFragment, ignoreCase = true) }?.value
-                        ?: blocks.indexOfFirst { it.anchorId == targetFragment }.takeIf { it >= 0 }
-                        ?: blocks.indexOfFirst { it.anchorId.equals(targetFragment, ignoreCase = true) }.takeIf { it >= 0 }
-                } else null
+                val fragmentBlock = EpubNavigationHelper.resolveFragmentBlock(
+                    ParsedChapter(blocks, anchorMap),
+                    targetFragment,
+                )
                 val resolvedBlock = when {
                     fragmentBlock != null -> fragmentBlock
                     targetFraction != null && blocks.isNotEmpty() ->
@@ -1203,13 +1324,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 suppressViewportScroll = true
                 blocksAdapter.notifyDataSetChanged()
                 if (resolvedBlock in blocks.indices) {
-                    blocksListView.setSelection(resolvedBlock)
+                    blocksListView.setSelectionFromTop(resolvedBlock, -blocksListView.paddingTop)
                 }
                 blocksListView.post { suppressViewportScroll = false }
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 updateBookmarkIcon()
                 onCommitted?.invoke()
+                updateReturnNavChip()
                 refreshBookScrubberUi()
                 if (audioSheet.isVisible()) {
                     audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
@@ -1478,6 +1600,74 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun findTappedLink(
+        tv: TextView,
+        block: ReaderBlock,
+        localX: Float,
+        localY: Float,
+    ): com.holos.reader.epub.InlineLink? {
+        if (block.links.isEmpty()) return null
+        val layout = tv.layout ?: return null
+        if (localX < 0f || localY < 0f) return null
+        val x = (localX - tv.totalPaddingLeft + tv.scrollX).coerceAtLeast(0f)
+        val y = (localY - tv.totalPaddingTop + tv.scrollY).toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(y)
+        val offset = layout.getOffsetForHorizontal(line, x)
+        return block.links.firstOrNull { offset in (it.start - 2)..(it.end + 2) }
+    }
+
+    private fun resolveInternalFragmentBlock(href: String): Int? {
+        val frag = href.substringAfter('#', "").trim()
+        if (frag.isEmpty()) return null
+        return currentAnchorToBlock[frag]
+            ?: currentAnchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
+            ?: currentBlocks.indexOfFirst { it.anchorId.equals(frag, ignoreCase = true) }.takeIf { it >= 0 }
+    }
+
+    private fun jumpToBlockWithPulse(targetIdx: Int) {
+        if (targetIdx !in currentBlocks.indices) return
+        pulseBlockIndex = targetIdx
+        pulseUntilMs = SystemClock.elapsedRealtime() + 2_200L
+        blocksAdapter.notifyDataSetChanged()
+        blocksListView.post {
+            blocksListView.setSelectionFromTop(targetIdx, d(24))
+        }
+        readerUiHandler.postDelayed({
+            if (pulseBlockIndex == targetIdx) {
+                pulseBlockIndex = -1
+                blocksAdapter.notifyDataSetChanged()
+            }
+        }, 2_250L)
+    }
+
+    private fun handleInlineLinkTap(link: com.holos.reader.epub.InlineLink, sourceBlockPosition: Int) {
+        val targetIdx = resolveInternalFragmentBlock(link.href)
+        if (link.isNoteRef) {
+            if (targetIdx == null) {
+                Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
+                return
+            }
+            val noteText = currentBlocks.getOrNull(targetIdx)?.text.orEmpty()
+            AlertDialog.Builder(this)
+                .setTitle(tr("Примітка", "Footnote"))
+                .setMessage(noteText)
+                .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                    footnoteReturnBlockIndex = sourceBlockPosition
+                    jumpToBlockWithPulse(targetIdx)
+                }
+                .setNegativeButton(tr("Закрити", "Close"), null)
+                .show()
+            return
+        }
+        val jumpTarget = targetIdx ?: if (link.isBacklink) footnoteReturnBlockIndex else null
+        if (jumpTarget != null) {
+            if (link.isBacklink) footnoteReturnBlockIndex = null
+            jumpToBlockWithPulse(jumpTarget)
+        } else {
+            Toast.makeText(this, tr("Посилання не знайдено", "Link target not found"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun buildBlockSpannable(
         block: ReaderBlock,
         position: Int,
@@ -1502,6 +1692,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (sp.style == SpanStyle.SUP || sp.style == SpanStyle.SUB) {
                 ssb.setSpan(RelativeSizeSpan(0.75f), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+        }
+        for (lk in block.links) {
+            val s = lk.start.coerceIn(0, ssb.length)
+            val e = lk.end.coerceIn(s, ssb.length)
+            if (e <= s) continue
+            ssb.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.setSpan(ForegroundColorSpan(p.accentBlue), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         if (prefs.bionicReading && block.type != BlockType.TABLE_ROW) {
             BionicTextHelper.applyBionic(ssb)
@@ -2091,6 +2288,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val fontSize = prefs.fontSizeSp
 
             if (block.type == BlockType.HR) {
+                tv.setAnnotationHighlights(emptyList())
                 tv.setParagraphHighlight(false)
                 tv.clearWordHighlight()
                 tv.text = "•  •  •"
@@ -2109,8 +2307,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
             // Render rich inline spans + Bionic Reading + silky rounded-pill word & soft card highlight
             tv.text = buildBlockSpannable(block, position, p, highlight = !preview)
-            if (!preview) applyBlockHighlightToView(tv, position, p)
+            if (!preview) {
+                applyBlockHighlightToView(tv, position, p)
+            } else {
+                tv.setAnnotationHighlights(emptyList())
+                tv.setParagraphHighlight(false)
+                tv.clearWordHighlight()
+            }
             tv.setTextColor(if (block.type == BlockType.CAPTION || block.type == BlockType.FOOTNOTE) p.secondaryText else p.primaryText)
+            tv.textDirection = when (block.dir) {
+                com.holos.reader.epub.TextDirectionHint.RTL -> View.TEXT_DIRECTION_RTL
+                com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
+                else -> View.TEXT_DIRECTION_FIRST_STRONG
+            }
             tv.gravity = if (block.type == BlockType.HEADING_1 || block.type == BlockType.CAPTION) Gravity.CENTER_HORIZONTAL else Gravity.START
             tv.background = if (block.type == BlockType.TABLE_ROW) UiTheme.rounded(p.cardBg, d(8).toFloat()) else null
             if (!preview) paintContinuePulse(tv, position, keepBackground = block.type == BlockType.TABLE_ROW)
@@ -2138,8 +2347,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
                 BlockType.TABLE_ROW -> {
                     tv.textSize = fontSize - 2f
-                    tv.typeface = Typeface.MONOSPACE
+                    tv.typeface = if (block.isTableHeader) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
                     tv.setPadding(d(10), d(6), d(10), d(6))
+                }
+                BlockType.LIST_ITEM -> {
+                    tv.textSize = fontSize
+                    tv.typeface = tf
+                    val indent = d(8 + block.listDepth.coerceIn(0, 4) * 16)
+                    tv.setPadding(indent, d(prefs.paragraphMarginDp), d(8), d(prefs.paragraphMarginDp))
                 }
                 BlockType.CAPTION, BlockType.FOOTNOTE -> {
                     tv.textSize = fontSize - 3f
@@ -2155,8 +2370,35 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
 
             if (!preview) {
-                tv.setOnTouchListener { _, ev -> when (ev.actionMasked) { android.view.MotionEvent.ACTION_DOWN -> { val loc = IntArray(2); blocksListView.getLocationOnScreen(loc); lastTapX = ev.rawX - loc[0]; lastTapY = ev.rawY - loc[1]; hasValidTouchTap = true }; android.view.MotionEvent.ACTION_CANCEL -> { hasValidTouchTap = false } }; false }
-                tv.setOnClickListener { handleReaderTap() }
+                var localTapX = -1f
+                var localTapY = -1f
+                tv.setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            val loc = IntArray(2)
+                            blocksListView.getLocationOnScreen(loc)
+                            lastTapX = ev.rawX - loc[0]
+                            lastTapY = ev.rawY - loc[1]
+                            localTapX = ev.x
+                            localTapY = ev.y
+                            hasValidTouchTap = true
+                        }
+                        android.view.MotionEvent.ACTION_CANCEL -> {
+                            hasValidTouchTap = false
+                            localTapX = -1f
+                            localTapY = -1f
+                        }
+                    }
+                    false
+                }
+                tv.setOnClickListener {
+                    val tappedLink = findTappedLink(tv, block, localTapX, localTapY)
+                    if (tappedLink != null) {
+                        handleInlineLinkTap(tappedLink, position)
+                    } else {
+                        handleReaderTap()
+                    }
+                }
                 tv.setOnLongClickListener {
                     val b = book
                     if (b == null || block.text.isBlank()) {
@@ -2203,6 +2445,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun openTocSheet(tab: Int) {
         val b = book ?: return
+        tocSheet.updatePublicationNavigation(epubPageList, epubLandmarks, epubSpine)
         tocSheet.show(b, coverBitmap, chapterIndex, initialTab = tab)
     }
 
@@ -2603,11 +2846,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book; val blk = currentBlocks.getOrNull(position)
         val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
         if (b != null && blk != null) {
-            for (ann in chapterAnnotationsByBlock[blk.index].orEmpty()) {
-                if (ann.spineIndex != chapterIndex) continue
-                if (true) {
-                    spans.add(HighlightTextView.AnnotationSpanHighlight(ann.startOffset, ann.endOffset, ann.color().fillArgb))
-                }
+            for (resolved in chapterAnnotationsState.spansForBlock(b.id, chapterIndex, blk.index)) {
+                spans.add(
+                    HighlightTextView.AnnotationSpanHighlight(
+                        resolved.startOffset,
+                        resolved.endOffset,
+                        resolved.annotation.color().fillArgb,
+                    ),
+                )
             }
             val sh = activeSearchHit
             if (sh != null && sh.first == chapterIndex && sh.second == blk.index) {
@@ -2693,24 +2939,46 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         currentChapterTotalPages = ((totalBlocks + pageSize - 1) / pageSize).coerceAtLeast(1)
         currentChapterPage = ((firstVisibleItem / pageSize) + 1).coerceIn(1, currentChapterTotalPages)
         val globalPage = currentGlobalPageIndex()
-        var footer = "$globalPage / $totalBookPages"
+        val en = AppStrings.isEnglish(this)
+        var timeBit: String? = null
         if (prefs.showChapterTimeLeft && currentBlocks.isNotEmpty()) {
             val from = firstVisibleItem.coerceIn(0, currentBlocks.lastIndex)
             val chars = remainingChapterChars.getOrElse(from) { 0L }
             if (chars > 0L) {
                 val minutes = (chars / 5.0) / (160.0 * prefs.speechSpeed.toDouble().coerceIn(0.5, 2.5))
-                val timeBit = if (minutes < 1.0) {
+                timeBit = if (minutes < 1.0) {
                     AppStrings.t(this, "<1 хв", "<1 min")
                 } else {
                     val n = minutes.roundToInt().coerceAtLeast(1)
                     AppStrings.t(this, "~$n хв", "~$n min")
                 }
-                footer = "$footer · $timeBit"
             }
         }
+        val indicator = EpubNavigationHelper.resolvePageIndicator(
+            pageList = epubPageList,
+            spineIndex = chapterIndex,
+            blockIndex = firstVisibleItem.coerceAtLeast(0),
+            chapter = ParsedChapter(currentBlocks, currentChapterAnchors),
+            approxPage = globalPage,
+            approxTotalPages = totalBookPages,
+        )
+        val (footer, footerA11y) = EpubNavigationHelper.formatFooterLabel(
+            indicator = indicator,
+            approxPage = globalPage,
+            approxTotalPages = totalBookPages,
+            timeLeftText = timeBit,
+            en = en,
+        )
         if (footerCounterTv.text.toString() != footer) footerCounterTv.text = footer
+        if (footerCounterTv.contentDescription?.toString() != footerA11y) {
+            footerCounterTv.contentDescription = footerA11y
+        }
         if (::bookScrubberBar.isInitialized && bookScrubberBar.visibility == View.VISIBLE && scrubberPreview.active == null) {
             scrubberCounterTv.text = "$globalPage / $totalBookPages"
+            scrubberCounterTv.contentDescription = EpubNavigationHelper.PageIndicator.Approximate(
+                globalPage,
+                totalBookPages.coerceAtLeast(1),
+            ).formatAccessibilityDescription(en)
             bookScrubberView.setPosition(globalPage - 1, totalBookPages)
         }
     }
@@ -2722,22 +2990,161 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         closeAllBottomPanels(except = if (show) bookScrubberBar else null)
     }
 
+    private fun updateReturnNavChip() {
+        if (!::returnNavChip.isInitialized) return
+        val visible = showReturnNavChip && navigationHistory.canUndo && contentCommitted
+        returnNavChip.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private fun moveThroughHistory(undo: Boolean) {
+        if (!contentCommitted || chapterLoadPending) return
+        val origin = chapterIndex to viewportBlockIndex
+        val move = if (undo) navigationHistory.undo(origin) else navigationHistory.redo(origin)
+        if (move != null) {
+            if (move.destination.first == chapterIndex && currentBlocks.isNotEmpty()) {
+                val blk = move.destination.second.coerceIn(0, currentBlocks.lastIndex)
+                navigationHistory.commit(move)
+                if (undo && !navigationHistory.canUndo) showReturnNavChip = false
+                viewportBlockIndex = blk
+                suppressViewportScroll = true
+                blocksListView.setSelectionFromTop(blk, -blocksListView.paddingTop)
+                blocksListView.post { suppressViewportScroll = false }
+                saveProgress(blk, com.holos.reader.tts.ProgressEvent.NAVIGATION)
+                if (controller.isPlaying && !controller.isPaused) {
+                    startPlaybackAt(blk)
+                } else {
+                    activeBlockIndex = blk
+                    blocksAdapter.notifyDataSetChanged()
+                }
+                updatePageFooter(blk, blocksListView.childCount.coerceAtLeast(1))
+                updateReturnNavChip()
+                refreshBookScrubberUi()
+            } else {
+                loadChapter(
+                    move.destination.first,
+                    scrollToBlock = move.destination.second,
+                    autoPlay = controller.isPlaying && !controller.isPaused,
+                    onCommitted = {
+                        navigationHistory.commit(move)
+                        if (undo && !navigationHistory.canUndo) showReturnNavChip = false
+                        updateReturnNavChip()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun navigateToPrintPage(entry: PrintPageEntry) {
+        val total = book?.chapterCount ?: 0
+        if (!EpubNavigationHelper.isValidNavigationTarget(entry.spineIndex, total)) {
+            Toast.makeText(
+                this,
+                AppStrings.t(this, "Друкована сторінка недоступна у файлі книги", "Printed page unavailable in EPUB"),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        navigateWithHistory(
+            targetChapter = entry.spineIndex,
+            targetBlock = 0,
+            targetFragment = entry.fragment,
+            offerReturnChip = true,
+        )
+    }
+
+    private fun navigateToLandmark(entry: LandmarkEntry) {
+        val total = book?.chapterCount ?: 0
+        if (!EpubNavigationHelper.isValidNavigationTarget(entry.spineIndex, total)) {
+            Toast.makeText(
+                this,
+                AppStrings.t(this, "Орієнтир недоступний у файлі книги", "Landmark unavailable in EPUB"),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        navigateWithHistory(
+            targetChapter = entry.spineIndex,
+            targetBlock = 0,
+            targetFragment = entry.fragment,
+            offerReturnChip = true,
+        )
+    }
+
+    private fun jumpToStartOfMainContent() {
+        val total = book?.chapterCount ?: 0
+        val target = EpubNavigationHelper.resolveStartOfMainContent(epubLandmarks, epubSpine)
+        if (target == null || !EpubNavigationHelper.isValidNavigationTarget(target.first, total)) {
+            Toast.makeText(
+                this,
+                AppStrings.t(this, "Початок основного тексту недоступний", "Start of main content unavailable"),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        navigateWithHistory(
+            targetChapter = target.first,
+            targetBlock = 0,
+            targetFragment = target.second,
+            offerReturnChip = true,
+        )
+    }
+
     private fun navigateWithHistory(
         targetChapter: Int,
         targetBlock: Int = 0,
         targetFraction: Float? = null,
+        targetFragment: String? = null,
+        targetExcerpt: String? = null,
         origin: Pair<Int, Int>? = null,
+        offerReturnChip: Boolean = false,
     ) {
         val total = book?.chapterCount ?: return
         val clamped = targetChapter.coerceIn(0, (total - 1).coerceAtLeast(0))
         val previous = origin ?: (chapterIndex to viewportBlockIndex)
+        if (clamped == chapterIndex && contentCommitted && !chapterLoadPending && currentBlocks.isNotEmpty() && targetFraction == null) {
+            val fragmentBlock = EpubNavigationHelper.resolveFragmentBlock(
+                ParsedChapter(currentBlocks, currentChapterAnchors),
+                targetFragment,
+            )
+            val resolvedBlock = when {
+                fragmentBlock != null -> fragmentBlock
+                !targetExcerpt.isNullOrBlank() ->
+                    com.holos.reader.epub.BookmarkRemapper.remapBlockIndex(currentBlocks, targetBlock, targetExcerpt)
+                else -> targetBlock
+            }.coerceIn(0, currentBlocks.lastIndex)
+            if (previous != (chapterIndex to resolvedBlock)) {
+                navigationHistory.record(previous)
+                if (offerReturnChip) showReturnNavChip = true
+            }
+            viewportBlockIndex = resolvedBlock
+            suppressViewportScroll = true
+            blocksListView.setSelectionFromTop(resolvedBlock, -blocksListView.paddingTop)
+            blocksListView.post { suppressViewportScroll = false }
+            saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
+            if (controller.isPlaying && !controller.isPaused) {
+                startPlaybackAt(resolvedBlock)
+            } else {
+                activeBlockIndex = resolvedBlock
+                blocksAdapter.notifyDataSetChanged()
+            }
+            updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
+            updateReturnNavChip()
+            refreshBookScrubberUi()
+            return
+        }
         loadChapter(
             clamped,
             scrollToBlock = targetBlock,
             autoPlay = controller.isPlaying && !controller.isPaused,
             targetFraction = targetFraction,
+            targetFragment = targetFragment,
+            targetExcerpt = targetExcerpt,
             onCommitted = {
-                if (previous != (chapterIndex to viewportBlockIndex)) navigationHistory.record(previous)
+                if (previous != (chapterIndex to viewportBlockIndex)) {
+                    navigationHistory.record(previous)
+                    if (offerReturnChip) showReturnNavChip = true
+                }
+                updateReturnNavChip()
             },
         )
     }
@@ -2881,7 +3288,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         bookScrubberView = BookScrubberView(this).apply {
-            contentDescription = tr("Позиція в книзі", "Book position")
+            contentDescription = tr("Приблизна позиція в книзі", "Approximate book position")
             onDragStarted = {
                 val allowed = contentCommitted && !chapterLoadPending
                 if (allowed) {
@@ -2913,19 +3320,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 book?.let { db.findNextLinearChapter(it.id, chapterIndex, -1) }?.let {
                     navigateWithHistory(it, 0, targetFraction = 1f)
                 }
-            }
-        }
-        fun moveThroughHistory(undo: Boolean) {
-            if (!contentCommitted || chapterLoadPending) return
-            val origin = chapterIndex to viewportBlockIndex
-            val move = if (undo) navigationHistory.undo(origin) else navigationHistory.redo(origin)
-            if (move != null) {
-                loadChapter(
-                    move.destination.first,
-                    scrollToBlock = move.destination.second,
-                    autoPlay = controller.isPlaying && !controller.isPaused,
-                    onCommitted = { navigationHistory.commit(move) },
-                )
             }
         }
         scrubUndoBtn = UiTheme.iconView(this, R.drawable.ic_undo, padDp = 8, tagName = "scrub_undo") {

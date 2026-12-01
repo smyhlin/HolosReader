@@ -2,6 +2,7 @@ package com.holos.reader.epub
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import com.holos.reader.util.BoundedJson
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,6 +49,206 @@ data class BookAnnotation(
     fun locator(): PublicationLocator? = PublicationLocator.fromJson(locatorJson)
 }
 
+data class ResolvedChapterAnnotation(
+    val annotation: BookAnnotation,
+    val blockIndex: Int,
+    val startOffset: Int,
+    val endOffset: Int,
+    val relocated: Boolean = false,
+    val resolutionReason: String? = null,
+)
+
+enum class AnnotationResolutionKind {
+    EXACT,
+    RELOCATED,
+    AMBIGUOUS,
+    UNRESOLVED,
+}
+
+data class AnnotationAnchorStatus(
+    val annotation: BookAnnotation,
+    val kind: AnnotationResolutionKind,
+    val resolvedSpineIndex: Int?,
+    val resolvedBlockIndex: Int?,
+    val startOffset: Int,
+    val endOffset: Int,
+    val reason: String? = null,
+)
+
+/**
+ * Resolves persisted book annotations onto a chapter's parsed blocks using revision-safe
+ * [PublicationLocator]s so shifted editions re-anchor accurately and unresolved annotations
+ * never paint bogus spans on unrelated paragraphs.
+ */
+object ChapterAnnotationResolver {
+
+    fun resolveForChapter(
+        bookId: String,
+        contentSha256: String?,
+        spine: List<SpineItem>,
+        targetSpineIndex: Int,
+        blocks: List<ReaderBlock>,
+        allBookAnnotations: List<BookAnnotation>,
+    ): Map<Int, List<ResolvedChapterAnnotation>> {
+        if (blocks.isEmpty() || allBookAnnotations.isEmpty()) return emptyMap()
+        val targetHref = spine.getOrNull(targetSpineIndex)?.href
+        val out = LinkedHashMap<Int, MutableList<ResolvedChapterAnnotation>>()
+
+        for (ann in allBookAnnotations) {
+            val loc = ann.locator()
+            if (loc != null) {
+                val relevantChapter = ann.spineIndex == targetSpineIndex ||
+                    (!targetHref.isNullOrEmpty() && loc.spineHref == targetHref)
+                if (!relevantChapter) continue
+                val res = PublicationLocatorResolver.resolve(
+                    locator = loc,
+                    currentPublicationId = bookId,
+                    currentContentSha256 = contentSha256,
+                    spine = spine,
+                    chapterBlocksProvider = { idx -> if (idx == targetSpineIndex) blocks else emptyList() },
+                )
+                when (res) {
+                    is LocatorResolution.Exact -> if (res.spineIndex == targetSpineIndex && res.endOffset > res.startOffset) {
+                        out.getOrPut(res.blockIndex) { ArrayList() }.add(
+                            ResolvedChapterAnnotation(ann, res.blockIndex, res.startOffset, res.endOffset, relocated = false),
+                        )
+                    }
+                    is LocatorResolution.Relocated -> if (res.spineIndex == targetSpineIndex && res.endOffset > res.startOffset) {
+                        out.getOrPut(res.blockIndex) { ArrayList() }.add(
+                            ResolvedChapterAnnotation(ann, res.blockIndex, res.startOffset, res.endOffset, relocated = true, resolutionReason = res.reason),
+                        )
+                    }
+                    is LocatorResolution.Ambiguous, is LocatorResolution.Unresolved -> {
+                        // Keep unresolved/ambiguous annotations visible in AnnotationsDialog with
+                        // their original quote & context rather than painting on a wrong block.
+                    }
+                }
+            } else if (ann.spineIndex == targetSpineIndex) {
+                val block = blocks.firstOrNull { it.index == ann.blockIndex } ?: continue
+                val text = block.text
+                if (text.isEmpty()) continue
+                val safeStart = PublicationLocatorResolver.clampToSafeUtf16Boundary(text, ann.startOffset, expandForward = false)
+                val safeEnd = PublicationLocatorResolver.clampToSafeUtf16Boundary(text, ann.endOffset, expandForward = true)
+                if (ann.quote.isBlank()) {
+                    if (safeEnd > safeStart) {
+                        out.getOrPut(block.index) { ArrayList() }.add(
+                            ResolvedChapterAnnotation(ann, block.index, safeStart, safeEnd, relocated = false),
+                        )
+                    }
+                } else if (safeEnd > safeStart && text.substring(safeStart, safeEnd) == ann.quote) {
+                    out.getOrPut(block.index) { ArrayList() }.add(
+                        ResolvedChapterAnnotation(ann, block.index, safeStart, safeEnd, relocated = false),
+                    )
+                } else {
+                    val found = text.indexOf(ann.quote)
+                    if (found >= 0) {
+                        out.getOrPut(block.index) { ArrayList() }.add(
+                            ResolvedChapterAnnotation(ann, block.index, found, found + ann.quote.length, relocated = true, resolutionReason = "legacy_quote_relocated"),
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fun inspectBookAnnotations(
+        bookId: String,
+        contentSha256: String?,
+        spine: List<SpineItem>,
+        allBookAnnotations: List<BookAnnotation>,
+        chapterBlocksProvider: (Int) -> List<ReaderBlock>,
+    ): List<AnnotationAnchorStatus> {
+        val blockCache = HashMap<Int, List<ReaderBlock>>()
+        fun blocksFor(idx: Int): List<ReaderBlock> = blockCache.getOrPut(idx) { chapterBlocksProvider(idx) }
+        return allBookAnnotations.map { ann ->
+            val loc = ann.locator()
+            if (loc != null) {
+                when (val res = PublicationLocatorResolver.resolve(loc, bookId, contentSha256, spine, ::blocksFor)) {
+                    is LocatorResolution.Exact -> AnnotationAnchorStatus(
+                        ann, AnnotationResolutionKind.EXACT, res.spineIndex, res.blockIndex, res.startOffset, res.endOffset,
+                    )
+                    is LocatorResolution.Relocated -> AnnotationAnchorStatus(
+                        ann, AnnotationResolutionKind.RELOCATED, res.spineIndex, res.blockIndex, res.startOffset, res.endOffset, res.reason,
+                    )
+                    is LocatorResolution.Ambiguous -> {
+                        val first = res.candidates.firstOrNull()
+                        AnnotationAnchorStatus(
+                            ann, AnnotationResolutionKind.AMBIGUOUS, first?.spineIndex, first?.blockIndex,
+                            first?.startOffset ?: ann.startOffset, first?.endOffset ?: ann.endOffset, "ambiguous_${res.candidates.size}",
+                        )
+                    }
+                    is LocatorResolution.Unresolved -> AnnotationAnchorStatus(
+                        ann, AnnotationResolutionKind.UNRESOLVED, null, null, ann.startOffset, ann.endOffset, res.reason,
+                    )
+                }
+            } else {
+                val blocks = blocksFor(ann.spineIndex)
+                val block = blocks.firstOrNull { it.index == ann.blockIndex }
+                if (block != null && (ann.quote.isBlank() || block.text.contains(ann.quote))) {
+                    AnnotationAnchorStatus(
+                        ann, AnnotationResolutionKind.EXACT, ann.spineIndex, ann.blockIndex, ann.startOffset, ann.endOffset,
+                    )
+                } else {
+                    AnnotationAnchorStatus(
+                        ann, AnnotationResolutionKind.UNRESOLVED, null, null, ann.startOffset, ann.endOffset, "legacy_missing",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Generation-bound chapter annotation state (#215).
+ * Ensures rapid chapter switches and stale background loads never paint another chapter's
+ * annotations onto a recycled or same-index block (e.g. Chapter A/block 0 -> Chapter B/block 0 -> cold A/block 0).
+ */
+class ChapterAnnotationState {
+    private val lock = Any()
+    private var committedBookId: String? = null
+    private var committedSpineIndex: Int = -1
+    private var committedChapterGen: Long = -1L
+    private var committedRefreshGen: Long = -1L
+    private var resolvedByBlock: Map<Int, List<ResolvedChapterAnnotation>> = emptyMap()
+
+    fun tryCommit(
+        bookId: String,
+        spineIndex: Int,
+        chapterGen: Long,
+        expectedChapterGen: Long,
+        refreshGen: Long = 0L,
+        expectedRefreshGen: Long = refreshGen,
+        resolved: Map<Int, List<ResolvedChapterAnnotation>>,
+    ): Boolean = synchronized(lock) {
+        if (chapterGen != expectedChapterGen) return false
+        if (refreshGen != expectedRefreshGen) return false
+        if (chapterGen < committedChapterGen) return false
+        if (chapterGen == committedChapterGen && refreshGen < committedRefreshGen) return false
+        committedBookId = bookId
+        committedSpineIndex = spineIndex
+        committedChapterGen = chapterGen
+        committedRefreshGen = refreshGen
+        resolvedByBlock = resolved
+        true
+    }
+
+    fun spansForBlock(bookId: String?, spineIndex: Int, blockIndex: Int): List<ResolvedChapterAnnotation> = synchronized(lock) {
+        if (bookId == null || bookId != committedBookId || spineIndex != committedSpineIndex) {
+            return emptyList()
+        }
+        resolvedByBlock[blockIndex].orEmpty()
+    }
+
+    fun currentChapterKey(): Pair<String?, Int> = synchronized(lock) { committedBookId to committedSpineIndex }
+
+    fun clear() = synchronized(lock) {
+        committedBookId = null
+        committedSpineIndex = -1
+        resolvedByBlock = emptyMap()
+    }
+}
+
 object AnnotationStore {
     fun createTables(db: SQLiteDatabase) {
         db.execSQL("""
@@ -72,6 +273,8 @@ object AnnotationStore {
 
     fun insert(db: SQLiteDatabase, ann: BookAnnotation): Long {
         val now = System.currentTimeMillis()
+        val created = ann.createdAtMs.takeIf { it > 0L } ?: now
+        val updated = ann.updatedAtMs.takeIf { it > 0L } ?: created
         return db.insert("annotations", null, ContentValues().apply {
             put("book_id", ann.bookId)
             put("kind", ann.kind.code)
@@ -83,23 +286,30 @@ object AnnotationStore {
             put("start_offset", ann.startOffset)
             put("end_offset", ann.endOffset)
             if (ann.locatorJson != null) put("locator_json", ann.locatorJson)
-            put("created_at", ann.createdAtMs.takeIf { it > 0L } ?: now)
-            put("updated_at", now)
+            put("created_at", created)
+            put("updated_at", updated)
         })
     }
 
-    fun update(db: SQLiteDatabase, id: Long, colorHex: String, noteText: String) {
+    fun update(db: SQLiteDatabase, id: Long, colorHex: String, noteText: String, updatedAtMs: Long = System.currentTimeMillis()) {
         val kind = if (noteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
         db.update("annotations", ContentValues().apply {
             put("kind", kind.code)
             put("color_hex", colorHex)
             put("note_text", noteText)
-            put("updated_at", System.currentTimeMillis())
+            put("updated_at", updatedAtMs)
         }, "id=?", arrayOf(id.toString()))
     }
 
     fun delete(db: SQLiteDatabase, id: Long) { db.delete("annotations", "id=?", arrayOf(id.toString())) }
     fun clearForBook(db: SQLiteDatabase, bookId: String) { db.delete("annotations", "book_id=?", arrayOf(bookId)) }
+
+    fun listAll(db: SQLiteDatabase): List<BookAnnotation> = query(
+        db,
+        "SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at " +
+            "FROM annotations ORDER BY book_id ASC, spine_idx ASC, block_idx ASC, start_offset ASC, created_at ASC",
+        emptyArray(),
+    )
 
     fun listForBook(db: SQLiteDatabase, bookId: String): List<BookAnnotation> = query(
         db,
@@ -130,6 +340,14 @@ object AnnotationStore {
     }
 }
 
+data class ExportedAnnotationsBundle(
+    val schemaVersion: Int,
+    val bookTitle: String,
+    val bookAuthor: String,
+    val contentSha256: String?,
+    val annotations: List<BookAnnotation>,
+)
+
 object AnnotationExporter {
     const val JSON_SCHEMA_VERSION = 1
 
@@ -137,6 +355,17 @@ object AnnotationExporter {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
         fmt.timeZone = TimeZone.getTimeZone("UTC")
         return fmt.format(Date(ms))
+    }
+
+    private fun parseIsoUtc(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        return try {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            fmt.parse(raw)?.time ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     fun toMarkdown(bookTitle: String, bookAuthor: String, annotations: List<BookAnnotation>, chapterTitles: Map<Int, String> = emptyMap()): String = buildString {
@@ -154,12 +383,17 @@ object AnnotationExporter {
         }
     }
 
+    /**
+     * Exports portable versioned JSON (`schemaVersion = 1`) with W3C Web Annotation selectors
+     * (`TextQuoteSelector` and `TextPositionSelector`) alongside the revision-safe [PublicationLocator].
+     */
     fun toVersionedJson(bookTitle: String, bookAuthor: String, contentSha256: String?, annotations: List<BookAnnotation>): String = buildString {
         append("{\n  \"schemaVersion\": ").append(JSON_SCHEMA_VERSION).append(",\n")
         append("  \"book\": {\n    \"title\": ").append(jStr(bookTitle)).append(",\n    \"author\": ").append(jStr(bookAuthor))
         if (!contentSha256.isNullOrBlank()) append(",\n    \"contentSha256\": ").append(jStr(contentSha256))
         append("\n  },\n  \"annotations\": [")
         annotations.forEachIndexed { idx, ann ->
+            val loc = ann.locator()
             if (idx > 0) append(',')
             append("\n    {\n      \"kind\": ").append(jStr(ann.kind.code))
             append(",\n      \"color\": ").append(jStr(ann.colorHex))
@@ -171,11 +405,84 @@ object AnnotationExporter {
             append(",\n      \"endOffset\": ").append(ann.endOffset)
             append(",\n      \"createdAt\": ").append(jStr(isoUtc(ann.createdAtMs)))
             append(",\n      \"updatedAt\": ").append(jStr(isoUtc(ann.updatedAtMs)))
+            append(",\n      \"selectors\": {")
+            append("\n        \"textQuote\": { \"type\": \"TextQuoteSelector\", \"exact\": ").append(jStr(ann.quote))
+            loc?.prefixContext?.takeIf { it.isNotEmpty() }?.let { append(", \"prefix\": ").append(jStr(it)) }
+            loc?.suffixContext?.takeIf { it.isNotEmpty() }?.let { append(", \"suffix\": ").append(jStr(it)) }
+            append(" },")
+            append("\n        \"textPosition\": { \"type\": \"TextPositionSelector\", \"start\": ").append(ann.startOffset)
+            append(", \"end\": ").append(ann.endOffset).append(" }")
+            append("\n      }")
             if (!ann.locatorJson.isNullOrBlank()) append(",\n      \"locator\": ").append(ann.locatorJson)
             append("\n    }")
         }
         if (annotations.isNotEmpty()) append("\n  ")
         append("]\n}\n")
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun fromVersionedJson(rawJson: String, targetBookId: String): ExportedAnnotationsBundle {
+        val root = BoundedJson(rawJson).read()
+        val version = (root["schemaVersion"] as? Number)?.toInt()
+            ?: throw IllegalArgumentException("Missing schemaVersion")
+        require(version == JSON_SCHEMA_VERSION) { "Unsupported annotation schemaVersion: $version" }
+        val bookObj = root["book"] as? Map<String, Any?> ?: emptyMap()
+        val title = (bookObj["title"] as? String).orEmpty()
+        val author = (bookObj["author"] as? String).orEmpty()
+        val sha = (bookObj["contentSha256"] as? String)?.takeIf { it.isNotBlank() }
+        val rawList = root["annotations"] as? List<Any?> ?: emptyList()
+        val out = ArrayList<BookAnnotation>(rawList.size)
+        for (item in rawList) {
+            val map = item as? Map<String, Any?> ?: continue
+            val quote = (map["quote"] as? String).orEmpty()
+            val note = (map["note"] as? String).orEmpty()
+            val kind = AnnotationKind.fromCode(map["kind"] as? String)
+            val color = AnnotationColor.fromHex(map["color"] as? String).hex
+            val si = (map["spineIndex"] as? Number)?.toInt() ?: 0
+            val bi = (map["blockIndex"] as? Number)?.toInt() ?: 0
+            val st = (map["startOffset"] as? Number)?.toInt() ?: 0
+            val en = (map["endOffset"] as? Number)?.toInt() ?: st
+            val createdMs = parseIsoUtc(map["createdAt"] as? String)
+            val updatedMs = parseIsoUtc(map["updatedAt"] as? String).takeIf { it > 0L } ?: createdMs
+            val locMap = map["locator"] as? Map<String, Any?>
+            val locatorJson = locMap?.let { serializeLocatorMap(it) }
+            out.add(
+                BookAnnotation(
+                    id = 0L,
+                    bookId = targetBookId,
+                    kind = kind,
+                    colorHex = color,
+                    noteText = note,
+                    quote = quote,
+                    spineIndex = si,
+                    blockIndex = bi,
+                    startOffset = st,
+                    endOffset = en,
+                    locatorJson = locatorJson,
+                    createdAtMs = createdMs,
+                    updatedAtMs = updatedMs,
+                ),
+            )
+        }
+        return ExportedAnnotationsBundle(version, title, author, sha, out)
+    }
+
+    private fun serializeLocatorMap(m: Map<String, Any?>): String = buildString {
+        append('{')
+        var first = true
+        for ((k, v) in m) {
+            if (v == null) continue
+            if (!first) append(',')
+            first = false
+            append(jStr(k)).append(':')
+            when (v) {
+                is String -> append(jStr(v))
+                is Number -> append(v.toLong())
+                is Boolean -> append(v)
+                else -> append(jStr(v.toString()))
+            }
+        }
+        append('}')
     }
 
     private fun jStr(v: String): String = buildString(v.length + 2) {

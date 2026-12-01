@@ -1,0 +1,240 @@
+package com.holos.reader.epub
+
+/**
+ * Pure-JVM EPUB navigation helpers for landmarks, printed page-lists, fragment anchor
+ * resolution, and strict separation between publisher printed page labels and
+ * app-approximated reflow page numbers (#183, #186).
+ */
+object EpubNavigationHelper {
+
+    sealed class PageIndicator {
+        abstract val isPrintedPage: Boolean
+
+        data class Printed(
+            val label: String,
+            val entry: PrintPageEntry,
+            val duplicateOrdinal: Int = 1,
+            val duplicateTotal: Int = 1,
+        ) : PageIndicator() {
+            override val isPrintedPage: Boolean = true
+        }
+
+        data class Approximate(
+            val page: Int,
+            val totalPages: Int,
+        ) : PageIndicator() {
+            override val isPrintedPage: Boolean = false
+        }
+
+        fun formatDisplay(en: Boolean = false): String = when (this) {
+            is Printed -> {
+                val prefix = if (en) "p." else "стор."
+                if (duplicateTotal > 1) "$prefix $label ($duplicateOrdinal/$duplicateTotal)" else "$prefix $label"
+            }
+            is Approximate -> "~$page / $totalPages"
+        }
+
+        fun formatAccessibilityDescription(en: Boolean = false): String = when (this) {
+            is Printed -> {
+                val base = if (en) "Printed page $label" else "Друкована сторінка $label"
+                if (duplicateTotal > 1) {
+                    if (en) "$base, match $duplicateOrdinal of $duplicateTotal"
+                    else "$base, збіг $duplicateOrdinal з $duplicateTotal"
+                } else {
+                    base
+                }
+            }
+            is Approximate -> {
+                if (en) "Approximate page $page of $totalPages"
+                else "Приблизна сторінка $page з $totalPages"
+            }
+        }
+    }
+
+    /**
+     * Returns `(ordinal, total)` (1-based) for [entry] among all entries in [pageList]
+     * sharing the same normalized label (trimmed, case-insensitive).
+     */
+    fun duplicatePositionOf(pageList: List<PrintPageEntry>, entry: PrintPageEntry): Pair<Int, Int> {
+        val norm = entry.label.trim()
+        val matching = pageList.filter { it.label.trim().equals(norm, ignoreCase = true) }
+        if (matching.size <= 1) return 1 to 1
+        val refIdx = matching.indexOfFirst { it === entry }
+        val idx = if (refIdx >= 0) refIdx else matching.indexOfFirst { it == entry }
+        return ((if (idx >= 0) idx + 1 else 1) to matching.size)
+    }
+
+    /**
+     * Finds all [PrintPageEntry] targets matching [query] exactly (case-insensitive, trimmed),
+     * preserving duplicate printed labels in document order.
+     */
+    fun findPrintedPages(pageList: List<PrintPageEntry>, query: String): List<PrintPageEntry> {
+        val norm = query.trim()
+        if (norm.isEmpty()) return emptyList()
+        return pageList.filter { it.label.trim().equals(norm, ignoreCase = true) }
+    }
+
+    /**
+     * Filters [pageList] for interactive go-to-page search: blank returns all entries;
+     * otherwise exact matches come first, followed by prefix and substring matches.
+     */
+    fun filterPrintedPages(pageList: List<PrintPageEntry>, query: String): List<PrintPageEntry> {
+        val norm = query.trim()
+        if (norm.isEmpty()) return pageList
+        val exact = ArrayList<PrintPageEntry>()
+        val partial = ArrayList<PrintPageEntry>()
+        for (entry in pageList) {
+            val label = entry.label.trim()
+            when {
+                label.equals(norm, ignoreCase = true) -> exact.add(entry)
+                label.contains(norm, ignoreCase = true) -> partial.add(entry)
+            }
+        }
+        return if (exact.isEmpty()) partial else exact + partial
+    }
+
+    /**
+     * Finds the first [LandmarkEntry] whose whitespace-separated `epub:type` token list contains [role]
+     * (case-insensitive) and resolves to a valid spine index.
+     */
+    fun findLandmarkByType(landmarks: List<LandmarkEntry>, role: String): LandmarkEntry? {
+        val target = role.trim()
+        if (target.isEmpty()) return null
+        return landmarks.firstOrNull { entry ->
+            entry.spineIndex >= 0 && entry.type.split(Regex("\\s+")).any { it.equals(target, ignoreCase = true) }
+        }
+    }
+
+    /** Returns true if [landmarks] declares a resolvable `bodymatter` target within [chapterCount]. */
+    fun hasValidBodymatterLandmark(landmarks: List<LandmarkEntry>, chapterCount: Int): Boolean {
+        val lm = findLandmarkByType(landmarks, "bodymatter") ?: return false
+        return isValidNavigationTarget(lm.spineIndex, chapterCount)
+    }
+
+    /**
+     * Resolves the start of main content: prefers the `bodymatter` landmark when present
+     * (and within [spine]), falling back to the first linear spine item when landmarks are absent.
+     */
+    fun resolveStartOfMainContent(landmarks: List<LandmarkEntry>, spine: List<SpineItem>): Pair<Int, String?>? {
+        findLandmarkByType(landmarks, "bodymatter")?.let { lm ->
+            if (isValidNavigationTarget(lm.spineIndex, spine.size)) {
+                return lm.spineIndex to lm.fragment?.takeIf { it.isNotBlank() }
+            }
+        }
+        val firstLinear = spine.firstOrNull { it.linear } ?: spine.firstOrNull() ?: return null
+        return firstLinear.index to null
+    }
+
+    /** Human-readable localized role badge for an EPUB 3 `epub:type` landmark string. */
+    fun landmarkRoleLabel(epubType: String, en: Boolean = false): String? {
+        val tokens = epubType.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        for (tok in tokens) {
+            when (tok) {
+                "bodymatter" -> return if (en) "Main content" else "Основний текст"
+                "frontmatter" -> return if (en) "Front matter" else "Вступна частина"
+                "backmatter" -> return if (en) "Back matter" else "Заключна частина"
+                "toc" -> return if (en) "Table of contents" else "Зміст"
+                "cover" -> return if (en) "Cover" else "Обкладинка"
+                "titlepage" -> return if (en) "Title page" else "Титульна сторінка"
+                "preface" -> return if (en) "Preface" else "Передмова"
+                "foreword" -> return if (en) "Foreword" else "Вступне слово"
+                "introduction" -> return if (en) "Introduction" else "Вступ"
+                "prologue" -> return if (en) "Prologue" else "Пролог"
+                "epilogue" -> return if (en) "Epilogue" else "Епілог"
+                "footnotes", "endnotes" -> return if (en) "Notes" else "Примітки"
+                "glossary" -> return if (en) "Glossary" else "Глосарій"
+                "bibliography" -> return if (en) "Bibliography" else "Бібліографія"
+                "index" -> return if (en) "Index" else "Покажчик"
+                "loi" -> return if (en) "Illustrations" else "Ілюстрації"
+                "lot" -> return if (en) "Tables" else "Таблиці"
+            }
+        }
+        return null
+    }
+
+    fun isValidNavigationTarget(spineIndex: Int, chapterCount: Int): Boolean =
+        chapterCount > 0 && spineIndex in 0 until chapterCount
+
+    /**
+     * Resolves a fragment anchor inside [chapter] using exact match first, then case-insensitive
+     * lookup in [ParsedChapter.anchorToBlock], then [ReaderBlock.anchorId].
+     */
+    fun resolveFragmentBlock(chapter: ParsedChapter, fragment: String?): Int? {
+        val frag = fragment?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        chapter.anchorToBlock[frag]?.let { return it }
+        chapter.anchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value?.let { return it }
+        chapter.blocks.firstOrNull { it.anchorId == frag }?.index?.let { return it }
+        chapter.blocks.firstOrNull { it.anchorId.equals(frag, ignoreCase = true) }?.index?.let { return it }
+        return null
+    }
+
+    /**
+     * Resolves the active [PageIndicator] at `(spineIndex, blockIndex)`:
+     * returns [PageIndicator.Printed] if a publisher page-list target maps to or precedes [blockIndex]
+     * in [spineIndex], otherwise falls back cleanly to [PageIndicator.Approximate] without ever
+     * mislabeling an app estimate as a printed page.
+     */
+    fun resolvePageIndicator(
+        pageList: List<PrintPageEntry>,
+        spineIndex: Int,
+        blockIndex: Int,
+        chapter: ParsedChapter,
+        approxPage: Int,
+        approxTotalPages: Int,
+    ): PageIndicator {
+        val sameSpine = pageList.filter { it.spineIndex == spineIndex }
+        if (sameSpine.isNotEmpty()) {
+            var best: PrintPageEntry? = null
+            var bestBlock = Int.MIN_VALUE
+            for (entry in sameSpine) {
+                val targetBlock = if (entry.fragment.isNullOrBlank()) {
+                    0
+                } else {
+                    resolveFragmentBlock(chapter, entry.fragment) ?: continue
+                }
+                if (targetBlock <= blockIndex && targetBlock >= bestBlock) {
+                    best = entry
+                    bestBlock = targetBlock
+                }
+            }
+            if (best != null) {
+                val (ordinal, total) = duplicatePositionOf(pageList, best)
+                return PageIndicator.Printed(
+                    label = best.label,
+                    entry = best,
+                    duplicateOrdinal = ordinal,
+                    duplicateTotal = total,
+                )
+            }
+        }
+        return PageIndicator.Approximate(
+            page = approxPage.coerceAtLeast(1),
+            totalPages = approxTotalPages.coerceAtLeast(1),
+        )
+    }
+
+    /**
+     * Formats the reader footer text + TalkBack description so publisher printed pages
+     * and dynamic reflow estimates are always clearly distinguished.
+     */
+    fun formatFooterLabel(
+        indicator: PageIndicator,
+        approxPage: Int,
+        approxTotalPages: Int,
+        timeLeftText: String? = null,
+        en: Boolean = false,
+    ): Pair<String, String> {
+        val approx = PageIndicator.Approximate(approxPage.coerceAtLeast(1), approxTotalPages.coerceAtLeast(1))
+        val visualBase = when (indicator) {
+            is PageIndicator.Printed -> "${indicator.formatDisplay(en)}  ·  ${approx.formatDisplay(en)}"
+            is PageIndicator.Approximate -> "${approx.page} / ${approx.totalPages}"
+        }
+        val visual = if (!timeLeftText.isNullOrBlank()) "$visualBase · $timeLeftText" else visualBase
+        val a11yBase = when (indicator) {
+            is PageIndicator.Printed -> "${indicator.formatAccessibilityDescription(en)}. ${approx.formatAccessibilityDescription(en)}"
+            is PageIndicator.Approximate -> approx.formatAccessibilityDescription(en)
+        }
+        val a11y = if (!timeLeftText.isNullOrBlank()) "$a11yBase, $timeLeftText" else a11yBase
+        return visual to a11y
+    }
+}

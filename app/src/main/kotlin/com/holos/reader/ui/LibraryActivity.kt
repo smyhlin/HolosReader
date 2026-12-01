@@ -41,9 +41,17 @@ import android.widget.ProgressBar
 import java.util.concurrent.atomic.AtomicLong
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.CheckBox
+import com.holos.reader.epub.BackupCancelledException
+import com.holos.reader.epub.BackupPreview
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.PortableLibraryBackup
 import com.holos.reader.epub.ReadingStatus
+import com.holos.reader.epub.RestoreMode
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
@@ -1160,13 +1168,13 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub)", "From local file (.epub)"),
-                    AppStrings.t(this, "Обрати один або кілька EPUB на пристрої", "Pick one or more EPUBs on device"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2)", "From local file (.epub, .fb2)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2 або FB2.ZIP на пристрої", "Pick EPUB, FB2, or single-book FB2.ZIP files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
-                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                        putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }, REQ_PICK_FILE)
                 },
@@ -1177,12 +1185,12 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з EPUB", "Import EPUB folder"), tr("Пакетне додавання всієї бібліотеки", "Batch import an entire folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB і FB2 з папки", "Batch import EPUB and FB2 files from a folder")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
                     opdsDialog?.close()
-                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
+                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpubWithStatus, ::refreshBooks).also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()
@@ -1365,6 +1373,13 @@ class LibraryActivity : Activity() {
                     TtsModelCatalog.byId(prefs.selectedTtsModelId).let { "${it.displayName(AppStrings.isEnglish(this))} · ${it.qualityBadge}" },
                 ) {
                     openModelSelector(isFirstLaunch = false)
+                },
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Резервна копія та відновлення", "Backup & Restore"),
+                    tr("Портативний архів бібліотеки, нотаток і налаштувань", "Portable library, annotations & settings archive"),
+                ) {
+                    showBackupRestoreDialog()
                 },
                 IconMenuItem(R.drawable.ic_info, tr("Про програму", "About"), tr("GitHub, HolosTTS, словники та джерела", "GitHub, HolosTTS, dictionaries & credits")) {
                     UiTheme.showAboutDialog(this, prefs.theme)
@@ -1555,7 +1570,7 @@ class LibraryActivity : Activity() {
 
     private fun openFromGoogleDrive() {
         val gdrivePkg = "com.google.android.apps.docs"
-        val epubMimes = arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream")
+        val epubMimes = com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES
 
         // Tier 1: Direct picker inside the installed Google Drive app
         val directPicker = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -1646,7 +1661,173 @@ class LibraryActivity : Activity() {
                 }
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
+            REQ_EXPORT_BACKUP -> data.data?.let { uri ->
+                val includePubs = pendingBackupIncludePublications
+                pendingBackupIncludePublications = false
+                runPortableBackupExport(uri, includePubs)
+            }
+            REQ_IMPORT_BACKUP -> data.data?.let { uri ->
+                inspectAndConfirmPortableRestore(uri)
+            }
         }
+    }
+
+    private var pendingBackupIncludePublications: Boolean = false
+
+    private fun showBackupRestoreDialog() {
+        val p = UiTheme.palette(prefs.theme)
+        val dp = resources.displayMetrics.density
+        fun d(v: Int) = (v * dp).toInt()
+        val includeEpubsCb = CheckBox(this).apply {
+            text = tr("Додати оригінальні EPUB файли", "Include original EPUB files")
+            setTextColor(p.primaryText)
+            isChecked = false
+        }
+        val infoTv = TextView(this).apply {
+            text = tr(
+                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nВиключено: токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
+                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nExcluded: server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
+            )
+            textSize = 13f
+            setTextColor(p.secondaryText)
+            setPadding(0, 0, 0, d(10))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(20), d(12), d(20), d(4))
+            addView(infoTv)
+            addView(includeEpubsCb)
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Портативна резервна копія", "Portable Library Backup"))
+            .setView(box)
+            .setPositiveButton(tr("Експортувати", "Export Backup")) { _, _ ->
+                pendingBackupIncludePublications = includeEpubsCb.isChecked
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, "holos-library-backup.zip")
+                }, REQ_EXPORT_BACKUP)
+            }
+            .setNeutralButton(tr("Відновити", "Restore")) { _, _ ->
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream"))
+                }, REQ_IMPORT_BACKUP)
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .showThemed()
+    }
+
+    private fun runPortableBackupExport(uri: Uri, includePublications: Boolean) {
+        Thread({
+            try {
+                val out = contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Cannot open backup output")
+                val m = out.use {
+                    PortableLibraryBackup.exportArchive(db.createBackupStore(prefs), it, includePublications)
+                }
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        tr("Збережено: ${m.bookCount} книг, ${m.annotationCount} нотаток", "Backup saved: ${m.bookCount} books, ${m.annotationCount} annotations"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, tr("Помилка: ${e.message}", "Backup failed: ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "HolosBackupExport").start()
+    }
+
+    private fun inspectAndConfirmPortableRestore(uri: Uri) {
+        Thread({
+            val tmp = File(cacheDir, "portable-restore-${System.currentTimeMillis()}.zip")
+            try {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open backup file")
+                input.use { src -> FileOutputStream(tmp).use { dst -> src.copyTo(dst) } }
+                val preview = PortableLibraryBackup.inspectArchive(tmp)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) { tmp.delete(); return@runOnUiThread }
+                    showRestorePreviewDialog(tmp, preview)
+                }
+            } catch (e: Exception) {
+                tmp.delete()
+                runOnUiThread {
+                    Toast.makeText(this, tr("Недійсний архів: ${e.message}", "Invalid backup: ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "HolosBackupInspect").start()
+    }
+
+    private fun showRestorePreviewDialog(tmp: File, preview: BackupPreview) {
+        val m = preview.manifest
+        val msg = tr(
+            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}",
+            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}",
+        )
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))
+            .setMessage(msg)
+            .setPositiveButton(tr("Об'єднати", "Merge")) { _, _ -> executePortableRestore(tmp, RestoreMode.MERGE) }
+            .setNeutralButton(tr("Замінити", "Replace")) { _, _ -> executePortableRestore(tmp, RestoreMode.REPLACE) }
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> tmp.delete() }
+            .setOnCancelListener { tmp.delete() }
+            .showThemed()
+    }
+
+    private fun executePortableRestore(tmp: File, mode: RestoreMode) {
+        val cancelled = AtomicBoolean(false)
+        val dlg = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Відновлення…", "Restoring…"))
+            .setMessage(tr("Транзакційне відновлення бібліотеки…", "Running transactional restore…"))
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> cancelled.set(true) }
+            .setCancelable(false)
+            .create()
+        dlg.show()
+        Thread({
+            try {
+                val report = PortableLibraryBackup.restoreArchive(
+                    store = db.createBackupStore(prefs),
+                    archiveFile = tmp,
+                    mode = mode,
+                    restorePreferences = true,
+                    isCancelled = { cancelled.get() },
+                )
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    applyTheme()
+                    refreshBooks()
+                    val summary = tr(
+                        "Готово (${report.mode}): книг +${report.booksCreated}/${report.booksMerged}, нотаток +${report.annotationsAdded}, оновлено ${report.annotationsUpdatedFromBackup}, збережено новіші локальні ${report.annotationsKeptLocalNewer}, конфлікти ${report.annotationsConflictPreserved}",
+                        "Done (${report.mode}): books +${report.booksCreated}/${report.booksMerged} merged, annotations +${report.annotationsAdded}, updated ${report.annotationsUpdatedFromBackup}, kept newer local ${report.annotationsKeptLocalNewer}, conflicts preserved ${report.annotationsConflictPreserved}",
+                    )
+                    UiTheme.dialogBuilder(this, prefs.theme)
+                        .setTitle(tr("Результат відновлення", "Restore Summary"))
+                        .setMessage(summary)
+                        .setPositiveButton("OK", null)
+                        .showThemed()
+                }
+            } catch (_: BackupCancelledException) {
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    Toast.makeText(this, tr("Відновлення скасовано; бібліотеку збережено", "Restore cancelled; prior library intact"), Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    Toast.makeText(this, tr("Помилка відновлення: ${e.message}", "Restore failed (rolled back): ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                tmp.delete()
+            }
+        }, "HolosBackupRestore").start()
     }
 
     private fun confirmRelink(bookId: String, uri: Uri) {
@@ -1789,7 +1970,7 @@ class LibraryActivity : Activity() {
                         val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
-                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                            putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(pick, REQ_RELINK_EPUB)
@@ -1809,5 +1990,7 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_FILE = 1001
         private const val REQ_PICK_DIR = 1002
         private const val REQ_RELINK_EPUB = 1003
+        private const val REQ_EXPORT_BACKUP = 1004
+        private const val REQ_IMPORT_BACKUP = 1005
     }
 }

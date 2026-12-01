@@ -111,6 +111,27 @@ data class InlineSpan(
     val style: SpanStyle,
 )
 
+enum class TextDirectionHint {
+    LTR,
+    RTL,
+    AUTO,
+}
+
+data class InlineLanguageSpan(
+    val start: Int,
+    val end: Int,
+    val lang: String? = null,
+    val dir: TextDirectionHint? = null,
+)
+
+data class InlineLink(
+    val start: Int,
+    val end: Int,
+    val href: String,
+    val isNoteRef: Boolean = false,
+    val isBacklink: Boolean = false,
+)
+
 enum class BlockType {
     HEADING_1,
     HEADING_2,
@@ -133,10 +154,31 @@ data class ReaderBlock(
     val imageEntryPath: String? = null,
     val anchorId: String? = null,
     val isDecorativeImage: Boolean = false,
+    val lang: String? = null,
+    val dir: TextDirectionHint? = null,
+    val langSpans: List<InlineLanguageSpan> = emptyList(),
+    val links: List<InlineLink> = emptyList(),
+    val listDepth: Int = 0,
+    val isTableHeader: Boolean = false,
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
 }
+
+data class ContributorEntry(
+    val name: String,
+    val role: String? = null,
+)
+
+data class PackageDiagnostics(
+    val selectedRootfile: String = "",
+    val renditionRootfiles: List<String> = emptyList(),
+    val fallbackResolutions: Map<String, String> = emptyMap(),
+    val fallbackCycles: List<String> = emptyList(),
+    val missingFallbacks: List<String> = emptyList(),
+    val hasEncryptionXml: Boolean = false,
+    val drmProtectedEntries: List<String> = emptyList(),
+)
 
 data class ParsedEpubMeta(
     val title: String,
@@ -148,10 +190,19 @@ data class ParsedEpubMeta(
     val toc: List<TocEntry>,
     val pageList: List<PrintPageEntry> = emptyList(),
     val landmarks: List<LandmarkEntry> = emptyList(),
+    val identifiers: List<String> = emptyList(),
+    val uniqueIdentifier: String? = null,
+    val alternateTitles: List<String> = emptyList(),
+    val contributors: List<ContributorEntry> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val collections: List<String> = emptyList(),
+    val diagnostics: PackageDiagnostics = PackageDiagnostics(),
 )
 
 data class ParsedChapter(
     val blocks: List<ReaderBlock>,
     val anchorToBlock: Map<String, Int> = emptyMap(),
     val missingResource: Boolean = false,
+    val documentLang: String? = null,
+    val documentDir: TextDirectionHint? = null,
 )
