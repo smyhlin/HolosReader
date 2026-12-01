@@ -110,6 +110,7 @@ class AudioSheetController(
         fun getCurrentBlocks(): List<ReaderBlock>
         fun getBookId(): String
         fun getChapterIndex(): Int
+        fun getBookLanguage(): String? = null
         fun onAbLoopChanged(startBlock: Int, endBlock: Int) {}
         fun onExportNarration() {}
     }
@@ -2149,6 +2150,7 @@ class AudioSheetController(
         if (blocks.isEmpty()) return
         val renderBookId = callbacks.getBookId()
         val renderChapterIdx = callbacks.getChapterIndex()
+        val renderBookLanguage = callbacks.getBookLanguage()
         offlineRenderCancel.set(false)
         offlineRendering.set(true)
         offlineSubTv.text = tr("Генерація офлайн-аудіо розділу (0/${blocks.size})…", "Generating chapter offline audio (0/${blocks.size})…")
@@ -2226,7 +2228,7 @@ class AudioSheetController(
                         if (offlineRenderCancel.get()) break
                         val startSample = totalPcmBytes / 2L
                         if (snapshot.adaptiveVoicesEnabled) {
-                            for (seg in AdaptiveVoiceRouter.segmentParagraph(b.text)) {
+                            for (seg in AdaptiveVoiceRouter.segmentParagraphWithSpans(b.text, b.langSpans)) {
                                 if (offlineRenderCancel.get()) break
                                 val route = roleEngines.route(seg.role)
                                 HolosSafeSynthesizer.synthesizeParagraphStreaming(
@@ -2241,6 +2243,9 @@ class AudioSheetController(
                                     supertonicSteps = snapshot.supertonicSteps,
                                     flashSr = flashSr,
                                     readyEmotion = classifyForSave(seg.text),
+                                    blockLang = b.lang,
+                                    inlineLangSpans = seg.langSpans,
+                                    bookLang = renderBookLanguage,
                                 ) { chunk ->
                                     writeFloats(roleEngines.toOutput(chunk, route, flashSr != null, outputRate))
                                 }
@@ -2258,6 +2263,9 @@ class AudioSheetController(
                                 supertonicSteps = snapshot.supertonicSteps,
                                 flashSr = flashSr,
                                 readyEmotion = classifyForSave(b.text),
+                                blockLang = b.lang,
+                                inlineLangSpans = b.langSpans,
+                                bookLang = renderBookLanguage,
                                 onChunk = writeFloats,
                             )
                         }
