@@ -1160,13 +1160,13 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub)", "From local file (.epub)"),
-                    AppStrings.t(this, "Обрати один або кілька EPUB на пристрої", "Pick one or more EPUBs on device"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2)", "From local file (.epub, .fb2)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2 або FB2.ZIP на пристрої", "Pick EPUB, FB2, or single-book FB2.ZIP files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
-                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                        putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }, REQ_PICK_FILE)
                 },
@@ -1177,7 +1177,7 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з EPUB", "Import EPUB folder"), tr("Пакетне додавання всієї бібліотеки", "Batch import an entire folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB і FB2 з папки", "Batch import EPUB and FB2 files from a folder")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
@@ -1555,7 +1555,7 @@ class LibraryActivity : Activity() {
 
     private fun openFromGoogleDrive() {
         val gdrivePkg = "com.google.android.apps.docs"
-        val epubMimes = arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream")
+        val epubMimes = com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES
 
         // Tier 1: Direct picker inside the installed Google Drive app
         val directPicker = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -1789,7 +1789,7 @@ class LibraryActivity : Activity() {
                         val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
-                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                            putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(pick, REQ_RELINK_EPUB)
