@@ -36,6 +36,11 @@ class EngineLeasePool<T : AutoCloseable>(
     private val lock = Any()
     private var current: Entry<T>? = null
 
+    fun isWarm(key: String): Boolean = synchronized(lock) {
+        val cur = current
+        cur != null && !cur.retired && !cur.closed && cur.key == key
+    }
+
     fun acquire(key: String, factory: () -> T?): Lease<T>? {
         var staleToClose: T? = null
         val leasedEntry: Entry<T>? = try {

@@ -11,6 +11,8 @@ internal class LiveEmotionPacing(
     private val executor: Executor,
     private val cancelled: () -> Boolean,
     private val diagnosticSession: Long = 0L,
+    private val isWarm: () -> Boolean = { true },
+    private val canStartColdInit: () -> Boolean = { true },
     private val classify: (String) -> UkrainianEmotion?,
 ) : AutoCloseable {
     private val cache = LinkedHashMap<String, UkrainianEmotion>(16, 0.75f, true)
@@ -37,7 +39,9 @@ internal class LiveEmotionPacing(
     }
 
     fun prefetch(texts: List<String>, stillRelevant: () -> Boolean = { true }) {
-        if (shouldStop() || !stillRelevant() || !inFlight.compareAndSet(false, true)) return
+        if (shouldStop() || !stillRelevant()) return
+        if (!isWarm() && !canStartColdInit()) return
+        if (!inFlight.compareAndSet(false, true)) return
         val text = synchronized(cache) {
             texts.firstOrNull { it.isNotBlank() && it !in cache }
         }
@@ -51,6 +55,7 @@ internal class LiveEmotionPacing(
                 if (TtsDiagnostics.ENABLED && submitted != 0L) TtsDiagnostics.enter(diagnosticSession, submitted)
                 try {
                     if (shouldStop() || !stillRelevant()) return@execute
+                    if (!isWarm() && !canStartColdInit()) return@execute
                     val emotion = classify(text)
                     synchronized(cache) {
                         if (shouldStop() || !stillRelevant()) return@execute

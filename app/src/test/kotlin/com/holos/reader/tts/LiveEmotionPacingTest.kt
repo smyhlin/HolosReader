@@ -4,6 +4,7 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
 import com.holos.tts.UkrainianEmotion
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -162,13 +163,123 @@ class LiveEmotionPacingTest {
     @Test
     fun unavailableModelIsNotReopenedForEveryParagraph() {
         var attempts = 0
-        val pacing = LiveEmotionPacing(Executor { it.run() }, { false }) {
+        val pacing = LiveEmotionPacing(
+            executor = Executor { it.run() },
+            cancelled = { false },
+            isWarm = { false },
+            canStartColdInit = { true },
+        ) {
             attempts++
             null
         }
         pacing.prefetch(listOf("Next"))
         pacing.prefetch(listOf("More"))
         assertEquals(1, attempts)
+        assertTrue(pacing.isUnavailable())
         assertNull(pacing.readyEmotion("More"))
+    }
+
+    @Test
+    fun coldInitDeferredUnderLowReserveThenResumesWhenReserveIsHealthy() {
+        var warm = false
+        var reserveMs = 1_500L
+        var attempts = 0
+        val pacing = LiveEmotionPacing(
+            executor = Executor { it.run() },
+            cancelled = { false },
+            isWarm = { warm },
+            canStartColdInit = { reserveMs >= 4_000L },
+        ) {
+            attempts++
+            warm = true
+            UkrainianEmotion.JOY
+        }
+
+        // Low reserve: cold init is deferred without poisoning unavailable state.
+        pacing.prefetch(listOf("Paragraph 2"))
+        assertEquals(0, attempts)
+        assertFalse(pacing.isUnavailable())
+        assertNull(pacing.readyEmotion("Paragraph 2"))
+
+        // Reserve becomes healthy: prefetch resumes automatically.
+        reserveMs = 5_000L
+        pacing.prefetch(listOf("Paragraph 2"))
+        assertEquals(1, attempts)
+        assertFalse(pacing.isUnavailable())
+        assertEquals(UkrainianEmotion.JOY, pacing.readyEmotion("Paragraph 2"))
+    }
+
+    @Test
+    fun coldInitDeferredInsideWorkerIfReserveDropsBeforeExecution() {
+        val tasks = ArrayDeque<Runnable>()
+        var reserveMs = 5_000L
+        var attempts = 0
+        val pacing = LiveEmotionPacing(
+            executor = Executor { tasks.addLast(it) },
+            cancelled = { false },
+            isWarm = { false },
+            canStartColdInit = { reserveMs >= 4_000L },
+        ) {
+            attempts++
+            UkrainianEmotion.ANGER
+        }
+
+        pacing.prefetch(listOf("Paragraph 2"))
+        assertEquals(1, tasks.size)
+
+        // Reserve drops before worker runs: skips cold init without marking unavailable.
+        reserveMs = 1_000L
+        tasks.removeFirst().run()
+        assertEquals(0, attempts)
+        assertFalse(pacing.isUnavailable())
+        assertNull(pacing.readyEmotion("Paragraph 2"))
+
+        // Reserve recovers: subsequent prefetch succeeds.
+        reserveMs = 4_500L
+        pacing.prefetch(listOf("Paragraph 2"))
+        tasks.removeFirst().run()
+        assertEquals(1, attempts)
+        assertEquals(UkrainianEmotion.ANGER, pacing.readyEmotion("Paragraph 2"))
+    }
+
+    @Test
+    fun warmSessionReusesModelWithoutReserveDeferral() {
+        var attempts = 0
+        val pacing = LiveEmotionPacing(
+            executor = Executor { it.run() },
+            cancelled = { false },
+            isWarm = { true },
+            canStartColdInit = { false },
+        ) {
+            attempts++
+            UkrainianEmotion.SURPRISE
+        }
+
+        pacing.prefetch(listOf("Block 1 after seek"))
+        assertEquals(1, attempts)
+        assertFalse(pacing.isUnavailable())
+        assertEquals(UkrainianEmotion.SURPRISE, pacing.readyEmotion("Block 1 after seek"))
+    }
+
+    @Test
+    fun staleGenerationSeekOrCancelDiscardsInFlightClassificationWithoutPoisoning() {
+        val generation = AtomicInteger(1)
+        var attempts = 0
+        val pacing = LiveEmotionPacing(
+            executor = Executor { it.run() },
+            cancelled = { generation.get() != 1 },
+            isWarm = { false },
+            canStartColdInit = { true },
+        ) {
+            attempts++
+            // Simulate seek/cancel occurring mid-inference.
+            generation.incrementAndGet()
+            null
+        }
+
+        pacing.prefetch(listOf("In-flight block"))
+        assertEquals(1, attempts)
+        assertNull(pacing.readyEmotion("In-flight block"))
+        assertFalse(pacing.isUnavailable())
     }
 }

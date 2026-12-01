@@ -117,6 +117,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     private val sessionGen = AtomicLong(0L)
     @Volatile private var diagnosticSystemSession = 0L
     private val producedSamplesAtomic = AtomicLong(0L)
+    private val playedSamplesAtomic = AtomicLong(0L)
     @Volatile private var sessionStartMs: Long = 0L
     @Volatile private var perfModeTag: String = "LIVE"
     @Volatile private var perfEmotionOn: Boolean = false
@@ -288,6 +289,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
 
         sessionStartMs = SystemClock.elapsedRealtime()
         producedSamplesAtomic.set(0L)
+        playedSamplesAtomic.set(0L)
         val diagnosticSession = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
         if (TtsDiagnostics.ENABLED) diagnosticSystemSession = diagnosticSession
         val startIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
@@ -473,8 +475,16 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val flashSrLease = if (roleEngines.hasHolos) {
                 traceTts(TtsTraceStage.FLASHSR_ACQUIRE) { HolosEngineHolder.acquireFlashSrLease(appContext) }
             } else null
+            val flashSr = flashSrLease?.engine
+            val outputSampleRate = roleEngines.outputRate(flashSr != null)
             val liveEmotion = if (prefs.emotionPacingEnabled) {
-                LiveEmotionPacing(emotionWorker, { !isCurrent(gen, sessionCancel) }, diagnosticSession) { text ->
+                LiveEmotionPacing(
+                    executor = emotionWorker,
+                    cancelled = { !isCurrent(gen, sessionCancel) },
+                    diagnosticSession = diagnosticSession,
+                    isWarm = { HolosEngineHolder.isEmotionSessionWarm(appContext) },
+                    canStartColdInit = { playableReserveMs(outputSampleRate) >= MIN_EMOTION_COLD_INIT_RESERVE_MS },
+                ) { text ->
                     try {
                         val lease = traceTts(TtsTraceStage.EMOTION_ACQUIRE) { HolosEngineHolder.acquireEmotionLease(appContext) }
                         lease?.use {
@@ -488,14 +498,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                 }
             } else null
-            val flashSr = flashSrLease?.engine
             val releaseAllLeases = {
                 liveEmotion?.close()
                 flashSrLease?.close()
                 roleEngines.close()
                 engineLease.close()
             }
-            val outputSampleRate = roleEngines.outputRate(flashSr != null)
             val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
 
             val hasSpeakable = (startIdx until blocks.size).any { blocks[it].isSpeakable }
@@ -1115,7 +1123,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             val framePosition = AudioTrackFramePosition()
 
             fun readPlaybackPosition(): Long = synchronized(trackLock) {
-                framePosition.update(track.playbackHeadPosition)
+                framePosition.update(track.playbackHeadPosition).also { played ->
+                    if (played >= 0L) playedSamplesAtomic.set(played)
+                }
             }
 
             fun sampleTrack(blockIndex: Int, consumerPendingFrames: Int): Long {
@@ -1697,6 +1707,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         playingFlag.set(false)
     }
 
+    private fun playableReserveMs(sampleRate: Int): Long {
+        if (sampleRate <= 0) return 0L
+        val queuedSamples = (producedSamplesAtomic.get() - playedSamplesAtomic.get()).coerceAtLeast(0L)
+        return (queuedSamples * 1000L) / sampleRate.toLong()
+    }
+
     private fun isScreenInteractive(): Boolean = try {
         appContext.getSystemService(PowerManager::class.java)?.isInteractive ?: true
     } catch (_: Throwable) {
@@ -1717,6 +1733,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }, "HolosLiveEmotion")
             },
         )
+
+        private const val MIN_EMOTION_COLD_INIT_RESERVE_MS = 4_000L
 
         private const val TAG = "TtsPlaybackController"
 
