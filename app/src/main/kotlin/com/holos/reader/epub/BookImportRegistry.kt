@@ -17,6 +17,7 @@ object BookImportRegistry {
         EPUB,
         FB2,
         FB2_ZIP,
+        TXT,
     }
 
     data class PreparedImport(
@@ -32,6 +33,7 @@ object BookImportRegistry {
         "application/x-epub+zip",
         "application/x-fictionbook+xml",
         "application/fb2+xml",
+        "text/plain",
         "text/xml",
         "application/xml",
         "application/zip",
@@ -45,14 +47,15 @@ object BookImportRegistry {
      */
     fun isSupportedFolderImportFile(displayName: String, mimeType: String?): Boolean {
         val lower = displayName.lowercase(Locale.ROOT)
-        if (lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".fb2.zip")) {
+        if (lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".fb2.zip") || lower.endsWith(".txt")) {
             return true
         }
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
         return mime == "application/epub+zip" ||
             mime == "application/x-epub+zip" ||
             mime == "application/x-fictionbook+xml" ||
-            mime == "application/fb2+xml"
+            mime == "application/fb2+xml" ||
+            mime == "text/plain"
     }
 
     fun stripKnownExtension(displayName: String?): String? {
@@ -62,6 +65,7 @@ object BookImportRegistry {
             lower.endsWith(".fb2.zip") -> displayName.dropLast(8)
             lower.endsWith(".fb2") -> displayName.dropLast(4)
             lower.endsWith(".epub") -> displayName.dropLast(5)
+            lower.endsWith(".txt") -> displayName.dropLast(4)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
@@ -113,6 +117,17 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
+            Format.TXT -> {
+                val source = TxtImporter.readRawTxtFile(stagedRawFile)
+                val packaged = TxtImporter.packageToEpub(source, displayName, packagedEpubTarget)
+                PreparedImport(
+                    format = Format.TXT,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = stripKnownExtension(displayName),
+                    ownsEpubFile = true,
+                )
+            }
         }
     }
 
@@ -138,6 +153,7 @@ object BookImportRegistry {
         val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
         if (lowerName.endsWith(".fb2")) return Format.FB2
         if (looksLikeFb2Xml(header)) return Format.FB2
+        if (lowerName.endsWith(".txt") || lowerName.endsWith(".text")) return Format.TXT
         if (lowerName.endsWith(".fb2.zip") || lowerName.endsWith(".zip")) {
             throw Fb2ImportException("File is not a valid ZIP archive.")
         }

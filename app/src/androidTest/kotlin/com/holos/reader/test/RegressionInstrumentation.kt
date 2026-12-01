@@ -15,6 +15,7 @@ import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -45,6 +46,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var w11BenchmarkRuns: Int = 3
     private var w11DamagedEpub: String? = null
     private var w11SearchOnly: Boolean = false
+    private var stageTxtE2e: Boolean = false
+    private var verifyTxtE2e: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -72,6 +75,8 @@ class RegressionInstrumentation : Instrumentation() {
         w11BenchmarkRuns = arguments?.getString("w11BenchmarkRuns")?.toIntOrNull()?.coerceIn(1, 10) ?: 3
         w11DamagedEpub = arguments?.getString("w11DamagedEpub")?.takeIf { it.isNotBlank() }
         w11SearchOnly = arguments?.getString("w11SearchOnly") == "yes"
+        stageTxtE2e = arguments?.getString("stageTxtE2e") == "yes"
+        verifyTxtE2e = arguments?.getString("verifyTxtE2e") == "yes"
         start()
     }
 
@@ -112,7 +117,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
-        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) }
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
+            TxtImportInstrumentedTests::class.java.name,
+            "txtImportOpenTocSearchAndReopen",
+        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -148,6 +156,18 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
             })
+        } else if (stageTxtE2e) {
+            listOf(
+                Case(TxtImportInstrumentedTests::class.java.name, "stageTxtImportOpenTocSearch") {
+                    TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (verifyTxtE2e) {
+            listOf(
+                Case(TxtImportInstrumentedTests::class.java.name, "verifyTxtColdReopenAfterForceStop") {
+                    TxtImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
         } else if (w11SearchOnly) {
             listOf(
                 Case(BookSearchInstrumentedTests::class.java.name, "verifiesAuditFortyOneRowPhraseSubstringAndPagination") {
