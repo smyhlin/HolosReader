@@ -27,28 +27,86 @@ object EpubStreamingParser {
         ZipFile(epubFile).use { zip ->
             val containerXml = readEntryText(zip, "META-INF/container.xml")
                 ?: throw IllegalArgumentException("Invalid EPUB: missing META-INF/container.xml")
-            val opfPath = findAttrValue(containerXml, "full-path")
+            val (opfPath, renditionRootfiles) = resolveContainerRootfiles(zip, containerXml)
                 ?: throw IllegalArgumentException("Invalid EPUB: rootfile not found in container.xml")
 
             val opfXml = readEntryText(zip, opfPath)
                 ?: throw IllegalArgumentException("Invalid EPUB: missing OPF at $opfPath")
             val opfDir = parentDir(opfPath)
 
-            val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
-            val metaChunk = opfXml.substring(0, metaEnd)
+            val packageTagStart = opfXml.indexOf("<package", ignoreCase = true)
+            val packageAttrs = if (packageTagStart >= 0) {
+                val gt = opfXml.indexOf('>', packageTagStart)
+                if (gt > packageTagStart) opfXml.substring(packageTagStart, gt) else ""
+            } else ""
+            val uniqueIdAttr = fastAttr(packageAttrs, "unique-identifier")?.trim()?.takeIf { it.isNotEmpty() }
 
-            val title = extractTagText(metaChunk, "dc:title")
-                ?: extractTagText(metaChunk, "title")
-                ?: epubFile.nameWithoutExtension
-            val author = extractTagText(metaChunk, "dc:creator")
-                ?: extractTagText(metaChunk, "creator")
+            val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
+            val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
+
+            // Parse EPUB 3 <meta refines="#id" property="...">value</meta> and unrefined collection metadata
+            val refinesById = HashMap<String, MutableMap<String, String>>()
+            val collections = ArrayList<String>()
+            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
+                val prop = fastAttr(attrs, "property")?.trim()?.lowercase() ?: return@scanTagElements
+                val value = bodyText.takeIf { it.isNotEmpty() } ?: return@scanTagElements
+                val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
+                if (refines != null) {
+                    val map = refinesById.getOrPut(refines) { HashMap() }
+                    map.putIfAbsent(prop, value)
+                } else if (prop == "belongs-to-collection") {
+                    collections.add(value)
+                }
+            }
+
+            // Titles (prefer EPUB 3 title-type="main", preserve alternate titles)
+            val titleEntries = extractAllTaggedValues(metaChunk, "dc:title").ifEmpty {
+                extractAllTaggedValues(metaChunk, "title")
+            }
+            val mainTitleIdx = titleEntries.indexOfFirst { (id, _) ->
+                id != null && refinesById[id]?.get("title-type").equals("main", ignoreCase = true)
+            }.let { if (it >= 0) it else 0 }
+            val title = titleEntries.getOrNull(mainTitleIdx)?.second ?: epubFile.nameWithoutExtension
+            val alternateTitles = titleEntries.mapIndexedNotNull { idx, (_, text) ->
+                if (idx == mainTitleIdx) null else text
+            }
+
+            // Creators & contributors (preserve OPF 2 opf:role and EPUB 3 refines role)
+            val creatorEntries = extractAllTaggedEntries(metaChunk, "dc:creator").ifEmpty {
+                extractAllTaggedEntries(metaChunk, "creator")
+            }
+            val contributorEntries = extractAllTaggedEntries(metaChunk, "dc:contributor").ifEmpty {
+                extractAllTaggedEntries(metaChunk, "contributor")
+            }
+            fun toContributor(entry: Triple<String?, String, String>): ContributorEntry {
+                val (id, attrs, text) = entry
+                val role = fastAttr(attrs, "opf:role")
+                    ?: fastAttr(attrs, "role")
+                    ?: id?.let { refinesById[it]?.get("role") }
+                return ContributorEntry(name = text, role = role?.trim()?.takeIf { it.isNotEmpty() })
+            }
+            val creators = creatorEntries.map(::toContributor)
+            val contributors = creators + contributorEntries.map(::toContributor)
+            val author = creators.firstOrNull { it.role.equals("aut", ignoreCase = true) }?.name
+                ?: creators.firstOrNull()?.name
                 ?: "Невідомий автор"
+
             val description = extractTagText(metaChunk, "dc:description")
                 ?: extractTagText(metaChunk, "description")
                 ?: ""
-            val language = extractTagText(metaChunk, "dc:language")
-                ?: extractTagText(metaChunk, "language")
-                ?: "uk"
+
+            val languages = (extractAllTaggedValues(metaChunk, "dc:language").ifEmpty {
+                extractAllTaggedValues(metaChunk, "language")
+            }).map { it.second.trim() }.filter { it.isNotEmpty() }
+            val language = languages.firstOrNull() ?: "uk"
+
+            val identifierEntries = extractAllTaggedValues(metaChunk, "dc:identifier").ifEmpty {
+                extractAllTaggedValues(metaChunk, "identifier")
+            }
+            val identifiers = identifierEntries.map { it.second }
+            val uniqueIdentifier = uniqueIdAttr?.let { targetId ->
+                identifierEntries.firstOrNull { it.first == targetId }?.second
+            } ?: identifiers.firstOrNull()
 
             // Fast linear scan for <item ...> inside <manifest> (handles 10,000+ items in ~20 ms)
             val manifest = HashMap<String, ManifestEntry>(1024)
@@ -65,7 +123,8 @@ object EpubStreamingParser {
                 val href = fastAttr(attrs, "href")?.let { splitRawHref(it).first } ?: return@scanTags
                 val mt = fastAttr(attrs, "media-type") ?: ""
                 val props = fastAttr(attrs, "properties") ?: ""
-                manifest[id] = ManifestEntry(id, href, mt)
+                val fallback = fastAttr(attrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
+                manifest[id] = ManifestEntry(id, href, mt, fallback)
                 if (props.isNotEmpty()) {
                     if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
                     if (navHref == null && hasToken(props, "nav")) navHref = href
@@ -86,7 +145,7 @@ object EpubStreamingParser {
             }
             val coverPath = coverHref?.let { resolvePath(opfDir, it) }
 
-            // Fast linear scan for <itemref ...> inside <spine>
+            // Fast linear scan for <itemref ...> inside <spine> with manifest fallback chain + cycle detection (#184)
             val spineStart = opfXml.indexOf("<spine", manifestEnd.coerceAtMost(opfXml.length), ignoreCase = true)
                 .let { if (it >= 0) it else 0 }
             val spineEnd = opfXml.indexOf("</spine>", spineStart, ignoreCase = true)
@@ -96,22 +155,40 @@ object EpubStreamingParser {
             val spineIndexByHref = HashMap<String, Int>(512)
             val spineIndexByHrefLower = HashMap<String, Int>(512)
             val spineLinearByHref = HashMap<String, Boolean>(512)
+            val fallbackResolutions = LinkedHashMap<String, String>()
+            val fallbackCycles = ArrayList<String>()
+            val missingFallbacks = ArrayList<String>()
+
+            fun registerSpineHref(hrefPath: String, idx: Int, isLinear: Boolean) {
+                // #36 + #40: keep FIRST linear occurrence per exact href; retain non-linear items for explicit TOC links
+                val prevLinear = spineLinearByHref[hrefPath]
+                if (prevLinear == null || (!prevLinear && isLinear)) {
+                    spineIndexByHref[hrefPath] = idx
+                    spineLinearByHref[hrefPath] = isLinear
+                }
+                val lower = hrefPath.lowercase()
+                if (!spineIndexByHrefLower.containsKey(lower)) {
+                    spineIndexByHrefLower[lower] = idx
+                }
+            }
+
             scanTags(opfXml, spineStart, spineEnd, "itemref") { attrs ->
                 val idref = fastAttr(attrs, "idref") ?: return@scanTags
                 val isLinear = !fastAttr(attrs, "linear").equals("no", ignoreCase = true)
                 val item = manifest[idref] ?: return@scanTags
-                val resolved = resolvePath(opfDir, item.href)
+                val effectiveItem = resolveManifestFallback(
+                    start = item,
+                    manifest = manifest,
+                    fallbackResolutions = fallbackResolutions,
+                    fallbackCycles = fallbackCycles,
+                    missingFallbacks = missingFallbacks,
+                )
+                val resolved = resolvePath(opfDir, effectiveItem.href)
                 val idx = spine.size
-                spine.add(SpineItem(idx, item.id, resolved, item.mediaType, linear = isLinear))
-                // #36 + #40: keep FIRST linear occurrence per exact href; retain non-linear items for explicit TOC links
-                val prevLinear = spineLinearByHref[resolved]
-                if (prevLinear == null || (!prevLinear && isLinear)) {
-                    spineIndexByHref[resolved] = idx
-                    spineLinearByHref[resolved] = isLinear
-                }
-                val lower = resolved.lowercase()
-                if (!spineIndexByHrefLower.containsKey(lower)) {
-                    spineIndexByHrefLower[lower] = idx
+                spine.add(SpineItem(idx, item.id, resolved, effectiveItem.mediaType, linear = isLinear))
+                registerSpineHref(resolved, idx, isLinear)
+                if (effectiveItem.href != item.href) {
+                    registerSpineHref(resolvePath(opfDir, item.href), idx, isLinear)
                 }
             }
 
@@ -119,29 +196,35 @@ object EpubStreamingParser {
             var toc: List<TocEntry> = emptyList()
             var pageList: List<PrintPageEntry> = emptyList()
             var landmarks: List<LandmarkEntry> = emptyList()
-            if (navHref != null) {
-                val navPath = resolvePath(opfDir, navHref!!)
+            navHref?.let { nh ->
+                val navPath = resolvePath(opfDir, nh)
                 readEntryText(zip, navPath)?.let { navHtml ->
                     toc = parseEpub3NavFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
                     pageList = parseEpub3PageListFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
                     landmarks = parseEpub3LandmarksFast(navHtml, navPath, spineIndexByHref, spineIndexByHrefLower)
                 }
             }
-            if ((toc.isEmpty() || pageList.isEmpty()) && ncxHref != null) {
-                val ncxPath = resolvePath(opfDir, ncxHref!!)
-                readEntryText(zip, ncxPath)?.let { ncxXml ->
-                    val ncxDir = parentDir(ncxPath)
-                    if (toc.isEmpty()) {
-                        toc = parseNcxFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
-                    }
-                    if (pageList.isEmpty()) {
-                        pageList = parseNcxPageListFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
+            if (toc.isEmpty() || pageList.isEmpty()) {
+                ncxHref?.let { nxh ->
+                    val ncxPath = resolvePath(opfDir, nxh)
+                    readEntryText(zip, ncxPath)?.let { ncxXml ->
+                        val ncxDir = parentDir(ncxPath)
+                        if (toc.isEmpty()) {
+                            toc = parseNcxFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
+                        }
+                        if (pageList.isEmpty()) {
+                            pageList = parseNcxPageListFast(ncxXml, ncxDir, spineIndexByHref, spineIndexByHrefLower)
+                        }
                     }
                 }
             }
             if (toc.isEmpty()) {
                 toc = spine.map { TocEntry("Розділ ${it.index + 1}", it.href, it.index, generatedTitle = true) }
             }
+
+            // Detect META-INF/encryption.xml (distinguishing DRM from standard font obfuscation, #184/#206)
+            val encryptionXml = readEntryText(zip, "META-INF/encryption.xml")
+            val drmEntries = if (encryptionXml != null) parseDrmProtectedEntries(encryptionXml) else emptyList()
 
             return ParsedEpubMeta(
                 title = decodeEntities(title).trim(),
@@ -153,6 +236,21 @@ object EpubStreamingParser {
                 toc = toc,
                 pageList = pageList,
                 landmarks = landmarks,
+                identifiers = identifiers,
+                uniqueIdentifier = uniqueIdentifier,
+                alternateTitles = alternateTitles,
+                contributors = contributors,
+                languages = languages,
+                collections = collections,
+                diagnostics = PackageDiagnostics(
+                    selectedRootfile = opfPath,
+                    renditionRootfiles = renditionRootfiles,
+                    fallbackResolutions = fallbackResolutions,
+                    fallbackCycles = fallbackCycles,
+                    missingFallbacks = missingFallbacks,
+                    hasEncryptionXml = encryptionXml != null,
+                    drmProtectedEntries = drmEntries,
+                ),
             )
         }
     }
@@ -878,7 +976,176 @@ object EpubStreamingParser {
         return out
     }
 
-    private data class ManifestEntry(val id: String, val href: String, val mediaType: String)
+    private data class ManifestEntry(
+        val id: String,
+        val href: String,
+        val mediaType: String,
+        val fallback: String? = null,
+    )
+
+    private val FONT_OBFUSCATION_ALGORITHMS = setOf(
+        "http://www.idpf.org/2008/embedding",
+        "http://ns.adobe.com/pdf/enc#rc",
+    )
+
+    private fun hasZipEntry(zip: ZipFile, path: String): Boolean =
+        zip.getEntry(path) != null || zip.entries().asSequence().any { it.name.equals(path, ignoreCase = true) }
+
+    /**
+     * Parses `<rootfile>` entries from `META-INF/container.xml` (ignoring XML comments),
+     * selecting the first existing OPF package rendition (`application/oebps-package+xml`)
+     * while returning all declared rootfile paths for multi-rendition diagnostics (#184).
+     */
+    private fun resolveContainerRootfiles(zip: ZipFile, containerXml: String): Pair<String, List<String>>? {
+        val cleaned = RE_COMMENT.replace(containerXml, "")
+        val allPaths = ArrayList<String>(4)
+        val opfTyped = ArrayList<String>(4)
+        scanTags(cleaned, 0, cleaned.length, "rootfile") { attrs ->
+            val rawPath = fastAttr(attrs, "full-path") ?: return@scanTags
+            val normalized = resolvePath("", splitRawHref(rawPath).first)
+            if (normalized.isEmpty()) return@scanTags
+            allPaths.add(normalized)
+            val mt = fastAttr(attrs, "media-type")?.trim()
+            if (mt.isNullOrEmpty() || mt.equals("application/oebps-package+xml", ignoreCase = true)) {
+                opfTyped.add(normalized)
+            }
+        }
+        if (allPaths.isEmpty()) return null
+        val selected = opfTyped.firstOrNull { hasZipEntry(zip, it) }
+            ?: opfTyped.firstOrNull()
+            ?: allPaths.firstOrNull { hasZipEntry(zip, it) }
+            ?: allPaths.first()
+        return selected to allPaths
+    }
+
+    private fun isSupportedSpineMediaType(mediaType: String, href: String): Boolean {
+        val mt = mediaType.trim().lowercase()
+        if (mt.isEmpty() || mt == "application/xhtml+xml" || mt == "text/html" || mt == "application/html+xml") {
+            return true
+        }
+        if (mt == "application/xml" || mt == "text/xml") {
+            val lowerHref = href.lowercase()
+            return lowerHref.endsWith(".xhtml") || lowerHref.endsWith(".html") || lowerHref.endsWith(".htm")
+        }
+        return false
+    }
+
+    private fun resolveManifestFallback(
+        start: ManifestEntry,
+        manifest: Map<String, ManifestEntry>,
+        fallbackResolutions: MutableMap<String, String>,
+        fallbackCycles: MutableList<String>,
+        missingFallbacks: MutableList<String>,
+    ): ManifestEntry {
+        if (isSupportedSpineMediaType(start.mediaType, start.href) || start.fallback == null) {
+            return start
+        }
+        val visited = LinkedHashSet<String>()
+        visited.add(start.id)
+        var current = start
+        while (true) {
+            val nextId = current.fallback ?: return start
+            if (!visited.add(nextId)) {
+                if (start.id !in fallbackCycles) fallbackCycles.add(start.id)
+                return start
+            }
+            val nextItem = manifest[nextId]
+            if (nextItem == null) {
+                if (nextId !in missingFallbacks) missingFallbacks.add(nextId)
+                return start
+            }
+            if (isSupportedSpineMediaType(nextItem.mediaType, nextItem.href)) {
+                fallbackResolutions[start.id] = nextItem.id
+                return nextItem
+            }
+            current = nextItem
+        }
+    }
+
+    private fun parseDrmProtectedEntries(encryptionXml: String): List<String> {
+        val cleaned = RE_COMMENT.replace(encryptionXml, "")
+        val drmEntries = ArrayList<String>()
+        val reEncData = Regex(
+            """<(?:[a-zA-Z_][\w.-]*:)?EncryptedData\b[^>]*>(.*?)</(?:[a-zA-Z_][\w.-]*:)?EncryptedData\s*>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        val reMethod = Regex("""<(?:[a-zA-Z_][\w.-]*:)?EncryptionMethod\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+        val reCipherRef = Regex("""<(?:[a-zA-Z_][\w.-]*:)?CipherReference\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+        for (m in reEncData.findAll(cleaned)) {
+            val block = m.groupValues[1]
+            val alg = reMethod.find(block)?.let { fastAttr(it.groupValues[1], "Algorithm") }?.trim()?.lowercase()
+            if (alg != null && alg in FONT_OBFUSCATION_ALGORITHMS) continue
+            val uri = reCipherRef.find(block)?.let { fastAttr(it.groupValues[1], "URI") }
+                ?.let { resolvePath("", splitRawHref(it).first) }
+                ?.takeIf { it.isNotEmpty() }
+            if (uri != null && uri !in drmEntries) drmEntries.add(uri)
+        }
+        return drmEntries
+    }
+
+    private fun extractAllTaggedEntries(xml: String, tagName: String): List<Triple<String?, String, String>> {
+        val out = ArrayList<Triple<String?, String, String>>()
+        val openNeedle = "<$tagName"
+        val closeNeedle = "</$tagName>"
+        var pos = 0
+        val len = xml.length
+        while (pos < len) {
+            val open = xml.indexOf(openNeedle, pos, ignoreCase = true)
+            if (open < 0) break
+            val afterTag = open + openNeedle.length
+            if (afterTag < len && !xml[afterTag].isWhitespace() && xml[afterTag] != '>' && xml[afterTag] != '/') {
+                pos = afterTag
+                continue
+            }
+            val gt = xml.indexOf('>', afterTag)
+            if (gt < 0) break
+            val attrs = xml.substring(afterTag, gt)
+            if (attrs.trimEnd().endsWith("/")) {
+                pos = gt + 1
+                continue
+            }
+            val close = xml.indexOf(closeNeedle, gt + 1, ignoreCase = true)
+            if (close < 0) break
+            val text = RE_WS.replace(decodeEntities(xml.substring(gt + 1, close)), " ").trim()
+            if (text.isNotEmpty()) {
+                val id = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                out.add(Triple(id, attrs, text))
+            }
+            pos = close + closeNeedle.length
+        }
+        return out
+    }
+
+    private fun extractAllTaggedValues(xml: String, tagName: String): List<Pair<String?, String>> =
+        extractAllTaggedEntries(xml, tagName).map { (id, _, text) -> id to text }
+
+    private inline fun scanTagElements(xml: String, tagName: String, onElement: (String, String) -> Unit) {
+        val openNeedle = "<$tagName"
+        val closeNeedle = "</$tagName>"
+        var pos = 0
+        val len = xml.length
+        while (pos < len) {
+            val open = xml.indexOf(openNeedle, pos, ignoreCase = true)
+            if (open < 0) break
+            val afterTag = open + openNeedle.length
+            if (afterTag < len && !xml[afterTag].isWhitespace() && xml[afterTag] != '>' && xml[afterTag] != '/') {
+                pos = afterTag
+                continue
+            }
+            val gt = xml.indexOf('>', afterTag)
+            if (gt < 0) break
+            val attrs = xml.substring(afterTag, gt)
+            if (attrs.trimEnd().endsWith("/")) {
+                pos = gt + 1
+                continue
+            }
+            val close = xml.indexOf(closeNeedle, gt + 1, ignoreCase = true)
+            if (close < 0) break
+            val text = RE_WS.replace(decodeEntities(xml.substring(gt + 1, close)), " ").trim()
+            onElement(attrs, text)
+            pos = close + closeNeedle.length
+        }
+    }
 
     private inline fun scanTags(xml: String, start: Int, end: Int, tagName: String, onTag: (String) -> Unit) {
         val openPrefix = "<$tagName"

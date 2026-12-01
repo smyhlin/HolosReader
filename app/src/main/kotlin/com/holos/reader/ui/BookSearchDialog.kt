@@ -285,7 +285,12 @@ object BookSearchDialog {
                     onProgress = { prog ->
                         mainHandler.post {
                             if (!cancelled.get()) {
-                                indexStatusTv.text = if (prog.error != null) {
+                                indexStatusTv.text = if (prog.missingChapters > 0 && prog.indexedChapters >= prog.totalChapters) {
+                                    tr(
+                                        "Індекс неповний: відсутніх розділів — ${prog.missingChapters}",
+                                        "Incomplete index: ${prog.missingChapters} missing chapter(s)",
+                                    )
+                                } else if (prog.error != null) {
                                     tr("Помилка індексації: ${prog.error}", "Indexing error: ${prog.error}")
                                 } else if (prog.complete) {
                                     tr("Індекс готовий (${prog.totalChapters} розд.)", "Index ready (${prog.totalChapters} ch.)")
