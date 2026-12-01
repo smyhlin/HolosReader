@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
+import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
@@ -13,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
@@ -89,6 +91,8 @@ class RegressionInstrumentation : Instrumentation() {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
+        } + PortableBackupRecoveryInstrumentedTests.cases(targetContext).map {
+            Case(PortableBackupRecoveryInstrumentedTests::class.java.name, it.name, it.run)
         } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "narrationConsentIsBoundToTheSavedOriginAndToken",
@@ -145,6 +149,15 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub2NcxPageTargetsAndNoMetadataBook",
         ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesPackagedFontsLicensesAndBoldFallback",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesPackagedFontsLicensesAndBoldFallback(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesIndependentReaderThemeModeAndReset",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
             BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
             "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
         ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) }
