@@ -106,7 +106,9 @@ class ReaderSettingsActivity : Activity() {
 
     private val dp get() = resources.displayMetrics.density
     private fun d(v: Int): Int = (v * dp).toInt()
-    private val p get() = UiTheme.palette(prefs.theme)
+    private val activeTheme: ReaderTheme
+        get() = if (asBottomSheet) prefs.effectiveReaderTheme else prefs.theme
+    private val p get() = UiTheme.palette(activeTheme)
     private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -193,7 +195,7 @@ class ReaderSettingsActivity : Activity() {
         if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
-            UiTheme.applySystemBars(this, prefs.theme)
+            UiTheme.applySystemBars(this, activeTheme)
         }
         val activeTab = tabs[activeTabIndex]
 
@@ -201,7 +203,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
+                setBackgroundColor(UiTheme.modalScrimColor(activeTheme))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)
@@ -228,8 +230,9 @@ class ReaderSettingsActivity : Activity() {
             }
         )
 
-        val backBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 6) { finish() }.apply {
+        val backBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 12) { finish() }.apply {
             setColorFilter(pal.primaryText)
+            contentDescription = tr("Закрити", "Close")
         }
         val titleTv = TextView(this).apply {
             text = tr(activeTab.titleUk, activeTab.titleEn)
@@ -241,9 +244,9 @@ class ReaderSettingsActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(backBtn, LinearLayout.LayoutParams(d(38), d(38)))
+            addView(backBtn, LinearLayout.LayoutParams(d(48), d(48)))
             addView(titleTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(View(this@ReaderSettingsActivity), LinearLayout.LayoutParams(d(38), d(1)))
+            addView(View(this@ReaderSettingsActivity), LinearLayout.LayoutParams(d(48), d(1)))
         }
         headerZone.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
 
@@ -339,7 +342,7 @@ class ReaderSettingsActivity : Activity() {
         }
         rootCol.addView(downloadStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         renderDownloadStatus(ModelDownloadService.status)
-        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        downloadQueue = DownloadQueueView(this) { activeTheme }
         rootCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         contentHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -576,7 +579,42 @@ class ReaderSettingsActivity : Activity() {
     // ==================== TAB 2: THEME ====================
     private fun renderThemeTab(host: LinearLayout) {
         val themes = ReaderTheme.values().toList()
-        host.addView(sectionLabel(tr("Кольорова тема (${themes.size} палітр)", "Color Theme (${themes.size} palettes)")))
+        val editingIndependentReader = asBottomSheet && !prefs.readerThemeFollowsLibrary
+        val headerTitle = if (editingIndependentReader) {
+            tr("Тема читача (окрема від бібліотеки)", "Reader Theme (independent of Library)")
+        } else {
+            tr("Кольорова тема (${themes.size} палітр)", "Color Theme (${themes.size} palettes)")
+        }
+        host.addView(sectionLabel(headerTitle))
+
+        if (asBottomSheet) {
+            val scopeRows = mutableListOf<View>(
+                toggleRow(
+                    label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
+                    subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
+                    initial = prefs.readerThemeFollowsLibrary,
+                    onChanged = { follow ->
+                        if (follow) prefs.resetReaderThemeToLibrary()
+                        else prefs.readerThemeOverride = prefs.effectiveReaderTheme
+                        rebuildFullUi()
+                    },
+                )
+            )
+            if (editingIndependentReader) {
+                scopeRows.add(
+                    actionRow(
+                        label = tr("Скинути тему читача", "Reset Reader theme"),
+                        subtitle = tr("Повернути тему читача до теми бібліотеки", "Match the Library appearance again"),
+                        trailing = tr("Скинути", "Reset"),
+                        onClick = {
+                            prefs.resetReaderThemeToLibrary()
+                            rebuildFullUi()
+                        },
+                    )
+                )
+            }
+            host.addView(groupedCard(scopeRows))
+        }
 
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var idx = 0
@@ -589,11 +627,14 @@ class ReaderSettingsActivity : Activity() {
                 if (idx < themes.size) {
                     val t = themes[idx]
                     val tp = UiTheme.palette(t)
-                    val selected = t == prefs.theme
+                    val selected = t == activeTheme
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
+                        minimumHeight = d(48)
                         setPadding(d(8), d(14), d(8), d(14))
+                        isSelected = selected
+                        contentDescription = AppStrings.themeLabel(this@ReaderSettingsActivity, t)
                         background = UiTheme.rounded(
                             tp.canvasBg,
                             d(14).toFloat(),
@@ -615,7 +656,11 @@ class ReaderSettingsActivity : Activity() {
                             setPadding(0, d(3), 0, 0)
                         })
                         setOnClickListener {
-                            prefs.theme = t
+                            if (asBottomSheet && !prefs.readerThemeFollowsLibrary) {
+                                prefs.readerThemeOverride = t
+                            } else {
+                                prefs.theme = t
+                            }
                             rebuildFullUi()
                         }
                     }
@@ -2185,7 +2230,7 @@ class ReaderSettingsActivity : Activity() {
                 if (itemIcon != null || unavailableItems.isNotEmpty()) {
                     UiTheme.showIconMenuDialog(
                         this@ReaderSettingsActivity,
-                        prefs.theme,
+                        activeTheme,
                         label,
                         options.map { (key, title) ->
                             val rowTypeface = itemTypeface?.invoke(key)
@@ -2204,14 +2249,14 @@ class ReaderSettingsActivity : Activity() {
                     )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
+                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, activeTheme)
                         .setTitle(label)
                         .setSingleChoiceItems(labels, options.indexOfFirst { it.first == selected }) { dialog, which ->
                             dialog.dismiss()
                             pick(options[which].first)
                         }
                         .setNegativeButton(tr("Скасувати", "Cancel"), null)
-                    UiTheme.showThemedDialog(builder, prefs.theme)
+                    UiTheme.showThemedDialog(builder, activeTheme)
                 }
             }
         }

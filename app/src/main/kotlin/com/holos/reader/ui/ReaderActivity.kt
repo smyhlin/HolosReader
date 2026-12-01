@@ -1794,24 +1794,137 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val returnFirstVisible = blocksListView.firstVisiblePosition
         val returnTopOffset = blocksListView.getChildAt(0)?.top ?: 0
         val anchorRef = java.lang.ref.WeakReference(returnAnchorView)
+        val gallery = ReaderAccessibilitySemantics.extractGalleryItems(currentBlocks)
+        var currentIndex = gallery.indexOfFirst {
+            (returnBlockPosition >= 0 && it.blockPosition == returnBlockPosition) || it.entryPath == entryPath
+        }
+        val items = if (currentIndex >= 0) {
+            gallery
+        } else {
+            currentIndex = 0
+            listOf(ReaderAccessibilitySemantics.GalleryItem(returnBlockPosition, entryPath, altText.trim(), ""))
+        }
+
         bgExecutor.execute {
-            val bmp = session.loadImage(entryPath, maxW) ?: return@execute
+            val initialItem = items[currentIndex]
+            val bmp = session.loadImage(initialItem.entryPath, maxW) ?: return@execute
             runOnUiThread {
                 if (isFinishing || isDestroyed || epubSession !== session || chapterGeneration != chapterLoadGen.get()) {
                     return@runOnUiThread
+                }
+                val pal = UiTheme.palette(prefs.effectiveReaderTheme)
+                val en = AppStrings.isEnglish(this@ReaderActivity)
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(d(12), d(12), d(12), d(4))
                 }
                 val iv = ImageView(this).apply {
                     adjustViewBounds = true
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setImageBitmap(bmp)
                     setBackgroundColor(0xFF000000.toInt())
-                    contentDescription = ReaderAccessibilitySemantics.imageViewerContentDescription(
-                        altText = altText,
-                        en = AppStrings.isEnglish(this@ReaderActivity),
-                    )
+                    isFocusable = true
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 }
+                container.addView(iv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                val captionTv = TextView(this).apply {
+                    textSize = 14f
+                    setTextColor(pal.secondaryText)
+                    setPadding(d(4), d(8), d(4), d(4))
+                }
+                container.addView(captionTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                var prevBtn: TextView? = null
+                var nextBtn: TextView? = null
+                var counterTv: TextView? = null
+                if (items.size > 1) {
+                    val navRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, d(8), 0, 0)
+                    }
+                    fun makeNavBtn(label: String, desc: String): TextView = TextView(this).apply {
+                        text = label
+                        contentDescription = desc
+                        textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(pal.accentBlue)
+                        gravity = Gravity.CENTER
+                        minWidth = d(48)
+                        minHeight = d(48)
+                        setPadding(d(14), d(10), d(14), d(10))
+                        background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), pal.divider, 1)
+                        isFocusable = true
+                    }
+                    prevBtn = makeNavBtn(tr("← Попередня", "← Previous"), tr("Попередня ілюстрація", "Previous illustration"))
+                    counterTv = TextView(this).apply {
+                        textSize = 13f
+                        setTextColor(pal.primaryText)
+                        gravity = Gravity.CENTER
+                    }
+                    nextBtn = makeNavBtn(tr("Наступна →", "Next →"), tr("Наступна ілюстрація", "Next illustration"))
+                    navRow.addView(prevBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                    navRow.addView(counterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    navRow.addView(nextBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                    container.addView(navRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                }
+
+                var loadToken = 0
+                fun renderItem(index: Int, loadBitmap: Boolean) {
+                    val item = items[index]
+                    val desc = ReaderAccessibilitySemantics.imageViewerContentDescription(
+                        altText = item.altText,
+                        en = en,
+                        captionText = item.captionText,
+                        galleryIndex = index,
+                        galleryTotal = items.size,
+                    )
+                    iv.contentDescription = desc
+                    val captionText = item.captionText.ifEmpty { item.altText }
+                    captionTv.text = captionText
+                    captionTv.visibility = if (captionText.isNotEmpty()) View.VISIBLE else View.GONE
+                    counterTv?.text = "${index + 1} / ${items.size}"
+                    counterTv?.contentDescription = ReaderAccessibilitySemantics.galleryPositionLabel(index, items.size, en)
+                    prevBtn?.apply {
+                        isEnabled = index > 0
+                        alpha = if (index > 0) 1f else 0.4f
+                    }
+                    nextBtn?.apply {
+                        isEnabled = index < items.lastIndex
+                        alpha = if (index < items.lastIndex) 1f else 0.4f
+                    }
+                    if (loadBitmap) {
+                        val token = ++loadToken
+                        bgExecutor.execute {
+                            val nextBmp = session.loadImage(item.entryPath, maxW) ?: return@execute
+                            runOnUiThread {
+                                if (token == loadToken && !isFinishing && !isDestroyed && epubSession === session && chapterGeneration == chapterLoadGen.get()) {
+                                    iv.setImageBitmap(nextBmp)
+                                    iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                                    iv.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                renderItem(currentIndex, loadBitmap = false)
+                prevBtn?.setOnClickListener {
+                    if (currentIndex > 0) {
+                        currentIndex--
+                        renderItem(currentIndex, loadBitmap = true)
+                    }
+                }
+                nextBtn?.setOnClickListener {
+                    if (currentIndex < items.lastIndex) {
+                        currentIndex++
+                        renderItem(currentIndex, loadBitmap = true)
+                    }
+                }
+
                 val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
-                    .setView(iv)
+                    .setView(container)
                     .setPositiveButton(tr("Закрити", "Close"), null)
                     .showThemed()
                 dialog.setOnDismissListener {

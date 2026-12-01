@@ -150,4 +150,24 @@ class ReaderFontCatalogTest {
         assertTrue(glyphs in ReaderFontCatalog.previewSample(isEnglish = false))
         assertTrue(glyphs in ReaderFontCatalog.previewSample(isEnglish = true))
     }
+
+    @Test
+    fun bundledFontAssetsExistAndExposeExpectedCatalogEntries() {
+        val fontsDir = java.io.File("src/main/assets/fonts").takeIf { it.isDirectory }
+            ?: java.io.File("app/src/main/assets/fonts")
+        assertTrue("Expected bundled fonts directory at ${fontsDir.path}", fontsDir.isDirectory)
+        val packaged = fontsDir.list()?.toSet().orEmpty()
+        assertTrue("OpenSans-Regular.ttf" in packaged)
+        assertTrue("OpenSans-Bold.ttf" in packaged)
+        assertTrue("LiberationSerif-Regular.ttf" in packaged)
+        assertTrue("LiberationSerif-Bold.ttf" in packaged)
+        assertTrue("DejaVuSerif.ttf" in packaged)
+        assertTrue("DejaVuSerif-Bold.ttf" in packaged)
+
+        val keys = ReaderFontCatalog.availableOptions(packaged).map { it.key }
+        assertTrue("DEJAVU_SERIF" in keys)
+        assertTrue("LIBERATION_SERIF" in keys)
+        assertTrue("OPEN_SANS" in keys)
+        assertTrue(keys.indexOf("OPEN_SANS") < keys.indexOf("SANS"))
+    }
 }
