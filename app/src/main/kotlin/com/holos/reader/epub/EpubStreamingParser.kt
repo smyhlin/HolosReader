@@ -47,9 +47,13 @@ object EpubStreamingParser {
             val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
             val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
 
-            // Parse EPUB 3 <meta refines="#id" property="...">value</meta> and unrefined collection metadata
+            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata,
+            // and OPF 2 <meta name="calibre:series" content="..."/> / <meta name="calibre:series_index" content="..."/>
             val refinesById = HashMap<String, MutableMap<String, String>>()
             val collections = ArrayList<String>()
+            val collectionEntries = ArrayList<Pair<String?, String>>()
+            var calibreSeries: String? = null
+            var calibreSeriesIndex: String? = null
             scanTagElements(metaChunk, "meta") { attrs, bodyText ->
                 val prop = fastAttr(attrs, "property")?.trim()?.lowercase() ?: return@scanTagElements
                 val value = bodyText.takeIf { it.isNotEmpty() } ?: return@scanTagElements
@@ -59,8 +63,40 @@ object EpubStreamingParser {
                     map.putIfAbsent(prop, value)
                 } else if (prop == "belongs-to-collection") {
                     collections.add(value)
+                    val idAttr = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                    collectionEntries.add(idAttr to value)
                 }
             }
+            // Scan self-closing or empty OPF 2 <meta name="..." content="..."/> tags for Calibre series metadata
+            var mPos = 0
+            while (mPos < metaChunk.length) {
+                val open = metaChunk.indexOf("<meta", mPos, ignoreCase = true)
+                if (open < 0) break
+                val afterTag = open + 5
+                if (afterTag < metaChunk.length && !metaChunk[afterTag].isWhitespace() && metaChunk[afterTag] != '>' && metaChunk[afterTag] != '/') {
+                    mPos = afterTag
+                    continue
+                }
+                val gt = metaChunk.indexOf('>', afterTag)
+                if (gt < 0) break
+                val attrs = metaChunk.substring(afterTag, gt)
+                val metaName = fastAttr(attrs, "name")?.trim()?.lowercase()
+                val metaContent = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }
+                if (metaName == "calibre:series" && !metaContent.isNullOrEmpty() && calibreSeries == null) {
+                    calibreSeries = metaContent
+                } else if (metaName == "calibre:series_index" && !metaContent.isNullOrEmpty() && calibreSeriesIndex == null) {
+                    calibreSeriesIndex = metaContent
+                }
+                mPos = gt + 1
+            }
+            val preferredSeriesEntry = collectionEntries.firstOrNull { (idAttr, _) ->
+                idAttr != null && refinesById[idAttr]?.get("collection-type").equals("series", ignoreCase = true)
+            } ?: collectionEntries.firstOrNull()
+            val parsedSeriesName = preferredSeriesEntry?.second ?: calibreSeries
+            val parsedSeriesIndex = preferredSeriesEntry?.first
+                ?.let { refinesById[it]?.get("group-position") }
+                ?.let { SeriesIndexFormatter.parse(it) }
+                ?: SeriesIndexFormatter.parse(calibreSeriesIndex)
 
             // Titles (prefer EPUB 3 title-type="main", preserve alternate titles)
             val titleEntries = extractAllTaggedValues(metaChunk, "dc:title").ifEmpty {
@@ -245,6 +281,8 @@ object EpubStreamingParser {
                 contributors = contributors,
                 languages = languages,
                 collections = collections,
+                seriesName = parsedSeriesName,
+                seriesIndex = parsedSeriesIndex,
                 diagnostics = PackageDiagnostics(
                     selectedRootfile = opfPath,
                     renditionRootfiles = renditionRootfiles,

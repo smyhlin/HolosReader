@@ -125,6 +125,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         """)
         BookSearchIndex.createTables(db)
         AnnotationStore.createTables(db)
+        LibraryOrganizationStore.createTables(db)
     }
 
     private fun existingColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -217,6 +218,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 11) {
             AnnotationStore.createTables(db)
+        }
+        if (oldVersion < 12) {
+            // Purely additive tables (collections, book_collections, book_user_metadata, saved_views)
+            // with zero `books` column mutations so coordinator merges cleanly with B04 v12 (`source_sha256`/`source_charset`).
+            LibraryOrganizationStore.createTables(db)
         }
     }
 
@@ -730,6 +736,13 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 addedAtMs = System.currentTimeMillis(),
                 contentSha256 = sha256,
                 parserVersion = CURRENT_PARSER_VERSION,
+                importedTitle = resolvedTitle,
+                importedAuthor = meta.author,
+                importedDescription = meta.description.take(280),
+                seriesName = meta.seriesName,
+                seriesIndex = meta.seriesIndex,
+                importedSeriesName = meta.seriesName,
+                importedSeriesIndex = meta.seriesIndex,
             )
             db.insertOrThrow("books", null, ContentValues().apply {
                 put("id", record.id)
@@ -751,6 +764,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 put("web_content_sha256", webContent)
                 put("parser_version", record.parserVersion)
             })
+            if (meta.seriesName != null || meta.seriesIndex != null) {
+                LibraryOrganizationStore.recordImportedSeries(
+                    db = db,
+                    bookId = record.id,
+                    importedSeriesName = meta.seriesName,
+                    importedSeriesIndex = meta.seriesIndex,
+                    nowMs = record.addedAtMs,
+                )
+            }
 
             db.compileStatement("INSERT INTO spine(book_id, idx, item_id, href, media_type, linear) VALUES(?,?,?,?,?,?)").use { spineStmt ->
                 for (s in meta.spine) {
@@ -798,88 +820,127 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun listBooks(searchQuery: String = "", sortBy: String = "RECENT", statusFilter: String = "ALL"): List<BookRecord> {
-        val out = mutableListOf<BookRecord>()
-        val where = mutableListOf<String>()
-        val args = mutableListOf<String>()
-        if (searchQuery.isNotBlank()) {
-            where.add("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
-            val q = "%${escapeLike(searchQuery.trim())}%"
-            args.add(q); args.add(q); args.add(q)
-        }
-        if (statusFilter != "ALL") {
-            where.add("status = ?")
-            args.add(statusFilter)
-        }
-        val whereSql = if (where.isEmpty()) "" else "WHERE ${where.joinToString(" AND ")}"
-        val orderSql = when (sortBy) {
-            "TITLE" -> "ORDER BY title COLLATE NOCASE ASC"
-            "AUTHOR" -> "ORDER BY author COLLATE NOCASE ASC"
-            "PROGRESS" -> "ORDER BY (CAST(last_chapter AS REAL) / MAX(chapter_count, 1)) DESC"
-            "ADDED" -> "ORDER BY added_at DESC"
-            else -> "ORDER BY MAX(last_read_at, added_at) DESC"
-        }
-        readableDatabase.rawQuery(
+    private fun hydrateBookRecord(
+        c: android.database.Cursor,
+        userMeta: BookUserMetadata?,
+        collectionIds: List<String>,
+    ): BookRecord {
+        val importedTitle = c.getString(2)
+        val importedAuthor = c.getString(3)
+        val importedDescription = c.getString(4)
+        return BookRecord(
+            id = c.getString(0),
+            fileName = c.getString(1),
+            title = userMeta?.effectiveTitle(importedTitle) ?: importedTitle,
+            author = userMeta?.effectiveAuthor(importedAuthor) ?: importedAuthor,
+            description = userMeta?.effectiveDescription(importedDescription) ?: importedDescription,
+            language = c.getString(5),
+            coverFileName = if (c.isNull(6)) null else c.getString(6),
+            chapterCount = c.getInt(7),
+            lastChapterIndex = c.getInt(8),
+            lastBlockIndex = c.getInt(9),
+            status = ReadingStatus.fromCode(c.getString(10)),
+            tags = c.getString(11),
+            readingTimeSec = c.getLong(12),
+            addedAtMs = c.getLong(13),
+            lastReadAtMs = c.getLong(14),
+            contentSha256 = if (c.isNull(15)) null else c.getString(15),
+            parserVersion = c.getInt(16),
+            importedTitle = importedTitle,
+            importedAuthor = importedAuthor,
+            importedDescription = importedDescription,
+            seriesName = userMeta?.effectiveSeriesName(),
+            seriesIndex = userMeta?.effectiveSeriesIndex(),
+            importedSeriesName = userMeta?.importedSeriesName,
+            importedSeriesIndex = userMeta?.importedSeriesIndex,
+            hasUserMetadataEdits = userMeta?.hasUserEdits() == true,
+            collectionIds = collectionIds,
+        )
+    }
+
+    fun listBooks(
+        searchQuery: String = "",
+        sortBy: String = "RECENT",
+        statusFilter: String = "ALL",
+        collectionId: String? = null,
+        seriesFilter: String? = null,
+    ): List<BookRecord> {
+        val db = readableDatabase
+        val userMetaMap = LibraryOrganizationStore.loadAllUserMetadata(db)
+        val collectionsMap = LibraryOrganizationStore.loadAllBookCollections(db)
+        val raw = mutableListOf<BookRecord>()
+        db.rawQuery(
             "SELECT id,file_name,title,author,description,language,cover_file,chapter_count," +
                 "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version " +
-                "FROM books $whereSql $orderSql",
-            args.toTypedArray()
+                "FROM books",
+            null,
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    BookRecord(
-                        id = c.getString(0),
-                        fileName = c.getString(1),
-                        title = c.getString(2),
-                        author = c.getString(3),
-                        description = c.getString(4),
-                        language = c.getString(5),
-                        coverFileName = if (c.isNull(6)) null else c.getString(6),
-                        chapterCount = c.getInt(7),
-                        lastChapterIndex = c.getInt(8),
-                        lastBlockIndex = c.getInt(9),
-                        status = ReadingStatus.fromCode(c.getString(10)),
-                        tags = c.getString(11),
-                        readingTimeSec = c.getLong(12),
-                        addedAtMs = c.getLong(13),
-                        lastReadAtMs = c.getLong(14),
-                        contentSha256 = if (c.isNull(15)) null else c.getString(15),
-                        parserVersion = c.getInt(16),
-                    )
-                )
+                val id = c.getString(0)
+                raw.add(hydrateBookRecord(c, userMetaMap[id], collectionsMap[id].orEmpty()))
             }
         }
-        return out
+        return LibrarySortAndFilter.filterAndSort(
+            raw,
+            LibraryQuerySpec(
+                searchQuery = searchQuery,
+                sortBy = sortBy,
+                statusFilter = statusFilter,
+                collectionId = collectionId,
+                seriesFilter = seriesFilter,
+            ),
+        )
     }
 
     fun getBook(bookId: String): BookRecord? {
-        readableDatabase.rawQuery(
+        val db = readableDatabase
+        val userMeta = LibraryOrganizationStore.getUserMetadata(db, bookId)
+        val colIds = LibraryOrganizationStore.listCollectionIdsForBook(db, bookId)
+        db.rawQuery(
             "SELECT id,file_name,title,author,description,language,cover_file,chapter_count," +
                 "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version " +
                 "FROM books WHERE id=? LIMIT 1",
-            arrayOf(bookId)
+            arrayOf(bookId),
         ).use { c ->
             if (!c.moveToFirst()) return null
-            return BookRecord(
-                id = c.getString(0),
-                fileName = c.getString(1),
-                title = c.getString(2),
-                author = c.getString(3),
-                description = c.getString(4),
-                language = c.getString(5),
-                coverFileName = if (c.isNull(6)) null else c.getString(6),
-                chapterCount = c.getInt(7),
-                lastChapterIndex = c.getInt(8),
-                lastBlockIndex = c.getInt(9),
-                status = ReadingStatus.fromCode(c.getString(10)),
-                tags = c.getString(11),
-                readingTimeSec = c.getLong(12),
-                addedAtMs = c.getLong(13),
-                lastReadAtMs = c.getLong(14),
-                contentSha256 = if (c.isNull(15)) null else c.getString(15),
-                parserVersion = c.getInt(16),
-            )
+            return hydrateBookRecord(c, userMeta, colIds)
         }
+    }
+
+    /**
+     * Refreshes ONLY imported metadata from the book's EPUB package while keeping all
+     * user-edited metadata (`book_user_metadata`) intact by stable `book_id`.
+     */
+    fun refreshImportedMetadata(bookId: String): BookRecord? {
+        val existing = getBook(bookId) ?: return null
+        val file = getBookFile(existing)
+        if (!file.exists() || !file.isFile) return existing
+        val meta = EpubStreamingParser.parsePackage(file)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "books",
+                ContentValues().apply {
+                    if (meta.title.isNotBlank()) put("title", meta.title)
+                    if (meta.author.isNotBlank()) put("author", meta.author)
+                    put("description", meta.description.take(280))
+                    if (meta.language.isNotBlank()) put("language", meta.language)
+                },
+                "id=?",
+                arrayOf(bookId),
+            )
+            LibraryOrganizationStore.recordImportedSeries(
+                db = db,
+                bookId = bookId,
+                importedSeriesName = meta.seriesName,
+                importedSeriesIndex = meta.seriesIndex,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return getBook(bookId)
     }
 
     fun getAllSpineHrefs(bookId: String): List<String> {
@@ -1005,6 +1066,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         reachedEnd: Boolean = false,
         event: com.holos.reader.tts.ProgressEvent = com.holos.reader.tts.ProgressEvent.CONSUMED_READING,
         recordedAtMs: Long = System.currentTimeMillis(),
+        modality: com.holos.reader.tts.ActivityModality? = null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -1045,8 +1107,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 newBlock = blockIndex,
             )
             if (safeAddSec > 0L || pagesDelta > 0L) {
-                val dayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
+                val dayKey = com.holos.reader.tts.LocalDayKeyResolver.dayKeyForInstant(now)
                 upsertReadingActivity(db, dayKey, safeAddSec, pagesDelta)
+                if (safeAddSec > 0L) {
+                    val resolvedModality = modality ?: if (event == com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE) {
+                        com.holos.reader.tts.ActivityModality.LISTENING
+                    } else {
+                        com.holos.reader.tts.ActivityModality.READING
+                    }
+                    LibraryOrganizationStore.upsertModalityActivity(
+                        db = db,
+                        dayKey = dayKey,
+                        addReadingSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.READING) safeAddSec else 0L,
+                        addListeningSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.LISTENING) safeAddSec else 0L,
+                    )
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1149,6 +1224,25 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    fun getDailyActivityRecords(): List<com.holos.reader.tts.DailyActivityRecord> {
+        val db = readableDatabase
+        val modalityMap = LibraryOrganizationStore.listModalityActivity(db)
+        val out = ArrayList<com.holos.reader.tts.DailyActivityRecord>()
+        db.rawQuery("SELECT day_key, seconds, pages FROM reading_activity ORDER BY day_key ASC", null).use { c ->
+            while (c.moveToNext()) {
+                val dayKey = c.getString(0)
+                val totalSec = c.getLong(1)
+                val pages = c.getLong(2)
+                val mod = modalityMap[dayKey]
+                val readSec = mod?.first ?: totalSec
+                val listenSec = mod?.second ?: 0L
+                val adjustedRead = if (readSec + listenSec < totalSec) totalSec - listenSec else readSec
+                out.add(com.holos.reader.tts.DailyActivityRecord(dayKey, adjustedRead.coerceAtLeast(0L), listenSec.coerceAtLeast(0L), pages))
+            }
+        }
+        return out
+    }
+
     fun getTotalPagesRead(): Long {
         var activityPages = 0L
         readableDatabase.rawQuery("SELECT COALESCE(SUM(pages), 0) FROM reading_activity", null).use { c ->
@@ -1223,6 +1317,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     db.delete("bookmarks", "book_id=?", arrayOf(id))
                     BookSearchIndex.clearBookRows(db, id)
                     AnnotationStore.clearForBook(db, id)
+                    LibraryOrganizationStore.clearForBook(db, id)
                     db.delete("toc", "book_id=?", arrayOf(id))
                     db.delete("spine", "book_id=?", arrayOf(id))
                     db.delete("books", "id=?", arrayOf(id))
@@ -1251,6 +1346,80 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun listAnnotations(bookId: String): List<BookAnnotation> = AnnotationStore.listForBook(readableDatabase, bookId)
     fun listChapterAnnotations(bookId: String, spineIndex: Int): List<BookAnnotation> = AnnotationStore.listForChapter(readableDatabase, bookId, spineIndex)
 
+    // --- Collections, Series, User Metadata & Saved Views (#191) ---
+
+    fun createCollection(name: String): LibraryCollection =
+        LibraryOrganizationStore.createCollection(writableDatabase, name)
+
+    fun renameCollection(collectionId: String, newName: String): Boolean =
+        LibraryOrganizationStore.renameCollection(writableDatabase, collectionId, newName)
+
+    fun deleteCollection(collectionId: String): Boolean =
+        LibraryOrganizationStore.deleteCollection(writableDatabase, collectionId)
+
+    fun listCollections(): List<LibraryCollection> =
+        LibraryOrganizationStore.listCollections(readableDatabase)
+
+    fun getCollection(collectionId: String): LibraryCollection? =
+        LibraryOrganizationStore.getCollection(readableDatabase, collectionId)
+
+    fun getCollectionBookCounts(): Map<String, Int> =
+        LibraryOrganizationStore.getCollectionBookCounts(readableDatabase)
+
+    fun addBooksToCollection(collectionId: String, bookIds: Collection<String>) =
+        LibraryOrganizationStore.addBooksToCollection(writableDatabase, collectionId, bookIds)
+
+    fun removeBooksFromCollection(collectionId: String, bookIds: Collection<String>) =
+        LibraryOrganizationStore.removeBooksFromCollection(writableDatabase, collectionId, bookIds)
+
+    fun setBookCollections(bookId: String, collectionIds: Collection<String>) =
+        LibraryOrganizationStore.setBookCollections(writableDatabase, bookId, collectionIds)
+
+    fun listCollectionIdsForBook(bookId: String): List<String> =
+        LibraryOrganizationStore.listCollectionIdsForBook(readableDatabase, bookId)
+
+    fun getUserMetadata(bookId: String): BookUserMetadata? =
+        LibraryOrganizationStore.getUserMetadata(readableDatabase, bookId)
+
+    fun updateBookUserMetadata(
+        bookId: String,
+        titleOverride: String?,
+        authorOverride: String?,
+        descriptionOverride: String?,
+        seriesName: String?,
+        seriesIndex: Double?,
+        seriesIndexCleared: Boolean = false,
+    ) = LibraryOrganizationStore.updateUserEdits(
+        db = writableDatabase,
+        bookId = bookId,
+        titleOverride = titleOverride,
+        authorOverride = authorOverride,
+        descriptionOverride = descriptionOverride,
+        seriesName = seriesName,
+        seriesIndex = seriesIndex,
+        seriesIndexCleared = seriesIndexCleared,
+    )
+
+    fun updateBulkSeries(bookIds: Collection<String>, seriesName: String?, clearSeriesIndex: Boolean = false) =
+        LibraryOrganizationStore.updateBulkSeries(writableDatabase, bookIds, seriesName, clearSeriesIndex)
+
+    fun clearBookUserMetadata(bookId: String) =
+        LibraryOrganizationStore.clearUserEdits(writableDatabase, bookId)
+
+    fun listDistinctSeries(): List<String> =
+        listBooks().mapNotNull { it.seriesName?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .sortedWith(UkrainianCollation)
+
+    fun saveLibraryView(view: SavedLibraryView): SavedLibraryView =
+        LibraryOrganizationStore.saveView(writableDatabase, view)
+
+    fun deleteSavedView(viewId: String): Boolean =
+        LibraryOrganizationStore.deleteSavedView(writableDatabase, viewId)
+
+    fun listSavedViews(): List<SavedLibraryView> =
+        LibraryOrganizationStore.listSavedViews(readableDatabase)
+
     companion object {
         private val progressExecutor = Executors.newSingleThreadExecutor { work ->
             Thread(work, "HolosProgress").apply { isDaemon = true }
@@ -1259,7 +1428,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 11
+        private const val DB_VERSION = 12
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

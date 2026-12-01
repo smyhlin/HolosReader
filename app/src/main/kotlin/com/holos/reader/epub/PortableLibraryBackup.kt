@@ -91,6 +91,27 @@ data class BackupActivityEntry(
     val pages: Long,
 )
 
+data class BackupBookCollectionEntry(
+    val collectionId: String,
+    val bookId: String,
+    val bookContentSha256: String? = null,
+    val addedAtMs: Long = 0L,
+)
+
+data class BackupUserMetadataEntry(
+    val bookId: String,
+    val bookContentSha256: String? = null,
+    val titleOverride: String? = null,
+    val authorOverride: String? = null,
+    val descriptionOverride: String? = null,
+    val seriesName: String? = null,
+    val seriesIndex: Double? = null,
+    val seriesIndexCleared: Boolean = false,
+    val importedSeriesName: String? = null,
+    val importedSeriesIndex: Double? = null,
+    val updatedAtMs: Long = 0L,
+)
+
 data class BackupPublicationRef(
     val bookId: String,
     val entryName: String,
@@ -111,6 +132,9 @@ data class BackupManifest(
     val annotationCount: Int,
     val activityDayCount: Int,
     val publications: Map<String, BackupPublicationRef>,
+    val collectionCount: Int = 0,
+    val userMetadataCount: Int = 0,
+    val savedViewCount: Int = 0,
 )
 
 data class BackupPreview(
@@ -135,6 +159,10 @@ data class RestoreReport(
     val activityDaysMerged: Int,
     val preferencesRestored: Int,
     val outcomes: List<RestoreItemOutcome>,
+    val collectionsRestored: Int = 0,
+    val bookCollectionsRestored: Int = 0,
+    val userMetadataRestored: Int = 0,
+    val savedViewsRestored: Int = 0,
 )
 
 interface LibraryBackupTxn {
@@ -151,6 +179,13 @@ interface LibraryBackupTxn {
     fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long)
     fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean)
     fun stageSafePreferences(prefs: Map<String, Any>) {}
+    fun listCollections(): List<LibraryCollection> = emptyList()
+    fun upsertCollection(collection: LibraryCollection) {}
+    fun addBookToCollection(collectionId: String, bookId: String, addedAtMs: Long) {}
+    fun getUserMetadata(bookId: String): BookUserMetadata? = null
+    fun upsertUserMetadata(meta: BookUserMetadata) {}
+    fun listSavedViews(): List<SavedLibraryView> = emptyList()
+    fun upsertSavedView(view: SavedLibraryView) {}
 }
 
 interface LibraryBackupStore {
@@ -159,6 +194,10 @@ interface LibraryBackupStore {
     fun snapshotAnnotations(): List<BackupAnnotationEntry>
     fun snapshotReadingActivity(): List<BackupActivityEntry>
     fun snapshotSafePreferences(): Map<String, Any>
+    fun snapshotCollections(): List<LibraryCollection> = emptyList()
+    fun snapshotBookCollections(): List<BackupBookCollectionEntry> = emptyList()
+    fun snapshotUserMetadata(): List<BackupUserMetadataEntry> = emptyList()
+    fun snapshotSavedViews(): List<SavedLibraryView> = emptyList()
     fun readPublicationBytes(bookId: String): ByteArray?
     fun runInTransaction(block: (LibraryBackupTxn) -> Unit)
     fun applySafePreferences(prefs: Map<String, Any>)
@@ -234,6 +273,10 @@ object PortableLibraryBackup {
         "vol_key_scroll",
         "reading_time_tracking_enabled",
         "reading_inactivity_timeout_sec",
+        "reading_goal_daily_min",
+        "reading_goal_weekly_min",
+        "reading_stats_hide_streaks",
+        "reading_stats_hide_goal_notifications",
         "open_last",
     )
 
@@ -267,8 +310,22 @@ object PortableLibraryBackup {
         val annotations = store.snapshotAnnotations()
         val activity = store.snapshotReadingActivity()
         val safePrefs = filterSafePreferences(store.snapshotSafePreferences())
+        val collections = store.snapshotCollections()
+        val bookCollections = store.snapshotBookCollections()
+        val userMetadata = store.snapshotUserMetadata()
+        val savedViews = store.snapshotSavedViews()
 
-        val payloadJson = serializePayload(books, bookmarks, annotations, activity, safePrefs)
+        val payloadJson = serializePayload(
+            books = books,
+            bookmarks = bookmarks,
+            annotations = annotations,
+            activity = activity,
+            preferences = safePrefs,
+            collections = collections,
+            bookCollections = bookCollections,
+            userMetadata = userMetadata,
+            savedViews = savedViews,
+        )
         val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
         val payloadSha = sha256Hex(payloadBytes)
 
@@ -298,6 +355,9 @@ object PortableLibraryBackup {
             annotationCount = annotations.size,
             activityDayCount = activity.size,
             publications = pubRefs,
+            collectionCount = collections.size,
+            userMetadataCount = userMetadata.size,
+            savedViewCount = savedViews.size,
         )
         val manifestBytes = serializeManifest(manifest).toByteArray(Charsets.UTF_8)
 
@@ -327,6 +387,10 @@ object PortableLibraryBackup {
         val activity: List<BackupActivityEntry>,
         val preferences: Map<String, Any>,
         val publicationBytes: Map<String, ByteArray>,
+        val collections: List<LibraryCollection> = emptyList(),
+        val bookCollections: List<BackupBookCollectionEntry> = emptyList(),
+        val userMetadata: List<BackupUserMetadataEntry> = emptyList(),
+        val savedViews: List<SavedLibraryView> = emptyList(),
     )
 
     fun inspectArchive(archiveFile: File): BackupPreview {
@@ -361,6 +425,10 @@ object PortableLibraryBackup {
         var annotationsConflictPreserved = 0
         var annotationsSkippedDuplicate = 0
         var activityDaysMerged = 0
+        var collectionsRestored = 0
+        var bookCollectionsRestored = 0
+        var userMetadataRestored = 0
+        var savedViewsRestored = 0
         val outcomes = ArrayList<RestoreItemOutcome>()
 
         store.runInTransaction { txn ->
@@ -533,6 +601,104 @@ object PortableLibraryBackup {
                 activityDaysMerged++
             }
 
+            // Restore collections (#191)
+            val collectionIdMap = HashMap<String, String>()
+            val existingCollections = if (mode == RestoreMode.MERGE) txn.listCollections() else emptyList()
+            val existingColById = existingCollections.associateBy { it.id }.toMutableMap()
+            val existingColByName = existingCollections.associateBy { it.name.trim().lowercase(Locale.ROOT) }.toMutableMap()
+            for (col in parsed.collections) {
+                if (isCancelled()) throw BackupCancelledException()
+                val match = if (mode == RestoreMode.MERGE) {
+                    existingColById[col.id] ?: existingColByName[col.name.trim().lowercase(Locale.ROOT)]
+                } else null
+                if (match == null) {
+                    txn.upsertCollection(col)
+                    collectionIdMap[col.id] = col.id
+                    existingColById[col.id] = col
+                    existingColByName[col.name.trim().lowercase(Locale.ROOT)] = col
+                    collectionsRestored++
+                    outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.CREATED))
+                } else {
+                    collectionIdMap[col.id] = match.id
+                    if (col.updatedAtMs > match.updatedAtMs) {
+                        val updated = match.copy(name = col.name, updatedAtMs = col.updatedAtMs)
+                        txn.upsertCollection(updated)
+                        existingColById[match.id] = updated
+                        collectionsRestored++
+                        outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                    } else {
+                        outcomes.add(RestoreItemOutcome("collection", match.name, RestoreItemStatus.MERGED))
+                    }
+                }
+            }
+
+            // Restore book-collection memberships (#191)
+            for (bc in parsed.bookCollections) {
+                if (isCancelled()) throw BackupCancelledException()
+                val targetColId = collectionIdMap[bc.collectionId] ?: continue
+                val targetBookId = resolveTargetBookId(bc.bookId, bc.bookContentSha256, idMap, shaMap, txn) ?: continue
+                txn.addBookToCollection(targetColId, targetBookId, bc.addedAtMs)
+                bookCollectionsRestored++
+            }
+
+            // Restore separated user metadata (#191)
+            for (um in parsed.userMetadata) {
+                if (isCancelled()) throw BackupCancelledException()
+                val targetBookId = resolveTargetBookId(um.bookId, um.bookContentSha256, idMap, shaMap, txn) ?: continue
+                val incomingMeta = BookUserMetadata(
+                    bookId = targetBookId,
+                    titleOverride = um.titleOverride,
+                    authorOverride = um.authorOverride,
+                    descriptionOverride = um.descriptionOverride,
+                    seriesName = um.seriesName,
+                    seriesIndex = um.seriesIndex,
+                    seriesIndexCleared = um.seriesIndexCleared,
+                    importedSeriesName = um.importedSeriesName,
+                    importedSeriesIndex = um.importedSeriesIndex,
+                    updatedAtMs = um.updatedAtMs,
+                )
+                val localMeta = if (mode == RestoreMode.MERGE) txn.getUserMetadata(targetBookId) else null
+                if (localMeta == null || mode == RestoreMode.REPLACE) {
+                    txn.upsertUserMetadata(incomingMeta)
+                    userMetadataRestored++
+                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.CREATED))
+                } else if (incomingMeta.updatedAtMs >= localMeta.updatedAtMs) {
+                    val merged = incomingMeta.copy(
+                        importedSeriesName = incomingMeta.importedSeriesName ?: localMeta.importedSeriesName,
+                        importedSeriesIndex = incomingMeta.importedSeriesIndex ?: localMeta.importedSeriesIndex,
+                    )
+                    txn.upsertUserMetadata(merged)
+                    userMetadataRestored++
+                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                } else {
+                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.KEPT_LOCAL_NEWER))
+                }
+            }
+
+            // Restore saved library views (#191)
+            val existingViews = if (mode == RestoreMode.MERGE) txn.listSavedViews() else emptyList()
+            val existingViewsById = existingViews.associateBy { it.id }
+            val existingViewsByName = existingViews.associateBy { it.name.trim().lowercase(Locale.ROOT) }
+            for (sv in parsed.savedViews) {
+                if (isCancelled()) throw BackupCancelledException()
+                val mappedColId = sv.collectionId?.let { collectionIdMap[it] ?: it }
+                val remapped = sv.copy(collectionId = mappedColId)
+                val match = if (mode == RestoreMode.MERGE) {
+                    existingViewsById[sv.id] ?: existingViewsByName[sv.name.trim().lowercase(Locale.ROOT)]
+                } else null
+                if (match == null || mode == RestoreMode.REPLACE) {
+                    txn.upsertSavedView(remapped)
+                    savedViewsRestored++
+                    outcomes.add(RestoreItemOutcome("saved_view", remapped.name, RestoreItemStatus.CREATED))
+                } else if (remapped.updatedAtMs > match.updatedAtMs) {
+                    txn.upsertSavedView(remapped.copy(id = match.id))
+                    savedViewsRestored++
+                    outcomes.add(RestoreItemOutcome("saved_view", remapped.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                } else {
+                    outcomes.add(RestoreItemOutcome("saved_view", match.name, RestoreItemStatus.KEPT_LOCAL_NEWER))
+                }
+            }
+
             if (isCancelled()) throw BackupCancelledException()
             if (restorePreferences && parsed.preferences.isNotEmpty()) {
                 txn.stageSafePreferences(parsed.preferences)
@@ -561,6 +727,10 @@ object PortableLibraryBackup {
             activityDaysMerged = activityDaysMerged,
             preferencesRestored = prefsCount,
             outcomes = outcomes,
+            collectionsRestored = collectionsRestored,
+            bookCollectionsRestored = bookCollectionsRestored,
+            userMetadataRestored = userMetadataRestored,
+            savedViewsRestored = savedViewsRestored,
         )
     }
 
@@ -724,6 +894,10 @@ object PortableLibraryBackup {
             val activity = parseActivity(payloadRoot["readingActivity"] as? List<Any?> ?: emptyList())
             val rawPrefs = payloadRoot["preferences"] as? Map<String, Any?> ?: emptyMap()
             val safePrefs = filterSafePreferences(rawPrefs)
+            val collections = parseCollections(payloadRoot["collections"] as? List<Any?> ?: emptyList())
+            val bookCollections = parseBookCollections(payloadRoot["bookCollections"] as? List<Any?> ?: emptyList())
+            val userMetadata = parseUserMetadata(payloadRoot["userMetadata"] as? List<Any?> ?: emptyList())
+            val savedViews = parseSavedViews(payloadRoot["savedViews"] as? List<Any?> ?: emptyList())
 
             val counts = manifestRoot["counts"] as? Map<String, Any?> ?: emptyMap()
             val manifest = BackupManifest(
@@ -739,9 +913,24 @@ object PortableLibraryBackup {
                 annotationCount = (counts["annotations"] as? Number)?.toInt() ?: annotations.size,
                 activityDayCount = (counts["readingActivityDays"] as? Number)?.toInt() ?: activity.size,
                 publications = pubRefsMap,
+                collectionCount = (counts["collections"] as? Number)?.toInt() ?: collections.size,
+                userMetadataCount = (counts["userMetadata"] as? Number)?.toInt() ?: userMetadata.size,
+                savedViewCount = (counts["savedViews"] as? Number)?.toInt() ?: savedViews.size,
             )
 
-            return ParsedArchive(manifest, books, bookmarks, annotations, activity, safePrefs, pubBytesMap)
+            return ParsedArchive(
+                manifest = manifest,
+                books = books,
+                bookmarks = bookmarks,
+                annotations = annotations,
+                activity = activity,
+                preferences = safePrefs,
+                publicationBytes = pubBytesMap,
+                collections = collections,
+                bookCollections = bookCollections,
+                userMetadata = userMetadata,
+                savedViews = savedViews,
+            )
         }
     }
 
@@ -842,6 +1031,68 @@ object PortableLibraryBackup {
         )
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun parseCollections(raw: List<Any?>): List<LibraryCollection> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val id = (m["id"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val name = (m["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val created = (m["createdAtMs"] as? Number)?.toLong() ?: 0L
+        val updated = (m["updatedAtMs"] as? Number)?.toLong() ?: created
+        LibraryCollection(id = id, name = name, createdAtMs = created, updatedAtMs = updated)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseBookCollections(raw: List<Any?>): List<BackupBookCollectionEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val cid = (m["collectionId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val bid = (m["bookId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BackupBookCollectionEntry(
+            collectionId = cid,
+            bookId = bid,
+            bookContentSha256 = (m["bookContentSha256"] as? String)?.takeIf { it.isNotBlank() },
+            addedAtMs = (m["addedAtMs"] as? Number)?.toLong() ?: 0L,
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseUserMetadata(raw: List<Any?>): List<BackupUserMetadataEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val bid = (m["bookId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BackupUserMetadataEntry(
+            bookId = bid,
+            bookContentSha256 = (m["bookContentSha256"] as? String)?.takeIf { it.isNotBlank() },
+            titleOverride = m["titleOverride"] as? String,
+            authorOverride = m["authorOverride"] as? String,
+            descriptionOverride = m["descriptionOverride"] as? String,
+            seriesName = m["seriesName"] as? String,
+            seriesIndex = (m["seriesIndex"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 },
+            seriesIndexCleared = (m["seriesIndexCleared"] as? Boolean) ?: false,
+            importedSeriesName = m["importedSeriesName"] as? String,
+            importedSeriesIndex = (m["importedSeriesIndex"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 },
+            updatedAtMs = (m["updatedAtMs"] as? Number)?.toLong() ?: 0L,
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseSavedViews(raw: List<Any?>): List<SavedLibraryView> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val id = (m["id"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val name = (m["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val created = (m["createdAtMs"] as? Number)?.toLong() ?: 0L
+        val updated = (m["updatedAtMs"] as? Number)?.toLong() ?: created
+        SavedLibraryView(
+            id = id,
+            name = name,
+            searchQuery = (m["searchQuery"] as? String).orEmpty(),
+            statusFilter = (m["statusFilter"] as? String)?.ifBlank { "ALL" } ?: "ALL",
+            collectionId = (m["collectionId"] as? String)?.takeIf { it.isNotBlank() },
+            seriesFilter = (m["seriesFilter"] as? String)?.takeIf { it.isNotBlank() },
+            sortBy = (m["sortBy"] as? String)?.ifBlank { LibrarySortMode.RECENT } ?: LibrarySortMode.RECENT,
+            createdAtMs = created,
+            updatedAtMs = updated,
+        )
+    }
+
     private fun serializeManifest(m: BackupManifest): String = buildString {
         append("{\n")
         append("  \"schemaVersion\": ").append(m.schemaVersion).append(",\n")
@@ -856,6 +1107,9 @@ object PortableLibraryBackup {
         append("    \"bookmarks\": ").append(m.bookmarkCount).append(",\n")
         append("    \"annotations\": ").append(m.annotationCount).append(",\n")
         append("    \"readingActivityDays\": ").append(m.activityDayCount).append(",\n")
+        append("    \"collections\": ").append(m.collectionCount).append(",\n")
+        append("    \"userMetadata\": ").append(m.userMetadataCount).append(",\n")
+        append("    \"savedViews\": ").append(m.savedViewCount).append(",\n")
         append("    \"publicationsIncluded\": ").append(m.publications.size).append("\n")
         append("  },\n")
         append("  \"publicationFiles\": {")
@@ -879,6 +1133,10 @@ object PortableLibraryBackup {
         annotations: List<BackupAnnotationEntry>,
         activity: List<BackupActivityEntry>,
         preferences: Map<String, Any>,
+        collections: List<LibraryCollection> = emptyList(),
+        bookCollections: List<BackupBookCollectionEntry> = emptyList(),
+        userMetadata: List<BackupUserMetadataEntry> = emptyList(),
+        savedViews: List<SavedLibraryView> = emptyList(),
     ): String = buildString {
         append("{\n  \"schemaVersion\": ").append(SCHEMA_VERSION).append(",\n")
         append("  \"books\": [")
@@ -960,7 +1218,55 @@ object PortableLibraryBackup {
             }
         }
         if (preferences.isNotEmpty()) append("\n  ")
-        append("}\n}\n")
+        append("},\n  \"collections\": [")
+        collections.forEachIndexed { idx, col ->
+            if (idx > 0) append(',')
+            append("\n    {\"id\": ").append(jStr(col.id))
+            append(", \"name\": ").append(jStr(col.name))
+            append(", \"createdAtMs\": ").append(col.createdAtMs)
+            append(", \"updatedAtMs\": ").append(col.updatedAtMs).append("}")
+        }
+        if (collections.isNotEmpty()) append("\n  ")
+        append("],\n  \"bookCollections\": [")
+        bookCollections.forEachIndexed { idx, bc ->
+            if (idx > 0) append(',')
+            append("\n    {\"collectionId\": ").append(jStr(bc.collectionId))
+            append(", \"bookId\": ").append(jStr(bc.bookId))
+            if (!bc.bookContentSha256.isNullOrBlank()) append(", \"bookContentSha256\": ").append(jStr(bc.bookContentSha256))
+            append(", \"addedAtMs\": ").append(bc.addedAtMs).append("}")
+        }
+        if (bookCollections.isNotEmpty()) append("\n  ")
+        append("],\n  \"userMetadata\": [")
+        userMetadata.forEachIndexed { idx, um ->
+            if (idx > 0) append(',')
+            append("\n    {\"bookId\": ").append(jStr(um.bookId))
+            if (!um.bookContentSha256.isNullOrBlank()) append(", \"bookContentSha256\": ").append(jStr(um.bookContentSha256))
+            if (um.titleOverride != null) append(", \"titleOverride\": ").append(jStr(um.titleOverride))
+            if (um.authorOverride != null) append(", \"authorOverride\": ").append(jStr(um.authorOverride))
+            if (um.descriptionOverride != null) append(", \"descriptionOverride\": ").append(jStr(um.descriptionOverride))
+            if (um.seriesName != null) append(", \"seriesName\": ").append(jStr(um.seriesName))
+            if (um.seriesIndex != null) append(", \"seriesIndex\": ").append(um.seriesIndex)
+            if (um.seriesIndexCleared) append(", \"seriesIndexCleared\": true")
+            if (um.importedSeriesName != null) append(", \"importedSeriesName\": ").append(jStr(um.importedSeriesName))
+            if (um.importedSeriesIndex != null) append(", \"importedSeriesIndex\": ").append(um.importedSeriesIndex)
+            append(", \"updatedAtMs\": ").append(um.updatedAtMs).append("}")
+        }
+        if (userMetadata.isNotEmpty()) append("\n  ")
+        append("],\n  \"savedViews\": [")
+        savedViews.forEachIndexed { idx, sv ->
+            if (idx > 0) append(',')
+            append("\n    {\"id\": ").append(jStr(sv.id))
+            append(", \"name\": ").append(jStr(sv.name))
+            append(", \"searchQuery\": ").append(jStr(sv.searchQuery))
+            append(", \"statusFilter\": ").append(jStr(sv.statusFilter))
+            if (!sv.collectionId.isNullOrBlank()) append(", \"collectionId\": ").append(jStr(sv.collectionId))
+            if (!sv.seriesFilter.isNullOrBlank()) append(", \"seriesFilter\": ").append(jStr(sv.seriesFilter))
+            append(", \"sortBy\": ").append(jStr(sv.sortBy))
+            append(", \"createdAtMs\": ").append(sv.createdAtMs)
+            append(", \"updatedAtMs\": ").append(sv.updatedAtMs).append("}")
+        }
+        if (savedViews.isNotEmpty()) append("\n  ")
+        append("]\n}\n")
     }
 
     private fun sanitizeEntryId(id: String): String =

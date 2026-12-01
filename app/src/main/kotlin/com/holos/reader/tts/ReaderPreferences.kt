@@ -368,6 +368,41 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getString("lib_status", "ALL") ?: "ALL"
         set(v) = prefs.edit().putString("lib_status", v).apply()
 
+    var collectionFilter: String?
+        get() = prefs.getString("lib_collection_id", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_collection_id") else putString("lib_collection_id", v)
+        }.apply()
+
+    var seriesFilter: String?
+        get() = prefs.getString("lib_series_filter", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_series_filter") else putString("lib_series_filter", v)
+        }.apply()
+
+    var activeSavedViewId: String?
+        get() = prefs.getString("lib_saved_view_id", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_saved_view_id") else putString("lib_saved_view_id", v)
+        }.apply()
+
+    // --- Optional Reading Goals & Stats Visibility (#226) ---
+    var dailyGoalMinutes: Int
+        get() = prefs.getInt("reading_goal_daily_min", 0).coerceIn(0, 1440)
+        set(v) = prefs.edit().putInt("reading_goal_daily_min", v.coerceIn(0, 1440)).apply()
+
+    var weeklyGoalMinutes: Int
+        get() = prefs.getInt("reading_goal_weekly_min", 0).coerceIn(0, 10080)
+        set(v) = prefs.edit().putInt("reading_goal_weekly_min", v.coerceIn(0, 10080)).apply()
+
+    var hideStreaks: Boolean
+        get() = prefs.getBoolean("reading_stats_hide_streaks", false)
+        set(v) = prefs.edit().putBoolean("reading_stats_hide_streaks", v).apply()
+
+    var hideGoalNotifications: Boolean
+        get() = prefs.getBoolean("reading_stats_hide_goal_notifications", false)
+        set(v) = prefs.edit().putBoolean("reading_stats_hide_goal_notifications", v).apply()
+
     var openLastBookOnStart: Boolean
         get() = prefs.getBoolean("open_last", false)
         set(v) = prefs.edit().putBoolean("open_last", v).apply()
