@@ -2,6 +2,7 @@ package com.holos.reader.tts
 
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.BlockType
+import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderOrigin
 import com.holos.reader.remote.ReaderRequestCancellation
@@ -303,6 +304,51 @@ class VersionedTimingContractTest {
             assertEquals(24000L, UkrainianTextSpanMapper.opusPresentationFrames(opusFinalGranule48k, opusPreSkip48k, 24000))
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ukrainianMapperProjectsCorpusExpandedNumbersGraveAccentsAndAlphanumericRanks() {
+        val wordRegex = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ`-][\p{L}\p{N}\p{M}]+)*""")
+        val cases = listOf(
+            "У залі було 1 000 глядачів." to "1 000",
+            "На 3 поверсі кімната 42." to "3",
+            "Зустріч 15 жовтня." to "15",
+            "У 2077 році почався новий етап." to "2077",
+            "Термін дії до 12.2027." to "12.2027",
+            "Температура −12,5 °C." to "−12,5 °C",
+            "Приріст склав +2% за рік." to "+2%",
+            "Таймер зафіксував 12:30:45." to "12:30:45",
+            "Баланс змінився на -12,50₴." to "-12,50₴",
+            "Різниця -\$100 і +€50." to "-\$100",
+            "Бонус +50 до сили." to "+50",
+            "Сектор F0 і F3 готові." to "F0",
+            "Блок B2 активний." to "B2",
+            "Ве\u0300ликого короля." to "Ве\u0300ликого",
+        )
+        for ((original, expectedSlice) in cases) {
+            val normalized = UkrainianTextNormalizer.normalize(original, ensureTerminalPunctuation = false)
+            val normWords = wordRegex.findAll(normalized).map { it.value }.toList()
+            var cursor = 0L
+            val timings = normWords.map { w ->
+                val start = cursor
+                cursor += 1000L
+                w to (start..cursor)
+            }
+            val projected = UkrainianTextSpanMapper.projectNormalizedTimings(original, timings)
+            assertNotNull("Expected projection to succeed for: $original (norm=$normalized)", projected)
+            val slices = projected!!.map { original.substring(it.utf16Start, it.utf16End) }
+            assertTrue(
+                "Expected UTF-16 slice '$expectedSlice' in $slices for '$original'",
+                slices.contains(expectedSlice),
+            )
+            // Verify strict UTF-16 bounds and monotonic frames
+            var prevFrame = 0L
+            for (sp in projected) {
+                assertTrue(sp.utf16Start >= 0 && sp.utf16End > sp.utf16Start && sp.utf16End <= original.length)
+                assertTrue(sp.startFrame >= prevFrame && sp.endFrame > sp.startFrame)
+                prevFrame = sp.endFrame
+            }
         }
     }
 }
