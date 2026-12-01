@@ -22,6 +22,7 @@ import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
+import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -58,6 +59,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyTxtE2e: Boolean = false
     private var stageHtmlE2e: Boolean = false
     private var verifyHtmlE2e: Boolean = false
+    private var stageRtfE2e: Boolean = false
+    private var verifyRtfE2e: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -90,6 +93,8 @@ class RegressionInstrumentation : Instrumentation() {
         verifyTxtE2e = arguments?.getString("verifyTxtE2e") == "yes"
         stageHtmlE2e = arguments?.getString("stageHtmlE2e") == "yes"
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
+        stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
+        verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
         start()
     }
 
@@ -144,7 +149,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
-        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) }
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfImportPreviewCancelSearchRotateAndReopen",
+        ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -229,6 +237,18 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(HtmlImportInstrumentedTests::class.java.name, "verifyHtmlColdReopenAfterForceStop") {
                     HtmlImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "stageRtfImportPreviewCancelSearchRotate") {
+                    RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (verifyRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
+                    RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {

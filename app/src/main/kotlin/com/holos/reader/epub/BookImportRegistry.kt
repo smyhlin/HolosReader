@@ -20,6 +20,7 @@ object BookImportRegistry {
         TXT,
         MARKDOWN,
         HTML,
+        RTF,
     }
 
     data class PreparedImport(
@@ -44,6 +45,7 @@ object BookImportRegistry {
         "application/xhtml+xml",
         "application/rtf",
         "text/rtf",
+        "text/richtext",
         "text/xml",
         "application/xml",
         "application/zip",
@@ -67,7 +69,8 @@ object BookImportRegistry {
             lower.endsWith(".markdown") ||
             lower.endsWith(".html") ||
             lower.endsWith(".htm") ||
-            lower.endsWith(".xhtml")
+            lower.endsWith(".xhtml") ||
+            lower.endsWith(".rtf")
         ) {
             return true
         }
@@ -80,7 +83,10 @@ object BookImportRegistry {
             mime == "text/markdown" ||
             mime == "text/x-markdown" ||
             mime == "text/html" ||
-            mime == "application/xhtml+xml"
+            mime == "application/xhtml+xml" ||
+            mime == "application/rtf" ||
+            mime == "text/rtf" ||
+            mime == "text/richtext"
     }
 
     fun stripKnownExtension(displayName: String?): String? {
@@ -97,6 +103,7 @@ object BookImportRegistry {
             lower.endsWith(".xhtml") -> displayName.dropLast(6)
             lower.endsWith(".html") -> displayName.dropLast(5)
             lower.endsWith(".htm") -> displayName.dropLast(4)
+            lower.endsWith(".rtf") -> displayName.dropLast(4)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
@@ -211,6 +218,17 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
+            Format.RTF -> {
+                val source = RtfImporter.readRawRtfFile(stagedRawFile)
+                val packaged = RtfImporter.packageToEpub(source, displayName, packagedEpubTarget)
+                PreparedImport(
+                    format = Format.RTF,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = stripKnownExtension(displayName),
+                    ownsEpubFile = true,
+                )
+            }
         }
     }
 
@@ -235,6 +253,8 @@ object BookImportRegistry {
 
         if (looksLikeFb2Xml(header)) return Format.FB2
         val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
+        if (lowerName.endsWith(".rtf")) return Format.RTF
+        if (RtfImporter.looksLikeRtfHeader(header)) return Format.RTF
         if (lowerName.endsWith(".fb2")) return Format.FB2
         if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown") || lowerName.endsWith(".mdown") || lowerName.endsWith(".mkd")) {
             return Format.MARKDOWN
