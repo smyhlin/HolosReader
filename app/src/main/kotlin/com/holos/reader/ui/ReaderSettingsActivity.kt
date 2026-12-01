@@ -761,6 +761,23 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Затишок", "Comfort")))
+        val idleTimeoutRow = stepperRow(
+            label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
+            valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
+            onMinus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+            onPlus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+        )
+        setStepperRowEnabled(idleTimeoutRow, prefs.readingTimeTrackingEnabled)
         host.addView(groupedCard(listOf(
             toggleRow(
                 label = tr("Легка вібрація", "Gentle haptics"),
@@ -775,22 +792,12 @@ class ReaderSettingsActivity : Activity() {
                 label = tr("Облік часу читання", "Track reading time"),
                 subtitle = tr("Зупиняти облік після неактивності; накопичена історія зберігається", "Pause accounting while idle; existing history is preserved"),
                 initial = prefs.readingTimeTrackingEnabled,
-                onChanged = { prefs.readingTimeTrackingEnabled = it },
-            ),
-            stepperRow(
-                label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
-                valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
-                onMinus = {
-                    val cur = prefs.readingInactivityTimeoutSec / 60
-                    val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
-                    prefs.readingInactivityTimeoutSec = next * 60
-                },
-                onPlus = {
-                    val cur = prefs.readingInactivityTimeoutSec / 60
-                    val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
-                    prefs.readingInactivityTimeoutSec = next * 60
+                onChanged = { enabled ->
+                    prefs.readingTimeTrackingEnabled = enabled
+                    setStepperRowEnabled(idleTimeoutRow, enabled)
                 },
             ),
+            idleTimeoutRow,
             toggleRow(
                 label = tr("Зменшити анімації", "Reduce motion"),
                 subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
@@ -918,27 +925,7 @@ class ReaderSettingsActivity : Activity() {
             val result = runCatching {
                 val caps = ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan)
                     .discover(request)
-                val catalog = caps.adaptive
-                val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
-                val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
-                fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
-                    voices.groupBy { voice ->
-                        voice.model ?: when {
-                            voice.voice.startsWith("holos-uk") -> "holos-tts"
-                            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
-                            else -> voice.backend
-                        }
-                    }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
-                        val name = when (model) {
-                            "holos-tts" -> "Holos FP32"
-                            "supertonic-3" -> "Supertonic 3"
-                            else -> model
-                        }
-                        val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
-                        "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
-                    }
-                tr("Відтворення", "Play") + "\n" + describe(live) + "\n\n" + tr("Зберегти аудіо", "Save Audio") +
-                    "\n" + describe(offline).ifEmpty { tr("Недоступно", "Unavailable") }
+                com.holos.reader.remote.formatServerModelInventory(caps, AppStrings.isEnglish(this))
             }
             runOnUiThread {
                 if (!closed && !isFinishing && !isDestroyed && settings.isAllowed(endpoint)) {
@@ -1189,10 +1176,16 @@ class ReaderSettingsActivity : Activity() {
             ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
-                subtitle = tr(
-                    "Поточний диктор: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                    "Active voice: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                ),
+                subtitle = run {
+                    val activeVoiceName = if (remote != null) {
+                        val remoteId = savedVoicePlan?.voiceIds?.first() ?: remoteSettings.overview()?.voice?.name
+                        remoteId?.let { HolosVoiceCatalog.displayName(com.holos.reader.remote.remoteVoiceLocalKey(it)) }
+                            ?: tr("Голос сервера", "Server voice")
+                    } else {
+                        HolosVoiceCatalog.displayName(prefs.selectedVoice)
+                    }
+                    tr("Поточний диктор: $activeVoiceName", "Active voice: $activeVoiceName")
+                },
                 trailing = "›",
                 onClick = { startActivity(Intent(this, StressEditorActivity::class.java)) },
             ),
@@ -2029,6 +2022,23 @@ class ReaderSettingsActivity : Activity() {
                 onChanged(checked)
             }
         }
+    }
+
+    private fun setStepperRowEnabled(row: LinearLayout, enabled: Boolean) {
+        row.isEnabled = enabled
+        row.alpha = if (enabled) 1f else 0.42f
+        fun applyChildren(group: ViewGroup) {
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i)
+                if (child is android.widget.Button) {
+                    child.isEnabled = enabled
+                    child.isClickable = enabled
+                } else if (child is ViewGroup) {
+                    applyChildren(child)
+                }
+            }
+        }
+        applyChildren(row)
     }
 
     private fun stepperRow(

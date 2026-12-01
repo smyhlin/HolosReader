@@ -13,6 +13,7 @@ import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderModalInstrumentedTests
+import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -35,6 +36,15 @@ class RegressionInstrumentation : Instrumentation() {
     private var fixtureCa: String? = null
     private var externalOpusOrigin: String? = null
     private var externalOpusToken: String? = null
+    private var testFilter: String? = null
+    private var externalOpdsOrigin: String? = null
+    private var externalOpdsUser: String? = null
+    private var externalOpdsPass: String? = null
+    private var externalOpdsExpiredPass: String? = null
+    private var w11BenchmarkEpub: String? = null
+    private var w11BenchmarkRuns: Int = 3
+    private var w11DamagedEpub: String? = null
+    private var w11SearchOnly: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -53,6 +63,15 @@ class RegressionInstrumentation : Instrumentation() {
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
+        externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
+        externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
+        externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
+        externalOpdsExpiredPass = arguments?.getString("externalOpdsExpiredPass")?.takeIf { it.isNotBlank() }
+        w11BenchmarkEpub = arguments?.getString("w11BenchmarkEpub")?.takeIf { it.isNotBlank() }
+        w11BenchmarkRuns = arguments?.getString("w11BenchmarkRuns")?.toIntOrNull()?.coerceIn(1, 10) ?: 3
+        w11DamagedEpub = arguments?.getString("w11DamagedEpub")?.takeIf { it.isNotBlank() }
+        w11SearchOnly = arguments?.getString("w11SearchOnly") == "yes"
         start()
     }
 
@@ -103,14 +122,51 @@ class RegressionInstrumentation : Instrumentation() {
         ) { BookSearchInstrumentedTests.verifiesAuditFortyOneRowPhraseSubstringAndPagination(targetContext) } + Case(
             BookSearchInstrumentedTests::class.java.name,
             "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
-        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) } + Case(
+        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext)         } + Case(
             BookSearchInstrumentedTests::class.java.name,
             "verifiesDeleteCancelsIndexAtBatchBoundary",
         ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "verifiesUkrainianSearchDialogRacesAndPagination",
+        ) { BookSearchInstrumentedTests.verifiesUkrainianSearchDialogRacesAndPagination(this) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "verifiesInterruptedIndexingResumeWithoutDuplicates",
+        ) { BookSearchInstrumentedTests.verifiesInterruptedIndexingResumeWithoutDuplicates(targetContext) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "verifiesDamagedEpubEmptyAndMissingChapters",
+        ) { BookSearchInstrumentedTests.verifiesDamagedEpubEmptyAndMissingChapters(targetContext, w11DamagedEpub) } + Case(
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
-        ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) }
-        val cases = if (verifyLiteRt) {
+        ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) } + Case(
+            ReaderNavigationInstrumentedTests::class.java.name,
+            "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
+        ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
+            ReaderNavigationInstrumentedTests::class.java.name,
+            "epub2NcxPageTargetsAndNoMetadataBook",
+        ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) }
+        val cases = if (w11BenchmarkEpub != null) {
+            listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
+                BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
+            })
+        } else if (w11SearchOnly) {
+            listOf(
+                Case(BookSearchInstrumentedTests::class.java.name, "verifiesAuditFortyOneRowPhraseSubstringAndPagination") {
+                    BookSearchInstrumentedTests.verifiesAuditFortyOneRowPhraseSubstringAndPagination(targetContext)
+                },
+                Case(BookSearchInstrumentedTests::class.java.name, "verifiesDeleteCancelsIndexAtBatchBoundary") {
+                    BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext)
+                },
+                Case(BookSearchInstrumentedTests::class.java.name, "verifiesUkrainianSearchDialogRacesAndPagination") {
+                    BookSearchInstrumentedTests.verifiesUkrainianSearchDialogRacesAndPagination(this)
+                },
+                Case(BookSearchInstrumentedTests::class.java.name, "verifiesInterruptedIndexingResumeWithoutDuplicates") {
+                    BookSearchInstrumentedTests.verifiesInterruptedIndexingResumeWithoutDuplicates(targetContext)
+                },
+                Case(BookSearchInstrumentedTests::class.java.name, "verifiesDamagedEpubEmptyAndMissingChapters") {
+                    BookSearchInstrumentedTests.verifiesDamagedEpubEmptyAndMissingChapters(targetContext, w11DamagedEpub)
+                },
+            )
+        } else if (verifyLiteRt) {
             listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
                 check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
                 check(LiteRtRuntime.available)
@@ -127,7 +183,17 @@ class RegressionInstrumentation : Instrumentation() {
                     check(samples > 2400 && nonzero)
                 }
             })
-        } else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
+        } else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
+            withTemporaryFixtureTrust {
+                OpdsInstrumentedTests.verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials(
+                    targetContext,
+                    checkNotNull(externalOpdsOrigin),
+                    checkNotNull(externalOpdsUser),
+                    checkNotNull(externalOpdsPass),
+                    checkNotNull(externalOpdsExpiredPass),
+                )
+            }
+        }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {
                 ReaderOpusLiveInstrumentedTests.verifiesLiveOggOpusEndToEndAgainstServer(
                     targetContext, checkNotNull(externalOpusOrigin), externalOpusToken, expectFlash
@@ -147,6 +213,8 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
+        } ?: testFilter?.let { filter ->
+            ordinaryCases.filter { it.suiteName.contains(filter, ignoreCase = true) || it.name.contains(filter, ignoreCase = true) }
         } ?: ordinaryCases
         var failed = 0
         val started = System.nanoTime()

@@ -1,0 +1,499 @@
+package com.holos.reader.tts
+
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UkrainianTextNormalizer
+import com.holos.reader.util.BoundedJson
+import java.io.File
+import java.math.BigDecimal
+
+/**
+ * Versioned narration timing contract (#222, HolosReaderServer #30).
+ *
+ * Additive and backward-compatible with v2 offline WAV caches and v1 server capabilities:
+ * - Legacy servers omitting `timing` default to [TimingCapability.BLOCK_LEGACY].
+ * - Earlier v2 WAV generations without a `.timing.v1.json` sidecar remain fully playable.
+ * - Play (`live`) and Save (`offline`) advertise and parse timing granularity independently.
+ * - Untrustworthy or invalid per-block word spans fall back cleanly to block-only highlighting
+ *   without invalidating the verified audio cache or neighboring timed blocks.
+ */
+enum class TimingGranularity(val wireName: String) {
+    BLOCK("block"),
+    SENTENCE("sentence"),
+    WORD("word");
+
+    companion object {
+        fun fromWire(value: String?): TimingGranularity? = when (value) {
+            "block" -> BLOCK
+            "sentence" -> SENTENCE
+            "word" -> WORD
+            else -> null
+        }
+    }
+}
+
+data class TimingCapability(
+    val version: Int,
+    val granularity: TimingGranularity,
+    val coordinateSpace: String = COORDINATE_SPACE_PRESENTATION_FRAMES,
+    val textUnits: String = TEXT_UNITS_UTF16_ORIGINAL,
+    val sidecar: String? = null,
+) {
+    companion object {
+        const val CURRENT_VERSION = 1
+        const val COORDINATE_SPACE_PRESENTATION_FRAMES = "decoded_presentation_frames"
+        const val TEXT_UNITS_UTF16_ORIGINAL = "utf16_original"
+        const val DEFAULT_SIDECAR_NAME = "chapter.wav.timing.v1.json"
+
+        val BLOCK_LEGACY = TimingCapability(
+            version = 0,
+            granularity = TimingGranularity.BLOCK,
+        )
+
+        fun fromMap(raw: Map<*, *>?): TimingCapability {
+            if (raw == null) return BLOCK_LEGACY
+            val version = runCatching { (raw["version"] as? BigDecimal)?.intValueExact() }.getOrNull()
+                ?: return BLOCK_LEGACY
+            if (version < 1) return BLOCK_LEGACY
+            val granularity = TimingGranularity.fromWire(raw["granularity"] as? String)
+                ?: TimingGranularity.BLOCK
+            val coord = (raw["coordinateSpace"] as? String)?.takeIf { it.isNotBlank() }
+                ?: COORDINATE_SPACE_PRESENTATION_FRAMES
+            val units = (raw["textUnits"] as? String)?.takeIf { it.isNotBlank() }
+                ?: TEXT_UNITS_UTF16_ORIGINAL
+            val sidecar = (raw["sidecar"] as? String)?.takeIf { it.isNotBlank() }
+            return TimingCapability(
+                version = version,
+                granularity = granularity,
+                coordinateSpace = coord,
+                textUnits = units,
+                sidecar = sidecar,
+            )
+        }
+    }
+}
+
+data class TimedTextSpan(
+    val utf16Start: Int,
+    val utf16End: Int,
+    val startFrame: Long,
+    val endFrame: Long,
+)
+
+data class BlockTimingTrack(
+    val blockId: Int,
+    val granularity: TimingGranularity,
+    val startFrame: Long,
+    val speechFrames: Long,
+    val spans: List<TimedTextSpan>,
+)
+
+data class ValidatedChapterTiming(
+    val version: Int,
+    val generation: String,
+    val sampleRate: Int,
+    val dataBytes: Long,
+    val blocks: List<BlockTimingTrack>,
+) {
+    val blocksById: Map<Int, BlockTimingTrack> = blocks.associateBy { it.blockId }
+}
+
+data class ActiveHighlight(
+    val blockId: Int,
+    val wordStart: Int?,
+    val wordEnd: Int?,
+    val granularity: TimingGranularity,
+)
+
+data class MappedOriginalToken(
+    val origUtf16Start: Int,
+    val origUtf16End: Int,
+    val originalSlice: String,
+    val normalizedWords: List<String>,
+)
+
+/**
+ * Maps original authored Ukrainian UTF-16 ranges through [UkrainianTextNormalizer] so expanded
+ * numbers, dates, times, ranks, combining accents (`\u0301` / inline `+`), repeated words, and
+ * punctuation map deterministically back to the exact original UTF-16 offsets.
+ */
+object UkrainianTextSpanMapper {
+
+    // Matches a lexical/numeric/symbolic source token (dates like 22.08.2025, times 15:30,
+    // ranks like S+/F0, star ratings 5★, inline stress Му+дрого, combining accents Му́дрого).
+    private val RE_SOURCE_TOKEN = Regex(
+        """\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}|\d+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
+            """[A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0301]+(?:['’ʼ+\-][A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0301]+)*[+-]?"""
+    )
+
+    private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ-][\p{L}\p{N}\p{M}]+)*""")
+
+    private const val COMBINING_ACUTE = '\u0301'
+
+    fun mapOriginalToNormalized(original: String): List<MappedOriginalToken> {
+        if (original.isBlank()) return emptyList()
+        val matches = RE_SOURCE_TOKEN.findAll(original).toList()
+        if (matches.isEmpty()) return emptyList()
+
+        val out = ArrayList<MappedOriginalToken>(matches.size)
+        var i = 0
+        while (i < matches.size) {
+            val m = matches[i]
+            val start = m.range.first
+            val end = m.range.last + 1
+            val slice = original.substring(start, end)
+
+            // Preserve context-sensitive pairs such as "ранг S+" or "Розділ IV"
+            if (i + 1 < matches.size && isContextHead(slice)) {
+                val next = matches[i + 1]
+                val gap = original.substring(end, next.range.first)
+                if (gap.isNotEmpty() && gap.all { it == ' ' || it == '\t' }) {
+                    val nextSlice = original.substring(next.range.first, next.range.last + 1)
+                    val combinedNorm = UkrainianTextNormalizer.normalize(
+                        "$slice $nextSlice",
+                        ensureTerminalPunctuation = false,
+                    )
+                    val headNorm = UkrainianTextNormalizer.normalize(
+                        slice,
+                        ensureTerminalPunctuation = false,
+                    )
+                    val combinedWords = extractWords(combinedNorm)
+                    val headWords = extractWords(headNorm)
+                    if (combinedWords.size > headWords.size && headWords.isNotEmpty()) {
+                        out.add(MappedOriginalToken(start, end, slice, headWords))
+                        out.add(
+                            MappedOriginalToken(
+                                next.range.first,
+                                next.range.last + 1,
+                                nextSlice,
+                                combinedWords.subList(headWords.size, combinedWords.size),
+                            )
+                        )
+                        i += 2
+                        continue
+                    }
+                }
+            }
+
+            val norm = UkrainianTextNormalizer.normalize(slice, ensureTerminalPunctuation = false)
+            val normWords = extractWords(norm)
+            if (normWords.isNotEmpty()) {
+                out.add(MappedOriginalToken(start, end, slice, normWords))
+            }
+            i++
+        }
+        return out
+    }
+
+    /**
+     * Projects an ordered list of normalized-word frame spans `(normalizedWord, startFrame..endFrame)`
+     * back onto the original authored UTF-16 ranges, merging multi-word expansions (such as dates
+     * or letter ranks) onto their single original source token while preserving monotonicity.
+     */
+    fun projectNormalizedTimings(
+        original: String,
+        normalizedTimings: List<Pair<String, LongRange>>,
+    ): List<TimedTextSpan>? {
+        val mapped = mapOriginalToNormalized(original)
+        if (mapped.isEmpty() || normalizedTimings.isEmpty()) return null
+
+        val out = ArrayList<TimedTextSpan>(mapped.size)
+        var cursor = 0
+        var prevEndFrame = 0L
+
+        for (token in mapped) {
+            val expectedCount = token.normalizedWords.size
+            if (cursor + expectedCount > normalizedTimings.size) return null
+
+            var tokenStart = Long.MAX_VALUE
+            var tokenEnd = 0L
+            for (k in 0 until expectedCount) {
+                val (spokenWord, frameRange) = normalizedTimings[cursor + k]
+                if (canonicalWord(spokenWord) != canonicalWord(token.normalizedWords[k])) {
+                    return null
+                }
+                if (frameRange.last <= frameRange.first) return null
+                if (frameRange.first < prevEndFrame) return null
+                if (frameRange.first < tokenStart) tokenStart = frameRange.first
+                if (frameRange.last > tokenEnd) tokenEnd = frameRange.last
+                prevEndFrame = frameRange.last
+            }
+            cursor += expectedCount
+            out.add(TimedTextSpan(token.origUtf16Start, token.origUtf16End, tokenStart, tokenEnd))
+        }
+        if (cursor != normalizedTimings.size) return null
+        return out
+    }
+
+    fun scaleFrame(frame: Long, fromRate: Int, toRate: Int): Long {
+        require(fromRate > 0 && toRate > 0 && frame >= 0L)
+        if (fromRate == toRate) return frame
+        return (frame * toRate.toLong()) / fromRate.toLong()
+    }
+
+    /**
+     * Computes exact decoded presentation frame count for an RFC 7845 Ogg Opus stream after
+     * stripping [preSkip48k] at 48 kHz and trimming trailing padding at [finalGranulePos48k].
+     */
+    fun opusPresentationFrames(
+        finalGranulePos48k: Long,
+        preSkip48k: Int,
+        targetSampleRate: Int,
+    ): Long {
+        require(targetSampleRate == 24000 || targetSampleRate == 48000)
+        val presented48k = (finalGranulePos48k - preSkip48k.toLong()).coerceAtLeast(0L)
+        return scaleFrame(presented48k, 48000, targetSampleRate)
+    }
+
+    private fun extractWords(text: String): List<String> =
+        RE_NORMALIZED_WORD.findAll(text).map { it.value }.toList()
+
+    private fun canonicalWord(word: String): String =
+        word.replace(COMBINING_ACUTE.toString(), "")
+            .replace('’', '\'')
+            .replace('ʼ', '\'')
+            .lowercase()
+
+    private fun isContextHead(token: String): Boolean {
+        val lower = token.lowercase().replace(COMBINING_ACUTE.toString(), "")
+        return lower.startsWith("ранг") || lower.startsWith("ранз") ||
+            lower.startsWith("розділ") || lower.startsWith("глав") ||
+            lower.startsWith("том") || lower.startsWith("частин") ||
+            lower.startsWith("рівен") || lower.startsWith("рівн") ||
+            lower.startsWith("навичк")
+    }
+}
+
+/**
+ * Strict parser, validator, and serializer for optional `chapter.wav.timing.v1.json` sidecars.
+ */
+object OfflineTimingSidecar {
+
+    const val SIDECAR_SUFFIX = ".timing.v1.json"
+
+    fun sidecarFileFor(wavFile: File): File = File(wavFile.path + SIDECAR_SUFFIX)
+
+    fun loadForValidatedChapter(
+        validated: OfflineAudioCache.ValidatedChapter,
+        blocks: List<ReaderBlock>,
+        expectedGeneration: String? = null,
+    ): ValidatedChapterTiming? {
+        val file = sidecarFileFor(validated.wavFile)
+        if (!file.isFile) return null
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        val lengths = blocks.associate { it.index to it.text.length }
+        return parseAndValidate(raw, validated, lengths, expectedGeneration)
+    }
+
+    fun parseAndValidate(
+        rawJson: String,
+        validated: OfflineAudioCache.ValidatedChapter,
+        blockTextLengths: Map<Int, Int>,
+        expectedGeneration: String? = null,
+    ): ValidatedChapterTiming? {
+        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val version = root.exactInt("version") ?: return null
+        if (version != TimingCapability.CURRENT_VERSION) return null
+
+        val generation = (root["generation"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+        if (expectedGeneration != null && generation != expectedGeneration) return null
+
+        val sampleRate = root.exactInt("sampleRate") ?: return null
+        if (sampleRate != validated.sampleRate) return null
+
+        val dataBytes = root.exactLong("dataBytes") ?: return null
+        if (dataBytes != validated.totalSamples * 2L) return null
+
+        val blockCount = root.exactInt("blockCount") ?: return null
+        val rawBlocks = root["blocks"] as? List<*> ?: return null
+        if (blockCount != validated.entries.size || rawBlocks.size != validated.entries.size) {
+            return null
+        }
+
+        val tracks = ArrayList<BlockTimingTrack>(validated.entries.size)
+        for (i in validated.entries.indices) {
+            val expected = validated.entries[i]
+            val item = rawBlocks[i] as? Map<*, *> ?: return null
+            val blockId = item.exactInt("blockId") ?: return null
+            val startFrame = item.exactLong("startFrame") ?: return null
+            val speechFrames = item.exactLong("speechFrames") ?: return null
+            val granularity = TimingGranularity.fromWire(item["granularity"] as? String) ?: return null
+
+            if (blockId != expected.blockIndex ||
+                startFrame != expected.startSample ||
+                speechFrames != expected.speechSamples
+            ) {
+                return null
+            }
+
+            val rawSpans = item["spans"] as? List<*>
+            val origLen = blockTextLengths[blockId]
+            if (granularity == TimingGranularity.BLOCK || rawSpans.isNullOrEmpty() || origLen == null || origLen <= 0) {
+                tracks.add(
+                    BlockTimingTrack(
+                        blockId = blockId,
+                        granularity = TimingGranularity.BLOCK,
+                        startFrame = startFrame,
+                        speechFrames = speechFrames,
+                        spans = emptyList(),
+                    )
+                )
+                continue
+            }
+
+            val parsedSpans = ArrayList<TimedTextSpan>(rawSpans.size)
+            var spansValid = true
+            var prevEndFrame = 0L
+            for (rawSpan in rawSpans) {
+                val sp = rawSpan as? Map<*, *>
+                if (sp == null) {
+                    spansValid = false
+                    break
+                }
+                val uStart = sp.exactInt("utf16Start")
+                val uEnd = sp.exactInt("utf16End")
+                val fStart = sp.exactLong("startFrame")
+                val fEnd = sp.exactLong("endFrame")
+                if (uStart == null || uEnd == null || fStart == null || fEnd == null) {
+                    spansValid = false
+                    break
+                }
+                if (uStart < 0 || uEnd <= uStart || uEnd > origLen) {
+                    spansValid = false
+                    break
+                }
+                if (fStart < prevEndFrame || fEnd <= fStart || fEnd > speechFrames) {
+                    spansValid = false
+                    break
+                }
+                prevEndFrame = fEnd
+                parsedSpans.add(TimedTextSpan(uStart, uEnd, fStart, fEnd))
+            }
+
+            tracks.add(
+                if (spansValid) {
+                    BlockTimingTrack(blockId, granularity, startFrame, speechFrames, parsedSpans)
+                } else {
+                    BlockTimingTrack(blockId, TimingGranularity.BLOCK, startFrame, speechFrames, emptyList())
+                }
+            )
+        }
+
+        return ValidatedChapterTiming(
+            version = version,
+            generation = generation,
+            sampleRate = sampleRate,
+            dataBytes = dataBytes,
+            blocks = tracks,
+        )
+    }
+
+    fun serialize(sidecar: ValidatedChapterTiming): String = buildString {
+        append('{')
+        append("\"version\":").append(sidecar.version)
+        append(",\"generation\":").append(quoteJson(sidecar.generation))
+        append(",\"sampleRate\":").append(sidecar.sampleRate)
+        append(",\"dataBytes\":").append(sidecar.dataBytes)
+        append(",\"blockCount\":").append(sidecar.blocks.size)
+        append(",\"blocks\":[")
+        sidecar.blocks.forEachIndexed { bi, blk ->
+            if (bi > 0) append(',')
+            append('{')
+            append("\"blockId\":").append(blk.blockId)
+            append(",\"granularity\":").append(quoteJson(blk.granularity.wireName))
+            append(",\"startFrame\":").append(blk.startFrame)
+            append(",\"speechFrames\":").append(blk.speechFrames)
+            append(",\"spans\":[")
+            blk.spans.forEachIndexed { si, sp ->
+                if (si > 0) append(',')
+                append("{\"utf16Start\":").append(sp.utf16Start)
+                append(",\"utf16End\":").append(sp.utf16End)
+                append(",\"startFrame\":").append(sp.startFrame)
+                append(",\"endFrame\":").append(sp.endFrame)
+                append('}')
+            }
+            append("]}")
+        }
+        append("]}")
+    }
+
+    private fun Map<*, *>.exactInt(key: String): Int? =
+        runCatching { (this[key] as? BigDecimal)?.intValueExact() }.getOrNull()
+
+    private fun Map<*, *>.exactLong(key: String): Long? =
+        runCatching { (this[key] as? BigDecimal)?.longValueExact() }.getOrNull()
+
+    private fun quoteJson(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+        append('"')
+    }
+}
+
+/**
+ * Deterministic O(log N) highlight and cold offline seek resolver on decoded presentation frames.
+ */
+object PlaybackTimingResolver {
+
+    fun resolveAtBlockElapsed(
+        track: BlockTimingTrack?,
+        blockId: Int,
+        elapsedFrames: Long,
+    ): ActiveHighlight {
+        if (track == null || track.granularity == TimingGranularity.BLOCK || track.spans.isEmpty()) {
+            return ActiveHighlight(blockId, null, null, TimingGranularity.BLOCK)
+        }
+        val frame = elapsedFrames.coerceAtLeast(0L)
+        if (frame >= track.speechFrames) {
+            return ActiveHighlight(blockId, null, null, track.granularity)
+        }
+        val spans = track.spans
+        var lo = 0
+        var hi = spans.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val sp = spans[mid]
+            when {
+                frame < sp.startFrame -> hi = mid - 1
+                frame >= sp.endFrame -> lo = mid + 1
+                else -> return ActiveHighlight(blockId, sp.utf16Start, sp.utf16End, track.granularity)
+            }
+        }
+        // Frame lies in an inter-word silence gap: keep block active without jumping prematurely.
+        return ActiveHighlight(blockId, null, null, track.granularity)
+    }
+
+    fun resolveAtChapterFrame(
+        validated: OfflineAudioCache.ValidatedChapter,
+        timing: ValidatedChapterTiming?,
+        chapterFrame: Long,
+    ): ActiveHighlight? {
+        val entries = validated.entries
+        if (entries.isEmpty()) return null
+        val frame = chapterFrame.coerceIn(0L, (validated.totalSamples - 1L).coerceAtLeast(0L))
+        var lo = 0
+        var hi = entries.lastIndex
+        var matchIdx = 0
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (entries[mid].startSample <= frame) {
+                matchIdx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        val entry = entries[matchIdx]
+        val elapsed = (frame - entry.startSample).coerceAtLeast(0L)
+        val track = timing?.blocksById?.get(entry.blockIndex)
+        return resolveAtBlockElapsed(track, entry.blockIndex, elapsed)
+    }
+}

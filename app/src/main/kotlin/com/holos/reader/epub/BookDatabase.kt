@@ -330,7 +330,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
 
     internal enum class ImportStatus { CREATED, REATTACHED, DUPLICATE }
 
-    private data class ImportedBook(val book: BookRecord, val status: ImportStatus)
+    internal data class ImportedBook(val book: BookRecord, val status: ImportStatus)
 
     internal class BatchImportResult {
         var cancelled = false
@@ -379,11 +379,14 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         stageImport(displayName) { copyUriBoundedWithSha256(uri, it) }
 
     internal fun importAcquiredEpub(input: java.io.InputStream, displayName: String?): BookRecord =
+        importAcquiredEpubWithStatus(input, displayName).book
+
+    internal fun importAcquiredEpubWithStatus(input: java.io.InputStream, displayName: String?): ImportedBook =
         stageImport(displayName) {
             val sha256 = copyEpubBoundedWithSha256(input, it)
             if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("EPUB acquisition cancelled")
             sha256
-        }.book
+        }
 
     private fun stageImport(displayName: String?, copy: (File) -> String): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)

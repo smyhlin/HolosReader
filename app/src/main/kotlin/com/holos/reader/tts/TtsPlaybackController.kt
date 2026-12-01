@@ -71,6 +71,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         fun onError(message: String)
         /** Pause lasted long enough that the current paragraph should be spoken again. */
         fun onLongResumeRewind(generation: Long) {}
+        /** Generation-scoped AudioTrack refill buffering state (#172). */
+        fun onAudioBufferingChanged(generation: Long, isBuffering: Boolean) {}
     }
 
     data class OfflineBlockIndex(
@@ -952,6 +954,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val wavFile = validated.wavFile
         val index = validated.entries
         val sampleRate = validated.sampleRate
+        val chapterTiming = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks)
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         for (entry in index) {
@@ -1050,6 +1053,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
             producer = prod,
             prebufferMs = 200,
             playingLabel = AppStrings.t(appContext, "Офлайн-аудіо", "Offline audio"),
+            chapterTiming = chapterTiming,
             onProducerNotStarted = readLease::close,
         )
     }
@@ -1067,6 +1071,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         prebufferMs: Int,
         recoverFromStarvation: Boolean = false,
         playingLabel: String,
+        chapterTiming: ValidatedChapterTiming? = null,
         onProducerNotStarted: (() -> Unit)? = null,
         onConsumerStopped: (() -> Unit)? = null,
     ) {
@@ -1200,17 +1205,29 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         }
 
                         val cm = currentMarker
-                        if (cm != null && currentTimeline.isNotEmpty()) {
-                            val estFrames = ((cm.text.length / (14.5f * speed)) * sampleRate).toLong()
-                                .coerceAtLeast(sampleRate / 4L)
-                            val durFrames = (blockSpeechFrames[cm.blockIndex] ?: estFrames).coerceAtLeast(1L)
+                        if (cm != null) {
                             val elapsed = (playedFrames - cm.startFrame).coerceAtLeast(0L)
-                            val frac = (elapsed.toFloat() / durFrames.toFloat()).coerceIn(0f, 0.9999f)
-                            val word = BionicTextHelper.findWordAt(currentTimeline, frac)
-                            if (word != null && (word.start != lastWordStart || word.end != lastWordEnd)) {
-                                lastWordStart = word.start
-                                lastWordEnd = word.end
-                                listener?.onActiveWordChanged(cm.blockIndex, word.start, word.end)
+                            val timedTrack = chapterTiming?.blocksById?.get(cm.blockIndex)
+                            if (timedTrack != null) {
+                                val resolved = PlaybackTimingResolver.resolveAtBlockElapsed(timedTrack, cm.blockIndex, elapsed)
+                                val ws = resolved.wordStart ?: -1
+                                val we = resolved.wordEnd ?: -1
+                                if (ws >= 0 && we > ws && (ws != lastWordStart || we != lastWordEnd)) {
+                                    lastWordStart = ws
+                                    lastWordEnd = we
+                                    listener?.onActiveWordChanged(cm.blockIndex, ws, we)
+                                }
+                            } else if (currentTimeline.isNotEmpty()) {
+                                val estFrames = ((cm.text.length / (14.5f * speed)) * sampleRate).toLong()
+                                    .coerceAtLeast(sampleRate / 4L)
+                                val durFrames = (blockSpeechFrames[cm.blockIndex] ?: estFrames).coerceAtLeast(1L)
+                                val frac = (elapsed.toFloat() / durFrames.toFloat()).coerceIn(0f, 0.9999f)
+                                val word = BionicTextHelper.findWordAt(currentTimeline, frac)
+                                if (word != null && (word.start != lastWordStart || word.end != lastWordEnd)) {
+                                    lastWordStart = word.start
+                                    lastWordEnd = word.end
+                                    listener?.onActiveWordChanged(cm.blockIndex, word.start, word.end)
+                                }
                             }
                         }
                     }
@@ -1364,6 +1381,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 } else if (TtsDiagnostics.ENABLED) {
                     TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 0, b = totalFramesWritten, c = sampleRate.toLong())
                 }
+                if (recovering) {
+                    listener?.onAudioBufferingChanged(gen, false)
+                }
                 recovering = false
                 return true
             }
@@ -1397,6 +1417,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
                             recovering = true
                             playbackStarted = false
+                            listener?.onAudioBufferingChanged(gen, true)
                             if (TtsDiagnostics.ENABLED) {
                                 TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 1, b = totalFramesWritten, c = sampleRate.toLong())
                             }
@@ -1507,6 +1528,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                 }
                 if (sessionGen.get() == gen) {
+                    listener?.onAudioBufferingChanged(gen, false)
                     playingFlag.set(false)
                     pausedFlag.set(false)
                     if (chapterEndedNaturally && !sessionCancel.get()) {

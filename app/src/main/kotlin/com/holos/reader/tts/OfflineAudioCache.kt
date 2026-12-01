@@ -28,6 +28,7 @@ object OfflineAudioCache {
 
     fun indexFileFor(wavFile: File): File = File(wavFile.path + ".idx")
     fun readyFileFor(wavFile: File): File = File(wavFile.path + ".ready")
+    fun timingSidecarFileFor(wavFile: File): File = OfflineTimingSidecar.sidecarFileFor(wavFile)
 
     /**
      * Atomically commits a rendered generation: promotes `.wav.part` and `.idx.part` and writes
