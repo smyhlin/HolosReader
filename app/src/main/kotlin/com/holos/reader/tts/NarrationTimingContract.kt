@@ -42,6 +42,7 @@ data class TimingCapability(
         const val CURRENT_VERSION = 1
         const val COORDINATE_SPACE_PRESENTATION_FRAMES = "decoded_presentation_frames"
         const val TEXT_UNITS_UTF16_ORIGINAL = "utf16_original"
+        const val TEXT_UNITS_UTF16_PREPARED = "utf16_prepared"
         const val DEFAULT_SIDECAR_NAME = "chapter.wav.timing.v1.json"
 
         val BLOCK_LEGACY = TimingCapability(
@@ -93,6 +94,7 @@ data class ValidatedChapterTiming(
     val sampleRate: Int,
     val dataBytes: Long,
     val blocks: List<BlockTimingTrack>,
+    val textUnits: String = TimingCapability.TEXT_UNITS_UTF16_ORIGINAL,
 ) {
     val blocksById: Map<Int, BlockTimingTrack> = blocks.associateBy { it.blockId }
 }
@@ -356,6 +358,91 @@ object UkrainianTextSpanMapper {
         return out
     }
 
+    /**
+     * Projects server-emitted spans whose UTF-16 ranges reference the prepared (`reader-prepared-v1`)
+     * block text back onto exact UTF-16 ranges in the original authored [original] text.
+     *
+     * Handles expanded numbers, dates, times, ranks, combining accents, repeated words, and
+     * multi-segment blocks deterministically. Returns `null` if any span cannot be cleanly mapped
+     * so the caller can fall back honestly to block-only highlighting.
+     */
+    fun projectPreparedSpansToOriginal(
+        original: String,
+        prepared: String,
+        preparedSpans: List<TimedTextSpan>,
+    ): List<TimedTextSpan>? {
+        if (original.isEmpty() || prepared.isEmpty() || preparedSpans.isEmpty()) return null
+        if (prepared == original) {
+            return if (preparedSpans.all { it.utf16Start >= 0 && it.utf16End > it.utf16Start && it.utf16End <= original.length }) {
+                preparedSpans
+            } else {
+                null
+            }
+        }
+
+        val mapped = mapOriginalToNormalized(original)
+        if (mapped.isEmpty()) return null
+
+        val prepWordMatches = RE_NORMALIZED_WORD.findAll(prepared).toList()
+        if (prepWordMatches.isEmpty()) return null
+
+        data class TokenPrepRange(
+            val token: MappedOriginalToken,
+            val prepStart: Int,
+            val prepEnd: Int,
+        )
+
+        val aligned = ArrayList<TokenPrepRange>(mapped.size)
+        var cursor = 0
+        for (tok in mapped) {
+            val expected = tok.normalizedWords
+            if (expected.isEmpty()) continue
+            if (cursor + expected.size > prepWordMatches.size) return null
+            var tokPrepStart = Int.MAX_VALUE
+            var tokPrepEnd = 0
+            for (k in expected.indices) {
+                val m = prepWordMatches[cursor + k]
+                if (canonicalWord(m.value) != canonicalWord(expected[k])) {
+                    return null
+                }
+                if (m.range.first < tokPrepStart) tokPrepStart = m.range.first
+                if (m.range.last + 1 > tokPrepEnd) tokPrepEnd = m.range.last + 1
+            }
+            cursor += expected.size
+            aligned.add(TokenPrepRange(tok, tokPrepStart, tokPrepEnd))
+        }
+        if (cursor != prepWordMatches.size || aligned.isEmpty()) return null
+
+        val out = ArrayList<TimedTextSpan>(preparedSpans.size)
+        var prevEndFrame = 0L
+        for (sp in preparedSpans) {
+            if (sp.utf16Start < 0 || sp.utf16End <= sp.utf16Start || sp.utf16End > prepared.length) return null
+            if (sp.endFrame <= sp.startFrame || sp.startFrame < prevEndFrame) return null
+
+            var firstIdx = -1
+            var lastIdx = -1
+            for (i in aligned.indices) {
+                val r = aligned[i]
+                if (r.prepStart < sp.utf16End && r.prepEnd > sp.utf16Start) {
+                    if (firstIdx < 0) firstIdx = i
+                    lastIdx = i
+                }
+            }
+            if (firstIdx < 0 || lastIdx < firstIdx) return null
+
+            val origStart = aligned[firstIdx].token.origUtf16Start
+            var origEnd = aligned[lastIdx].token.origUtf16End
+            val nextLimit = if (lastIdx + 1 < aligned.size) aligned[lastIdx + 1].token.origUtf16Start else original.length
+            while (origEnd < nextLimit && original[origEnd] in ".!?…,;:»”)]\"") {
+                origEnd++
+            }
+            if (origStart < 0 || origEnd <= origStart || origEnd > original.length) return null
+            out.add(TimedTextSpan(origStart, origEnd, sp.startFrame, sp.endFrame))
+            prevEndFrame = sp.endFrame
+        }
+        return out
+    }
+
     fun scaleFrame(frame: Long, fromRate: Int, toRate: Int): Long {
         require(fromRate > 0 && toRate > 0 && frame >= 0L)
         if (fromRate == toRate) return frame
@@ -405,8 +492,16 @@ object UkrainianTextSpanMapper {
 object OfflineTimingSidecar {
 
     const val SIDECAR_SUFFIX = ".timing.v1.json"
+    private val RE_REMOTE_CACHE_WAV = Regex("""^.+_ch\d+_[0-9a-f]{40}([0-9a-f]{40})\.wav$""")
 
     fun sidecarFileFor(wavFile: File): File = File(wavFile.path + SIDECAR_SUFFIX)
+
+    /**
+     * Extracts the 40-char lowercase hex generation hash from a remote chapter cache WAV filename
+     * (`<bookId>_ch<N>_<prefix40><generation40>.wav`), or returns `null` for local on-device WAVs.
+     */
+    fun extractRemoteGenerationFromFilename(wavFile: File): String? =
+        RE_REMOTE_CACHE_WAV.matchEntire(wavFile.name)?.groupValues?.get(1)
 
     fun loadForValidatedChapter(
         validated: OfflineAudioCache.ValidatedChapter,
@@ -418,6 +513,63 @@ object OfflineTimingSidecar {
         val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
         val lengths = blocks.associate { it.index to it.text.length }
         return parseAndValidate(raw, validated, lengths, expectedGeneration)
+    }
+
+    /**
+     * Validates a server-emitted `chapter.wav.timing.v1.json` sidecar during Save download and,
+     * when `textUnits == "utf16_prepared"`, projects each block's spans back onto the original
+     * authored UTF-16 coordinates (`utf16_original`) using [UkrainianTextSpanMapper].
+     *
+     * Any block whose spans fail projection or bounds validation is cleanly downgraded to
+     * [TimingGranularity.BLOCK] while keeping valid sibling blocks and the verified audio intact.
+     */
+    fun parseAndProjectForSave(
+        rawJson: String,
+        validated: OfflineAudioCache.ValidatedChapter,
+        blocks: List<ReaderBlock>,
+        preparedBlockTexts: Map<Int, String>,
+        expectedGeneration: String? = null,
+    ): ValidatedChapterTiming? {
+        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() }
+            ?: TimingCapability.TEXT_UNITS_UTF16_ORIGINAL
+        if (textUnits != TimingCapability.TEXT_UNITS_UTF16_ORIGINAL &&
+            textUnits != TimingCapability.TEXT_UNITS_UTF16_PREPARED
+        ) {
+            return null
+        }
+        val origById = blocks.associate { it.index to it.text }
+        val validationLengths = if (textUnits == TimingCapability.TEXT_UNITS_UTF16_PREPARED) {
+            blocks.associate { it.index to (preparedBlockTexts[it.index]?.length ?: it.text.length) }
+        } else {
+            blocks.associate { it.index to it.text.length }
+        }
+        val parsed = parseAndValidate(rawJson, validated, validationLengths, expectedGeneration) ?: return null
+        if (textUnits == TimingCapability.TEXT_UNITS_UTF16_ORIGINAL) {
+            return parsed.copy(textUnits = TimingCapability.TEXT_UNITS_UTF16_ORIGINAL)
+        }
+        val projectedTracks = parsed.blocks.map { track ->
+            if (track.granularity == TimingGranularity.BLOCK || track.spans.isEmpty()) {
+                track.copy(granularity = TimingGranularity.BLOCK, spans = emptyList())
+            } else {
+                val orig = origById[track.blockId]
+                val prep = preparedBlockTexts[track.blockId]
+                val projected = if (orig != null && prep != null) {
+                    UkrainianTextSpanMapper.projectPreparedSpansToOriginal(orig, prep, track.spans)
+                } else {
+                    null
+                }
+                if (projected != null && projected.isNotEmpty()) {
+                    track.copy(spans = projected)
+                } else {
+                    track.copy(granularity = TimingGranularity.BLOCK, spans = emptyList())
+                }
+            }
+        }
+        return parsed.copy(
+            blocks = projectedTracks,
+            textUnits = TimingCapability.TEXT_UNITS_UTF16_ORIGINAL,
+        )
     }
 
     fun parseAndValidate(
@@ -438,6 +590,9 @@ object OfflineTimingSidecar {
 
         val dataBytes = root.exactLong("dataBytes") ?: return null
         if (dataBytes != validated.totalSamples * 2L) return null
+
+        val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() }
+            ?: TimingCapability.TEXT_UNITS_UTF16_ORIGINAL
 
         val blockCount = root.exactInt("blockCount") ?: return null
         val rawBlocks = root["blocks"] as? List<*> ?: return null
@@ -520,6 +675,7 @@ object OfflineTimingSidecar {
             sampleRate = sampleRate,
             dataBytes = dataBytes,
             blocks = tracks,
+            textUnits = textUnits,
         )
     }
 
@@ -530,6 +686,7 @@ object OfflineTimingSidecar {
         append(",\"sampleRate\":").append(sidecar.sampleRate)
         append(",\"dataBytes\":").append(sidecar.dataBytes)
         append(",\"blockCount\":").append(sidecar.blocks.size)
+        append(",\"textUnits\":").append(quoteJson(sidecar.textUnits))
         append(",\"blocks\":[")
         sidecar.blocks.forEachIndexed { bi, blk ->
             if (bi > 0) append(',')

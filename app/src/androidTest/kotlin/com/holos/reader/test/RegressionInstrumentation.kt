@@ -14,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
+import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
@@ -160,7 +161,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
             RtfImportInstrumentedTests::class.java.name,
             "rtfImportPreviewCancelSearchRotateAndReopen",
-        ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) }
+        ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
+            TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
+            "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext) } + Case(
+            TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
+            "oldServer404SidecarFallsBackCleanlyOnDevice",
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",

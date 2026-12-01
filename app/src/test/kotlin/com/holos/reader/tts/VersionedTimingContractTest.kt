@@ -351,4 +351,148 @@ class VersionedTimingContractTest {
             }
         }
     }
+
+    @Test
+    fun preparedSentenceSpansProjectAccuratelyThroughSaveAndColdOfflineSeek() {
+        val dir = Files.createTempDirectory("b15-anchored-timing").toFile()
+        try {
+            val b0Orig = "Крок за кроком, крок у темряву. Зустріч 22.08.2025 о 15:30!"
+            val b1Orig = "Ранг S+ — на 3 поверсі, у 2077 році. Му\u0301дрого ве\u0301чора!"
+            val b2Orig = "Блок без речень від старого рушія."
+
+            val b0Prep = UkrainianTextNormalizer.normalize(b0Orig, ensureTerminalPunctuation = false)
+            val b1Prep = UkrainianTextNormalizer.normalize(b1Orig, ensureTerminalPunctuation = false)
+            val b2Prep = UkrainianTextNormalizer.normalize(b2Orig, ensureTerminalPunctuation = false)
+
+            val b0Split = b0Prep.indexOf(". ") + 1
+            val b1Split = b1Prep.indexOf(". ") + 1
+            assertTrue(b0Split > 0 && b1Split > 0)
+
+            val genHex = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
+            val prefixHex = "00112233445566778899aabbccddeeff00112233"
+            val wavFile = File(dir, "book1_ch3_${prefixHex}${genHex}.wav")
+            assertEquals(genHex, OfflineTimingSidecar.extractRemoteGenerationFromFilename(wavFile))
+            assertNull(OfflineTimingSidecar.extractRemoteGenerationFromFilename(File(dir, "local_ch0.wav")))
+
+            // 24 kHz canonical WAV: 3 blocks with 260 ms (6240 frames) trailing pauses
+            val pause24k = 6240L
+            val b0Speech = 48000L // sentence0 [0..22800), 100ms gap [22800..25200), sentence1 [25200..48000)
+            val b1Speech = 40000L // sentence0 [0..20000), 100ms gap [20000..22400), sentence1 [22400..40000)
+            val b2Speech = 18000L // block-only fallback
+            val b1Start = b0Speech + pause24k
+            val b2Start = b1Start + b1Speech + pause24k
+            val totalSamples = b2Start + b2Speech + pause24k
+            val dataBytes = totalSamples * 2L
+
+            val entries = listOf(
+                OfflineAudioCache.BlockEntry(2, 0L, b0Speech),
+                OfflineAudioCache.BlockEntry(5, b1Start, b1Speech),
+                OfflineAudioCache.BlockEntry(9, b2Start, b2Speech),
+            )
+            val validated = OfflineAudioCache.ValidatedChapter(wavFile, 24000, totalSamples, entries)
+            val blocks = listOf(
+                ReaderBlock(2, BlockType.PARAGRAPH, b0Orig),
+                ReaderBlock(5, BlockType.PARAGRAPH, b1Orig),
+                ReaderBlock(9, BlockType.PARAGRAPH, b2Orig),
+            )
+            val preparedMap = mapOf(2 to b0Prep, 5 to b1Prep, 9 to b2Prep)
+
+            // Server-emitted sidecar in utf16_prepared coordinates
+            val serverSidecarJson = """
+                {
+                  "version": 1,
+                  "generation": "$genHex",
+                  "sampleRate": 24000,
+                  "dataBytes": $dataBytes,
+                  "blockCount": 3,
+                  "textUnits": "utf16_prepared",
+                  "blocks": [
+                    {
+                      "blockId": 2,
+                      "granularity": "sentence",
+                      "startFrame": 0,
+                      "speechFrames": $b0Speech,
+                      "spans": [
+                        {"utf16Start": 0, "utf16End": $b0Split, "startFrame": 0, "endFrame": 22800},
+                        {"utf16Start": ${b0Split + 1}, "utf16End": ${b0Prep.length}, "startFrame": 25200, "endFrame": 48000}
+                      ]
+                    },
+                    {
+                      "blockId": 5,
+                      "granularity": "sentence",
+                      "startFrame": $b1Start,
+                      "speechFrames": $b1Speech,
+                      "spans": [
+                        {"utf16Start": 0, "utf16End": $b1Split, "startFrame": 0, "endFrame": 20000},
+                        {"utf16Start": ${b1Split + 1}, "utf16End": ${b1Prep.length}, "startFrame": 22400, "endFrame": 40000}
+                      ]
+                    },
+                    {
+                      "blockId": 9,
+                      "granularity": "block",
+                      "startFrame": $b2Start,
+                      "speechFrames": $b2Speech,
+                      "spans": []
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val projected = OfflineTimingSidecar.parseAndProjectForSave(
+                rawJson = serverSidecarJson,
+                validated = validated,
+                blocks = blocks,
+                preparedBlockTexts = preparedMap,
+                expectedGeneration = genHex,
+            )
+            assertNotNull(projected)
+            assertEquals(TimingCapability.TEXT_UNITS_UTF16_ORIGINAL, projected!!.textUnits)
+
+            // Persist and reopen cold offline
+            val sidecarFile = OfflineAudioCache.timingSidecarFileFor(wavFile)
+            sidecarFile.writeText(OfflineTimingSidecar.serialize(projected), Charsets.UTF_8)
+            val reopened = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks, genHex)
+            assertNotNull(reopened)
+
+            // Block 2 sentence 0 & sentence 1 map back to exact original UTF-16 ranges with 0 frame drift
+            val s0 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, 10000L)!!
+            assertEquals(2, s0.blockId)
+            assertEquals(TimingGranularity.SENTENCE, s0.granularity)
+            assertEquals("Крок за кроком, крок у темряву.", b0Orig.substring(s0.wordStart!!, s0.wordEnd!!))
+
+            // 100 ms inter-sentence silence gap returns null highlight (no premature jump)
+            val sGap = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, 24000L)!!
+            assertEquals(2, sGap.blockId)
+            assertNull(sGap.wordStart)
+            assertNull(sGap.wordEnd)
+
+            // Block 2 sentence 1 contains expanded date/time mapped back to original "Зустріч 22.08.2025 о 15:30!"
+            val s1 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, 30000L)!!
+            assertEquals(2, s1.blockId)
+            assertEquals("Зустріч 22.08.2025 о 15:30!", b0Orig.substring(s1.wordStart!!, s1.wordEnd!!))
+
+            // 260 ms trailing block pause returns null highlight
+            val trailingPause = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, 50000L)!!
+            assertEquals(2, trailingPause.blockId)
+            assertNull(trailingPause.wordStart)
+
+            // Block 5 sentence 0 maps expanded rank/numbers/year back to original UTF-16
+            val b1s0 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, b1Start + 5000L)!!
+            assertEquals(5, b1s0.blockId)
+            assertEquals("Ранг S+ — на 3 поверсі, у 2077 році.", b1Orig.substring(b1s0.wordStart!!, b1s0.wordEnd!!))
+
+            // Block 5 sentence 1 preserves combining acute accents
+            val b1s1 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, b1Start + 30000L)!!
+            assertEquals(5, b1s1.blockId)
+            assertEquals("Му\u0301дрого ве\u0301чора!", b1Orig.substring(b1s1.wordStart!!, b1s1.wordEnd!!))
+
+            // Block 9 remains honest block-only fallback
+            val b2h = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, b2Start + 4000L)!!
+            assertEquals(9, b2h.blockId)
+            assertEquals(TimingGranularity.BLOCK, b2h.granularity)
+            assertNull(b2h.wordStart)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

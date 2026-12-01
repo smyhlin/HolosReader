@@ -5,6 +5,10 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.OfflineTimingSidecar
+import com.holos.reader.tts.PlaybackTimingResolver
+import com.holos.reader.tts.TimingCapability
+import com.holos.reader.tts.TimingGranularity
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -501,6 +505,122 @@ class ReaderChapterRenderTest {
         try { body(directory) } finally { directory.deleteRecursively() }
     }
 
+    @Test
+    fun saveConsumesServerEmittedTimingSidecarAndLoadsOnOfflineReopen() {
+        val dir = Files.createTempDirectory("reader-save-timing").toFile()
+        try {
+            val cache = ReaderChapterCache(dir, "book-1", 5, origin, 1f, blocks)
+            val dataBytes = 6242L * 4L
+            val b0Len = blocks[0].text.length
+            val fixture = Fixture(
+                advertiseTimingSidecar = true,
+                timingSidecarProvider = { gen ->
+                    """
+                    {
+                      "version": 1,
+                      "generation": "$gen",
+                      "sampleRate": 24000,
+                      "dataBytes": $dataBytes,
+                      "blockCount": 2,
+                      "textUnits": "utf16_prepared",
+                      "blocks": [
+                        {
+                          "blockId": 0,
+                          "granularity": "sentence",
+                          "startFrame": 0,
+                          "speechFrames": 2,
+                          "spans": [
+                            {"utf16Start": 0, "utf16End": $b0Len, "startFrame": 0, "endFrame": 2}
+                          ]
+                        },
+                        {
+                          "blockId": 2,
+                          "granularity": "block",
+                          "startFrame": 6242,
+                          "speechFrames": 2,
+                          "spans": []
+                        }
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                },
+            )
+            val published = testRenderer(fixture.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            assertEquals(1, fixture.sidecarRequests)
+            val sidecarFile = OfflineAudioCache.timingSidecarFileFor(published)
+            assertTrue("Expected published timing sidecar beside WAV", sidecarFile.isFile)
+
+            // Cold offline reopen binds generation from filename and resolves sentence span
+            val reopened = requireNotNull(OfflineAudioCache.validate(published, listOf(0, 2)))
+            val expectedGen = requireNotNull(OfflineTimingSidecar.extractRemoteGenerationFromFilename(published))
+            val timing = requireNotNull(OfflineTimingSidecar.loadForValidatedChapter(reopened, cache.spoken, expectedGen))
+            assertEquals(TimingCapability.TEXT_UNITS_UTF16_ORIGINAL, timing.textUnits)
+            assertEquals(TimingGranularity.SENTENCE, timing.blocksById[0]!!.granularity)
+            assertEquals(TimingGranularity.BLOCK, timing.blocksById[2]!!.granularity)
+
+            val h0 = requireNotNull(PlaybackTimingResolver.resolveAtChapterFrame(reopened, timing, 1L))
+            assertEquals(0, h0.blockId)
+            assertEquals(blocks[0].text, blocks[0].text.substring(h0.wordStart!!, h0.wordEnd!!))
+            // 260 ms trailing pause after block 0 -> null highlight
+            val pauseH = requireNotNull(PlaybackTimingResolver.resolveAtChapterFrame(reopened, timing, 1000L))
+            assertEquals(0, pauseH.blockId)
+            assertNull(pauseH.wordStart)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun saveTolerates404TimingSidecarFromOldServer() {
+        val dir = Files.createTempDirectory("reader-save-timing-404").toFile()
+        try {
+            val cache = ReaderChapterCache(dir, "book-1", 5, origin, 1f, blocks)
+            val fixture = Fixture(advertiseTimingSidecar = true, timingSidecarProvider = { null })
+            val published = testRenderer(fixture.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            assertEquals(1, fixture.sidecarRequests)
+            assertTrue(published.isFile)
+            assertFalse(OfflineAudioCache.timingSidecarFileFor(published).exists())
+            assertNotNull(OfflineAudioCache.validate(published, listOf(0, 2)))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun saveDiscardsWrongGenerationTimingSidecarWithoutFailingAudio() {
+        val dir = Files.createTempDirectory("reader-save-timing-badgen").toFile()
+        try {
+            val cache = ReaderChapterCache(dir, "book-1", 5, origin, 1f, blocks)
+            val dataBytes = 6242L * 4L
+            val fixture = Fixture(
+                advertiseTimingSidecar = true,
+                timingSidecarProvider = { _ ->
+                    """
+                    {
+                      "version": 1,
+                      "generation": "${"f".repeat(40)}",
+                      "sampleRate": 24000,
+                      "dataBytes": $dataBytes,
+                      "blockCount": 2,
+                      "textUnits": "utf16_original",
+                      "blocks": [
+                        {"blockId": 0, "granularity": "block", "startFrame": 0, "speechFrames": 2, "spans": []},
+                        {"blockId": 2, "granularity": "block", "startFrame": 6242, "speechFrames": 2, "spans": []}
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                },
+            )
+            val published = testRenderer(fixture.client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            assertEquals(1, fixture.sidecarRequests)
+            assertTrue(published.isFile)
+            assertFalse("Wrong-generation sidecar must be discarded", OfflineAudioCache.timingSidecarFileFor(published).exists())
+            assertNotNull(OfflineAudioCache.validate(published, listOf(0, 2)))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private inner class Fixture(
         val shortFirstWav: Boolean = false,
         val busyFirstSubmit: Boolean = false,
@@ -521,13 +641,17 @@ class ReaderChapterRenderTest {
         private val wrongOggDigest: Boolean = false,
         private val shortOggAlways: Boolean = false,
         private val corruptReadyManifestSha: Boolean = false,
+        private val advertiseTimingSidecar: Boolean = false,
+        private val timingSidecarProvider: ((generation: String) -> ByteArray?)? = null,
         private val onFirstPut: () -> Unit = {},
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
         var oggRequests = 0
+        var sidecarRequests = 0
         var deletes = 0
         val puts = mutableListOf<Pair<String, ByteArray>>()
+        private var lastJobId = ""
         private var requestHash = ""
         private var requestedOpus = false
         private val opusBytes = "OggS-synthetic-compressed-chapter-payload".toByteArray(Charsets.UTF_8)
@@ -535,8 +659,11 @@ class ReaderChapterRenderTest {
         private val opusFields = if (advertiseOpusOffline)
             ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":24000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"presentation_frames_after_preskip_excluding_end_padding"}"""
         else ""
+        private val timingFields = if (advertiseTimingSidecar)
+            ""","timing":{"version":1,"granularity":"sentence","coordinateSpace":"decoded_presentation_frames","textUnits":"utf16_original","sidecar":"chapter.wav.timing.v1.json"}"""
+        else ""
         private val offlineDescriptor = if (offlineAvailable)
-            """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16$opusFields}"""
+            """${descriptor.dropLast(1)},"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":$blockLimit,"maxSegmentsPerBlock":16$opusFields$timingFields}"""
         else "null"
         private val modeField = ""","textModes":["$READER_PREPARED_TEXT_MODE"]"""
         private val modeEcho = if (preparedEcho) ""","textMode":"$READER_PREPARED_TEXT_MODE"""" else ""
@@ -564,8 +691,10 @@ class ReaderChapterRenderTest {
                 var digest: String? = null
                 var response = byteArrayOf()
                 var mediaType = "application/json"
+                private var cachedCode: Int? = null
                 override fun getOutputStream() = sent
-                override fun getResponseCode(): Int {
+                override fun getResponseCode(): Int = cachedCode ?: computeResponseCode().also { cachedCode = it }
+                private fun computeResponseCode(): Int {
                     assertEquals("Bearer synthetic-token", getRequestProperty("Authorization"))
                     assertFalse(instanceFollowRedirects)
                     val path = url.path
@@ -587,9 +716,10 @@ class ReaderChapterRenderTest {
                         puts += path to request
                         requestedOpus = text.contains(""""audioFormat":"ogg_opus"""")
                         if (puts.size == 1) onFirstPut()
+                        lastJobId = path.substringAfterLast('/')
                         requestHash = hash(request)
                         val fmtEcho = if (requestedOpus) ""","audioFormat":"ogg_opus"""" else ""
-                        response = """{"id":"${path.substringAfterLast('/')}","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho$fmtEcho${voiceEcho(false)}}""".toByteArray()
+                        response = """{"id":"$lastJobId","recipe":"$serverRecipe","requestSha256":"$requestHash"$modeEcho$fmtEcho${voiceEcho(false)}}""".toByteArray()
                         return if (busyFirstSubmit && puts.size == 1) 503 else submitStatus
                     }
                     if (requestMethod == "DELETE") {
@@ -614,6 +744,21 @@ class ReaderChapterRenderTest {
                         digest = if (wrongOggDigest) "0".repeat(64) else hash(opusBytes)
                         response = if (shortOggAlways) opusBytes.copyOf(10) else opusBytes
                         mediaType = "audio/ogg"
+                        return 200
+                    }
+                    if (requestedName == TimingCapability.DEFAULT_SIDECAR_NAME) {
+                        sidecarRequests++
+                        val generation = hash("$serverRecipe:$requestHash:$lastJobId".toByteArray(Charsets.UTF_8)).take(40)
+                        val sidecarBytes = timingSidecarProvider?.invoke(generation)
+                        if (sidecarBytes == null) {
+                            response = """{"error":"not_found"}""".toByteArray()
+                            mediaType = "application/json"
+                            return 404
+                        }
+                        expectedLength = sidecarBytes.size.toLong()
+                        digest = hash(sidecarBytes)
+                        response = sidecarBytes
+                        mediaType = "application/json"
                         return 200
                     }
                     val artifact = ReaderChapterArtifact.entries.single { it.nameOnServer == requestedName }
