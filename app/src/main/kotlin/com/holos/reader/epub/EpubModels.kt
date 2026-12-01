@@ -34,6 +34,8 @@ data class BookRecord(
     val lastReadAtMs: Long = 0L,
     val contentSha256: String? = null,
     val parserVersion: Int = 3,
+    val sourceSha256: String? = null,
+    val sourceCharset: String? = null,
 ) {
     val progressPercent: Int
         get() {
