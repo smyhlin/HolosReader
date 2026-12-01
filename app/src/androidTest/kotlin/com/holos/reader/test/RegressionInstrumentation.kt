@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
+import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
@@ -89,6 +90,8 @@ class RegressionInstrumentation : Instrumentation() {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
+        } + PortableBackupRecoveryInstrumentedTests.cases(targetContext).map {
+            Case(PortableBackupRecoveryInstrumentedTests::class.java.name, it.name, it.run)
         } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "narrationConsentIsBoundToTheSavedOriginAndToken",
