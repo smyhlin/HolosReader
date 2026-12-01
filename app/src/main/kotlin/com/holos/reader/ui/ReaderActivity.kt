@@ -365,6 +365,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var subtleHeaderTv: TextView
     private lateinit var blocksListView: ListView
     private lateinit var blocksAdapter: BlocksAdapter
+    private lateinit var readingRulerOverlay: ReadingRulerOverlayView
+    private lateinit var readingRulerHandle: ReadingRulerHandleView
+    private lateinit var chapterPullAreaView: FrameLayout
     private lateinit var scrubberPreviewList: ListView
     private lateinit var scrubberPreviewStatus: TextView
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
@@ -697,8 +700,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                     val anchorForFooter = if (suppressViewportScroll || fitsInViewport) viewportBlockIndex else firstVisibleItem
                     updatePageFooter(anchorForFooter, visibleItemCount)
+                    if (::readingRulerOverlay.isInitialized && prefs.readingRulerEnabled) {
+                        updateReadingRulerLayout()
+                    }
                 }
             })
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (::readingRulerOverlay.isInitialized && prefs.readingRulerEnabled) {
+                    updateReadingRulerLayout()
+                }
+            }
         }
 
         fullscreenStatusTv = TextView(this).apply {
@@ -834,8 +845,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             visibility = View.GONE
         }
+        readingRulerOverlay = ReadingRulerOverlayView(this).apply {
+            visibility = View.GONE
+        }
+        readingRulerHandle = ReadingRulerHandleView(this).apply {
+            visibility = View.GONE
+            onDragToParentY = { parentY, commit ->
+                moveReadingRulerToParentY(parentY, announce = commit)
+            }
+            onStepLines = { delta ->
+                stepReadingRulerByLines(delta)
+            }
+        }
         val chapterPullArea = FrameLayout(this).apply {
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = d(8)
             })
@@ -846,6 +871,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(scrubberPreviewList, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(scrubberPreviewStatus, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
+        chapterPullAreaView = chapterPullArea
         readerCanvas.addView(chapterPullArea, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         readerCanvas.addView(footerRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         readerCanvas.addView(chapterProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, d(3)))
@@ -1148,6 +1174,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
         updateFullscreenStatusOverlay()
         chapterProgressBar.visibility = if (prefs.showProgressBar) View.VISIBLE else View.GONE
+        syncReadingRulerState(p)
         chapterProgressBar.progressTintList = android.content.res.ColorStateList.valueOf(p.accentBlue)
         chapterProgressBar.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(p.divider)
         val totalCh = (book?.chapterCount ?: 1).coerceAtLeast(1)
@@ -1972,10 +1999,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ssb.setSpan(LeadingMarginSpan.Standard(d(prefs.textIndentDp), 0), 0, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         if (prefs.highlightDialogues && block.type == BlockType.PARAGRAPH) {
-            val trimmed = block.text.trimStart()
-            if (trimmed.startsWith("—") || trimmed.startsWith("–")) {
-                val dlgTint = (0x1A shl 24) or (p.accentBlue and 0x00FFFFFF)
-                ssb.setSpan(BackgroundColorSpan(dlgTint), 0, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val spokenSpans = UkrainianDialogueSpanDetector.detectSpokenSpans(block.text)
+            if (spokenSpans.isNotEmpty()) {
+                val textColor = resolveDialogueTextColor(prefs.dialogueTextColor, p)
+                val targetWeight = when (prefs.dialogueFontWeight) {
+                    "MEDIUM" -> 600
+                    "BOLD" -> 700
+                    else -> 0
+                }
+                for (sp in spokenSpans) {
+                    val s = sp.start.coerceIn(0, ssb.length)
+                    val e = sp.end.coerceIn(s, ssb.length)
+                    if (e <= s) continue
+                    if (textColor != 0) {
+                        ssb.setSpan(ForegroundColorSpan(textColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    if (targetWeight > 0) {
+                        ssb.setSpan(DialogueWeightSpan(targetWeight), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
             }
         }
         val gran = prefs.ttsHighlightGranularity
@@ -2553,6 +2595,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val fontSize = prefs.fontSizeSp
 
             if (block.type == BlockType.HR) {
+                tv.setDialogueHighlights(emptyList())
                 tv.setAnnotationHighlights(emptyList())
                 tv.setParagraphHighlight(false)
                 tv.clearWordHighlight()
@@ -2575,6 +2618,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (!preview) {
                 applyBlockHighlightToView(tv, position, p)
             } else {
+                tv.setDialogueHighlights(emptyList())
                 tv.setAnnotationHighlights(emptyList())
                 tv.setParagraphHighlight(false)
                 tv.clearWordHighlight()
@@ -3007,6 +3051,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     prefs.bionicReading = !prefs.bionicReading
                     applyTheme()
                 },
+                IconMenuItem(R.drawable.ic_touch, tr("Лінійка читання", "Reading Ruler"), tr("Рухома смуга фокусування на рядках", "Movable line-focus band for manual reading"), checked = prefs.readingRulerEnabled) {
+                    prefs.readingRulerEnabled = !prefs.readingRulerEnabled
+                    applyTheme()
+                },
                 IconMenuItem(R.drawable.ic_touch, tr("Автопрокрутка", "Auto-Scroll"), tr("Плавний скрол тексту", "Smooth continuous scrolling"), checked = autoScrolling) {
                     toggleAutoScroll()
                 },
@@ -3107,8 +3155,181 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun resolveDialogueTextColor(savedColor: Int, p: UiPalette): Int {
+        if (savedColor == 0) return 0
+        val r = (savedColor shr 16) and 0xFF
+        val g = (savedColor shr 8) and 0xFF
+        val b = savedColor and 0xFF
+        return if (p.isDark) {
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        } else {
+            val dr = (r * 0.62f).toInt().coerceIn(0, 255)
+            val dg = (g * 0.62f).toInt().coerceIn(0, 255)
+            val db = (b * 0.62f).toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (dr shl 16) or (dg shl 8) or db
+        }
+    }
+
+    private class DialogueWeightSpan(private val weight: Int) : android.text.style.MetricAffectingSpan() {
+        override fun updateDrawState(tp: android.text.TextPaint) {
+            applyWeight(tp)
+        }
+
+        override fun updateMeasureState(tp: android.text.TextPaint) {
+            applyWeight(tp)
+        }
+
+        private fun applyWeight(tp: android.text.TextPaint) {
+            val base = tp.typeface ?: Typeface.DEFAULT
+            tp.typeface = Typeface.create(base, weight, base.isItalic)
+        }
+    }
+
+    private fun collectVisibleWrappedLines(): List<WrappedLineBand> {
+        if (!::blocksListView.isInitialized || !::chapterPullAreaView.isInitialized) return emptyList()
+        val lines = ArrayList<WrappedLineBand>(32)
+        val listTopInArea = blocksListView.top.toFloat()
+        for (i in 0 until blocksListView.childCount) {
+            val child = blocksListView.getChildAt(i) as? TextView ?: continue
+            val lyt = child.layout ?: continue
+            val baseTop = listTopInArea + child.top + child.totalPaddingTop
+            for (line in 0 until lyt.lineCount) {
+                val top = baseTop + lyt.getLineTop(line)
+                val bottom = baseTop + lyt.getLineBottom(line)
+                if (bottom > top) {
+                    lines.add(WrappedLineBand(top, bottom))
+                }
+            }
+        }
+        return lines
+    }
+
+    private fun fallbackRulerLineHeightPx(): Float {
+        val scaledSp = prefs.fontSizeSp * resources.configuration.fontScale.coerceAtLeast(0.5f)
+        val px = scaledSp * resources.displayMetrics.density
+        return (px * prefs.lineSpacingMult * 1.18f).coerceAtLeast(18f)
+    }
+
+    private fun rulerSafeInsetsPx(): Pair<Float, Float> {
+        val topInset = d(4).toFloat()
+        val bottomInset = if (::bottomDock.isInitialized && bottomDock.visibility == View.VISIBLE) {
+            val progressH = if (::chapterProgressBar.isInitialized && chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
+            val footerH = if (::footerRow.isInitialized) footerRow.height else 0
+            (bottomDock.height - footerH - progressH).coerceAtLeast(0).toFloat()
+        } else {
+            d(4).toFloat()
+        }
+        return topInset to bottomInset
+    }
+
+    private fun syncReadingRulerState(p: UiPalette) {
+        if (!::readingRulerOverlay.isInitialized || !::readingRulerHandle.isInitialized) return
+        val enabled = prefs.readingRulerEnabled && scrubberPreview.active == null
+        readingRulerOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
+        readingRulerHandle.visibility = if (enabled) View.VISIBLE else View.GONE
+        readingRulerOverlay.bandColorRgb = prefs.readingRulerColor
+        readingRulerOverlay.opacityPct = prefs.readingRulerOpacityPct
+        readingRulerHandle.accentColor = prefs.readingRulerColor
+        readingRulerHandle.surfaceColor = (0xE8 shl 24) or (p.cardBg and 0x00FFFFFF)
+        readingRulerHandle.gripColor = p.primaryText
+        readingRulerHandle.hapticsEnabled = prefs.hapticFeedback
+        if (enabled) {
+            updateReadingRulerLayout()
+            blocksListView.post {
+                if (!isFinishing && !isDestroyed && prefs.readingRulerEnabled) {
+                    updateReadingRulerLayout()
+                }
+            }
+        }
+    }
+
+    private fun updateReadingRulerLayout() {
+        if (!::readingRulerOverlay.isInitialized || !::readingRulerHandle.isInitialized || !::chapterPullAreaView.isInitialized) return
+        if (!prefs.readingRulerEnabled || scrubberPreview.active != null) {
+            readingRulerOverlay.visibility = View.GONE
+            readingRulerHandle.visibility = View.GONE
+            return
+        }
+        val viewportH = chapterPullAreaView.height.toFloat()
+        if (viewportH <= 0f) return
+        val (topInset, bottomInset) = rulerSafeInsetsPx()
+        val placement = ReadingRulerGeometry.computePlacement(
+            viewportHeightPx = viewportH,
+            anchorFraction = prefs.readingRulerPositionFraction,
+            lineCount = prefs.readingRulerLineCount,
+            visibleLines = collectVisibleWrappedLines(),
+            fallbackLineHeightPx = fallbackRulerLineHeightPx(),
+            topInsetPx = topInset,
+            bottomInsetPx = bottomInset,
+        )
+        readingRulerOverlay.updatePlacement(placement)
+        val handleH = readingRulerHandle.height.takeIf { it > 0 } ?: d(48)
+        val maxY = (viewportH - bottomInset - handleH).coerceAtLeast(topInset)
+        readingRulerHandle.translationY = (placement.handleCenterYPx - handleH * 0.5f).coerceIn(topInset, maxY)
+        val pct = (prefs.readingRulerPositionFraction * 100f).toInt().coerceIn(0, 100)
+        val lines = prefs.readingRulerLineCount
+        readingRulerHandle.updateA11yLabels(
+            description = tr("Ручка лінійки читання", "Reading ruler handle"),
+            stateText = tr("$lines ряд., $pct%", "$lines lines, $pct%"),
+            moveUpLabel = tr("Перемістити лінійку вгору", "Move reading ruler up"),
+            moveDownLabel = tr("Перемістити лінійку вниз", "Move reading ruler down"),
+        )
+    }
+
+    private fun moveReadingRulerToParentY(parentY: Float, announce: Boolean) {
+        if (!::chapterPullAreaView.isInitialized) return
+        val viewportH = chapterPullAreaView.height.toFloat()
+        if (viewportH <= 0f) return
+        val (topInset, bottomInset) = rulerSafeInsetsPx()
+        val usableH = (viewportH - topInset - bottomInset).coerceAtLeast(1f)
+        val newFrac = ((parentY - topInset) / usableH).coerceIn(0f, 1f)
+        prefs.readingRulerPositionFraction = newFrac
+        updateReadingRulerLayout()
+        if (announce) {
+            val pct = (newFrac * 100f).toInt().coerceIn(0, 100)
+            readingRulerHandle.announceForAccessibility(
+                tr("Лінійка читання: $pct%", "Reading ruler: $pct%"),
+            )
+        }
+    }
+
+    private fun stepReadingRulerByLines(deltaLines: Int) {
+        if (!::chapterPullAreaView.isInitialized) return
+        val viewportH = chapterPullAreaView.height.toFloat()
+        if (viewportH <= 0f) return
+        val (topInset, bottomInset) = rulerSafeInsetsPx()
+        val newFrac = ReadingRulerGeometry.stepFractionByLines(
+            currentFraction = prefs.readingRulerPositionFraction,
+            deltaLines = deltaLines,
+            viewportHeightPx = viewportH,
+            visibleLines = collectVisibleWrappedLines(),
+            fallbackLineHeightPx = fallbackRulerLineHeightPx(),
+            topInsetPx = topInset,
+            bottomInsetPx = bottomInset,
+        )
+        prefs.readingRulerPositionFraction = newFrac
+        updateReadingRulerLayout()
+        val pct = (newFrac * 100f).toInt().coerceIn(0, 100)
+        readingRulerHandle.announceForAccessibility(
+            tr("Лінійка читання: $pct%", "Reading ruler: $pct%"),
+        )
+    }
+
     private fun applyBlockHighlightToView(tv: HighlightTextView, position: Int, p: UiPalette) {
         val b = book; val blk = currentBlocks.getOrNull(position)
+        val dialogueSpans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
+        if (prefs.highlightDialogues && prefs.dialogueBackgroundEnabled && blk != null && blk.type == BlockType.PARAGRAPH) {
+            val detected = UkrainianDialogueSpanDetector.detectSpokenSpans(blk.text)
+            if (detected.isNotEmpty()) {
+                val baseRgb = (if (prefs.dialogueBackgroundColor != 0) prefs.dialogueBackgroundColor else p.accentBlue) and 0x00FFFFFF
+                val alpha = if (p.isDark) 0x24 else 0x1D
+                val fill = (alpha shl 24) or baseRgb
+                for (sp in detected) {
+                    dialogueSpans.add(HighlightTextView.AnnotationSpanHighlight(sp.start, sp.end, fill))
+                }
+            }
+        }
+        tv.setDialogueHighlights(dialogueSpans)
         val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
         if (b != null && blk != null) {
             for (resolved in chapterAnnotationsState.spansForBlock(b.id, chapterIndex, blk.index)) {

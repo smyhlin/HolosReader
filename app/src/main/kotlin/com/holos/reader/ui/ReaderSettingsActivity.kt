@@ -676,21 +676,141 @@ class ReaderSettingsActivity : Activity() {
             topMargin = d(8); bottomMargin = d(12)
         })
 
+        host.addView(sectionLabel(tr("Лінійка читання", "Reading Ruler")))
+        val rulerRows = ArrayList<View>()
+        rulerRows.add(
+            toggleRow(
+                label = tr("Лінійка читання", "Reading Ruler"),
+                subtitle = tr("Рухома смуга для фокусування на рядках під час читання", "Movable line band for focused manual reading"),
+                initial = prefs.readingRulerEnabled,
+                onChanged = {
+                    prefs.readingRulerEnabled = it
+                    rebuildFullUi()
+                },
+            ).apply { tag = "settings_reading_ruler_toggle" },
+        )
+        if (prefs.readingRulerEnabled) {
+            rulerRows.add(
+                stepperRow(
+                    label = tr("Кількість рядків", "Line Count"),
+                    valueText = { "${prefs.readingRulerLineCount}" },
+                    onMinus = { prefs.readingRulerLineCount -= 1 },
+                    onPlus = { prefs.readingRulerLineCount += 1 },
+                ).apply { tag = "settings_reading_ruler_lines" },
+            )
+            rulerRows.add(
+                colorSwatchRow(
+                    label = tr("Колір лінійки", "Ruler Color"),
+                    swatches = intArrayOf(
+                        0xFF4F8BFF.toInt(),
+                        0xFFFACC15.toInt(),
+                        0xFF06B6D4.toInt(),
+                        0xFFF472B6.toInt(),
+                        0xFF4ADE80.toInt(),
+                        0xFF94A3B8.toInt(),
+                    ),
+                    selectedColor = { prefs.readingRulerColor },
+                    onPicked = { prefs.readingRulerColor = it },
+                ).apply { tag = "settings_reading_ruler_color" },
+            )
+            rulerRows.add(
+                stepperRow(
+                    label = tr("Прозорість", "Opacity"),
+                    valueText = { "${prefs.readingRulerOpacityPct}%" },
+                    onMinus = { prefs.readingRulerOpacityPct -= 5 },
+                    onPlus = { prefs.readingRulerOpacityPct += 5 },
+                ).apply { tag = "settings_reading_ruler_opacity" },
+            )
+        }
+        host.addView(groupedCard(rulerRows))
+
         host.addView(sectionLabel(tr("Ілюстрації та діалоги", "Illustrations & Dialogue")))
-        host.addView(groupedCard(listOf(
+        val dialogueRows = ArrayList<View>()
+        dialogueRows.add(
             toggleRow(
                 label = tr("Інвертувати зображення у темній темі", "Invert Images in Dark Mode"),
                 subtitle = tr("Корисно для чорно-білих схем і діаграм", "Helpful for black-and-white diagrams"),
                 initial = prefs.invertImagesInDark,
                 onChanged = { prefs.invertImagesInDark = it },
             ),
+        )
+        dialogueRows.add(
             toggleRow(
-                label = tr("Підсвічувати діалоги (—)", "Highlight Dialogues (—)"),
-                subtitle = tr("М’який акцент на репліках прямої мови в тексті", "Subtle accent tint on spoken dialogue lines"),
+                label = tr("Підсвічувати діалоги (— / «»)", "Highlight Dialogues (— / «»)"),
+                subtitle = tr("Виділяти лише репліки прямої мови без слів автора", "Style only spoken dialogue spans, leaving attributions plain"),
                 initial = prefs.highlightDialogues,
-                onChanged = { prefs.highlightDialogues = it },
-            ),
-        )))
+                onChanged = {
+                    prefs.highlightDialogues = it
+                    rebuildFullUi()
+                },
+            ).apply { tag = "settings_dialogue_highlight_toggle" },
+        )
+        if (prefs.highlightDialogues) {
+            dialogueRows.add(
+                toggleRow(
+                    label = tr("Фон реплік", "Dialogue Background"),
+                    subtitle = tr("М’яке тло під прямими репліками", "Subtle background tint behind spoken spans"),
+                    initial = prefs.dialogueBackgroundEnabled,
+                    onChanged = {
+                        prefs.dialogueBackgroundEnabled = it
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "settings_dialogue_bg_toggle" },
+            )
+            if (prefs.dialogueBackgroundEnabled) {
+                dialogueRows.add(
+                    colorSwatchRow(
+                        label = tr("Колір фону реплік", "Background Color"),
+                        swatches = intArrayOf(
+                            0,
+                            0xFF4F8BFF.toInt(),
+                            0xFFFACC15.toInt(),
+                            0xFF06B6D4.toInt(),
+                            0xFFF472B6.toInt(),
+                            0xFF4ADE80.toInt(),
+                        ),
+                        selectedColor = { prefs.dialogueBackgroundColor },
+                        onPicked = { prefs.dialogueBackgroundColor = it },
+                        defaultSwatchPreview = p.accentBlue,
+                    ).apply { tag = "settings_dialogue_bg_color" },
+                )
+            }
+            dialogueRows.add(
+                colorSwatchRow(
+                    label = tr("Колір тексту реплік", "Text Color"),
+                    swatches = intArrayOf(
+                        0,
+                        0xFF60A5FA.toInt(),
+                        0xFF2DD4BF.toInt(),
+                        0xFFF59E0B.toInt(),
+                        0xFFF472B6.toInt(),
+                        0xFF4ADE80.toInt(),
+                    ),
+                    selectedColor = { prefs.dialogueTextColor },
+                    onPicked = { prefs.dialogueTextColor = it },
+                    defaultSwatchPreview = p.primaryText,
+                ).apply { tag = "settings_dialogue_text_color" },
+            )
+            val weightLabels = mapOf(
+                "NORMAL" to tr("Звичайний", "Normal"),
+                "MEDIUM" to tr("Напівжирний", "Medium"),
+                "BOLD" to tr("Жирний", "Bold"),
+            )
+            dialogueRows.add(
+                pickerRow(
+                    label = tr("Насиченість тексту реплік", "Dialogue Font Weight"),
+                    currentLabel = { weightLabels[prefs.dialogueFontWeight] ?: tr("Звичайний", "Normal") },
+                    options = listOf(
+                        "NORMAL" to tr("Звичайний", "Normal"),
+                        "MEDIUM" to tr("Напівжирний", "Medium"),
+                        "BOLD" to tr("Жирний", "Bold"),
+                    ),
+                    selectedKey = { prefs.dialogueFontWeight },
+                    onPicked = { prefs.dialogueFontWeight = it },
+                ).apply { tag = "settings_dialogue_weight" },
+            )
+        }
+        host.addView(groupedCard(dialogueRows))
     }
 
     // ==================== TAB 3: BEHAVIOR ====================
@@ -2360,6 +2480,59 @@ class ReaderSettingsActivity : Activity() {
             addonDownloadRows.getValue(addon).invoke()
         }
         return row
+    }
+
+    private fun colorSwatchRow(
+        label: String,
+        swatches: IntArray,
+        selectedColor: () -> Int,
+        onPicked: (Int) -> Unit,
+        defaultSwatchPreview: Int = p.accentBlue,
+    ): LinearLayout {
+        val swatchViews = ArrayList<Pair<Int, View>>()
+        fun refreshRings() {
+            val cur = selectedColor()
+            for ((col, v) in swatchViews) {
+                val sel = col == cur
+                val fill = if (col == 0) defaultSwatchPreview else col
+                v.background = UiTheme.rounded(
+                    fill,
+                    d(16).toFloat(),
+                    strokeColor = if (sel) p.primaryText else p.divider,
+                    strokeWidthPx = if (sel) d(2) else 1,
+                )
+            }
+        }
+        val dotsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for (col in swatches) {
+            val dot = View(this).apply {
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (col == 0) tr("За темою", "Theme default") else String.format("#%06X", col and 0xFFFFFF)
+                setOnClickListener {
+                    onPicked(col)
+                    refreshRings()
+                }
+            }
+            swatchViews.add(col to dot)
+            dotsRow.addView(dot, LinearLayout.LayoutParams(d(26), d(26)).apply { leftMargin = d(7) })
+        }
+        refreshRings()
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(16), d(12), d(14), d(12))
+            addView(TextView(context).apply {
+                text = label
+                textSize = 15f
+                setTextColor(p.primaryText)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(dotsRow)
+        }
     }
 
     private fun quickColorRow(): LinearLayout {

@@ -19,6 +19,7 @@ import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
+import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
@@ -158,6 +159,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
         ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
+            ReadingRulerAndDialogueInstrumentedTests::class.java.name,
+            "verifiesReadingRulerDialogueOverlapTalkBackAndRestart",
+        ) { ReadingRulerAndDialogueInstrumentedTests.verifiesReadingRulerDialogueOverlapTalkBackAndRestart(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub2NcxPageTargetsAndNoMetadataBook",
         ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) } + Case(
