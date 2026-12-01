@@ -1182,7 +1182,7 @@ class LibraryActivity : Activity() {
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
                     opdsDialog?.close()
-                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
+                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpubWithStatus, ::refreshBooks).also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()

@@ -36,11 +36,17 @@ object BookSearchNormalizer {
                 '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018' -> '\''
                 else -> ch
             }
-            val lowered = normalizedChar.toString().lowercase(Locale.ROOT)
-            for (k in 0 until lowered.length) {
-                sb.append(lowered[k])
+            if (normalizedChar != '\u0130') {
+                sb.append(normalizedChar.lowercaseChar())
                 if (outLen < map.size) map[outLen] = i
                 outLen++
+            } else {
+                val lowered = normalizedChar.toString().lowercase(Locale.ROOT)
+                for (k in 0 until lowered.length) {
+                    sb.append(lowered[k])
+                    if (outLen < map.size) map[outLen] = i
+                    outLen++
+                }
             }
             i++
         }
@@ -51,8 +57,32 @@ object BookSearchNormalizer {
         )
     }
 
+    /** Fast allocation-light normalization for indexing when source offset mapping is not needed. */
+    fun normalizeTextOnly(raw: String, ignoreCombiningAcute: Boolean = true): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ignoreCombiningAcute && ch == COMBINING_ACUTE) {
+                i++
+                continue
+            }
+            val normalizedChar = when (ch) {
+                '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018' -> '\''
+                else -> ch
+            }
+            if (normalizedChar != '\u0130') {
+                sb.append(normalizedChar.lowercaseChar())
+            } else {
+                sb.append(normalizedChar.toString().lowercase(Locale.ROOT))
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
     fun normalizeQuery(query: String, ignoreCombiningAcute: Boolean = true): String =
-        normalizeWithMapping(query.trim(), ignoreCombiningAcute).text
+        normalizeTextOnly(query.trim(), ignoreCombiningAcute)
 
     /**
      * Finds all non-overlapping matches of [query] inside [raw], returning exact original UTF-16

@@ -27,10 +27,12 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.Toast
-import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.opds.OpdsAuthDocument
 import com.holos.reader.opds.OpdsClient
 import com.holos.reader.opds.OpdsEntry
 import com.holos.reader.opds.OpdsFeed
+import com.holos.reader.opds.OpdsUnsupportedReason
 import com.holos.reader.opds.requireHttps
 import com.holos.reader.tts.ReaderTheme
 import java.io.InputStream
@@ -41,9 +43,10 @@ internal class OpdsLibraryDialog(
     private val activity: Activity,
     private val theme: ReaderTheme,
     private val worker: ExecutorService,
-    private val importEpub: (InputStream, String) -> BookRecord,
+    private val importEpub: (InputStream, String) -> BookDatabase.ImportedBook,
     private val refreshLibrary: () -> Unit,
 ) {
+    private var currentUsername: String = ""
     private val preferences = activity.getSharedPreferences("opds_catalogs", Context.MODE_PRIVATE)
     private val palette = UiTheme.palette(theme)
     private var activeDialog: AlertDialog? = null
@@ -147,9 +150,14 @@ internal class OpdsLibraryDialog(
             password.text.clear()
             dialog.dismiss()
             val username = user.text.toString()
-            load({ client.feed(address, it) }, { sourceForm(saved, address.toASCIIString(), username) }) { feed ->
+            currentUsername = username
+            load(
+                client = client,
+                action = { c, req -> c.feed(address, req) },
+                back = { sourceForm(saved, address.toASCIIString(), username) },
+            ) { activeClient, feed ->
                 if (rememberAddress) updateSaved(add = address.toASCIIString(), remove = saved)
-                openFeed(client, feed)
+                openFeed(activeClient, feed)
             }
         }
     }
@@ -209,12 +217,42 @@ internal class OpdsLibraryDialog(
                             input.error = tr("Введіть назву або автора", "Enter a title or author")
                         } else {
                             search.dismiss()
-                            load({ client.search(description, query, it) }, ::current) { openFeed(client, it) }
+                            load(client, { c, req -> c.search(description, query, req) }, ::current) { activeClient, nextFeed ->
+                                openFeed(activeClient, nextFeed)
+                            }
                         }
                     }
                 })
             }
-            if (feed.entries.isEmpty()) {
+            val atomFacets = feed.facets.filter { facet ->
+                feed.entries.none { it.catalog == facet.href }
+            }
+            if (atomFacets.isNotEmpty()) {
+                add(Choice(
+                    tr("Фільтри каталогу", "Catalog filters"),
+                    atomFacets.joinToString(" · ") { facet ->
+                        if (facet.active) "✓ ${facet.title}" else facet.title
+                    },
+                    R.drawable.ic_label,
+                ) {
+                    val labels = atomFacets.map { facet ->
+                        val countText = facet.count?.let { " ($it)" }.orEmpty()
+                        val activeMark = if (facet.active) "✓ " else ""
+                        "${facet.group}: $activeMark${facet.title}$countText"
+                    }.toTypedArray()
+                    builder(tr("Фільтри каталогу", "Catalog filters"))
+                        .setItems(labels) { _, idx ->
+                            val chosen = atomFacets[idx]
+                            load(client, { c, req -> c.feed(chosen.href, req) }, ::current) { activeClient, nextFeed ->
+                                openFeed(activeClient, nextFeed)
+                            }
+                        }
+                        .setNegativeButton(tr("Назад", "Back")) { _, _ -> current() }
+                        .setOnCancelListener { current() }
+                        .showThemed()
+                })
+            }
+            if (feed.entries.isEmpty() && feed.unsupported.isEmpty()) {
                 add(Choice(
                     tr("Немає доступних EPUB", "No available EPUBs"),
                     tr("На цій сторінці немає підтримуваних книг або підкаталогів.", "This page has no supported books or subcatalogs."),
@@ -224,19 +262,40 @@ internal class OpdsLibraryDialog(
             feed.entries.forEach { entry ->
                 val action = if (entry.epub != null) tr("EPUB · відомості та завантаження", "EPUB · details and download")
                     else tr("Відкрити каталог", "Browse catalog")
-                val detail = listOfNotNull(entry.section, entry.authors.joinToString(", ").takeIf(String::isNotBlank), action).joinToString(" · ")
+                val seriesLabel = entry.series?.let { s ->
+                    entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
+                }
+                val detail = listOfNotNull(
+                    entry.section,
+                    seriesLabel,
+                    entry.authors.joinToString(", ").takeIf(String::isNotBlank),
+                    action,
+                ).joinToString(" · ")
                 add(Choice(entry.title, detail, if (entry.epub != null) R.drawable.ic_book else R.drawable.ic_link) {
                     openEntry(client, entry, ::current)
                 })
             }
+            feed.unsupported.forEach { item ->
+                val reason = when (item.reason) {
+                    OpdsUnsupportedReason.LOAN -> tr("Позичання не підтримується", "Library loan is not supported")
+                    OpdsUnsupportedReason.PURCHASE -> tr("Покупка не підтримується", "Purchase link is not supported")
+                    OpdsUnsupportedReason.PROTECTED_OR_INDIRECT -> tr("Захищене або непряме завантаження не підтримується", "Protected or indirect acquisition is not supported")
+                }
+                val detail = listOfNotNull(item.authors.joinToString(", ").takeIf(String::isNotBlank), reason).joinToString(" · ")
+                add(Choice(item.title, detail, R.drawable.ic_book, enabled = false) {})
+            }
             feed.previous?.let { previous ->
                 add(Choice(tr("Попередня сторінка", "Previous page"), "", R.drawable.ic_chevron_left) {
-                    load({ client.feed(previous, it) }, ::current) { openFeed(client, it) }
+                    load(client, { c, req -> c.feed(previous, req) }, ::current) { activeClient, nextFeed ->
+                        openFeed(activeClient, nextFeed)
+                    }
                 })
             }
             feed.next?.let { next ->
                 add(Choice(tr("Наступна сторінка", "Next page"), "", R.drawable.ic_chevron_right) {
-                    load({ client.feed(next, it) }, ::current) { openFeed(client, it) }
+                    load(client, { c, req -> c.feed(next, req) }, ::current) { activeClient, nextFeed ->
+                        openFeed(activeClient, nextFeed)
+                    }
                 })
             }
         }
@@ -300,40 +359,116 @@ internal class OpdsLibraryDialog(
     }
 
     private fun openEntry(client: OpdsClient, entry: OpdsEntry, back: () -> Unit) {
-        val epub = entry.epub
+        val epubLinks = entry.allEpubLinks
         val catalog = entry.catalog
-        if (epub == null && catalog != null) {
-            load({ client.feed(catalog, it) }, back) { openFeed(client, it) }
+        if (epubLinks.isEmpty() && catalog != null) {
+            load(client, { c, req -> c.feed(catalog, req) }, back) { activeClient, nextFeed ->
+                openFeed(activeClient, nextFeed)
+            }
             return
         }
         val summary = entry.summary?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim() }
+        val seriesLine = entry.series?.let { s ->
+            val label = entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
+            tr("Серія: $label", "Series: $label")
+        }
         builder(entry.title.take(200))
-            .setMessage((entry.authors + listOfNotNull(summary)).joinToString("\n").take(12000).ifBlank { tr("Формат EPUB", "EPUB format") })
+            .setMessage((entry.authors + listOfNotNull(seriesLine, summary)).joinToString("\n").take(12000).ifBlank { tr("Формат EPUB", "EPUB format") })
             .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
             .setOnCancelListener { back() }
             .apply {
-                if (epub != null) setPositiveButton(tr("Додати EPUB", "Add EPUB")) { _, _ ->
+                if (epubLinks.isNotEmpty()) setPositiveButton(tr("Додати EPUB", "Add EPUB")) { _, _ ->
                     load(
-                        { request -> client.acquire(epub, request) { input -> importEpub(input, entry.title) } }, back,
-                        changesLibrary = true, title = tr("Додавання EPUB…", "Adding EPUB…"),
-                    ) {
-                        Toast.makeText(activity, tr("EPUB доступний у бібліотеці", "EPUB is available in the library"), Toast.LENGTH_SHORT).show()
+                        client = client,
+                        action = { c, request -> c.acquireAny(epubLinks, request) { input -> importEpub(input, entry.title) } },
+                        back = back,
+                        changesLibrary = true,
+                        title = tr("Додавання EPUB…", "Adding EPUB…"),
+                    ) { _, imported ->
+                        val toast = when (imported.status) {
+                            BookDatabase.ImportStatus.DUPLICATE -> tr(
+                                "Книга вже в бібліотеці — прогрес і закладки збережено",
+                                "Already in library — reading progress and bookmarks preserved",
+                            )
+                            BookDatabase.ImportStatus.REATTACHED -> tr(
+                                "Файл книги відновлено в бібліотеці",
+                                "Book file restored in the library",
+                            )
+                            BookDatabase.ImportStatus.CREATED -> tr(
+                                "EPUB доступний у бібліотеці",
+                                "EPUB is available in the library",
+                            )
+                        }
+                        Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
                         back()
                     }
                 }
                 if (catalog != null) setNeutralButton(tr("Відкрити каталог", "Browse catalog")) { _, _ ->
-                    load({ client.feed(catalog, it) }, back) { openFeed(client, it) }
+                    load(client, { c, req -> c.feed(catalog, req) }, back) { activeClient, nextFeed ->
+                        openFeed(activeClient, nextFeed)
+                    }
                 }
             }
             .showThemed()
     }
 
+    private fun <T> signInAndRetry(
+        client: OpdsClient,
+        authDoc: OpdsAuthDocument?,
+        action: (OpdsClient, OpdsRequest) -> T,
+        back: () -> Unit,
+        changesLibrary: Boolean,
+        title: String,
+        done: (OpdsClient, T) -> Unit,
+    ) {
+        val user = field(tr("Ім’я користувача", "Username")).apply { setText(currentUsername) }
+        val password = field(tr("Пароль", "Password"), InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val header = authDoc?.description ?: tr(
+            "Сеанс або облікові дані для ${client.origin.host} відхилено. Введіть нові дані для цього підключення (пароль не зберігається).",
+            "Credentials for ${client.origin.host} were rejected or expired. Enter updated credentials for this session (passwords are never saved).",
+        )
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = dp(20)
+            setPadding(padding, 0, padding, 0)
+            addView(TextView(activity).apply {
+                text = header
+                setTextColor(palette.secondaryText)
+                textSize = 14f
+                setPadding(0, dp(4), 0, dp(12))
+            })
+            addView(user)
+            addView(password)
+        }
+        val dialogTitle = authDoc?.title?.takeIf(String::isNotBlank) ?: tr("Вхід до каталогу", "Catalog sign-in")
+        val dialog = builder(dialogTitle.take(200))
+            .setView(ScrollView(activity).apply { addView(form) })
+            .setPositiveButton(tr("Увійти", "Sign in"), null)
+            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
+            .setOnCancelListener { back() }
+            .showThemed()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val nextUser = user.text.toString()
+            val nextClient = try {
+                OpdsClient(client.origin, nextUser, password.text.toString())
+            } catch (_: IllegalArgumentException) {
+                user.error = tr("Перевірте ім’я користувача", "Check the username")
+                return@setOnClickListener
+            }
+            password.text.clear()
+            currentUsername = nextUser
+            dialog.dismiss()
+            load(nextClient, action, back, changesLibrary, title, done)
+        }
+    }
+
     private fun <T> load(
-        action: (OpdsRequest) -> T,
+        client: OpdsClient,
+        action: (OpdsClient, OpdsRequest) -> T,
         back: () -> Unit,
         changesLibrary: Boolean = false,
         title: String = tr("Завантаження каталогу…", "Loading catalog…"),
-        done: (T) -> Unit,
+        done: (OpdsClient, T) -> Unit,
     ) {
         if (!available()) return
         val request = OpdsRequest()
@@ -352,7 +487,7 @@ internal class OpdsLibraryDialog(
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
         val job = OpdsTask(
-            action = { action(request) },
+            action = { action(client, request) },
             settled = {
                 // An import can commit before cancellation or network cleanup fails. Refresh
                 // after the worker unwinds, independently of the Future's cancelled state.
@@ -366,10 +501,26 @@ internal class OpdsLibraryDialog(
                 activeRequest = null
                 activeJob = null
                 pending.dismiss()
-                result.fold(done) { error ->
+                result.fold({ value -> done(client, value) }) { error ->
+                    val authError = error as? OpdsHttpException
+                    val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
+                        (authError.authDocument == null || authError.authDocument.supportsBasic)
                     builder(tr("Не вдалося завантажити", "Couldn’t load this item"))
                         .setMessage(errorMessage(error))
-                        .setPositiveButton(tr("Повторити", "Retry")) { _, _ -> load(action, back, changesLibrary, title, done) }
+                        .apply {
+                            if (canSignIn) {
+                                setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
+                                    signInAndRetry(client, authError?.authDocument, action, back, changesLibrary, title, done)
+                                }
+                                setNeutralButton(tr("Повторити", "Retry")) { _, _ ->
+                                    load(client, action, back, changesLibrary, title, done)
+                                }
+                            } else {
+                                setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
+                                    load(client, action, back, changesLibrary, title, done)
+                                }
+                            }
+                        }
                         .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
                         .setOnCancelListener { back() }
                         .showThemed()
@@ -404,10 +555,20 @@ internal class OpdsLibraryDialog(
             "The catalog reader could not start. Close and reopen the app; if this continues, check for updates.",
         )
         is OpdsHttpException -> when (error.status) {
-            401, 403 -> tr(
-                "Каталог не надав доступ. Поверніться до підключення й перевірте ім’я користувача та пароль. Підтримується вхід HTTPS Basic.",
-                "The catalog denied access. Return to the connection form and check your username and password. HTTPS Basic sign-in is supported.",
-            )
+            401, 403 -> {
+                val doc = error.authDocument
+                if (doc != null && !doc.supportsBasic && doc.unsupportedFlows.isNotEmpty()) {
+                    tr(
+                        "Цей каталог вимагає непідтримуваний спосіб входу. Підтримується лише HTTPS Basic.",
+                        "This catalog requires an unsupported sign-in method. Only HTTPS Basic sign-in is supported.",
+                    )
+                } else {
+                    doc?.description ?: tr(
+                        "Каталог не надав доступ. Увійдіть повторно або перевірте ім’я користувача й пароль. Підтримується вхід HTTPS Basic.",
+                        "The catalog denied access. Sign in again or check your username and password. HTTPS Basic sign-in is supported.",
+                    )
+                }
+            }
             404 -> tr("Адресу не знайдено. Перевірте посилання на каталог або книгу.", "This address was not found. Check the catalog or book link.")
             429 -> tr("Каталог отримує забагато запитів. Зачекайте трохи й повторіть.", "The catalog is receiving too many requests. Wait a moment, then retry.")
             in 500..599 -> tr("Каталог тимчасово недоступний. Спробуйте пізніше.", "The catalog is temporarily unavailable. Try again shortly.")

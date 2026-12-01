@@ -91,6 +91,7 @@ class AudioSheetController(
     private val callbacks: Callbacks,
 ) {
     interface Callbacks {
+        fun isUiVisible(): Boolean = true
         fun onPlayPause()
         fun onJumpBlock(delta: Int)
         fun onSeekBlock(blockIndex: Int)
@@ -661,10 +662,13 @@ class AudioSheetController(
         adaptiveTogglePill.setTextColor(if (enabled) Color.WHITE else p.secondaryText)
         adaptiveRolesRow.visibility = if (enabled) View.VISIBLE else View.GONE
 
-        val downloaded = HolosModelManager.downloadedModels(activity)
-        val defaultModel = pickerDefaultModel(downloaded)
-        val available = HolosEngineHolder.peekVoicesOrEmpty(defaultModel)
-            .ifEmpty { HolosVoiceCatalog.defaultVoicesFor(defaultModel) }
+        val remoteMultiModel = remotePlan != null && remotePlan.voiceIds.map(::serverVoiceModel).distinct().size > 1
+        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity) else emptyList()
+        val defaultModel = if (remote == null) pickerDefaultModel(downloaded) else TtsModelId.HOLOS_FP32
+        val available = if (remote == null) {
+            HolosEngineHolder.peekVoicesOrEmpty(defaultModel)
+                .ifEmpty { HolosVoiceCatalog.defaultVoicesFor(defaultModel) }
+        } else emptyList()
         for ((role, triple) in rolePills) {
             val (pill, titleV, voiceV) = triple
             val active = role == editingRole
@@ -675,14 +679,21 @@ class AudioSheetController(
                 strokeWidthPx = if (active) d(2) else 1,
             )
             titleV.setTextColor(if (active) p.accentBlue else p.primaryText)
-            val assigned = prefs.roleModel(role)?.takeIf { it in downloaded }
-            val resolved = if (assigned != null) prefs.roleVoice(role)
-            else AdaptiveVoiceRouter.resolveVoice(role, prefs, available)
-            val shortName = resolved?.let { HolosVoiceCatalog.info(it).ukrainianName } ?: tr("Авто", "Auto")
             voiceV.text = if (remote != null) {
-                remotePlan?.voiceIds?.get(role.ordinal)?.let { HolosVoiceCatalog.info(localVoiceName(it)).ukrainianName }
-                    ?: tr("Авто", "Auto")
-            } else if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
+                val remoteId = remotePlan?.voiceIds?.get(role.ordinal)
+                if (remoteId == null) tr("Авто", "Auto")
+                else {
+                    val label = if (isPrivateServerVoice(remoteId)) privateVoiceName(remoteId)
+                        else HolosVoiceCatalog.info(localVoiceName(remoteId)).ukrainianName
+                    if (remoteMultiModel) "$label\n${modelShortName(serverVoiceModel(remoteId))}" else label
+                }
+            } else {
+                val assigned = prefs.roleModel(role)?.takeIf { it in downloaded }
+                val resolved = if (assigned != null) prefs.roleVoice(role)
+                else AdaptiveVoiceRouter.resolveVoice(role, prefs, available)
+                val shortName = resolved?.let { HolosVoiceCatalog.info(it).ukrainianName } ?: tr("Авто", "Auto")
+                if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
+            }
             voiceV.setTextColor(p.secondaryText)
         }
     }
@@ -1052,8 +1063,7 @@ class AudioSheetController(
             stopPreview()
             voicePage.visibility = View.GONE
             playerPage.visibility = View.VISIBLE
-            voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
-            voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
+            refreshVoiceCardSummary()
         }
         voiceHeaderTv = TextView(activity).apply {
             text = tr("Голоси та озвучка", "Voices & Narration")
@@ -1454,13 +1464,38 @@ class AudioSheetController(
         TtsModelId.SUPERTONIC_3 -> "Supertonic 3"
     }
 
-    private fun localVoiceName(id: String): String = when {
-        isPrivateServerVoice(id) -> privateVoiceName(id)
-        id == "holos-uk" -> "Speaker_84"
-        id == "holos-uk-haska" -> "Гаська Шиян"
-        id.startsWith("holos-uk-speaker") -> "Speaker_" + id.removePrefix("holos-uk-speaker")
-        id.startsWith("supertonic-3-") -> id.removePrefix("supertonic-3-").uppercase(java.util.Locale.ROOT)
-        else -> id
+    private fun localVoiceName(id: String): String =
+        if (isPrivateServerVoice(id)) privateVoiceName(id)
+        else com.holos.reader.remote.remoteVoiceLocalKey(id)
+
+    private fun refreshVoiceCardSummary() {
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val adaptivePlan = remote?.let(server::remoteVoicePlan)
+        val flashSr = remote?.let(server::flashSrFor)
+        val emotion = remote?.let(server::emotionFor)
+        val emotionBlocked = remote != null && server.emotionWasRequested(remote) && emotion == null
+        val contextualStressBlocked = server.needsContextualStressChoice(remote)
+        val adaptiveBlocked = server.needsExplicitSingleVoice(remote)
+        val privateVoiceBlocked = adaptiveBlocked && server.privateCacheSelection(remote) != null
+        voiceValTv.text = when {
+            privateVoiceBlocked -> tr("Вибрати голос", "Choose voice")
+            remote != null -> (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name)
+                ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
+            else -> HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        }
+        voiceSubTv.text = when {
+            privateVoiceBlocked -> tr("Власний голос недоступний", "Private voice unavailable")
+            contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
+            emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
+            adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            emotion != null -> tr("Модуляція темпу · сервер", "Emotion Pacing · server")
+            flashSr != null -> "FlashSR · 48 kHz"
+            adaptivePlan?.isSingle == false -> tr("Адаптивні голоси сервера", "Adaptive server voices")
+            remote != null -> tr("Голос сервера", "Server voice")
+            prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
+            else -> tr("Диктор", "Narrator")
+        }
     }
 
     private fun serverVoiceModel(id: String?): TtsModelId =
@@ -2230,8 +2265,17 @@ class AudioSheetController(
         offlineSubTv.text = status.message
     }
 
+    fun onActivityResumed() {
+        val status = RemoteSaveService.status ?: return
+        if (status.running) { applyRemoteSaveStatus(status); return }
+        if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
+            applyRemoteSaveStatus(status)
+            if (presentRemoteSaveTerminal(status)) RemoteSaveService.markResultPresented(status.operationId)
+        }
+    }
+
     private fun presentRemoteSaveTerminal(status: RemoteSaveStatus): Boolean {
-        if (activity.isDestroyed || activity.isFinishing) return false
+        if (activity.isDestroyed || activity.isFinishing || !callbacks.isUiVisible()) return false
         if (!status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) return false
         if (status.resultPresented) return true
         if (status.terminal == RemoteSaveTerminal.FAILED || status.terminal == RemoteSaveTerminal.TIMED_OUT) {
