@@ -23,8 +23,11 @@ object EpubStreamingParser {
     private val RE_NUMERIC_ENTITY = Regex("""&#(x?[0-9a-fA-F]+);""")
     private val RE_WS = Regex("""[\s\u00A0]+""")
 
-    fun parsePackage(epubFile: File): ParsedEpubMeta {
-        ZipFile(epubFile).use { zip ->
+    fun parsePackage(epubFile: File): ParsedEpubMeta =
+        ZipFile(epubFile).use { zip -> parsePackage(zip, epubFile.nameWithoutExtension) }
+
+    fun parsePackage(zip: ZipFile, fallbackTitle: String = "EPUB"): ParsedEpubMeta {
+        run {
             val containerXml = readEntryText(zip, "META-INF/container.xml")
                 ?: throw IllegalArgumentException("Invalid EPUB: missing META-INF/container.xml")
             val (opfPath, renditionRootfiles) = resolveContainerRootfiles(zip, containerXml)
@@ -66,7 +69,7 @@ object EpubStreamingParser {
             val mainTitleIdx = titleEntries.indexOfFirst { (id, _) ->
                 id != null && refinesById[id]?.get("title-type").equals("main", ignoreCase = true)
             }.let { if (it >= 0) it else 0 }
-            val title = titleEntries.getOrNull(mainTitleIdx)?.second ?: epubFile.nameWithoutExtension
+            val title = titleEntries.getOrNull(mainTitleIdx)?.second ?: fallbackTitle
             val alternateTitles = titleEntries.mapIndexedNotNull { idx, (_, text) ->
                 if (idx == mainTitleIdx) null else text
             }
