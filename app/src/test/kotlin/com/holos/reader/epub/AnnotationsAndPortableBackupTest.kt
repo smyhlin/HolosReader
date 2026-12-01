@@ -355,6 +355,226 @@ class AnnotationsAndPortableBackupTest {
         assertEquals(priorAnns, dst.annotations.map { it.noteText })
     }
 
+
+    private fun buildRepeatedHrefEpub(
+        name: String,
+        files: List<Pair<String, List<String>>>,
+        spineFileIndices: List<Int>,
+    ): Pair<File, String> {
+        val file = tmp.newFile(name)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            val mime = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+            zos.putNextEntry(ZipEntry("mimetype").apply {
+                method = ZipEntry.STORED; size = mime.size.toLong(); compressedSize = mime.size.toLong()
+                crc = CRC32().apply { update(mime) }.value
+            })
+            zos.write(mime); zos.closeEntry()
+            zos.putNextEntry(ZipEntry("META-INF/container.xml"))
+            zos.write("""<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            val manifestItems = files.indices.joinToString("\n") { i ->
+                """<item id="f$i" href="${files[i].first}" media-type="application/xhtml+xml"/>"""
+            }
+            val spineItems = spineFileIndices.joinToString("\n") { idx ->
+                """<itemref idref="f$idx"/>"""
+            }
+            zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
+            zos.write("""<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:a08-repeated-href</dc:identifier><dc:title>Repeated Href Fixture</dc:title><dc:creator>A08 Test</dc:creator><dc:language>en</dc:language></metadata><manifest>$manifestItems</manifest><spine>$spineItems</spine></package>""".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            files.forEachIndexed { i, (href, paras) ->
+                val body = paras.mapIndexed { pIdx, p -> """<p id="p${i}_$pIdx">$p</p>""" }.joinToString("\n")
+                zos.putNextEntry(ZipEntry("OEBPS/$href"))
+                zos.write("""<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Section $i</title></head><body>$body</body></html>""".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        val bytes = baos.toByteArray()
+        file.writeBytes(bytes)
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        return file to sha
+    }
+
+    @Test
+    fun mergeRemapsBookmarkAndAnnotationLocatorPublicationIdAcrossDifferingBookIdsAndRepeatedHref() {
+        val (epubV1, shaV1) = buildRepeatedHrefEpub(
+            "a08-repeated-v1.epub",
+            files = listOf(
+                "ch0.xhtml" to listOf("Chapter zero unrelated note quote for isolation check.", "Second paragraph of chapter zero."),
+                "shared.xhtml" to listOf("Shared interlude heading.", "Repeated interlude body with occurrence-sensitive bookmark anchor."),
+            ),
+            spineFileIndices = listOf(0, 1, 1), // spine[0]=ch0, spine[1]=shared (occ 0), spine[2]=shared (occ 1)
+        )
+        val metaV1 = EpubStreamingParser.parsePackage(epubV1)
+        assertEquals(3, metaV1.spine.size)
+        val blocksCh0 = ZipFile(epubV1).use { EpubStreamingParser.parseChapterWithAnchors(it, metaV1.spine[0]).blocks }
+        val blocksShared = ZipFile(epubV1).use { EpubStreamingParser.parseChapterWithAnchors(it, metaV1.spine[2]).blocks }
+
+        // Library A holds the publication under local bookId "lib-a-book"
+        val libA = InMemoryBackupStore()
+        libA.books["lib-a-book"] = BackupBookEntry(
+            id = "lib-a-book", contentSha256 = shaV1, title = "Repeated Href Fixture", author = "A08 Test",
+            fileName = "lib-a-book.epub", chapterCount = 3, lastChapterIndex = 2, lastBlockIndex = 1,
+            status = ReadingStatus.READING, tags = "source-a", readingTimeSec = 300L,
+            addedAtMs = 1000L, lastReadAtMs = 5000L, spineHrefs = metaV1.spine.map { it.href },
+        )
+        libA.publications["lib-a-book"] = epubV1.readBytes()
+
+        val bmLocA = PublicationLocatorResolver.capture(
+            publicationId = "lib-a-book", contentSha256 = shaV1, spine = metaV1.spine,
+            spineIndex = 2, blocks = blocksShared, blockIndex = 1, startOffset = 0, endOffset = 42,
+        )
+        assertEquals(1, bmLocA.hrefOccurrence)
+        libA.bookmarks.add(
+            BackupBookmarkEntry(
+                bookId = "lib-a-book", bookContentSha256 = shaV1, chapterIndex = 2, blockIndex = 1,
+                excerpt = blocksShared[1].text.take(60), createdAtMs = 2000L, locatorJson = bmLocA.toJson(),
+            ),
+        )
+
+        val noteLocA = PublicationLocatorResolver.capture(
+            publicationId = "lib-a-book", contentSha256 = shaV1, spine = metaV1.spine,
+            spineIndex = 0, blocks = blocksCh0, blockIndex = 0, startOffset = 0, endOffset = 33,
+        )
+        libA.annotations.add(
+            BookAnnotation(
+                id = 1L, bookId = "lib-a-book", kind = AnnotationKind.NOTE, colorHex = AnnotationColor.BLUE.hex,
+                noteText = "Unrelated note in chapter 0", quote = noteLocA.quote, spineIndex = 0, blockIndex = 0,
+                startOffset = noteLocA.startOffset, endOffset = noteLocA.endOffset, locatorJson = noteLocA.toJson(),
+                createdAtMs = 2100L, updatedAtMs = 2100L,
+            ),
+        )
+
+        val occ1HighlightLocA = PublicationLocatorResolver.capture(
+            publicationId = "lib-a-book", contentSha256 = shaV1, spine = metaV1.spine,
+            spineIndex = 2, blocks = blocksShared, blockIndex = 1, startOffset = 0, endOffset = 23,
+        )
+        libA.annotations.add(
+            BookAnnotation(
+                id = 2L, bookId = "lib-a-book", kind = AnnotationKind.HIGHLIGHT, colorHex = AnnotationColor.YELLOW.hex,
+                noteText = "", quote = occ1HighlightLocA.quote, spineIndex = 2, blockIndex = 1,
+                startOffset = occ1HighlightLocA.startOffset, endOffset = occ1HighlightLocA.endOffset,
+                locatorJson = occ1HighlightLocA.toJson(), createdAtMs = 2200L, updatedAtMs = 2200L,
+            ),
+        )
+
+        val backupZip = tmp.newFile("a08-lib-a-backup.zip")
+        FileOutputStream(backupZip).use { PortableLibraryBackup.exportArchive(libA, it, includePublications = true) }
+
+        // Library B holds the exact same SHA under a differing local bookId "lib-b-book"
+        val libB = InMemoryBackupStore()
+        libB.books["lib-b-book"] = BackupBookEntry(
+            id = "lib-b-book", contentSha256 = shaV1, title = "Repeated Href Fixture", author = "A08 Test",
+            fileName = "lib-b-book.epub", chapterCount = 3, lastChapterIndex = 0, lastBlockIndex = 0,
+            status = ReadingStatus.READING, tags = "target-b", readingTimeSec = 100L,
+            addedAtMs = 1500L, lastReadAtMs = 3000L, spineHrefs = metaV1.spine.map { it.href },
+        )
+        libB.publications["lib-b-book"] = epubV1.readBytes()
+
+        // Local highlight on 1st copy (occ 0) with identical block/offsets/quote as A's 2nd copy (occ 1)
+        val occ0HighlightLocB = PublicationLocatorResolver.capture(
+            publicationId = "lib-b-book", contentSha256 = shaV1, spine = metaV1.spine,
+            spineIndex = 1, blocks = blocksShared, blockIndex = 1, startOffset = 0, endOffset = 23,
+        )
+        libB.annotations.add(
+            BookAnnotation(
+                id = 10L, bookId = "lib-b-book", kind = AnnotationKind.HIGHLIGHT, colorHex = AnnotationColor.GREEN.hex,
+                noteText = "", quote = occ0HighlightLocB.quote, spineIndex = 1, blockIndex = 1,
+                startOffset = occ0HighlightLocB.startOffset, endOffset = occ0HighlightLocB.endOffset,
+                locatorJson = occ0HighlightLocB.toJson(), createdAtMs = 1900L, updatedAtMs = 1900L,
+            ),
+        )
+
+        val report = PortableLibraryBackup.restoreArchive(libB, backupZip, RestoreMode.MERGE)
+        assertEquals(1, report.booksMerged)
+        assertEquals(1, report.bookmarksAdded)
+        assertEquals("Both chapter-0 note and occ-1 highlight must be added without colliding with occ-0", 2, report.annotationsAdded)
+
+        // 1. Bookmark bookId AND serialized locatorJson publicationId MUST both be remapped to "lib-b-book"
+        val restoredBm = libB.bookmarks.single()
+        assertEquals("lib-b-book", restoredBm.bookId)
+        val restoredBmLoc = requireNotNull(PublicationLocator.fromJson(restoredBm.locatorJson))
+        assertEquals("Bookmark locatorJson must remap publicationId to targetBookId", "lib-b-book", restoredBmLoc.publicationId)
+        assertEquals(1, restoredBmLoc.hrefOccurrence)
+        assertEquals("OEBPS/shared.xhtml", restoredBmLoc.spineHref)
+
+        // 2. All merged annotations have remapped publicationId and keep occ-0 & occ-1 distinct
+        assertEquals(3, libB.annotations.size)
+        assertTrue(libB.annotations.all { it.bookId == "lib-b-book" && it.locator()?.publicationId == "lib-b-book" })
+        assertEquals(setOf(0, 1), libB.annotations.filter { it.locator()?.spineHref == "OEBPS/shared.xhtml" }.map { it.locator()!!.hrefOccurrence }.toSet())
+
+        // 3. Unrelated chapter-0 note stays isolated to spine 0 and never paints onto spine 1 or 2
+        val resolvedCh0 = ChapterAnnotationResolver.resolveForChapter("lib-b-book", shaV1, metaV1.spine, 0, blocksCh0, libB.annotations)
+        val resolvedOcc0 = ChapterAnnotationResolver.resolveForChapter("lib-b-book", shaV1, metaV1.spine, 1, blocksShared, libB.annotations)
+        val resolvedOcc1 = ChapterAnnotationResolver.resolveForChapter("lib-b-book", shaV1, metaV1.spine, 2, blocksShared, libB.annotations)
+        assertEquals(1, resolvedCh0[0]?.size)
+        assertEquals("Unrelated note in chapter 0", resolvedCh0[0]!![0].annotation.noteText)
+        assertEquals(1, resolvedOcc0[1]?.size)
+        assertEquals(AnnotationColor.GREEN.hex, resolvedOcc0[1]!![0].annotation.colorHex)
+        assertEquals(1, resolvedOcc1[1]?.size)
+        assertEquals(AnnotationColor.YELLOW.hex, resolvedOcc1[1]!![0].annotation.colorHex)
+
+        // 4. Shifted revised edition (different SHA, same local bookId "lib-b-book") relocates occ-1 bookmark to spine 3
+        val (epubV2, shaV2) = buildRepeatedHrefEpub(
+            "a08-repeated-v2-shifted.epub",
+            files = listOf(
+                "prologue.xhtml" to listOf("Inserted prologue shifting all subsequent spine indices."),
+                "ch0.xhtml" to listOf("Chapter zero unrelated note quote for isolation check.", "Second paragraph of chapter zero."),
+                "shared.xhtml" to listOf("Shared interlude heading.", "Repeated interlude body with occurrence-sensitive bookmark anchor."),
+            ),
+            spineFileIndices = listOf(0, 1, 2, 2), // spine[2]=shared (occ 0), spine[3]=shared (occ 1)
+        )
+        val metaV2 = EpubStreamingParser.parsePackage(epubV2)
+        val blocksV2Shared = ZipFile(epubV2).use { EpubStreamingParser.parseChapterWithAnchors(it, metaV2.spine[3]).blocks }
+        val shiftedRes = PublicationLocatorResolver.resolve(restoredBmLoc, "lib-b-book", shaV2, metaV2.spine) { blocksV2Shared }
+        val relocated = shiftedRes as? LocatorResolution.Relocated
+            ?: error("Expected Relocated to spine 3 on shifted edition, got $shiftedRes")
+        assertEquals(3, relocated.spineIndex)
+        assertEquals(1, relocated.blockIndex)
+        assertEquals("spine_shifted", relocated.reason)
+
+        // 5. Mismatched / absent-anchor edition reports Unresolved cleanly without bogus highlight painting
+        val (epubV3, shaV3) = buildRepeatedHrefEpub(
+            "a08-absent-anchor-v3.epub",
+            files = listOf(
+                "ch0.xhtml" to listOf("Completely rewritten chapter zero without the original phrase."),
+                "shared.xhtml" to listOf("Completely rewritten interlude with absent anchor."),
+            ),
+            spineFileIndices = listOf(0, 1, 1),
+        )
+        val metaV3 = EpubStreamingParser.parsePackage(epubV3)
+        val blocksV3Ch0 = ZipFile(epubV3).use { EpubStreamingParser.parseChapterWithAnchors(it, metaV3.spine[0]).blocks }
+        val blocksV3Shared = ZipFile(epubV3).use { EpubStreamingParser.parseChapterWithAnchors(it, metaV3.spine[2]).blocks }
+        val absentBmRes = PublicationLocatorResolver.resolve(restoredBmLoc, "lib-b-book", shaV3, metaV3.spine) { idx ->
+            if (idx == 0) blocksV3Ch0 else blocksV3Shared
+        }
+        assertEquals(LocatorResolution.Unresolved("quote_not_found"), absentBmRes)
+
+        val mismatchPubRes = PublicationLocatorResolver.resolve(restoredBmLoc, "completely-other-book", shaV3, metaV3.spine) { blocksV3Shared }
+        assertEquals(LocatorResolution.Unresolved("publication_mismatch"), mismatchPubRes)
+
+        assertTrue(ChapterAnnotationResolver.resolveForChapter("lib-b-book", shaV3, metaV3.spine, 0, blocksV3Ch0, libB.annotations).isEmpty())
+        val statusesV3 = ChapterAnnotationResolver.inspectBookAnnotations("lib-b-book", shaV3, metaV3.spine, libB.annotations) { idx ->
+            if (idx == 0) blocksV3Ch0 else blocksV3Shared
+        }
+        val ch0Status = statusesV3.first { it.annotation.noteText == "Unrelated note in chapter 0" }
+        assertEquals(AnnotationResolutionKind.UNRESOLVED, ch0Status.kind)
+        assertEquals("quote_not_found", ch0Status.reason)
+        assertEquals("Unrelated note in chapter 0", ch0Status.annotation.noteText)
+    }
+
+    @Test
+    fun versionedJsonImportRemapsLocatorPublicationId() {
+        val spine = listOf(SpineItem(0, "c0", "OEBPS/ch0.xhtml", "application/xhtml+xml"))
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Start text. Important quote here. End text."))
+        val loc = PublicationLocatorResolver.capture("book-source", "sha-v1", spine, 0, blocks, 0, 12, 32)
+        val ann = BookAnnotation(1L, "book-source", AnnotationKind.NOTE, AnnotationColor.YELLOW.hex, "Imported note", loc.quote, 0, 0, loc.startOffset, loc.endOffset, loc.toJson(), 1_700_000_000_000L, 1_700_000_050_000L)
+        val json = AnnotationExporter.toVersionedJson("Book", "Author", "sha-v1", listOf(ann))
+        val parsed = AnnotationExporter.fromVersionedJson(json, targetBookId = "book-target")
+        assertEquals("book-target", parsed.annotations[0].bookId)
+        assertEquals("book-target", parsed.annotations[0].locator()?.publicationId)
+    }
+
     private fun assertValidationFails(block: () -> Unit) {
         try { block(); fail("Expected BackupValidationException") } catch (_: BackupValidationException) {}
     }

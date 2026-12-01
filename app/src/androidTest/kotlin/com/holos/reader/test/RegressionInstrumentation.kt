@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
+import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
@@ -156,7 +157,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
-        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) }
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
+            BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
+            "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
+        ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

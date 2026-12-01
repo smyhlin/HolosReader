@@ -424,7 +424,10 @@ object PortableLibraryBackup {
                     bookmarksSkippedDuplicate++
                     outcomes.add(RestoreItemOutcome("bookmark", "$targetBookId:${bm.chapterIndex}:${bm.blockIndex}", RestoreItemStatus.SKIPPED_DUPLICATE))
                 } else {
-                    val remapped = bm.copy(bookId = targetBookId)
+                    val remapped = bm.copy(
+                        bookId = targetBookId,
+                        locatorJson = remapLocatorPublicationId(bm.locatorJson, targetBookId),
+                    )
                     txn.insertBookmark(targetBookId, remapped)
                     existingList.add(remapped)
                     bookmarksAdded++
@@ -585,6 +588,7 @@ object PortableLibraryBackup {
         if (l1 != null && l2 != null &&
             l1.spineHref.isNotEmpty() &&
             l1.spineHref == l2.spineHref &&
+            l1.hrefOccurrence == l2.hrefOccurrence &&
             l1.blockIndex == l2.blockIndex &&
             l1.startOffset == l2.startOffset &&
             l1.endOffset == l2.endOffset &&
