@@ -761,6 +761,23 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Затишок", "Comfort")))
+        val idleTimeoutRow = stepperRow(
+            label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
+            valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
+            onMinus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+            onPlus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+        )
+        setStepperRowEnabled(idleTimeoutRow, prefs.readingTimeTrackingEnabled)
         host.addView(groupedCard(listOf(
             toggleRow(
                 label = tr("Легка вібрація", "Gentle haptics"),
@@ -775,22 +792,12 @@ class ReaderSettingsActivity : Activity() {
                 label = tr("Облік часу читання", "Track reading time"),
                 subtitle = tr("Зупиняти облік після неактивності; накопичена історія зберігається", "Pause accounting while idle; existing history is preserved"),
                 initial = prefs.readingTimeTrackingEnabled,
-                onChanged = { prefs.readingTimeTrackingEnabled = it },
-            ),
-            stepperRow(
-                label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
-                valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
-                onMinus = {
-                    val cur = prefs.readingInactivityTimeoutSec / 60
-                    val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
-                    prefs.readingInactivityTimeoutSec = next * 60
-                },
-                onPlus = {
-                    val cur = prefs.readingInactivityTimeoutSec / 60
-                    val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
-                    prefs.readingInactivityTimeoutSec = next * 60
+                onChanged = { enabled ->
+                    prefs.readingTimeTrackingEnabled = enabled
+                    setStepperRowEnabled(idleTimeoutRow, enabled)
                 },
             ),
+            idleTimeoutRow,
             toggleRow(
                 label = tr("Зменшити анімації", "Reduce motion"),
                 subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
@@ -2029,6 +2036,23 @@ class ReaderSettingsActivity : Activity() {
                 onChanged(checked)
             }
         }
+    }
+
+    private fun setStepperRowEnabled(row: LinearLayout, enabled: Boolean) {
+        row.isEnabled = enabled
+        row.alpha = if (enabled) 1f else 0.42f
+        fun applyChildren(group: ViewGroup) {
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i)
+                if (child is android.widget.Button) {
+                    child.isEnabled = enabled
+                    child.isClickable = enabled
+                } else if (child is ViewGroup) {
+                    applyChildren(child)
+                }
+            }
+        }
+        applyChildren(row)
     }
 
     private fun stepperRow(
