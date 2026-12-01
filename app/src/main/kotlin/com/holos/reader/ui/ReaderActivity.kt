@@ -334,6 +334,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var currentAnchorToBlock: Map<String, Int> = emptyMap()
     private var footnoteReturnBlockIndex: Int? = null
     @Volatile internal var activeInlineNoteDialog: AlertDialog? = null
+    @Volatile internal var activeMeteredPcmConsentDialog: AlertDialog? = null
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -1454,7 +1455,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         )
     }
 
-    private fun startPlaybackAt(blockIdx: Int) {
+    private fun startPlaybackAt(blockIdx: Int, allowMeteredPcmFallbackOnce: Boolean = false) {
         if (currentBlocks.isEmpty()) return
         cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -1470,6 +1471,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val gen = controller.startFrom(
             currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
             remoteCacheBook = book?.let { it.id to chapterIndex },
+            allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
         )
         if (gen > 0L) {
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
@@ -2011,6 +2013,47 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 ReaderAudioService.stop(this)
                 miniPlayBtn.setImageResource(R.drawable.ic_play)
             }
+        }
+    }
+
+    override fun onEffectiveTransportChanged(transport: com.holos.reader.remote.EffectiveLiveTransport?) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            audioSheet.updateEffectiveTransport(transport)
+        }
+    }
+
+    override fun onMeteredPcmFallbackConsentRequired(blockIndex: Int, voiceName: String, sampleRate: Int) {
+        sessionTracker.setAudioBuffering(false)
+        sessionTracker.setAudioPlaying(false)
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            ReaderAudioService.stop(this)
+            miniPlayBtn.setImageResource(R.drawable.ic_play)
+            miniPlayBtn.contentDescription = tr("Відтворити", "Play")
+            audioSheet.updateEffectiveTransport(null)
+            if (audioSheet.isVisible()) {
+                audioSheet.updateState(activeBlockIndex, isPlaying = false, isPaused = false)
+            }
+            activeMeteredPcmConsentDialog?.dismiss()
+            val khz = if (sampleRate % 1000 == 0) "${sampleRate / 1000} kHz" else "$sampleRate Hz"
+            val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+                .setTitle(tr("Економія трафіку: резервний PCM", "Data saver: PCM fallback"))
+                .setMessage(
+                    tr(
+                        "Сервер або голос «$voiceName» не підтримує Ogg Opus. Продовження відтворення у лімітованій мережі використає нестиснений PCM16 ($khz) із більшим обсягом трафіку. Дозволити PCM16 для цього відтворення?",
+                        "The server or voice \"$voiceName\" does not support Ogg Opus. Continuing playback on this metered network will stream uncompressed PCM16 ($khz), using significantly more data. Allow PCM16 for this playback?",
+                    ),
+                )
+                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                .setPositiveButton(tr("Використати PCM разово", "Use PCM once")) { _, _ ->
+                    startPlaybackAt(blockIndex, allowMeteredPcmFallbackOnce = true)
+                }
+                .show()
+            dialog.setOnDismissListener {
+                if (activeMeteredPcmConsentDialog === dialog) activeMeteredPcmConsentDialog = null
+            }
+            activeMeteredPcmConsentDialog = dialog
         }
     }
 

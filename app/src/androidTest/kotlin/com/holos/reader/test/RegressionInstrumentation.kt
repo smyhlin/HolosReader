@@ -155,6 +155,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
         ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) } + Case(
+            ReaderOpusLiveInstrumentedTests::class.java.name,
+            "verifiesThreeQualityModesUiConsentHandoffAndRecovery",
+        ) { ReaderOpusLiveInstrumentedTests.verifiesThreeQualityModesUiConsentHandoffAndRecovery(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
         ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
