@@ -311,6 +311,65 @@ class UkrainianPronunciationCorpusTest {
         checkBoth("Навігатор GPS та AI.", "Навігатор джі-пі-ес та ей-ай.")
     }
 
+    @Test
+    fun expandsStandaloneAlphanumericProseCodesWithoutAffectingNegativeControls() {
+        // Positive #228 prose cases: local normalize, prepared segments, and idempotence
+        val positives = listOf(
+            "Калібрований розділ 1 (F0)" to "Калібрований розділ один (е\u0301ф нуль)",
+            "Калібрований розділ 4 (F3)" to "Калібрований розділ чотири (е\u0301ф три)",
+            "Сектор F0 і F3 готові." to "Сектор е\u0301ф нуль і е\u0301ф три готові.",
+            "Блок B2 активний." to "Блок бі\u0301 два активний.",
+        )
+        for ((input, expected) in positives) {
+            checkBoth(input, expected)
+            assertEquals("idempotent: $input", expected, UkrainianTextNormalizer.normalize(expected))
+        }
+
+        // Verify readerNarrationSegments + PreparedStressSnapshot UTF-8 byte offsets stay exact
+        val multi = "Калібрований розділ 1 (F0). Калібрований розділ 4 (F3)."
+        val split = readerNarrationSegments(multi, maxPoints = 40) { it }
+        assertEquals(
+            listOf(
+                "Калібрований розділ один (е\u0301ф нуль).",
+                "Калібрований розділ чотири (е\u0301ф три).",
+            ),
+            split,
+        )
+        val snapshot = PreparedStressSnapshot.prepare(
+            blockId = 228,
+            parts = listOf(PreparedStressPart(VoiceRole.NARRATOR, "Сектор F0 і F3 готові.")),
+            maxPoints = 500,
+            stressifier = UkrainianStressifier(dict = homographDict, overrides = null, neuralAccentor = null),
+        )
+        val segment = snapshot.segments.single()
+        assertEquals("Се\u0301ктор е\u0301ф нуль і е\u0301ф три гото\u0301ві.", segment.text)
+        val utf8 = segment.utf8()
+        val efSpans = segment.spans.filter { span ->
+            utf8.decodeToString(span.byteStart, span.byteEnd, throwOnInvalidSequence = true) == "е\u0301ф"
+        }
+        assertEquals(2, efSpans.size)
+        assertTrue(efSpans.all { it.source == StressOrigin.AUTHOR })
+
+        // Negative controls: embedded/longer alphanumeric tokens, URLs, non-digit single letters
+        assertEquals("афтри", UkrainianTextNormalizer.normalize("AF3"))
+        assertEquals("фтридцять", UkrainianTextNormalizer.normalize("F30"))
+        assertEquals("ффд", UkrainianTextNormalizer.normalize("FFD"))
+        assertEquals("фсто", UkrainianTextNormalizer.normalize("F100"))
+        assertEquals("хттпс://ексампле.орґ/фтри", UkrainianTextNormalizer.normalize("https://example.org/F3"))
+        assertEquals("опис (с)", UkrainianTextNormalizer.normalize("опис (S)"))
+
+        // Negative control: voice/model IDs live in metadata recipes and are never prose-normalized
+        val recipe = AudioCacheRecipe(
+            recipeVersion = AudioCacheRecipe.CURRENT_RECIPE_VERSION,
+            modelId = "holos_fp32",
+            selectedVoice = "F1",
+            adaptiveVoicesEnabled = false,
+            speechSpeed = 1.0f,
+        )
+        assertEquals("holos_fp32", recipe.modelId)
+        assertEquals("F1", recipe.selectedVoice)
+    }
+
     private fun checkBoth(input: String, expected: String) {
         val local = UkrainianTextNormalizer.normalize(input)
         assertEquals("local: $input", expected, local)

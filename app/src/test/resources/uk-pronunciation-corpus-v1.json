@@ -215,6 +215,50 @@
       "expectedPrepared": "Бонус плюс п'ятдесят до сили.",
       "expectIdempotent": true,
       "expectNoDigits": true
+    },
+    {
+      "id": "alphanumeric_code_parenthetic_f0",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Калібрований розділ 1 (F0)",
+      "inputRange": { "start": 23, "end": 25, "targetSpan": "F0" },
+      "expectedNormalized": "Калібрований розділ один (е́ф нуль)",
+      "expectedPrepared": "Калібрований розділ один (е́ф нуль).",
+      "expectIdempotent": true,
+      "expectNoDigits": true
+    },
+    {
+      "id": "alphanumeric_code_parenthetic_f3",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Калібрований розділ 4 (F3)",
+      "inputRange": { "start": 23, "end": 25, "targetSpan": "F3" },
+      "expectedNormalized": "Калібрований розділ чотири (е́ф три)",
+      "expectedPrepared": "Калібрований розділ чотири (е́ф три).",
+      "expectIdempotent": true,
+      "expectNoDigits": true
+    },
+    {
+      "id": "alphanumeric_code_sector_f0_f3",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Сектор F0 і F3 готові.",
+      "inputRange": { "start": 7, "end": 14, "targetSpan": "F0 і F3" },
+      "expectedNormalized": "Сектор е́ф нуль і е́ф три готові.",
+      "expectedPrepared": "Сектор е́ф нуль і е́ф три готові.",
+      "expectIdempotent": true,
+      "expectNoDigits": true
+    },
+    {
+      "id": "alphanumeric_code_block_b2",
+      "category": "alphanumeric_codes",
+      "mode": "uk",
+      "input": "Блок B2 активний.",
+      "inputRange": { "start": 5, "end": 7, "targetSpan": "B2" },
+      "expectedNormalized": "Блок бі́ два активний.",
+      "expectedPrepared": "Блок бі́ два активний.",
+      "expectIdempotent": true,
+      "expectNoDigits": true
     }
   ],
   "englishControlCases": [

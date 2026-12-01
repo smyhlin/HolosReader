@@ -77,6 +77,37 @@ object UkrainianTextNormalizer {
         "SSS" to "е\u0301с е\u0301с е\u0301с",
         "EX" to "е\u0301кс",
     )
+    private val ALPHANUMERIC_CODE_LETTERS = mapOf(
+        'A' to "е\u0301й",
+        'B' to "бі\u0301",
+        'C' to "сі\u0301",
+        'D' to "ді\u0301",
+        'E' to "і\u0301",
+        'F' to "е\u0301ф",
+        'G' to "джі\u0301",
+        'H' to "е\u0301йч",
+        'I' to "а\u0301й",
+        'J' to "дже\u0301й",
+        'K' to "ке\u0301й",
+        'L' to "е\u0301л",
+        'M' to "е\u0301м",
+        'N' to "е\u0301н",
+        'O' to "о\u0301у",
+        'P' to "пі\u0301",
+        'Q' to "к'ю\u0301",
+        'R' to "а\u0301р",
+        'S' to "е\u0301с",
+        'T' to "ті\u0301",
+        'U' to "ю\u0301",
+        'V' to "ві\u0301",
+        'W' to "да\u0301блю",
+        'X' to "і\u0301кс",
+        'Y' to "ва\u0301й",
+        'Z' to "зе\u0301т",
+    )
+    // Standalone uppercase Latin single-letter + single-digit prose codes (e.g. F0, F3, B2)
+    private val RE_ALPHANUMERIC_CODE =
+        Regex("""(?<![\p{L}\p{N}_/\\:.-])([A-Z])([0-9])(?![\p{L}\p{N}_/\\:-]|\.[\p{L}\p{N}])""")
     private val RE_NAMED_LETTER_RANK =
         Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг(?:у|а|и|ів|ом)?|ранзі)[ \t]+)([A-ZАВСЕ]+)([+-](?![\p{L}\p{N}]))?(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
     private val RE_SKILL_RANK_CONTEXT =
@@ -508,6 +539,13 @@ object UkrainianTextNormalizer {
         // 11. Abbreviations (Ukrainian + LitRPG)
         for ((re, repl) in ABBREVIATIONS) {
             text = re.replace(text, repl)
+        }
+
+        // 11b. Standalone uppercase Latin single-letter + single-digit prose codes (e.g. F0, F3, B2)
+        text = RE_ALPHANUMERIC_CODE.replace(text) { m ->
+            val letter = ALPHANUMERIC_CODE_LETTERS[m.groupValues[1][0]] ?: return@replace m.value
+            val digit = digitToWord(m.groupValues[2][0])
+            "$letter $digit"
         }
 
         // 12. Hash numbers (#12 -> номер дванадцять), ranges, decimals, remaining integers
