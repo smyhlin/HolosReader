@@ -2252,6 +2252,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ) {
         val session = epubSession ?: return
         val maxW = resources.displayMetrics.widthPixels
+        val zoomDecodeMaxW = (maxW * 2).coerceIn(maxW, 2048)
         val chapterGeneration = chapterLoadGen.get()
         val returnFirstVisible = blocksListView.firstVisiblePosition
         val returnTopOffset = blocksListView.getChildAt(0)?.top ?: 0
@@ -2269,7 +2270,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
         bgExecutor.execute {
             val initialItem = items[currentIndex]
-            val bmp = session.loadImage(initialItem.entryPath, maxW) ?: return@execute
+            val initialBmp = session.loadImage(initialItem.entryPath, zoomDecodeMaxW)
             runOnUiThread {
                 if (isFinishing || isDestroyed || epubSession !== session || chapterGeneration != chapterLoadGen.get()) {
                     return@runOnUiThread
@@ -2280,15 +2281,67 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     orientation = LinearLayout.VERTICAL
                     setPadding(d(12), d(12), d(12), d(4))
                 }
-                val iv = ImageView(this).apply {
-                    adjustViewBounds = true
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    setImageBitmap(bmp)
+                val viewportH = (resources.displayMetrics.heightPixels * 0.44f).toInt().coerceIn(d(220), d(440))
+                val imageFrame = FrameLayout(this).apply {
+                    setBackgroundColor(0xFF000000.toInt())
+                }
+                val iv = ZoomableImageView(this).apply {
                     setBackgroundColor(0xFF000000.toInt())
                     isFocusable = true
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 }
-                container.addView(iv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                val unavailableTv = TextView(this).apply {
+                    text = tr("Зображення недоступне", "Illustration unavailable")
+                    textSize = 14f
+                    setTextColor(pal.secondaryText)
+                    gravity = Gravity.CENTER
+                    setPadding(d(16), d(16), d(16), d(16))
+                    visibility = View.GONE
+                }
+                imageFrame.addView(iv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                imageFrame.addView(unavailableTv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                container.addView(imageFrame, LinearLayout.LayoutParams(MATCH_PARENT, viewportH))
+
+                fun makeToolBtn(label: String, desc: String): TextView = TextView(this).apply {
+                    text = label
+                    contentDescription = desc
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(pal.accentBlue)
+                    gravity = Gravity.CENTER
+                    minWidth = d(48)
+                    minHeight = d(48)
+                    setPadding(d(12), d(8), d(12), d(8))
+                    background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), pal.divider, 1)
+                    isFocusable = true
+                }
+
+                // Zoom controls row (accessible + interactive companion to pinch/double-tap/pan)
+                val zoomRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, d(8), 0, 0)
+                }
+                val zoomOutBtn = makeToolBtn("−", tr("Зменшити", "Zoom out"))
+                val zoomResetBtn = makeToolBtn("100%", tr("Скинути масштаб", "Reset zoom"))
+                val zoomInBtn = makeToolBtn("+", tr("Збільшити", "Zoom in"))
+                zoomRow.addView(zoomOutBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(8) })
+                zoomRow.addView(zoomResetBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(8) })
+                zoomRow.addView(zoomInBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                container.addView(zoomRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                fun updateZoomUi(scale: Float) {
+                    val pct = (scale * 100f).toInt()
+                    zoomResetBtn.text = "$pct%"
+                    zoomOutBtn.isEnabled = scale > ZoomableImageView.MIN_SCALE + 0.01f
+                    zoomOutBtn.alpha = if (zoomOutBtn.isEnabled) 1f else 0.4f
+                    zoomInBtn.isEnabled = scale < ZoomableImageView.MAX_SCALE - 0.01f
+                    zoomInBtn.alpha = if (zoomInBtn.isEnabled) 1f else 0.4f
+                }
+                iv.onZoomChanged = { scale -> updateZoomUi(scale) }
+                zoomOutBtn.setOnClickListener { iv.zoomOut() }
+                zoomResetBtn.setOnClickListener { iv.resetZoom() }
+                zoomInBtn.setOnClickListener { iv.zoomIn() }
 
                 val captionTv = TextView(this).apply {
                     textSize = 14f
@@ -2296,6 +2349,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setPadding(d(4), d(8), d(4), d(4))
                 }
                 container.addView(captionTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                val mapAreasRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, d(4), 0, 0)
+                    visibility = View.GONE
+                }
+                container.addView(mapAreasRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
                 var prevBtn: TextView? = null
                 var nextBtn: TextView? = null
@@ -2306,43 +2366,48 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(0, d(8), 0, 0)
                     }
-                    fun makeNavBtn(label: String, desc: String): TextView = TextView(this).apply {
-                        text = label
-                        contentDescription = desc
-                        textSize = 14f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(pal.accentBlue)
-                        gravity = Gravity.CENTER
-                        minWidth = d(48)
-                        minHeight = d(48)
-                        setPadding(d(14), d(10), d(14), d(10))
-                        background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), pal.divider, 1)
-                        isFocusable = true
-                    }
-                    prevBtn = makeNavBtn(tr("← Попередня", "← Previous"), tr("Попередня ілюстрація", "Previous illustration"))
+                    prevBtn = makeToolBtn(tr("← Попередня", "← Previous"), tr("Попередня ілюстрація", "Previous illustration"))
                     counterTv = TextView(this).apply {
                         textSize = 13f
                         setTextColor(pal.primaryText)
                         gravity = Gravity.CENTER
                     }
-                    nextBtn = makeNavBtn(tr("Наступна →", "Next →"), tr("Наступна ілюстрація", "Next illustration"))
+                    nextBtn = makeToolBtn(tr("Наступна →", "Next →"), tr("Наступна ілюстрація", "Next illustration"))
                     navRow.addView(prevBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                     navRow.addView(counterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     navRow.addView(nextBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                     container.addView(navRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 }
 
+                var dialogRef: AlertDialog? = null
                 var loadToken = 0
-                fun renderItem(index: Int, loadBitmap: Boolean) {
+                fun applyBitmapState(item: ReaderAccessibilitySemantics.GalleryItem, index: Int, bmp: Bitmap?) {
+                    if (bmp != null) {
+                        iv.setImageBitmap(bmp)
+                        unavailableTv.visibility = View.GONE
+                        zoomRow.visibility = View.VISIBLE
+                        updateZoomUi(iv.currentScale)
+                        iv.contentDescription = ReaderAccessibilitySemantics.imageViewerContentDescription(
+                            altText = item.altText,
+                            en = en,
+                            captionText = item.captionText,
+                            galleryIndex = index,
+                            galleryTotal = items.size,
+                        )
+                    } else {
+                        iv.setImageDrawable(null)
+                        unavailableTv.visibility = View.VISIBLE
+                        zoomRow.visibility = View.GONE
+                        iv.contentDescription = ReaderAccessibilitySemantics.unavailableImageDescription(
+                            altText = item.altText,
+                            captionText = item.captionText,
+                            en = en,
+                        )
+                    }
+                }
+
+                fun renderItem(index: Int, loadBitmap: Boolean, preloadedBmp: Bitmap? = null) {
                     val item = items[index]
-                    val desc = ReaderAccessibilitySemantics.imageViewerContentDescription(
-                        altText = item.altText,
-                        en = en,
-                        captionText = item.captionText,
-                        galleryIndex = index,
-                        galleryTotal = items.size,
-                    )
-                    iv.contentDescription = desc
                     val captionText = item.captionText.ifEmpty { item.altText }
                     captionTv.text = captionText
                     captionTv.visibility = if (captionText.isNotEmpty()) View.VISIBLE else View.GONE
@@ -2356,13 +2421,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         isEnabled = index < items.lastIndex
                         alpha = if (index < items.lastIndex) 1f else 0.4f
                     }
-                    if (loadBitmap) {
+
+                    mapAreasRow.removeAllViews()
+                    if (item.imageMapAreas.isNotEmpty()) {
+                        mapAreasRow.visibility = View.VISIBLE
+                        for (area in item.imageMapAreas.take(8)) {
+                            val areaBtn = makeToolBtn(area.label, area.label).apply {
+                                textSize = 13f
+                                setOnClickListener {
+                                    dialogRef?.dismiss()
+                                    handleInlineLinkTap(
+                                        com.holos.reader.epub.InlineLink(0, area.label.length, area.href),
+                                        item.blockPosition.coerceAtLeast(0),
+                                    )
+                                }
+                            }
+                            mapAreasRow.addView(
+                                areaBtn,
+                                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(4) },
+                            )
+                        }
+                    } else {
+                        mapAreasRow.visibility = View.GONE
+                    }
+
+                    if (!loadBitmap) {
+                        applyBitmapState(item, index, preloadedBmp)
+                    } else {
                         val token = ++loadToken
                         bgExecutor.execute {
-                            val nextBmp = session.loadImage(item.entryPath, maxW) ?: return@execute
+                            val nextBmp = session.loadImage(item.entryPath, zoomDecodeMaxW)
                             runOnUiThread {
                                 if (token == loadToken && !isFinishing && !isDestroyed && epubSession === session && chapterGeneration == chapterLoadGen.get()) {
-                                    iv.setImageBitmap(nextBmp)
+                                    applyBitmapState(item, index, nextBmp)
                                     iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
                                     iv.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
                                 }
@@ -2371,7 +2462,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 }
 
-                renderItem(currentIndex, loadBitmap = false)
+                renderItem(currentIndex, loadBitmap = false, preloadedBmp = initialBmp)
                 prevBtn?.setOnClickListener {
                     if (currentIndex > 0) {
                         currentIndex--
@@ -2389,9 +2480,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     .setView(container)
                     .setPositiveButton(tr("Закрити", "Close"), null)
                     .showThemed()
+                dialogRef = dialog
                 dialog.setOnDismissListener {
                     if (isFinishing || isDestroyed || chapterGeneration != chapterLoadGen.get()) return@setOnDismissListener
-                    if (returnFirstVisible >= 0 && blocksListView.firstVisiblePosition != returnFirstVisible) {
+                    val currentTopOffset = blocksListView.getChildAt(0)?.top ?: 0
+                    if (returnFirstVisible >= 0 &&
+                        (blocksListView.firstVisiblePosition != returnFirstVisible || currentTopOffset != returnTopOffset)
+                    ) {
                         blocksListView.setSelectionFromTop(returnFirstVisible, returnTopOffset)
                     }
                     blocksListView.post {
@@ -2506,9 +2601,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             runOnUiThread {
                                 if (iv.tag == imgPath && !isFinishing && !isDestroyed) {
                                     if (bmp != null) {
+                                        iv.minimumHeight = 0
                                         iv.setBackgroundColor(Color.TRANSPARENT)
                                         iv.setImageBitmap(bmp)
                                     } else {
+                                        iv.minimumHeight = if (imgA11y.isDecorative) 0 else d(72)
                                         iv.setImageDrawable(null)
                                         iv.setBackgroundColor(UiTheme.palette(prefs.effectiveReaderTheme).cardBg)
                                     }
