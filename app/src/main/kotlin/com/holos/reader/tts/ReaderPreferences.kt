@@ -233,7 +233,73 @@ class ReaderPreferences(context: Context) {
     val effectiveReaderTheme: ReaderTheme
         get() = if (readerThemeFollowsLibrary) theme else (readerThemeOverride ?: theme)
 
-    fun resetReaderThemeToLibrary() { readerThemeOverride = null }
+    var readerCustomPaletteEnabled: Boolean
+        get() = prefs.getBoolean("reader_custom_palette_enabled", false)
+        set(v) = prefs.edit().putBoolean("reader_custom_palette_enabled", v).apply()
+
+    var readerCustomBgColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_BG)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerCustomTextColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_TEXT)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerCustomAccentColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_ACCENT)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerBackgroundMode: String
+        get() = com.holos.reader.ui.ReaderBackgroundMode.fromKey(
+            prefs.getString("reader_bg_mode", com.holos.reader.ui.ReaderBackgroundMode.NONE.key)
+        ).key
+        set(v) = prefs.edit().putString(
+            "reader_bg_mode",
+            com.holos.reader.ui.ReaderBackgroundMode.fromKey(v).key,
+        ).apply()
+
+    var readerBackgroundImagePath: String?
+        get() = prefs.getString("reader_bg_image_path", null)?.takeIf { it.isNotBlank() }
+        set(v) {
+            if (v.isNullOrBlank()) prefs.edit().remove("reader_bg_image_path").apply()
+            else prefs.edit().putString("reader_bg_image_path", v).apply()
+        }
+
+    var readerBackgroundDimming: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.clampDimming(
+            prefs.getInt("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
+        )
+        set(v) = prefs.edit().putInt(
+            "reader_bg_dimming",
+            com.holos.reader.ui.ReaderCustomPalettePolicy.clampDimming(v),
+        ).apply()
+
+    val effectiveReaderCustomPaletteActive: Boolean
+        get() = !readerThemeFollowsLibrary && readerCustomPaletteEnabled
+
+    val effectiveReaderBackgroundMode: com.holos.reader.ui.ReaderBackgroundMode
+        get() = if (readerThemeFollowsLibrary) {
+            com.holos.reader.ui.ReaderBackgroundMode.NONE
+        } else {
+            com.holos.reader.ui.ReaderBackgroundMode.fromKey(readerBackgroundMode)
+        }
+
+    fun resetReaderThemeToLibrary() {
+        prefs.edit()
+            .remove("reader_theme_override")
+            .putBoolean("reader_theme_follows_library", true)
+            .putBoolean("reader_custom_palette_enabled", false)
+            .putString("reader_bg_mode", com.holos.reader.ui.ReaderBackgroundMode.NONE.key)
+            .remove("reader_bg_image_path")
+            .putInt("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
+            .apply()
+    }
 
     // -1f = system brightness, 0.01f..1.0f = custom reader brightness
     var readerBrightness: Float
@@ -247,6 +313,54 @@ class ReaderPreferences(context: Context) {
     var highlightDialogues: Boolean
         get() = prefs.getBoolean("highlight_dialogues", false)
         set(v) = prefs.edit().putBoolean("highlight_dialogues", v).apply()
+
+    var dialogueBackgroundEnabled: Boolean
+        get() = prefs.getBoolean("dialogue_bg_enabled", true)
+        set(v) = prefs.edit().putBoolean("dialogue_bg_enabled", v).apply()
+
+    // 0 = theme accent tint; otherwise ARGB color (RGB channel used with translucent alpha)
+    var dialogueBackgroundColor: Int
+        get() = prefs.getInt("dialogue_bg_color", 0)
+        set(v) = prefs.edit().putInt("dialogue_bg_color", v).apply()
+
+    // 0 = default theme text color; otherwise ARGB color
+    var dialogueTextColor: Int
+        get() = prefs.getInt("dialogue_text_color", 0)
+        set(v) = prefs.edit().putInt("dialogue_text_color", v).apply()
+
+    // NORMAL, MEDIUM, BOLD
+    var dialogueFontWeight: String
+        get() = when (prefs.getString("dialogue_font_weight", "NORMAL")) {
+            "MEDIUM", "BOLD" -> prefs.getString("dialogue_font_weight", "NORMAL") ?: "NORMAL"
+            else -> "NORMAL"
+        }
+        set(v) = prefs.edit().putString("dialogue_font_weight", if (v == "MEDIUM" || v == "BOLD") v else "NORMAL").apply()
+
+    // --- Reading Ruler (Manual Reading Band) ---
+    var readingRulerEnabled: Boolean
+        get() = prefs.getBoolean("reading_ruler_enabled", false)
+        set(v) = prefs.edit().putBoolean("reading_ruler_enabled", v).apply()
+
+    var readingRulerLineCount: Int
+        get() = prefs.getInt("reading_ruler_line_count", 1).coerceIn(1, 5)
+        set(v) = prefs.edit().putInt("reading_ruler_line_count", v.coerceIn(1, 5)).apply()
+
+    var readingRulerColor: Int
+        get() = prefs.getInt("reading_ruler_color", 0xFF4F8BFF.toInt())
+        set(v) = prefs.edit().putInt("reading_ruler_color", v).apply()
+
+    var readingRulerOpacityPct: Int
+        get() = prefs.getInt("reading_ruler_opacity_pct", 20).coerceIn(10, 50)
+        set(v) = prefs.edit().putInt("reading_ruler_opacity_pct", v.coerceIn(10, 50)).apply()
+
+    var readingRulerPositionFraction: Float
+        get() = prefs.getFloat("reading_ruler_position_fraction", 0.38f).let {
+            if (it.isNaN() || it.isInfinite()) 0.38f else it.coerceIn(0f, 1f)
+        }
+        set(v) = prefs.edit().putFloat(
+            "reading_ruler_position_fraction",
+            if (v.isNaN() || v.isInfinite()) 0.38f else v.coerceIn(0f, 1f),
+        ).apply()
 
     // --- Behavior ---
     var hideScrollbar: Boolean
@@ -367,6 +481,41 @@ class ReaderPreferences(context: Context) {
     var statusFilter: String
         get() = prefs.getString("lib_status", "ALL") ?: "ALL"
         set(v) = prefs.edit().putString("lib_status", v).apply()
+
+    var collectionFilter: String?
+        get() = prefs.getString("lib_collection_id", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_collection_id") else putString("lib_collection_id", v)
+        }.apply()
+
+    var seriesFilter: String?
+        get() = prefs.getString("lib_series_filter", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_series_filter") else putString("lib_series_filter", v)
+        }.apply()
+
+    var activeSavedViewId: String?
+        get() = prefs.getString("lib_saved_view_id", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().apply {
+            if (v.isNullOrBlank()) remove("lib_saved_view_id") else putString("lib_saved_view_id", v)
+        }.apply()
+
+    // --- Optional Reading Goals & Stats Visibility (#226) ---
+    var dailyGoalMinutes: Int
+        get() = prefs.getInt("reading_goal_daily_min", 0).coerceIn(0, 1440)
+        set(v) = prefs.edit().putInt("reading_goal_daily_min", v.coerceIn(0, 1440)).apply()
+
+    var weeklyGoalMinutes: Int
+        get() = prefs.getInt("reading_goal_weekly_min", 0).coerceIn(0, 10080)
+        set(v) = prefs.edit().putInt("reading_goal_weekly_min", v.coerceIn(0, 10080)).apply()
+
+    var hideStreaks: Boolean
+        get() = prefs.getBoolean("reading_stats_hide_streaks", false)
+        set(v) = prefs.edit().putBoolean("reading_stats_hide_streaks", v).apply()
+
+    var hideGoalNotifications: Boolean
+        get() = prefs.getBoolean("reading_stats_hide_goal_notifications", false)
+        set(v) = prefs.edit().putBoolean("reading_stats_hide_goal_notifications", v).apply()
 
     var openLastBookOnStart: Boolean
         get() = prefs.getBoolean("open_last", false)

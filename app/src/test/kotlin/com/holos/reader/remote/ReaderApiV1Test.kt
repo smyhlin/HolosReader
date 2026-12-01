@@ -153,7 +153,7 @@ class ReaderApiV1Test {
         val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
         assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
-            { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.PCM_ONLY) {})
+            { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY) {})
         val body = reply.sent.toString("UTF-8")
         assertTrue(body.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"flash-live""""))
         assertFalse(body.contains("Було 12."))
@@ -161,7 +161,7 @@ class ReaderApiV1Test {
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000)
         assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
             ReaderApiV1(origin, null) { missing }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
-                { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.PCM_ONLY) { error("Unexpected fallback") }
+                { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY) { error("Unexpected fallback") }
         }.problem)
     }
 
@@ -189,7 +189,7 @@ class ReaderApiV1Test {
                 }
                 val output = mutableListOf<Float>()
                 fun play() = api.streamBlock(caps, "Тестове речення.", 1f, ReaderRequestCancellation(),
-                    { it }, { true }, { true }, liveTransportPolicy = LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
+                    { it }, { true }, { true }, liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
                     isMeteredNetwork = { metered }, deviceHasOpusDecoder = { true }) { output.addAll(it.toList()) }
                 if (metered) {
                     assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED,
