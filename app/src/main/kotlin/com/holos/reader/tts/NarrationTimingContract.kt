@@ -118,21 +118,55 @@ data class MappedOriginalToken(
  */
 object UkrainianTextSpanMapper {
 
-    // Matches a lexical/numeric/symbolic source token (dates like 22.08.2025, times 15:30,
-    // ranks like S+/F0, star ratings 5★, inline stress Му+дрого, combining accents Му́дрого).
+    // Matches a lexical/numeric/symbolic source token (dates like 22.08.2025 or 12.2027,
+    // times 15:30 or 12:30:45, grouped/signed decimals/currencies/percents/degrees like 1 000,
+    // −12,5 °C, -12,50₴, -$100, +€50, +2%, +50, ranks like S+/F0/B2, star ratings 5★,
+    // inline stress Му+дрого, combining acute/grave accents Му́дрого / Вѐликого).
     private val RE_SOURCE_TOKEN = Regex(
-        """\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}|\d+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
-            """[A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0301]+(?:['’ʼ+\-][A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0301]+)*[+-]?"""
+        """\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}\.\d{4}|\d{1,2}:\d{2}(?::\d{2})?|""" +
+            """\d+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
+            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])?(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?(?:\s*(?:[$€₴£¥₩₿%‰]|°\s*[CcFfСс]?))(?![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])|""" +
+            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
+            """[$€₴£¥₩₿]\s*\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
+            """\d{1,3}(?:[\u00A0\u202F ]\d{3})+(?:[.,]\d+)?|""" +
+            """\d+[.,]\d+|""" +
+            """[A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+(?:['’ʼ`+\-][A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+)*[+-]?"""
     )
 
-    private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ-][\p{L}\p{N}\p{M}]+)*""")
+    private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ`-][\p{L}\p{N}\p{M}]+)*""")
 
     private const val COMBINING_ACUTE = '\u0301'
+    private const val COMBINING_GRAVE = '\u0300'
+    private const val CYRILLIC_CONTEXT_PROBE = "слово"
+
+    private fun hasCyrillic(text: String): Boolean = text.any { it in '\u0400'..'\u04FF' }
+
+    private fun normalizeToken(slice: String, cyrillicContext: Boolean): List<String> {
+        if (cyrillicContext && !hasCyrillic(slice)) {
+            val probeNorm = extractWords(
+                UkrainianTextNormalizer.normalize("$CYRILLIC_CONTEXT_PROBE $slice", ensureTerminalPunctuation = false)
+            )
+            if (probeNorm.size > 1 && canonicalWord(probeNorm[0]) == CYRILLIC_CONTEXT_PROBE) {
+                return probeNorm.subList(1, probeNorm.size)
+            }
+        }
+        return extractWords(UkrainianTextNormalizer.normalize(slice, ensureTerminalPunctuation = false))
+    }
+
+    private fun isSpaceGap(original: String, from: Int, to: Int): Boolean {
+        if (to <= from) return false
+        for (idx in from until to) {
+            val ch = original[idx]
+            if (ch != ' ' && ch != '\t') return false
+        }
+        return true
+    }
 
     fun mapOriginalToNormalized(original: String): List<MappedOriginalToken> {
         if (original.isBlank()) return emptyList()
         val matches = RE_SOURCE_TOKEN.findAll(original).toList()
         if (matches.isEmpty()) return emptyList()
+        val cyrillicContext = hasCyrillic(original) || original.any { it in "₴%‰°" }
 
         val out = ArrayList<MappedOriginalToken>(matches.size)
         var i = 0
@@ -145,19 +179,10 @@ object UkrainianTextSpanMapper {
             // Preserve context-sensitive pairs such as "ранг S+" or "Розділ IV"
             if (i + 1 < matches.size && isContextHead(slice)) {
                 val next = matches[i + 1]
-                val gap = original.substring(end, next.range.first)
-                if (gap.isNotEmpty() && gap.all { it == ' ' || it == '\t' }) {
+                if (isSpaceGap(original, end, next.range.first)) {
                     val nextSlice = original.substring(next.range.first, next.range.last + 1)
-                    val combinedNorm = UkrainianTextNormalizer.normalize(
-                        "$slice $nextSlice",
-                        ensureTerminalPunctuation = false,
-                    )
-                    val headNorm = UkrainianTextNormalizer.normalize(
-                        slice,
-                        ensureTerminalPunctuation = false,
-                    )
-                    val combinedWords = extractWords(combinedNorm)
-                    val headWords = extractWords(headNorm)
+                    val combinedWords = normalizeToken("$slice $nextSlice", cyrillicContext)
+                    val headWords = normalizeToken(slice, cyrillicContext)
                     if (combinedWords.size > headWords.size && headWords.isNotEmpty()) {
                         out.add(MappedOriginalToken(start, end, slice, headWords))
                         out.add(
@@ -174,14 +199,121 @@ object UkrainianTextSpanMapper {
                 }
             }
 
-            val norm = UkrainianTextNormalizer.normalize(slice, ensureTerminalPunctuation = false)
-            val normWords = extractWords(norm)
+            // Preserve context-sensitive numeric/date declensions (e.g. "На 3 поверсі", "15 жовтня", "У 2077 році", "до 12.2027")
+            if (slice.any { it.isDigit() } && cyrillicContext) {
+                var contextualWords: List<String>? = null
+                if (i > 0 && i + 1 < matches.size &&
+                    isSpaceGap(original, matches[i - 1].range.last + 1, start) &&
+                    isSpaceGap(original, end, matches[i + 1].range.first)
+                ) {
+                    val prevSlice = original.substring(matches[i - 1].range.first, matches[i - 1].range.last + 1)
+                    val nextSlice = original.substring(matches[i + 1].range.first, matches[i + 1].range.last + 1)
+                    val prevW = normalizeToken(prevSlice, cyrillicContext)
+                    val nextW = normalizeToken(nextSlice, cyrillicContext)
+                    val triW = normalizeToken("$prevSlice $slice $nextSlice", cyrillicContext)
+                    if (prevW.isNotEmpty() && nextW.isNotEmpty() && triW.size > prevW.size + nextW.size &&
+                        prevW.indices.all { canonicalWord(triW[it]) == canonicalWord(prevW[it]) } &&
+                        nextW.indices.all {
+                            canonicalWord(triW[triW.size - nextW.size + it]) == canonicalWord(nextW[it])
+                        }
+                    ) {
+                        contextualWords = triW.subList(prevW.size, triW.size - nextW.size)
+                    }
+                }
+                if (contextualWords == null && i + 1 < matches.size &&
+                    isSpaceGap(original, end, matches[i + 1].range.first)
+                ) {
+                    val nextSlice = original.substring(matches[i + 1].range.first, matches[i + 1].range.last + 1)
+                    val nextW = normalizeToken(nextSlice, cyrillicContext)
+                    val pairW = normalizeToken("$slice $nextSlice", cyrillicContext)
+                    if (nextW.isNotEmpty() && pairW.size > nextW.size &&
+                        nextW.indices.all {
+                            canonicalWord(pairW[pairW.size - nextW.size + it]) == canonicalWord(nextW[it])
+                        }
+                    ) {
+                        contextualWords = pairW.subList(0, pairW.size - nextW.size)
+                    }
+                }
+                if (contextualWords == null && i > 0 &&
+                    isSpaceGap(original, matches[i - 1].range.last + 1, start)
+                ) {
+                    val prevSlice = original.substring(matches[i - 1].range.first, matches[i - 1].range.last + 1)
+                    val prevW = normalizeToken(prevSlice, cyrillicContext)
+                    val pairW = normalizeToken("$prevSlice $slice", cyrillicContext)
+                    if (prevW.isNotEmpty() && pairW.size > prevW.size &&
+                        prevW.indices.all { canonicalWord(pairW[it]) == canonicalWord(prevW[it]) }
+                    ) {
+                        contextualWords = pairW.subList(prevW.size, pairW.size)
+                    }
+                }
+                if (contextualWords != null && contextualWords.isNotEmpty()) {
+                    out.add(MappedOriginalToken(start, end, slice, contextualWords))
+                    i++
+                    continue
+                }
+            }
+
+            val normWords = normalizeToken(slice, cyrillicContext)
             if (normWords.isNotEmpty()) {
                 out.add(MappedOriginalToken(start, end, slice, normWords))
             }
             i++
         }
-        return out
+        return reconcileWithFullNormalization(original, out)
+    }
+
+    /**
+     * When sentence-level normalization rules (e.g. "Термін дії до 12.2027.") depend on wider
+     * context than a single token or neighbor pair, reconciles single-token mismatches against
+     * the full normalized word sequence while preserving exact original UTF-16 token boundaries.
+     */
+    private fun reconcileWithFullNormalization(
+        original: String,
+        tokens: List<MappedOriginalToken>,
+    ): List<MappedOriginalToken> {
+        if (tokens.isEmpty()) return tokens
+        val fullWords = extractWords(UkrainianTextNormalizer.normalize(original, ensureTerminalPunctuation = false))
+        val flatTokens = tokens.flatMap { it.normalizedWords }
+        if (flatTokens.size == fullWords.size &&
+            flatTokens.indices.all { canonicalWord(flatTokens[it]) == canonicalWord(fullWords[it]) }
+        ) {
+            return tokens
+        }
+        val reconciled = ArrayList<MappedOriginalToken>(tokens.size)
+        var cursor = 0
+        for (idx in tokens.indices) {
+            val tok = tokens[idx]
+            val n = tok.normalizedWords.size
+            if (cursor + n <= fullWords.size &&
+                (0 until n).all { canonicalWord(fullWords[cursor + it]) == canonicalWord(tok.normalizedWords[it]) }
+            ) {
+                reconciled.add(tok.copy(normalizedWords = fullWords.subList(cursor, cursor + n)))
+                cursor += n
+                continue
+            }
+            val endPos = if (idx + 1 >= tokens.size) {
+                fullWords.size
+            } else {
+                val nextWords = tokens[idx + 1].normalizedWords
+                var found = -1
+                var scan = cursor + 1
+                while (scan + nextWords.size <= fullWords.size) {
+                    if (nextWords.indices.all { canonicalWord(fullWords[scan + it]) == canonicalWord(nextWords[it]) }) {
+                        found = scan
+                        break
+                    }
+                    scan++
+                }
+                found
+            }
+            if (endPos > cursor) {
+                reconciled.add(tok.copy(normalizedWords = fullWords.subList(cursor, endPos)))
+                cursor = endPos
+            } else {
+                return tokens
+            }
+        }
+        return if (cursor == fullWords.size) reconciled else tokens
     }
 
     /**
@@ -249,12 +381,16 @@ object UkrainianTextSpanMapper {
 
     private fun canonicalWord(word: String): String =
         word.replace(COMBINING_ACUTE.toString(), "")
+            .replace(COMBINING_GRAVE.toString(), "")
             .replace('’', '\'')
             .replace('ʼ', '\'')
+            .replace('`', '\'')
             .lowercase()
 
     private fun isContextHead(token: String): Boolean {
-        val lower = token.lowercase().replace(COMBINING_ACUTE.toString(), "")
+        val lower = token.lowercase()
+            .replace(COMBINING_ACUTE.toString(), "")
+            .replace(COMBINING_GRAVE.toString(), "")
         return lower.startsWith("ранг") || lower.startsWith("ранз") ||
             lower.startsWith("розділ") || lower.startsWith("глав") ||
             lower.startsWith("том") || lower.startsWith("частин") ||
