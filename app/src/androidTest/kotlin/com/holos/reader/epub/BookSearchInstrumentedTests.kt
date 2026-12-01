@@ -502,6 +502,9 @@ object BookSearchInstrumentedTests {
                 totalChapters = total,
                 cancelled = AtomicBoolean(false),
                 loadChapterBlocks = { ch ->
+                    check(ch >= BookSearchIndex.BATCH_CHAPTERS) {
+                        "Resume re-parsed already committed chapter $ch"
+                    }
                     listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Розділ $ch містить маркер Маячок у тексті."))
                 },
             )
@@ -579,16 +582,35 @@ object BookSearchInstrumentedTests {
                 check(!prog.complete && prog.indexedChapters == 5 && prog.missingChapters == 1 && prog.error == "missing_chapters:1") {
                     "Expected incomplete missing_chapters:1, got $prog"
                 }
+                fun blockRowCount(spineIdx: Int? = null): Int {
+                    val sql = if (spineIdx == null) {
+                        "SELECT COUNT(*) FROM book_search_blocks WHERE book_id=?"
+                    } else {
+                        "SELECT COUNT(*) FROM book_search_blocks WHERE book_id=? AND spine_idx=?"
+                    }
+                    val args = if (spineIdx == null) arrayOf(bookId) else arrayOf(bookId, spineIdx.toString())
+                    return db.readableDatabase.rawQuery(sql, args).use { c ->
+                        if (c.moveToFirst()) c.getInt(0) else 0
+                    }
+                }
+                val rowsBeforeReopen = blockRowCount()
+                check(rowsBeforeReopen > 0 && blockRowCount(1) == 0 && blockRowCount(2) == 0) {
+                    "Expected indexed non-empty chapters with 0 rows for empty ch1 and missing ch2, got total=$rowsBeforeReopen"
+                }
 
-                // Reopen must report incomplete_missing_chapters without duplicating rows
+                // Reopen must report missing_chapters:1 without re-parsing scanned chapters or duplicating rows
                 val reopen = BookSearchIndex.indexBookIncremental(
                     db = db.writableDatabase, bookId = bookId, contentSha256 = book.contentSha256,
                     parserVersion = book.parserVersion, totalChapters = parsed.spine.size,
                     cancelled = AtomicBoolean(false),
                     loadChapterBlocks = { error("Should not re-parse already scanned chapters") },
                 )
-                check(!reopen.complete && reopen.missingChapters == 1 && reopen.error == "incomplete_missing_chapters") {
-                    "Expected incomplete_missing_chapters on reopen, got $reopen"
+                check(!reopen.complete && reopen.indexedChapters == 5 && reopen.missingChapters == 1 && reopen.error == "missing_chapters:1") {
+                    "Expected missing_chapters:1 on reopen, got $reopen"
+                }
+                val rowsAfterReopen = blockRowCount()
+                check(rowsAfterReopen == rowsBeforeReopen) {
+                    "Expected zero duplicate rows on reopen ($rowsBeforeReopen), got $rowsAfterReopen"
                 }
             }
             val compassHits = BookSearchIndex.search(db.readableDatabase, book, parsed.spine, titles, "компас", true)
