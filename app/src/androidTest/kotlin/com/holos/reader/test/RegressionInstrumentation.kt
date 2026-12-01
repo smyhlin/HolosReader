@@ -12,6 +12,7 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
@@ -143,7 +144,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub2NcxPageTargetsAndNoMetadataBook",
-        ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) }
+        ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesPackagedFontsLicensesAndBoldFallback",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesPackagedFontsLicensesAndBoldFallback(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesIndependentReaderThemeModeAndReset",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

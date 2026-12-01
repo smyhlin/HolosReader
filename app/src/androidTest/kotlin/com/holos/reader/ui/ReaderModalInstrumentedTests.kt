@@ -181,7 +181,13 @@ object ReaderModalInstrumentedTests {
             instrumentation.waitForIdleSync()
             SystemClock.sleep(300L)
 
-            val root = checkNotNull(instrumentation.uiAutomation.rootInActiveWindow) {
+            var root: AccessibilityNodeInfo? = null
+            val rootDeadline = SystemClock.uptimeMillis() + 3_000L
+            while (root == null && SystemClock.uptimeMillis() < rootDeadline) {
+                root = instrumentation.uiAutomation.rootInActiveWindow
+                if (root == null) SystemClock.sleep(100L)
+            }
+            val resolvedRoot = checkNotNull(root) {
                 "Font picker dialog accessibility root was null"
             }
             val allNodes = mutableListOf<AccessibilityNodeInfo>()
@@ -190,7 +196,7 @@ object ReaderModalInstrumentedTests {
                 allNodes += node
                 for (i in 0 until node.childCount) collect(node.getChild(i))
             }
-            collect(root)
+            collect(resolvedRoot)
             val radioNodes = allNodes.filter {
                 it.isCheckable && it.className?.toString() == android.widget.RadioButton::class.java.name
             }

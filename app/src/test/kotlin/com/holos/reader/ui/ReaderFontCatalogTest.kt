@@ -170,4 +170,21 @@ class ReaderFontCatalogTest {
         assertTrue("OPEN_SANS" in keys)
         assertTrue(keys.indexOf("OPEN_SANS") < keys.indexOf("SANS"))
     }
+
+    @Test
+    fun bundledFontLicenseNoticesExistInRootLicensesDirectory() {
+        val licensesDir = java.io.File("../licenses").takeIf { it.isDirectory }
+            ?: java.io.File("licenses")
+        assertTrue("Expected root licenses directory at ${licensesDir.path}", licensesDir.isDirectory)
+        val expected = mapOf(
+            "open-sans-OFL.txt" to "SIL OPEN FONT LICENSE",
+            "liberation-serif-OFL.txt" to "SIL OPEN FONT LICENSE",
+            "dejavu-fonts-LICENSE.txt" to "Bitstream Vera Fonts Copyright",
+        )
+        for ((name, marker) in expected) {
+            val file = java.io.File(licensesDir, name)
+            assertTrue("Missing license file $name", file.isFile && file.length() > 100L)
+            assertTrue("Unexpected content in $name", file.readText().contains(marker))
+        }
+    }
 }
