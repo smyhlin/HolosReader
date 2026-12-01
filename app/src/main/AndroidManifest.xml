@@ -52,6 +52,7 @@
                 <data android:mimeType="application/x-fictionbook+xml" />
                 <data android:mimeType="application/fb2+xml" />
                 <data android:mimeType="application/x-zip-compressed-fb2" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
