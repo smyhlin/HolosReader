@@ -110,6 +110,7 @@ class AudioSheetController(
         fun getBookId(): String
         fun getChapterIndex(): Int
         fun onAbLoopChanged(startBlock: Int, endBlock: Int) {}
+        fun onExportNarration() {}
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -1051,7 +1052,45 @@ class AudioSheetController(
             addView(offlineBadgeTv)
             setOnClickListener { preRenderChapterOffline() }
         }
-        page.addView(offlineCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        page.addView(offlineCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = d(8)
+        })
+
+        // 7. Export Verified Narration Card (#224)
+        val exportTitle = TextView(activity).apply {
+            text = tr("Експорт озвучення (M4B)", "Export Narration (M4B)")
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        val exportSub = TextView(activity).apply {
+            text = tr("Портативна аудіокнига для іншого плеєра", "Portable audiobook for another player")
+            textSize = 12f
+            tag = "card_sub"
+        }
+        val exportBadge = TextView(activity).apply {
+            text = tr("Експорт ›", "Export ›")
+            textSize = 13f
+            tag = "card_sub"
+        }
+        val exportCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(exportTitle)
+            addView(exportSub)
+        }
+        val exportCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_card"
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_headphones, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(exportCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(exportBadge)
+            setOnClickListener { callbacks.onExportNarration() }
+        }
+        page.addView(exportCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return page
     }
