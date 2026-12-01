@@ -34,6 +34,8 @@ data class BookRecord(
     val lastReadAtMs: Long = 0L,
     val contentSha256: String? = null,
     val parserVersion: Int = 3,
+    val sourceSha256: String? = null,
+    val sourceCharset: String? = null,
     val importedTitle: String = title,
     val importedAuthor: String = author,
     val importedDescription: String = description,
@@ -169,6 +171,7 @@ data class ReaderBlock(
     val links: List<InlineLink> = emptyList(),
     val listDepth: Int = 0,
     val isTableHeader: Boolean = false,
+    val imageMapAreas: List<ImageMapArea> = emptyList(),
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
@@ -189,6 +192,25 @@ data class PackageDiagnostics(
     val drmProtectedEntries: List<String> = emptyList(),
 )
 
+data class PublicationAccessibilityMetadata(
+    val accessModes: List<String> = emptyList(),
+    val accessModeSufficient: List<String> = emptyList(),
+    val accessibilityFeatures: List<String> = emptyList(),
+    val accessibilityHazards: List<String> = emptyList(),
+    val accessibilitySummary: String? = null,
+    val conformsTo: List<String> = emptyList(),
+    val certifiedBy: List<String> = emptyList(),
+) {
+    val hasAnyDeclaration: Boolean
+        get() = accessModes.isNotEmpty() ||
+            accessModeSufficient.isNotEmpty() ||
+            accessibilityFeatures.isNotEmpty() ||
+            accessibilityHazards.isNotEmpty() ||
+            !accessibilitySummary.isNullOrBlank() ||
+            conformsTo.isNotEmpty() ||
+            certifiedBy.isNotEmpty()
+}
+
 data class ParsedEpubMeta(
     val title: String,
     val author: String,
@@ -208,6 +230,7 @@ data class ParsedEpubMeta(
     val seriesName: String? = null,
     val seriesIndex: Double? = null,
     val diagnostics: PackageDiagnostics = PackageDiagnostics(),
+    val accessibility: PublicationAccessibilityMetadata = PublicationAccessibilityMetadata(),
 )
 
 data class ParsedChapter(

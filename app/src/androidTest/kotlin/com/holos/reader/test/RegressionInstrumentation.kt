@@ -15,12 +15,18 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.CbzComicInstrumentedTests
+import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
+import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.HtmlImportInstrumentedTests
+import com.holos.reader.ui.MarkdownImportInstrumentedTests
+import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -55,6 +61,10 @@ class RegressionInstrumentation : Instrumentation() {
     private var w11SearchOnly: Boolean = false
     private var stageTxtE2e: Boolean = false
     private var verifyTxtE2e: Boolean = false
+    private var stageHtmlE2e: Boolean = false
+    private var verifyHtmlE2e: Boolean = false
+    private var stageRtfE2e: Boolean = false
+    private var verifyRtfE2e: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -85,6 +95,10 @@ class RegressionInstrumentation : Instrumentation() {
         w11SearchOnly = arguments?.getString("w11SearchOnly") == "yes"
         stageTxtE2e = arguments?.getString("stageTxtE2e") == "yes"
         verifyTxtE2e = arguments?.getString("verifyTxtE2e") == "yes"
+        stageHtmlE2e = arguments?.getString("stageHtmlE2e") == "yes"
+        verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
+        stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
+        verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
         start()
     }
 
@@ -129,10 +143,22 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
-        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext)         } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
-        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) }
+        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
+            TxtImportInstrumentedTests::class.java.name,
+            "txtEncodingPreviewOverrideCancelAndRelink",
+        ) { TxtImportInstrumentedTests.txtEncodingPreviewOverrideCancelAndRelink(this) } + Case(
+            MarkdownImportInstrumentedTests::class.java.name,
+            "markdownImportOfflineBookmarkSearchReflowTtsAndReopen",
+        ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
+            HtmlImportInstrumentedTests::class.java.name,
+            "htmlImportSearchInlineNoteRestoreAndReopen",
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfImportPreviewCancelSearchRotateAndReopen",
+        ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -158,9 +184,15 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
         ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) } + Case(
+            ReaderOpusLiveInstrumentedTests::class.java.name,
+            "verifiesThreeQualityModesUiConsentHandoffAndRecovery",
+        ) { ReaderOpusLiveInstrumentedTests.verifiesThreeQualityModesUiConsentHandoffAndRecovery(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
         ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
+            ReadingRulerAndDialogueInstrumentedTests::class.java.name,
+            "verifiesReadingRulerDialogueOverlapTalkBackAndRestart",
+        ) { ReadingRulerAndDialogueInstrumentedTests.verifiesReadingRulerDialogueOverlapTalkBackAndRestart(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub2NcxPageTargetsAndNoMetadataBook",
         ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) } + Case(
@@ -171,8 +203,20 @@ class RegressionInstrumentation : Instrumentation() {
             "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps(this) } + Case(
+            CbzComicInstrumentedTests::class.java.name,
+            "verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume",
+        ) { CbzComicInstrumentedTests.verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
+            ReaderCustomPaletteBackgroundInstrumentedTests::class.java.name,
+            "verifiesUpgradedPrefsCustomPaletteContrastRotationsLocalesAndReset",
+        ) { ReaderCustomPaletteBackgroundInstrumentedTests.verifiesUpgradedPrefsCustomPaletteContrastRotationsLocalesAndReset(this) } + Case(
+            ReaderCustomPaletteBackgroundInstrumentedTests::class.java.name,
+            "verifiesBackgroundBoundedDecodeFallbackPersistenceRemovalAndIllustrations",
+        ) { ReaderCustomPaletteBackgroundInstrumentedTests.verifiesBackgroundBoundedDecodeFallbackPersistenceRemovalAndIllustrations(this) } + Case(
             BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
             "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
         ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) } + Case(
@@ -181,10 +225,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { Fb2ReaderInstrumentedTests.verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "stageDefaultOffMigrationAndEnableControls",
-        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
+        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this)         } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) }
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+            ReaderChapterSwipeInstrumentedTests::class.java.name,
+            "verifyLandscapeNarrationAndGestureMatrix",
+        ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
@@ -199,6 +246,30 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(TxtImportInstrumentedTests::class.java.name, "verifyTxtColdReopenAfterForceStop") {
                     TxtImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageHtmlE2e) {
+            listOf(
+                Case(HtmlImportInstrumentedTests::class.java.name, "stageHtmlE2e") {
+                    HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (verifyHtmlE2e) {
+            listOf(
+                Case(HtmlImportInstrumentedTests::class.java.name, "verifyHtmlColdReopenAfterForceStop") {
+                    HtmlImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "stageRtfImportPreviewCancelSearchRotate") {
+                    RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (verifyRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
+                    RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {

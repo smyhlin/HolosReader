@@ -74,7 +74,9 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 last_read_at INTEGER NOT NULL DEFAULT 0,
                 content_sha256 TEXT,
                 web_content_sha256 TEXT,
-                parser_version INTEGER NOT NULL DEFAULT 1
+                parser_version INTEGER NOT NULL DEFAULT 1,
+                source_sha256 TEXT,
+                source_charset TEXT
             )
         """)
         db.execSQL("""
@@ -220,8 +222,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             AnnotationStore.createTables(db)
         }
         if (oldVersion < 12) {
+            ensureBookColumn(db, bookCols, "source_sha256", "TEXT")
+            ensureBookColumn(db, bookCols, "source_charset", "TEXT")
+        }
+        if (oldVersion < 13) {
             // Purely additive tables (collections, book_collections, book_user_metadata, saved_views)
-            // with zero `books` column mutations so coordinator merges cleanly with B04 v12 (`source_sha256`/`source_charset`).
             LibraryOrganizationStore.createTables(db)
         }
     }
@@ -246,7 +251,17 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
-    fun relinkBookFile(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): BookRecord {
+    fun relinkBookFile(
+        bookId: String,
+        uri: Uri,
+        confirmedLegacy: Boolean = false,
+        charsetOverride: String? = null,
+    ): BookRecord {
+        val preExisting = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
+        check(isDetached(preExisting)) { "Файл книги вже доступний" }
+        val effectiveCharset = charsetOverride ?: preExisting.sourceCharset
+        val mimeType = runCatching { appCtx.contentResolver.getType(uri) }.getOrNull()
+        val displayName = queryUriDisplayName(uri) ?: uri.lastPathSegment
         val stagedRaw = File.createTempFile("relink-raw-", ".part", booksDir)
         val stagedPackaged = File.createTempFile("relink-pkg-", ".part", booksDir)
         try {
@@ -254,8 +269,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             val prepared = BookImportRegistry.prepareStagedFile(
                 stagedRawFile = stagedRaw,
                 rawSha256 = rawSha256,
-                displayName = uri.lastPathSegment,
+                displayName = displayName,
                 packagedEpubTarget = stagedPackaged,
+                mimeType = mimeType,
+                charsetOverride = effectiveCharset,
             )
             val staged = prepared.epubFile
             val sha256 = prepared.contentSha256
@@ -264,7 +281,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 check(isDetached(existing)) { "Файл книги вже доступний" }
                 val originalHash = existing.contentSha256
                 if (!originalHash.isNullOrBlank()) {
-                    require(originalHash.equals(sha256, ignoreCase = true)) {
+                    val matchesDerived = originalHash.equals(sha256, ignoreCase = true)
+                    val matchesLegacyRawTxt = existing.sourceCharset.isNullOrBlank() &&
+                        prepared.format == BookImportRegistry.Format.TXT &&
+                        originalHash.equals(prepared.sourceSha256, ignoreCase = true)
+                    require(matchesDerived || matchesLegacyRawTxt) {
                         "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
                     }
                 }
@@ -288,7 +309,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 try {
                     check(db.update(
                         "books",
-                        ContentValues().apply { put("content_sha256", sha256) },
+                        ContentValues().apply {
+                            put("content_sha256", sha256)
+                            put("source_sha256", prepared.sourceSha256)
+                            put("source_charset", prepared.sourceCharset)
+                        },
                         "id=?",
                         arrayOf(bookId),
                     ) == 1) { "Не вдалося оновити запис книги" }
@@ -306,12 +331,32 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                         if (installed && !committed) dest.delete()
                     }
                 }
-                restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
+                restoreMissingCover(
+                    existing.copy(
+                        contentSha256 = sha256,
+                        sourceSha256 = prepared.sourceSha256,
+                        sourceCharset = prepared.sourceCharset,
+                    ),
+                    dest,
+                    meta,
+                )
             }
         } finally {
             stagedRaw.delete()
             stagedPackaged.delete()
         }
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? = try {
+        appCtx.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    } catch (_: Exception) {
+        null
     }
 
     private fun copyUriBoundedWithSha256(uri: Uri, target: File): String =
@@ -394,12 +439,95 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun importFromUri(uri: Uri, displayName: String?): BookRecord =
-        importUri(uri, displayName).book
+    fun importFromUri(
+        uri: Uri,
+        displayName: String?,
+        charsetOverride: String? = null,
+        mimeType: String? = null,
+    ): BookRecord =
+        importUri(uri, displayName, charsetOverride, mimeType).book
 
-    internal fun importBatchFile(uri: Uri, displayName: String?, result: BatchImportResult) {
+    internal fun importFromUriWithStatus(
+        uri: Uri,
+        displayName: String?,
+        charsetOverride: String? = null,
+        mimeType: String? = null,
+    ): ImportedBook =
+        importUri(uri, displayName, charsetOverride, mimeType)
+
+    internal fun stageUriToTempFile(uri: Uri): Pair<File, String> {
+        val stagedRaw = File.createTempFile("preview-raw-", ".part", booksDir)
+        return try {
+            val rawSha256 = copyUriBoundedWithSha256(uri, stagedRaw)
+            stagedRaw to rawSha256
+        } catch (t: Throwable) {
+            stagedRaw.delete()
+            throw t
+        }
+    }
+
+    internal fun importStagedRawFile(
+        stagedRaw: File,
+        rawSha256: String,
+        displayName: String?,
+        mimeType: String? = null,
+        charsetOverride: String? = null,
+    ): ImportedBook {
+        val id = UUID.randomUUID().toString().substring(0, 12)
+        val safeName = "$id.epub"
+        val stagedPackaged = File(booksDir, "$safeName.part")
+        val prepared = try {
+            checkImportCancelled()
+            BookImportRegistry.prepareStagedFile(
+                stagedRawFile = stagedRaw,
+                rawSha256 = rawSha256,
+                displayName = displayName,
+                packagedEpubTarget = stagedPackaged,
+                mimeType = mimeType,
+                charsetOverride = charsetOverride,
+            )
+        } catch (t: Throwable) {
+            stagedRaw.delete()
+            stagedPackaged.delete()
+            throw t
+        }
+        if (prepared.ownsEpubFile) {
+            stagedRaw.delete()
+        } else {
+            stagedPackaged.delete()
+        }
+        return indexLocalEpubFile(
+            id = id,
+            safeName = safeName,
+            stagedFile = prepared.epubFile,
+            displayName = displayName,
+            sha256 = prepared.contentSha256,
+            sourceSha256 = prepared.sourceSha256,
+            sourceCharset = prepared.sourceCharset,
+        )
+    }
+
+    internal fun importHtmlFileWithDirectory(
+        htmlFile: File,
+        rootDir: File = htmlFile.parentFile ?: htmlFile,
+        displayName: String? = htmlFile.name,
+        options: HtmlImporter.HtmlImportOptions = HtmlImporter.HtmlImportOptions(),
+    ): BookRecord = stageImport(
+        displayName = displayName,
+        htmlResourceResolver = FileDirectoryResourceResolver(rootDir = rootDir, baseDir = htmlFile.parentFile ?: rootDir),
+        htmlOptions = options,
+    ) { target ->
+        htmlFile.inputStream().use { copyEpubBoundedWithSha256(it, target) }
+    }.book
+
+    internal fun importBatchFile(
+        uri: Uri,
+        displayName: String?,
+        result: BatchImportResult,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+    ) {
         try {
-            result.record(importUri(uri, displayName).status)
+            result.record(importUri(uri, displayName, htmlResourceResolver = htmlResourceResolver).status)
         } catch (_: InterruptedIOException) {
             result.cancelled = true
         } catch (error: Exception) {
@@ -407,8 +535,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private fun importUri(uri: Uri, displayName: String?): ImportedBook =
-        stageImport(displayName) { copyUriBoundedWithSha256(uri, it) }
+    private fun importUri(
+        uri: Uri,
+        displayName: String?,
+        charsetOverride: String? = null,
+        mimeType: String? = null,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+    ): ImportedBook {
+        val resolvedMime = mimeType ?: runCatching { appCtx.contentResolver.getType(uri) }.getOrNull()
+        return stageImport(
+            displayName = displayName,
+            mimeType = resolvedMime,
+            charsetOverride = charsetOverride,
+            htmlResourceResolver = htmlResourceResolver,
+        ) { copyUriBoundedWithSha256(uri, it) }
+    }
 
     internal fun importAcquiredEpub(input: java.io.InputStream, displayName: String?): BookRecord =
         importAcquiredEpubWithStatus(input, displayName).book
@@ -420,7 +561,14 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             sha256
         }
 
-    private fun stageImport(displayName: String?, copy: (File) -> String): ImportedBook {
+    private fun stageImport(
+        displayName: String?,
+        mimeType: String? = null,
+        charsetOverride: String? = null,
+        htmlResourceResolver: HtmlResourceResolver = HtmlResourceResolver.NONE,
+        htmlOptions: HtmlImporter.HtmlImportOptions = HtmlImporter.HtmlImportOptions(),
+        copy: (File) -> String,
+    ): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)
         val safeName = "$id.epub"
         val stagedRaw = File(booksDir, "$id.raw.part")
@@ -438,6 +586,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 rawSha256 = rawSha256,
                 displayName = displayName,
                 packagedEpubTarget = stagedPackaged,
+                mimeType = mimeType,
+                charsetOverride = charsetOverride,
+                htmlResourceResolver = htmlResourceResolver,
+                htmlOptions = htmlOptions,
             )
         } catch (t: Throwable) {
             stagedRaw.delete()
@@ -449,7 +601,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } else {
             stagedPackaged.delete()
         }
-        return indexLocalEpubFile(id, safeName, prepared.epubFile, displayName, prepared.contentSha256)
+        return indexLocalEpubFile(
+            id = id,
+            safeName = safeName,
+            stagedFile = prepared.epubFile,
+            displayName = displayName,
+            sha256 = prepared.contentSha256,
+            sourceSha256 = prepared.sourceSha256,
+            sourceCharset = prepared.sourceCharset,
+        )
     }
 
     /**
@@ -458,7 +618,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     internal fun importFromDirectoryTree(treeUri: Uri, onProgress: (Int, String?) -> Unit = { _, _ -> }): BatchImportResult {
         val result = BatchImportResult()
         try {
-            importDirectoryRecursive(treeUri, DocumentsContract.getTreeDocumentId(treeUri), 0, result, onProgress)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            importDirectoryRecursive(treeUri, rootDocId, rootDocId, emptyList(), 0, result, onProgress)
         } catch (_: InterruptedIOException) {
             result.cancelled = true
         } catch (error: Exception) {
@@ -467,7 +628,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return result
     }
 
-    private fun importDirectoryRecursive(treeUri: Uri, parentDocId: String, depth: Int, result: BatchImportResult, onProgress: (Int, String?) -> Unit) {
+    private fun importDirectoryRecursive(
+        treeUri: Uri,
+        rootDocId: String,
+        parentDocId: String,
+        currentDirSegments: List<String>,
+        depth: Int,
+        result: BatchImportResult,
+        onProgress: (Int, String?) -> Unit,
+    ) {
         checkImportCancelled()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val cols = arrayOf(
@@ -486,7 +655,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     try {
                         check(depth < 6) { "Maximum folder depth reached" }
-                        importDirectoryRecursive(treeUri, childId, depth + 1, result, onProgress)
+                        importDirectoryRecursive(treeUri, rootDocId, childId, currentDirSegments + name, depth + 1, result, onProgress)
                     } catch (error: InterruptedIOException) {
                         throw error
                     } catch (error: Exception) {
@@ -494,8 +663,14 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     }
                 } else if (BookImportRegistry.isSupportedFolderImportFile(name, mime)) {
                     val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val htmlResolver = SafHtmlResourceResolver(
+                        contentResolver = appCtx.contentResolver,
+                        treeUri = treeUri,
+                        rootDocId = rootDocId,
+                        currentDirSegments = currentDirSegments,
+                    )
                     onProgress(result.processed, name)
-                    importBatchFile(fileUri, name, result)
+                    importBatchFile(fileUri, name, result, htmlResourceResolver = htmlResolver)
                     checkImportCancelled()
                     onProgress(result.processed, name)
                 }
@@ -656,10 +831,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         displayName: String?,
         sha256: String,
         webContent: String? = null,
+        sourceSha256: String? = null,
+        sourceCharset: String? = null,
     ): ImportedBook = synchronized(importIndexLock) {
         try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent)
+            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
         } finally {
             stagedFile.delete()
         }
@@ -672,6 +849,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         displayName: String?,
         sha256: String,
         webContent: String?,
+        sourceSha256: String?,
+        sourceCharset: String?,
     ): ImportedBook {
         if (webContent != null) {
             val ids = readableDatabase.rawQuery(
@@ -736,6 +915,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 addedAtMs = System.currentTimeMillis(),
                 contentSha256 = sha256,
                 parserVersion = CURRENT_PARSER_VERSION,
+                sourceSha256 = sourceSha256,
+                sourceCharset = sourceCharset,
                 importedTitle = resolvedTitle,
                 importedAuthor = meta.author,
                 importedDescription = meta.description.take(280),
@@ -763,6 +944,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 put("content_sha256", record.contentSha256)
                 put("web_content_sha256", webContent)
                 put("parser_version", record.parserVersion)
+                put("source_sha256", record.sourceSha256)
+                put("source_charset", record.sourceCharset)
             })
             if (meta.seriesName != null || meta.seriesIndex != null) {
                 LibraryOrganizationStore.recordImportedSeries(
@@ -846,6 +1029,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             lastReadAtMs = c.getLong(14),
             contentSha256 = if (c.isNull(15)) null else c.getString(15),
             parserVersion = c.getInt(16),
+            sourceSha256 = if (c.columnCount > 17 && !c.isNull(17)) c.getString(17) else null,
+            sourceCharset = if (c.columnCount > 18 && !c.isNull(18)) c.getString(18) else null,
             importedTitle = importedTitle,
             importedAuthor = importedAuthor,
             importedDescription = importedDescription,
@@ -871,7 +1056,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         val raw = mutableListOf<BookRecord>()
         db.rawQuery(
             "SELECT id,file_name,title,author,description,language,cover_file,chapter_count," +
-                "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version " +
+                "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version," +
+                "source_sha256,source_charset " +
                 "FROM books",
             null,
         ).use { c ->
@@ -898,7 +1084,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         val colIds = LibraryOrganizationStore.listCollectionIdsForBook(db, bookId)
         db.rawQuery(
             "SELECT id,file_name,title,author,description,language,cover_file,chapter_count," +
-                "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version " +
+                "last_chapter,last_block,status,tags,reading_time_sec,added_at,last_read_at,content_sha256,parser_version," +
+                "source_sha256,source_charset " +
                 "FROM books WHERE id=? LIMIT 1",
             arrayOf(bookId),
         ).use { c ->
@@ -1428,7 +1615,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 12
+        private const val DB_VERSION = 13
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

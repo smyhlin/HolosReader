@@ -47,47 +47,72 @@ object EpubStreamingParser {
             val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
             val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
 
-            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata,
-            // and OPF 2 <meta name="calibre:series" content="..."/> / <meta name="calibre:series_index" content="..."/>
+            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata (#191),
+            // OPF 2 <meta name="calibre:series" .../>, and EPUB Accessibility 1.1 metadata (#209)
             val refinesById = HashMap<String, MutableMap<String, String>>()
             val collections = ArrayList<String>()
             val collectionEntries = ArrayList<Pair<String?, String>>()
             var calibreSeries: String? = null
             var calibreSeriesIndex: String? = null
-            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
-                val prop = fastAttr(attrs, "property")?.trim()?.lowercase() ?: return@scanTagElements
-                val value = bodyText.takeIf { it.isNotEmpty() } ?: return@scanTagElements
-                val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
-                if (refines != null) {
-                    val map = refinesById.getOrPut(refines) { HashMap() }
-                    map.putIfAbsent(prop, value)
-                } else if (prop == "belongs-to-collection") {
-                    collections.add(value)
-                    val idAttr = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
-                    collectionEntries.add(idAttr to value)
+            val accessModes = ArrayList<String>()
+            val accessModeSufficient = ArrayList<String>()
+            val accessibilityFeatures = ArrayList<String>()
+            val accessibilityHazards = ArrayList<String>()
+            val accessibilitySummaries = ArrayList<String>()
+            val conformsTo = ArrayList<String>()
+            val certifiedBy = ArrayList<String>()
+            fun addUnique(target: MutableList<String>, raw: String) {
+                val clean = decodeEntities(raw).trim()
+                if (clean.isNotEmpty() && target.none { it.equals(clean, ignoreCase = true) }) {
+                    target.add(clean)
                 }
             }
-            // Scan self-closing or empty OPF 2 <meta name="..." content="..."/> tags for Calibre series metadata
-            var mPos = 0
-            while (mPos < metaChunk.length) {
-                val open = metaChunk.indexOf("<meta", mPos, ignoreCase = true)
-                if (open < 0) break
-                val afterTag = open + 5
-                if (afterTag < metaChunk.length && !metaChunk[afterTag].isWhitespace() && metaChunk[afterTag] != '>' && metaChunk[afterTag] != '/') {
-                    mPos = afterTag
-                    continue
+            fun recordA11yProperty(propLower: String, rawValue: String) {
+                when (propLower) {
+                    "schema:accessmode", "accessmode" -> addUnique(accessModes, rawValue)
+                    "schema:accessmodesufficient", "accessmodesufficient" -> addUnique(accessModeSufficient, rawValue)
+                    "schema:accessibilityfeature", "accessibilityfeature" -> addUnique(accessibilityFeatures, rawValue)
+                    "schema:accessibilityhazard", "accessibilityhazard" -> addUnique(accessibilityHazards, rawValue)
+                    "schema:accessibilitysummary", "accessibilitysummary" -> addUnique(accessibilitySummaries, rawValue)
+                    "dcterms:conformsto", "conformsto" -> addUnique(conformsTo, rawValue)
+                    "a11y:certifiedby", "certifiedby" -> addUnique(certifiedBy, rawValue)
                 }
-                val gt = metaChunk.indexOf('>', afterTag)
-                if (gt < 0) break
-                val attrs = metaChunk.substring(afterTag, gt)
-                val metaName = fastAttr(attrs, "name")?.trim()?.lowercase()
-                val metaContent = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }
-                if (metaName == "calibre:series" && !metaContent.isNullOrEmpty() && calibreSeries == null) {
-                    calibreSeries = metaContent
-                } else if (metaName == "calibre:series_index" && !metaContent.isNullOrEmpty() && calibreSeriesIndex == null) {
-                    calibreSeriesIndex = metaContent
+            }
+            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
+                val prop = fastAttr(attrs, "property")?.trim()?.lowercase()
+                val value = bodyText.takeIf { it.isNotEmpty() }
+                if (prop != null && value != null) {
+                    val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
+                    if (refines != null) {
+                        val map = refinesById.getOrPut(refines) { HashMap() }
+                        map.putIfAbsent(prop, value)
+                    } else if (prop == "belongs-to-collection") {
+                        collections.add(value)
+                        val idAttr = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                        collectionEntries.add(idAttr to value)
+                    } else {
+                        recordA11yProperty(prop, value)
+                    }
                 }
-                mPos = gt + 1
+            }
+            // Also accept EPUB 2 / legacy self-closing <meta name="schema:..." content="..."/>, Calibre series, and <link rel="dcterms:conformsTo" href="..."/>
+            scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
+                val name = fastAttr(attrs, "name")?.trim()?.lowercase() ?: return@scanTags
+                val content = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: return@scanTags
+                if (name == "calibre:series" && calibreSeries == null) {
+                    calibreSeries = content
+                } else if (name == "calibre:series_index" && calibreSeriesIndex == null) {
+                    calibreSeriesIndex = content
+                } else {
+                    recordA11yProperty(name, content)
+                }
+            }
+            scanTags(metaChunk, 0, metaChunk.length, "link") { attrs ->
+                val rel = fastAttr(attrs, "rel")?.trim()?.lowercase() ?: return@scanTags
+                val href = fastAttr(attrs, "href")?.trim()?.takeIf { it.isNotEmpty() } ?: return@scanTags
+                if (hasToken(rel, "dcterms:conformsto") || hasToken(rel, "conformsto")) {
+                    addUnique(conformsTo, href)
+                }
             }
             val preferredSeriesEntry = collectionEntries.firstOrNull { (idAttr, _) ->
                 idAttr != null && refinesById[idAttr]?.get("collection-type").equals("series", ignoreCase = true)
@@ -97,6 +122,15 @@ object EpubStreamingParser {
                 ?.let { refinesById[it]?.get("group-position") }
                 ?.let { SeriesIndexFormatter.parse(it) }
                 ?: SeriesIndexFormatter.parse(calibreSeriesIndex)
+            val publicationAccessibility = PublicationAccessibilityMetadata(
+                accessModes = accessModes,
+                accessModeSufficient = accessModeSufficient,
+                accessibilityFeatures = accessibilityFeatures,
+                accessibilityHazards = accessibilityHazards,
+                accessibilitySummary = accessibilitySummaries.joinToString("\n\n").takeIf { it.isNotBlank() },
+                conformsTo = conformsTo,
+                certifiedBy = certifiedBy,
+            )
 
             // Titles (prefer EPUB 3 title-type="main", preserve alternate titles)
             val titleEntries = extractAllTaggedValues(metaChunk, "dc:title").ifEmpty {
@@ -292,6 +326,7 @@ object EpubStreamingParser {
                     hasEncryptionXml = encryptionXml != null,
                     drmProtectedEntries = drmEntries,
                 ),
+                accessibility = publicationAccessibility,
             )
         }
     }
@@ -303,6 +338,19 @@ object EpubStreamingParser {
 
     fun parseChapterWithAnchors(zip: ZipFile, spineItem: SpineItem): ParsedChapter {
         val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
+        val isSvgSpine = spineItem.mediaType.equals("image/svg+xml", ignoreCase = true) ||
+            spineItem.href.endsWith(".svg", ignoreCase = true)
+        if (isSvgSpine) {
+            val desc = EpubSvgAndImageHelper.extractSvgAccessibleDescription(html)
+            val block = ReaderBlock(
+                index = 0,
+                type = BlockType.IMAGE,
+                text = desc,
+                imageEntryPath = spineItem.href,
+                isDecorativeImage = false,
+            )
+            return ParsedChapter(blocks = listOf(block), anchorToBlock = emptyMap())
+        }
         return parseHtmlToRichBlocksWithAnchors(html, chapterDir = parentDir(spineItem.href))
     }
 
@@ -374,6 +422,14 @@ object EpubStreamingParser {
         )
         val tableRowStack = ArrayDeque<TableRowState>()
         var skipUntilCloseTag: String? = null
+        val imageMaps = EpubSvgAndImageHelper.parseImageMaps(body)
+        var svgDepth = 0
+        var svgAriaLabel: String? = null
+        var svgTitleBuf: StringBuilder? = null
+        var svgDescBuf: StringBuilder? = null
+        var svgTitleText = ""
+        var svgDescText = ""
+        var svgDecorative = false
 
         fun currentLang(): String? = contextStack.lastOrNull()?.lang
         fun currentDir(): TextDirectionHint? = contextStack.lastOrNull()?.dir
@@ -408,6 +464,7 @@ object EpubStreamingParser {
             links: List<InlineLink> = emptyList(),
             listDepth: Int = 0,
             isTableHeader: Boolean = false,
+            imageMapAreas: List<ImageMapArea> = emptyList(),
         ) {
             val idx = blocks.size
             val primaryAnchor = bindAnchorsTo(idx)
@@ -426,6 +483,7 @@ object EpubStreamingParser {
                     links = links,
                     listDepth = listDepth,
                     isTableHeader = isTableHeader,
+                    imageMapAreas = imageMapAreas,
                 )
             )
         }
@@ -615,11 +673,18 @@ object EpubStreamingParser {
         while (i < len) {
             val lt = body.indexOf('<', i)
             if (lt < 0) {
-                if (skipUntilCloseTag == null) appendDecodedText(body.substring(i))
+                if (skipUntilCloseTag == null && svgTitleBuf == null && svgDescBuf == null) {
+                    appendDecodedText(body.substring(i))
+                }
                 break
             }
             if (lt > i && skipUntilCloseTag == null) {
-                appendDecodedText(body.substring(i, lt))
+                val seg = body.substring(i, lt)
+                when {
+                    svgTitleBuf != null -> svgTitleBuf.append(decodeEntities(seg))
+                    svgDescBuf != null -> svgDescBuf.append(decodeEntities(seg))
+                    else -> appendDecodedText(seg)
+                }
             }
 
             if (body.startsWith("<!--", lt)) {
@@ -686,8 +751,49 @@ object EpubStreamingParser {
                 }
                 continue
             }
-            if (!isClose && !selfClose && (tagName == "script" || tagName == "style" || tagName == "head")) {
+            if (!isClose && !selfClose && (tagName == "script" || tagName == "style" || tagName == "head" || tagName == "map")) {
                 skipUntilCloseTag = tagName
+                continue
+            }
+            if (tagName == "area" || tagName == "map") {
+                continue
+            }
+            if (tagName == "svg") {
+                if (!isClose && !selfClose) {
+                    if (svgDepth == 0) {
+                        svgAriaLabel = fastAttr(attrs, "aria-label")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+                        svgTitleText = ""
+                        svgDescText = ""
+                        val r = fastAttr(attrs, "role")?.trim()?.lowercase()
+                        val ah = fastAttr(attrs, "aria-hidden")?.trim()?.equals("true", ignoreCase = true) == true
+                        svgDecorative = ah || r == "presentation" || r == "none"
+                    }
+                    svgDepth++
+                } else if (isClose && svgDepth > 0) {
+                    svgDepth--
+                    if (svgDepth == 0) {
+                        svgAriaLabel = null
+                        svgTitleBuf = null
+                        svgDescBuf = null
+                        svgTitleText = ""
+                        svgDescText = ""
+                        svgDecorative = false
+                    }
+                }
+                continue
+            }
+            if (svgDepth > 0 && (tagName == "title" || tagName == "desc")) {
+                if (!isClose && !selfClose) {
+                    if (tagName == "title") svgTitleBuf = StringBuilder() else svgDescBuf = StringBuilder()
+                } else if (isClose) {
+                    if (tagName == "title") {
+                        svgTitleText = svgTitleBuf?.toString()?.trim().orEmpty()
+                        svgTitleBuf = null
+                    } else {
+                        svgDescText = svgDescBuf?.toString()?.trim().orEmpty()
+                        svgDescBuf = null
+                    }
+                }
                 continue
             }
 
@@ -728,13 +834,28 @@ object EpubStreamingParser {
                             flushInlineText()
                         }
                         if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
-                        extractImageBlock(attrs, chapterDir, blocks.size)?.let { imgBlk ->
+                        val svgFallbackDesc = if (svgDepth > 0) {
+                            listOfNotNull(
+                                svgAriaLabel,
+                                svgTitleText.takeIf { it.isNotEmpty() },
+                                svgDescText.takeIf { it.isNotEmpty() },
+                            ).distinctBy { it.lowercase() }.joinToString(". ")
+                        } else ""
+                        extractImageBlock(
+                            attrs = attrs,
+                            chapterDir = chapterDir,
+                            blockIdx = blocks.size,
+                            svgFallbackDesc = svgFallbackDesc,
+                            svgDecorative = svgDepth > 0 && svgDecorative,
+                            imageMaps = imageMaps,
+                        )?.let { imgBlk ->
                             emitBlock(
                                 BlockType.IMAGE,
                                 imgBlk.text,
                                 emptyList(),
                                 imgBlk.imageEntryPath,
                                 isDecorativeImage = imgBlk.isDecorativeImage,
+                                imageMapAreas = imgBlk.imageMapAreas,
                             )
                         }
                     }
@@ -1073,21 +1194,44 @@ object EpubStreamingParser {
         }
     }
 
-    private fun extractImageBlock(attrs: String, chapterDir: String, blockIdx: Int): ReaderBlock? {
+    private fun extractImageBlock(
+        attrs: String,
+        chapterDir: String,
+        blockIdx: Int,
+        svgFallbackDesc: String = "",
+        svgDecorative: Boolean = false,
+        imageMaps: Map<String, List<ImageMapArea>> = emptyMap(),
+    ): ReaderBlock? {
         val rawSrc = fastAttr(attrs, "src") ?: fastAttr(attrs, "xlink:href") ?: fastAttr(attrs, "href")
-        if (rawSrc.isNullOrBlank()) return null
-        val resolved = resolvePath(chapterDir, splitRawHref(rawSrc).first)
+        if (rawSrc.isNullOrBlank() || EpubSvgAndImageHelper.isRemoteOrUnsafeUri(rawSrc)) return null
+        val localPath = splitRawHref(rawSrc).first
+        if (localPath.isEmpty()) return null
+        val resolved = resolvePath(chapterDir, localPath)
         val rawAlt = fastAttr(attrs, "alt")
-        val alt = rawAlt?.let { decodeEntities(it).trim() }.orEmpty()
+        val explicitAlt = rawAlt?.let { decodeEntities(it).trim() }
+        val ariaLabel = fastAttr(attrs, "aria-label")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+        val titleAttr = fastAttr(attrs, "title")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+        val alt = when {
+            !explicitAlt.isNullOrEmpty() -> explicitAlt
+            rawAlt != null -> "" // Explicit empty alt="" marks decorative image
+            !ariaLabel.isNullOrEmpty() -> ariaLabel
+            svgFallbackDesc.isNotEmpty() -> svgFallbackDesc
+            !titleAttr.isNullOrEmpty() -> titleAttr
+            else -> ""
+        }
+        val mapAreas = EpubSvgAndImageHelper.resolveImageMapAreas(fastAttr(attrs, "usemap"), imageMaps)
         val role = fastAttr(attrs, "role")?.trim()?.lowercase()
         val ariaHidden = fastAttr(attrs, "aria-hidden")?.trim()?.equals("true", ignoreCase = true) == true
-        val isDecorative = ariaHidden || role == "presentation" || role == "none" || (rawAlt != null && alt.isEmpty())
+        val isDecorative = mapAreas.isEmpty() && (
+            svgDecorative || ariaHidden || role == "presentation" || role == "none" || (rawAlt != null && alt.isEmpty())
+        )
         return ReaderBlock(
             index = blockIdx,
             type = BlockType.IMAGE,
             text = alt,
             imageEntryPath = resolved,
             isDecorativeImage = isDecorative,
+            imageMapAreas = mapAreas,
         )
     }
 
