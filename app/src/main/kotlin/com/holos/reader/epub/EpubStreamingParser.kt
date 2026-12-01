@@ -316,6 +316,19 @@ object EpubStreamingParser {
 
     fun parseChapterWithAnchors(zip: ZipFile, spineItem: SpineItem): ParsedChapter {
         val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
+        val isSvgSpine = spineItem.mediaType.equals("image/svg+xml", ignoreCase = true) ||
+            spineItem.href.endsWith(".svg", ignoreCase = true)
+        if (isSvgSpine) {
+            val desc = EpubSvgAndImageHelper.extractSvgAccessibleDescription(html)
+            val block = ReaderBlock(
+                index = 0,
+                type = BlockType.IMAGE,
+                text = desc,
+                imageEntryPath = spineItem.href,
+                isDecorativeImage = false,
+            )
+            return ParsedChapter(blocks = listOf(block), anchorToBlock = emptyMap())
+        }
         return parseHtmlToRichBlocksWithAnchors(html, chapterDir = parentDir(spineItem.href))
     }
 
@@ -387,6 +400,14 @@ object EpubStreamingParser {
         )
         val tableRowStack = ArrayDeque<TableRowState>()
         var skipUntilCloseTag: String? = null
+        val imageMaps = EpubSvgAndImageHelper.parseImageMaps(body)
+        var svgDepth = 0
+        var svgAriaLabel: String? = null
+        var svgTitleBuf: StringBuilder? = null
+        var svgDescBuf: StringBuilder? = null
+        var svgTitleText = ""
+        var svgDescText = ""
+        var svgDecorative = false
 
         fun currentLang(): String? = contextStack.lastOrNull()?.lang
         fun currentDir(): TextDirectionHint? = contextStack.lastOrNull()?.dir
@@ -421,6 +442,7 @@ object EpubStreamingParser {
             links: List<InlineLink> = emptyList(),
             listDepth: Int = 0,
             isTableHeader: Boolean = false,
+            imageMapAreas: List<ImageMapArea> = emptyList(),
         ) {
             val idx = blocks.size
             val primaryAnchor = bindAnchorsTo(idx)
@@ -439,6 +461,7 @@ object EpubStreamingParser {
                     links = links,
                     listDepth = listDepth,
                     isTableHeader = isTableHeader,
+                    imageMapAreas = imageMapAreas,
                 )
             )
         }
@@ -628,11 +651,18 @@ object EpubStreamingParser {
         while (i < len) {
             val lt = body.indexOf('<', i)
             if (lt < 0) {
-                if (skipUntilCloseTag == null) appendDecodedText(body.substring(i))
+                if (skipUntilCloseTag == null && svgTitleBuf == null && svgDescBuf == null) {
+                    appendDecodedText(body.substring(i))
+                }
                 break
             }
             if (lt > i && skipUntilCloseTag == null) {
-                appendDecodedText(body.substring(i, lt))
+                val seg = body.substring(i, lt)
+                when {
+                    svgTitleBuf != null -> svgTitleBuf.append(decodeEntities(seg))
+                    svgDescBuf != null -> svgDescBuf.append(decodeEntities(seg))
+                    else -> appendDecodedText(seg)
+                }
             }
 
             if (body.startsWith("<!--", lt)) {
@@ -699,8 +729,49 @@ object EpubStreamingParser {
                 }
                 continue
             }
-            if (!isClose && !selfClose && (tagName == "script" || tagName == "style" || tagName == "head")) {
+            if (!isClose && !selfClose && (tagName == "script" || tagName == "style" || tagName == "head" || tagName == "map")) {
                 skipUntilCloseTag = tagName
+                continue
+            }
+            if (tagName == "area" || tagName == "map") {
+                continue
+            }
+            if (tagName == "svg") {
+                if (!isClose && !selfClose) {
+                    if (svgDepth == 0) {
+                        svgAriaLabel = fastAttr(attrs, "aria-label")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+                        svgTitleText = ""
+                        svgDescText = ""
+                        val r = fastAttr(attrs, "role")?.trim()?.lowercase()
+                        val ah = fastAttr(attrs, "aria-hidden")?.trim()?.equals("true", ignoreCase = true) == true
+                        svgDecorative = ah || r == "presentation" || r == "none"
+                    }
+                    svgDepth++
+                } else if (isClose && svgDepth > 0) {
+                    svgDepth--
+                    if (svgDepth == 0) {
+                        svgAriaLabel = null
+                        svgTitleBuf = null
+                        svgDescBuf = null
+                        svgTitleText = ""
+                        svgDescText = ""
+                        svgDecorative = false
+                    }
+                }
+                continue
+            }
+            if (svgDepth > 0 && (tagName == "title" || tagName == "desc")) {
+                if (!isClose && !selfClose) {
+                    if (tagName == "title") svgTitleBuf = StringBuilder() else svgDescBuf = StringBuilder()
+                } else if (isClose) {
+                    if (tagName == "title") {
+                        svgTitleText = svgTitleBuf?.toString()?.trim().orEmpty()
+                        svgTitleBuf = null
+                    } else {
+                        svgDescText = svgDescBuf?.toString()?.trim().orEmpty()
+                        svgDescBuf = null
+                    }
+                }
                 continue
             }
 
@@ -741,13 +812,28 @@ object EpubStreamingParser {
                             flushInlineText()
                         }
                         if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
-                        extractImageBlock(attrs, chapterDir, blocks.size)?.let { imgBlk ->
+                        val svgFallbackDesc = if (svgDepth > 0) {
+                            listOfNotNull(
+                                svgAriaLabel,
+                                svgTitleText.takeIf { it.isNotEmpty() },
+                                svgDescText.takeIf { it.isNotEmpty() },
+                            ).distinctBy { it.lowercase() }.joinToString(". ")
+                        } else ""
+                        extractImageBlock(
+                            attrs = attrs,
+                            chapterDir = chapterDir,
+                            blockIdx = blocks.size,
+                            svgFallbackDesc = svgFallbackDesc,
+                            svgDecorative = svgDepth > 0 && svgDecorative,
+                            imageMaps = imageMaps,
+                        )?.let { imgBlk ->
                             emitBlock(
                                 BlockType.IMAGE,
                                 imgBlk.text,
                                 emptyList(),
                                 imgBlk.imageEntryPath,
                                 isDecorativeImage = imgBlk.isDecorativeImage,
+                                imageMapAreas = imgBlk.imageMapAreas,
                             )
                         }
                     }
@@ -1086,21 +1172,44 @@ object EpubStreamingParser {
         }
     }
 
-    private fun extractImageBlock(attrs: String, chapterDir: String, blockIdx: Int): ReaderBlock? {
+    private fun extractImageBlock(
+        attrs: String,
+        chapterDir: String,
+        blockIdx: Int,
+        svgFallbackDesc: String = "",
+        svgDecorative: Boolean = false,
+        imageMaps: Map<String, List<ImageMapArea>> = emptyMap(),
+    ): ReaderBlock? {
         val rawSrc = fastAttr(attrs, "src") ?: fastAttr(attrs, "xlink:href") ?: fastAttr(attrs, "href")
-        if (rawSrc.isNullOrBlank()) return null
-        val resolved = resolvePath(chapterDir, splitRawHref(rawSrc).first)
+        if (rawSrc.isNullOrBlank() || EpubSvgAndImageHelper.isRemoteOrUnsafeUri(rawSrc)) return null
+        val localPath = splitRawHref(rawSrc).first
+        if (localPath.isEmpty()) return null
+        val resolved = resolvePath(chapterDir, localPath)
         val rawAlt = fastAttr(attrs, "alt")
-        val alt = rawAlt?.let { decodeEntities(it).trim() }.orEmpty()
+        val explicitAlt = rawAlt?.let { decodeEntities(it).trim() }
+        val ariaLabel = fastAttr(attrs, "aria-label")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+        val titleAttr = fastAttr(attrs, "title")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+        val alt = when {
+            !explicitAlt.isNullOrEmpty() -> explicitAlt
+            rawAlt != null -> "" // Explicit empty alt="" marks decorative image
+            !ariaLabel.isNullOrEmpty() -> ariaLabel
+            svgFallbackDesc.isNotEmpty() -> svgFallbackDesc
+            !titleAttr.isNullOrEmpty() -> titleAttr
+            else -> ""
+        }
+        val mapAreas = EpubSvgAndImageHelper.resolveImageMapAreas(fastAttr(attrs, "usemap"), imageMaps)
         val role = fastAttr(attrs, "role")?.trim()?.lowercase()
         val ariaHidden = fastAttr(attrs, "aria-hidden")?.trim()?.equals("true", ignoreCase = true) == true
-        val isDecorative = ariaHidden || role == "presentation" || role == "none" || (rawAlt != null && alt.isEmpty())
+        val isDecorative = mapAreas.isEmpty() && (
+            svgDecorative || ariaHidden || role == "presentation" || role == "none" || (rawAlt != null && alt.isEmpty())
+        )
         return ReaderBlock(
             index = blockIdx,
             type = BlockType.IMAGE,
             text = alt,
             imageEntryPath = resolved,
             isDecorativeImage = isDecorative,
+            imageMapAreas = mapAreas,
         )
     }
 

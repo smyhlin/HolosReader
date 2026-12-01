@@ -90,6 +90,7 @@ object ReaderAccessibilitySemantics {
         val entryPath: String,
         val altText: String,
         val captionText: String,
+        val imageMapAreas: List<ImageMapArea> = emptyList(),
     )
 
     /**
@@ -110,11 +111,24 @@ object ReaderAccessibilitySemantics {
                         entryPath = path,
                         altText = b.text.trim(),
                         captionText = caption,
+                        imageMapAreas = b.imageMapAreas,
                     )
                 )
             }
         }
         return out
+    }
+
+    /** TalkBack-friendly notice when a referenced illustration asset is absent or unreadable (#189). */
+    fun unavailableImageDescription(
+        altText: String?,
+        captionText: String? = null,
+        en: Boolean = false,
+    ): String {
+        val prefix = if (en) "Illustration unavailable" else "Ілюстрація недоступна"
+        val base = imageViewerContentDescription(altText = altText, en = en, captionText = captionText)
+        val generic = if (en) "Illustration" else "Ілюстрація"
+        return if (base.equals(generic, ignoreCase = true)) prefix else "$prefix. $base"
     }
 
     /** Human-readable and TalkBack-friendly gallery counter label (e.g. "Illustration 1 of 3"). */

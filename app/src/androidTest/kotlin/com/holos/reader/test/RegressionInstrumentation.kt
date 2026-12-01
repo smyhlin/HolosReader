@@ -14,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.CbzComicInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
@@ -198,6 +199,12 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps(this) } + Case(
+            CbzComicInstrumentedTests::class.java.name,
+            "verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume",
+        ) { CbzComicInstrumentedTests.verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(

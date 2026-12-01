@@ -162,6 +162,7 @@ data class ReaderBlock(
     val links: List<InlineLink> = emptyList(),
     val listDepth: Int = 0,
     val isTableHeader: Boolean = false,
+    val imageMapAreas: List<ImageMapArea> = emptyList(),
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
