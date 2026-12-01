@@ -233,7 +233,73 @@ class ReaderPreferences(context: Context) {
     val effectiveReaderTheme: ReaderTheme
         get() = if (readerThemeFollowsLibrary) theme else (readerThemeOverride ?: theme)
 
-    fun resetReaderThemeToLibrary() { readerThemeOverride = null }
+    var readerCustomPaletteEnabled: Boolean
+        get() = prefs.getBoolean("reader_custom_palette_enabled", false)
+        set(v) = prefs.edit().putBoolean("reader_custom_palette_enabled", v).apply()
+
+    var readerCustomBgColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_BG)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerCustomTextColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_TEXT)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerCustomAccentColor: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
+            prefs.getInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_ACCENT)
+        )
+        set(v) = prefs.edit().putInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
+
+    var readerBackgroundMode: String
+        get() = com.holos.reader.ui.ReaderBackgroundMode.fromKey(
+            prefs.getString("reader_bg_mode", com.holos.reader.ui.ReaderBackgroundMode.NONE.key)
+        ).key
+        set(v) = prefs.edit().putString(
+            "reader_bg_mode",
+            com.holos.reader.ui.ReaderBackgroundMode.fromKey(v).key,
+        ).apply()
+
+    var readerBackgroundImagePath: String?
+        get() = prefs.getString("reader_bg_image_path", null)?.takeIf { it.isNotBlank() }
+        set(v) {
+            if (v.isNullOrBlank()) prefs.edit().remove("reader_bg_image_path").apply()
+            else prefs.edit().putString("reader_bg_image_path", v).apply()
+        }
+
+    var readerBackgroundDimming: Int
+        get() = com.holos.reader.ui.ReaderCustomPalettePolicy.clampDimming(
+            prefs.getInt("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
+        )
+        set(v) = prefs.edit().putInt(
+            "reader_bg_dimming",
+            com.holos.reader.ui.ReaderCustomPalettePolicy.clampDimming(v),
+        ).apply()
+
+    val effectiveReaderCustomPaletteActive: Boolean
+        get() = !readerThemeFollowsLibrary && readerCustomPaletteEnabled
+
+    val effectiveReaderBackgroundMode: com.holos.reader.ui.ReaderBackgroundMode
+        get() = if (readerThemeFollowsLibrary) {
+            com.holos.reader.ui.ReaderBackgroundMode.NONE
+        } else {
+            com.holos.reader.ui.ReaderBackgroundMode.fromKey(readerBackgroundMode)
+        }
+
+    fun resetReaderThemeToLibrary() {
+        prefs.edit()
+            .remove("reader_theme_override")
+            .putBoolean("reader_theme_follows_library", true)
+            .putBoolean("reader_custom_palette_enabled", false)
+            .putString("reader_bg_mode", com.holos.reader.ui.ReaderBackgroundMode.NONE.key)
+            .remove("reader_bg_image_path")
+            .putInt("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
+            .apply()
+    }
 
     // -1f = system brightness, 0.01f..1.0f = custom reader brightness
     var readerBrightness: Float

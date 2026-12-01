@@ -61,6 +61,7 @@ class TocSheetController(
     private val onSelectPrintPage: ((PrintPageEntry) -> Unit)? = null,
     private val onSelectLandmark: ((LandmarkEntry) -> Unit)? = null,
     private val onJumpStartOfMainContent: (() -> Unit)? = null,
+    private val onDismiss: (() -> Unit)? = null,
 ) {
     companion object {
         const val TAB_CONTENTS = 0
@@ -135,7 +136,7 @@ class TocSheetController(
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            val p = UiTheme.readerPalette(prefs)
             val en = isEn()
             val row = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -525,7 +526,7 @@ class TocSheetController(
                 TAB_LANDMARKS -> reloadLandmarks()
                 else -> adapter.notifyDataSetChanged()
             }
-            styleTabs(UiTheme.palette(prefs.effectiveReaderTheme))
+            styleTabs(UiTheme.readerPalette(prefs))
         }
     }
 
@@ -546,6 +547,9 @@ class TocSheetController(
         searchInput.setText("")
         updateOptionalTabVisibility()
         applyPalette()
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            root.accessibilityPaneTitle = tr("Зміст і навігація", "Contents and navigation")
+        }
         root.visibility = View.VISIBLE
         val safeTab = when (initialTab) {
             TAB_PAGES -> if (hasPagesTab()) TAB_PAGES else TAB_CONTENTS
@@ -557,9 +561,11 @@ class TocSheetController(
     }
 
     fun hide() {
+        val wasVisible = root.visibility == View.VISIBLE
         invalidateSearch()
         hideKeyboard()
         root.visibility = View.GONE
+        if (wasVisible) onDismiss?.invoke()
     }
 
     fun destroy() {
@@ -582,7 +588,7 @@ class TocSheetController(
     private fun reloadCurrentFilter() = reloadToc(searchInput.text.toString())
 
     fun applyPalette() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         root.setBackgroundColor(p.sheetBg)
         sheet.setBackgroundColor(p.sheetBg)
         backBtn.setColorFilter(p.primaryText)
@@ -655,7 +661,7 @@ class TocSheetController(
                 reloadLandmarks()
             }
         }
-        styleTabs(UiTheme.palette(prefs.effectiveReaderTheme))
+        styleTabs(UiTheme.readerPalette(prefs))
     }
 
     private fun reloadPrintPages(query: String) {
