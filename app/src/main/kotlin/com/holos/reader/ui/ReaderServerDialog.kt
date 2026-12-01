@@ -4,9 +4,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.content.res.ColorStateList
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -55,6 +58,8 @@ internal class ReaderServerDialog(
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
         var state: State = if (settings.configured() != null) State.Overview else State.Editor(null)
         var cancelBrowse: (() -> Unit)? = null
+        var backCallback: Any? = null
+        var onEditorBack: () -> Unit = {}
         lateinit var dialog: AlertDialog
 
         fun label(size: Float = 14f, muted: Boolean = false) = TextView(activity).apply {
@@ -166,6 +171,28 @@ internal class ReaderServerDialog(
             token.clearFocus()
         }
 
+        fun syncBackCallback() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+            val shouldIntercept = dialog.isShowing && state is State.Editor && settings.configured() != null
+            if (shouldIntercept && backCallback == null) {
+                val callback = OnBackInvokedCallback {
+                    if (state is State.Editor && settings.configured() != null) {
+                        onEditorBack()
+                    }
+                }
+                dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                backCallback = callback
+            } else if (!shouldIntercept && backCallback != null) {
+                (backCallback as? OnBackInvokedCallback)?.let {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+                }
+                backCallback = null
+            }
+        }
+
         fun render() {
             val editing = state as? State.Editor
             val testing = editing?.phase is Phase.Testing
@@ -218,6 +245,7 @@ internal class ReaderServerDialog(
                     is Phase.Error -> phase.text
                 }
             }
+            syncBackCallback()
         }
 
         fun clearDraft() {
@@ -252,6 +280,7 @@ internal class ReaderServerDialog(
                 scroll.fullScroll(View.FOCUS_UP)
             }
         }
+        onEditorBack = ::leaveEditor
 
         val built = UiTheme.dialogBuilder(activity, theme)
             .setTitle(tr("Сервер озвучення", "Narration server"))
@@ -265,16 +294,24 @@ internal class ReaderServerDialog(
         )
         dialog = UiTheme.showThemedDialog(built, theme)
         dialog.setOnDismissListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                (backCallback as? OnBackInvokedCallback)?.let {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+                }
+                backCallback = null
+            }
             clearDraft()
             onDismiss?.invoke()
         }
-        dialog.setOnKeyListener { _, key, event ->
-            if (key != android.view.KeyEvent.KEYCODE_BACK || event.action != android.view.KeyEvent.ACTION_UP ||
-                state !is State.Editor || settings.configured() == null) {
-                false
-            } else {
-                leaveEditor()
-                true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            dialog.setOnKeyListener { _, key, event ->
+                if (key != android.view.KeyEvent.KEYCODE_BACK || event.action != android.view.KeyEvent.ACTION_UP ||
+                    state !is State.Editor || settings.configured() == null) {
+                    false
+                } else {
+                    leaveEditor()
+                    true
+                }
             }
         }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
