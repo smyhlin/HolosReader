@@ -1,0 +1,53 @@
+# Portable Library Backup, Transactional Restore & Annotations
+
+This document defines the portable archive contract (`#190`) and local annotation export/anchoring behavior (`#215`).
+
+## 1. Portable Library Backup Schema (`schemaVersion = 1`)
+
+Archives are standard ZIP files (`format = "holos-library-backup"`, `schemaVersion = 1`) exported and imported via Android Storage Access Framework (`ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT`).
+
+### Archive Layout
+- `manifest.json`:
+  - `schemaVersion`: `1`
+  - `format`: `"holos-library-backup"`
+  - `createdAt`: ISO-8601 UTC timestamp
+  - `appVersion`: exporting app version
+  - `includePublications`: boolean (`false` by default; explicit opt-in)
+  - `payloadSha256`: SHA-256 hex digest of `library.json`
+  - `excluded`: documented list of excluded sensitive/local categories
+  - `counts`: `{ books, bookmarks, annotations, readingActivityDays, publicationsIncluded }`
+  - `publicationFiles`: map of `bookId -> { entryName, sha256, sizeBytes }` (only populated when `includePublications = true`)
+- `library.json`:
+  - `books`: book metadata, `contentSha256`, reading progress (`lastChapterIndex`, `lastBlockIndex`, `lastReadAtMs`), `status`, `tags`, `readingTimeSec`, `spineHrefs`
+  - `bookmarks`: book-scoped bookmarks with revision-safe `locatorJson`
+  - `annotations`: highlights and notes with `kind`, `colorHex`, `noteText`, `quote`, `spineIndex`, `blockIndex`, UTF-16 `startOffset`/`endOffset`, `locatorJson`, `createdAtMs`, `updatedAtMs`
+  - `readingActivity`: daily `{ dayKey, seconds, pages }` aggregates
+  - `preferences`: strictly allowlisted non-sensitive reader preferences (`PortableLibraryBackup.SAFE_PREFERENCE_KEYS`)
+- `publications/<bookId>.epub`: optional original EPUB files included **only** when the user checks "Include original EPUB files".
+
+### Documented Exclusions
+The following categories are **never** included in portable backups (and are also excluded from Android cloud backup via `data_extraction_rules.xml`):
+1. `server_credentials_and_tokens` — `reader_server.xml`, Bearer tokens, private LAN URLs, and remote auth secrets.
+2. `custom_voices_and_embeddings` — `custom_voices/` WAV samples and `.npy`/`.bin` speaker embeddings.
+3. `offline_audio_cache` — `offline_chapters/` pre-rendered WAV/IDX audio cache.
+4. `onnx_models_and_dictionaries` — downloaded TTS/ONNX add-on bundles and local G2P binaries.
+
+## 2. Transactional Restore & Conflict Policy
+
+1. **Pre-flight Validation & Preview**: Before mutating any local data, `inspectArchive` verifies ZIP integrity, path-traversal safety, `format`, `schemaVersion == 1`, `payloadSha256`, and every declared publication entry's presence, size, and SHA-256 checksum. Missing, truncated, or partial archives are rejected with `BackupValidationException`.
+2. **Atomic SQLite Transaction & Rollback**: All book, bookmark, annotation, and reading-activity writes run inside a single SQLite transaction. Included EPUB files are staged as temporary `.stage` files and promoted only after SQLite commits. Cancellation (`BackupCancelledException`) or any error rolls back the transaction and deletes staged files, leaving the prior library and preferences intact.
+3. **Duplicate Import & Conflict Handling (Never Silently Overwrite Newer Notes)**:
+   - Books match by `contentSha256` (or `id`), merging tags, max reading time, and newest progress without duplicating rows. Books restored without embedded EPUBs remain detached and ready for original-book reattachment (`relinkBookFile`).
+   - Bookmarks deduplicate by `(bookId, chapterIndex, blockIndex, excerpt)`.
+   - Reading activity merges per `dayKey` with `MAX(local, backup)` so duplicate imports never double-count.
+   - Annotations match by stable anchor (`spineIndex`/`spineHref`, `blockIndex`, UTF-16 offsets, `quote`):
+     - Identical note & color → `SKIPPED_DUPLICATE`.
+     - Local `updatedAtMs > backup.updatedAtMs` → `KEPT_LOCAL_NEWER` (never overwritten).
+     - Backup `updatedAtMs > local.updatedAtMs` → `UPDATED_FROM_BACKUP`.
+     - Equal timestamps with diverging note/color → `CONFLICT_PRESERVED_BOTH` (keeps local intact and inserts backup copy so no note text is lost).
+
+## 3. Portable Annotation Export & Revision-Safe Anchoring (`#215`)
+
+- **Generation-Bound Chapter Resolution**: `ReaderActivity` loads and resolves chapter annotations off the UI thread via `ChapterAnnotationResolver.resolveForChapter(...)` and commits them via `ChapterAnnotationState` bound to `(bookId, spineIndex, chapterGen, refreshGen)`. Rapid chapter switches, same-block transitions (`A/0 -> B/0 -> cold A/0`), and recycled `ListView` rows cannot leak stale highlights across chapters.
+- **Reflow & Revised Editions**: Highlights use UTF-16 code unit spans (`PublicationLocator`) and dynamically recompute line rectangles in `HighlightTextView.onDraw(...)` across font/spacing reflows. When a revised edition shifts blocks or chapters, `PublicationLocatorResolver` relocates the highlight; if the passage was deleted, the annotation remains visible in `AnnotationsDialog` with an unresolved indicator and its original quote and note.
+- **Export Formats**: Local SAF export supports Markdown and versioned JSON (`schemaVersion = 1`) with W3C Web Annotation `TextQuoteSelector` (`exact`, `prefix`, `suffix`) and `TextPositionSelector` (`start`, `end`) alongside `locator`, containing zero server tokens or local file paths.

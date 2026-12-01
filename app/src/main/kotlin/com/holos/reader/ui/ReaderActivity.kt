@@ -74,6 +74,8 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.AnnotationExporter
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.ChapterAnnotationResolver
+import com.holos.reader.epub.ChapterAnnotationState
 import com.holos.reader.epub.LocatorResolution
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.PublicationLocatorResolver
@@ -188,7 +190,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var book: BookRecord? = null
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
-    private var chapterAnnotationsByBlock: Map<Int, List<BookAnnotation>> = emptyMap()
+    private val chapterAnnotationsState = ChapterAnnotationState()
+    private val annotationRefreshGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var lastTapX: Float = -1f
     private var lastTapY: Float = -1f
     private var hasValidTouchTap: Boolean = false
@@ -259,7 +262,45 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     private fun refreshChapterAnnotations() {
         val b = book
-        chapterAnnotationsByBlock = if (b != null) db.listChapterAnnotations(b.id, chapterIndex).groupBy { it.blockIndex } else emptyMap()
+        if (b == null) {
+            chapterAnnotationsState.clear()
+            return
+        }
+        val targetBookId = b.id
+        val targetSha = b.contentSha256
+        val targetSpine = chapterIndex
+        val blocksSnapshot = currentBlocks
+        val expectedChapterGen = chapterLoadGen.get()
+        val refreshGen = annotationRefreshGen.incrementAndGet()
+        bgExecutor.execute {
+            val spine = db.getAllSpineHrefs(targetBookId).mapIndexed { i, h ->
+                SpineItem(i, "s$i", h, "application/xhtml+xml")
+            }
+            val allAnns = db.listAnnotations(targetBookId)
+            val resolved = ChapterAnnotationResolver.resolveForChapter(
+                bookId = targetBookId,
+                contentSha256 = targetSha,
+                spine = spine,
+                targetSpineIndex = targetSpine,
+                blocks = blocksSnapshot,
+                allBookAnnotations = allAnns,
+            )
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val committed = chapterAnnotationsState.tryCommit(
+                    bookId = targetBookId,
+                    spineIndex = targetSpine,
+                    chapterGen = expectedChapterGen,
+                    expectedChapterGen = chapterLoadGen.get(),
+                    refreshGen = refreshGen,
+                    expectedRefreshGen = annotationRefreshGen.get(),
+                    resolved = resolved,
+                )
+                if (committed && ::blocksAdapter.isInitialized) {
+                    blocksAdapter.notifyDataSetChanged()
+                }
+            }
+        }
     }
     private var coverBitmap: Bitmap? = null
     private var chapterIndex: Int = 0
@@ -1098,6 +1139,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.takeUnless { it.missingResource }?.blocks
+            val resolvedAnnotations = if (blocks != null) {
+                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+                    SpineItem(i, "s$i", h, "application/xhtml+xml")
+                }
+                val allAnns = db.listAnnotations(b.id)
+                ChapterAnnotationResolver.resolveForChapter(
+                    bookId = b.id,
+                    contentSha256 = b.contentSha256,
+                    spine = spine,
+                    targetSpineIndex = targetChapter,
+                    blocks = blocks,
+                    allBookAnnotations = allAnns,
+                )
+            } else emptyMap()
             val anchorMap = parsedChapter?.anchorToBlock ?: emptyMap()
             val suffixChars = LongArray((blocks?.size ?: 0) + 1)
             if (blocks != null) {
@@ -1126,7 +1181,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 followAudio = true
                 updateFollowAudioChip()
                 chapterIndex = targetChapter
-                refreshChapterAnnotations()
+                val commitRefreshGen = annotationRefreshGen.incrementAndGet()
+                chapterAnnotationsState.tryCommit(
+                    bookId = b.id,
+                    spineIndex = targetChapter,
+                    chapterGen = loadGen,
+                    expectedChapterGen = chapterLoadGen.get(),
+                    refreshGen = commitRefreshGen,
+                    expectedRefreshGen = commitRefreshGen,
+                    resolved = resolvedAnnotations,
+                )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
                 remainingChapterChars = suffixChars
@@ -1960,6 +2024,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val fontSize = prefs.fontSizeSp
 
             if (block.type == BlockType.HR) {
+                tv.setAnnotationHighlights(emptyList())
                 tv.setParagraphHighlight(false)
                 tv.clearWordHighlight()
                 tv.text = "•  •  •"
@@ -1978,7 +2043,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
             // Render rich inline spans + Bionic Reading + silky rounded-pill word & soft card highlight
             tv.text = buildBlockSpannable(block, position, p, highlight = !preview)
-            if (!preview) applyBlockHighlightToView(tv, position, p)
+            if (!preview) {
+                applyBlockHighlightToView(tv, position, p)
+            } else {
+                tv.setAnnotationHighlights(emptyList())
+                tv.setParagraphHighlight(false)
+                tv.clearWordHighlight()
+            }
             tv.setTextColor(if (block.type == BlockType.CAPTION || block.type == BlockType.FOOTNOTE) p.secondaryText else p.primaryText)
             tv.gravity = if (block.type == BlockType.HEADING_1 || block.type == BlockType.CAPTION) Gravity.CENTER_HORIZONTAL else Gravity.START
             tv.background = if (block.type == BlockType.TABLE_ROW) UiTheme.rounded(p.cardBg, d(8).toFloat()) else null
@@ -2472,11 +2543,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book; val blk = currentBlocks.getOrNull(position)
         val spans = ArrayList<HighlightTextView.AnnotationSpanHighlight>()
         if (b != null && blk != null) {
-            for (ann in chapterAnnotationsByBlock[blk.index].orEmpty()) {
-                if (ann.spineIndex != chapterIndex) continue
-                if (true) {
-                    spans.add(HighlightTextView.AnnotationSpanHighlight(ann.startOffset, ann.endOffset, ann.color().fillArgb))
-                }
+            for (resolved in chapterAnnotationsState.spansForBlock(b.id, chapterIndex, blk.index)) {
+                spans.add(
+                    HighlightTextView.AnnotationSpanHighlight(
+                        resolved.startOffset,
+                        resolved.endOffset,
+                        resolved.annotation.color().fillArgb,
+                    ),
+                )
             }
             val sh = activeSearchHit
             if (sh != null && sh.first == chapterIndex && sh.second == blk.index) {

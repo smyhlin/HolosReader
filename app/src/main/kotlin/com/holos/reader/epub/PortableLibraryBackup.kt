@@ -1,0 +1,984 @@
+package com.holos.reader.epub
+
+import com.holos.reader.util.BoundedJson
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+class BackupValidationException(message: String, cause: Throwable? = null) : IOException(message, cause)
+class BackupCancelledException(message: String = "Restore cancelled") : IOException(message)
+
+enum class RestoreMode {
+    MERGE,
+    REPLACE,
+}
+
+enum class RestoreItemStatus {
+    CREATED,
+    MERGED,
+    UPDATED_FROM_BACKUP,
+    KEPT_LOCAL_NEWER,
+    CONFLICT_PRESERVED_BOTH,
+    SKIPPED_DUPLICATE,
+    REATTACHED,
+    DETACHED_NEEDS_EPUB,
+}
+
+data class RestoreItemOutcome(
+    val entityType: String,
+    val key: String,
+    val status: RestoreItemStatus,
+    val detail: String = "",
+)
+
+data class BackupBookEntry(
+    val id: String,
+    val contentSha256: String?,
+    val title: String,
+    val author: String,
+    val description: String = "",
+    val language: String = "uk",
+    val fileName: String,
+    val chapterCount: Int = 1,
+    val lastChapterIndex: Int = 0,
+    val lastBlockIndex: Int = 0,
+    val status: ReadingStatus = ReadingStatus.UNREAD,
+    val tags: String = "",
+    val readingTimeSec: Long = 0L,
+    val addedAtMs: Long = 0L,
+    val lastReadAtMs: Long = 0L,
+    val spineHrefs: List<String> = emptyList(),
+)
+
+data class BackupBookmarkEntry(
+    val bookId: String,
+    val bookContentSha256: String?,
+    val chapterIndex: Int,
+    val blockIndex: Int,
+    val excerpt: String,
+    val createdAtMs: Long,
+    val locatorJson: String? = null,
+)
+
+data class BackupAnnotationEntry(
+    val bookId: String,
+    val bookContentSha256: String?,
+    val kind: AnnotationKind,
+    val colorHex: String,
+    val noteText: String,
+    val quote: String,
+    val spineIndex: Int,
+    val blockIndex: Int,
+    val startOffset: Int,
+    val endOffset: Int,
+    val locatorJson: String? = null,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+)
+
+data class BackupActivityEntry(
+    val dayKey: String,
+    val seconds: Long,
+    val pages: Long,
+)
+
+data class BackupPublicationRef(
+    val bookId: String,
+    val entryName: String,
+    val sha256: String,
+    val sizeBytes: Long,
+)
+
+data class BackupManifest(
+    val schemaVersion: Int,
+    val format: String,
+    val createdAt: String,
+    val appVersion: String,
+    val includePublications: Boolean,
+    val excluded: List<String>,
+    val payloadSha256: String,
+    val bookCount: Int,
+    val bookmarkCount: Int,
+    val annotationCount: Int,
+    val activityDayCount: Int,
+    val publications: Map<String, BackupPublicationRef>,
+)
+
+data class BackupPreview(
+    val manifest: BackupManifest,
+    val bookTitles: List<String>,
+    val preferenceKeyCount: Int,
+)
+
+data class RestoreReport(
+    val mode: RestoreMode,
+    val booksCreated: Int,
+    val booksMerged: Int,
+    val booksReattached: Int,
+    val booksDetached: Int,
+    val bookmarksAdded: Int,
+    val bookmarksSkippedDuplicate: Int,
+    val annotationsAdded: Int,
+    val annotationsUpdatedFromBackup: Int,
+    val annotationsKeptLocalNewer: Int,
+    val annotationsConflictPreserved: Int,
+    val annotationsSkippedDuplicate: Int,
+    val activityDaysMerged: Int,
+    val preferencesRestored: Int,
+    val outcomes: List<RestoreItemOutcome>,
+)
+
+interface LibraryBackupTxn {
+    fun clearAllData()
+    fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry?
+    fun insertBook(entry: BackupBookEntry)
+    fun updateBook(entry: BackupBookEntry)
+    fun hasPublicationFile(bookId: String): Boolean
+    fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray)
+    fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry>
+    fun insertBookmark(bookId: String, entry: BackupBookmarkEntry)
+    fun listAnnotationsForBook(bookId: String): List<BookAnnotation>
+    fun insertAnnotation(ann: BookAnnotation): Long
+    fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long)
+    fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean)
+}
+
+interface LibraryBackupStore {
+    fun snapshotBooks(): List<BackupBookEntry>
+    fun snapshotBookmarks(): List<BackupBookmarkEntry>
+    fun snapshotAnnotations(): List<BackupAnnotationEntry>
+    fun snapshotReadingActivity(): List<BackupActivityEntry>
+    fun snapshotSafePreferences(): Map<String, Any>
+    fun readPublicationBytes(bookId: String): ByteArray?
+    fun runInTransaction(block: (LibraryBackupTxn) -> Unit)
+    fun applySafePreferences(prefs: Map<String, Any>)
+}
+
+/**
+ * Portable library backup & transactional restore (#190).
+ *
+ * Archive layout (ZIP, schemaVersion = 1):
+ * - `manifest.json` (format, schemaVersion, createdAt, includePublications, excluded categories, SHA-256 checksums)
+ * - `library.json` (books, bookmarks, annotations, readingActivity, allowlisted reader preferences)
+ * - `publications/<bookId>.epub` (ONLY when explicitly opted-in via `includePublications = true`)
+ *
+ * Explicitly excluded from ordinary portable exports:
+ * - `server_credentials_and_tokens` (`reader_server.xml`, Bearer tokens, private LAN URLs)
+ * - `custom_voices_and_embeddings` (`custom_voices/` WAV/NPY/BIN speaker vectors)
+ * - `offline_audio_cache` (`offline_chapters/` pre-rendered WAV/IDX)
+ * - `onnx_models_and_dictionaries` (downloaded TTS/ONNX add-ons and G2P binaries)
+ */
+object PortableLibraryBackup {
+    const val SCHEMA_VERSION = 1
+    const val FORMAT_ID = "holos-library-backup"
+    const val MANIFEST_ENTRY = "manifest.json"
+    const val PAYLOAD_ENTRY = "library.json"
+    private const val MAX_JSON_BYTES = 16 * 1024 * 1024
+    private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
+
+    val DOCUMENTED_EXCLUSIONS: List<String> = listOf(
+        "server_credentials_and_tokens",
+        "custom_voices_and_embeddings",
+        "offline_audio_cache",
+        "onnx_models_and_dictionaries",
+    )
+
+    val SAFE_PREFERENCE_KEYS: Set<String> = setOf(
+        "app_language",
+        "theme",
+        "reader_theme_follows_library",
+        "reader_theme_override",
+        "font_sp",
+        "font_weight",
+        "font_family",
+        "serif",
+        "override_book_font",
+        "bionic_reading",
+        "para_margin_dp",
+        "line_spacing",
+        "letter_spacing",
+        "text_indent_dp",
+        "full_justify",
+        "side_margin_dp",
+        "show_header",
+        "show_footer",
+        "show_progress_bar",
+        "screen_orientation",
+        "speed",
+        "tts_hl_gran",
+        "tts_hl_style",
+        "tts_hl_color",
+        "highlight_dialogues",
+        "invert_images_dark",
+        "fullscreen_mode",
+        "keep_screen_awake",
+        "auto_chapter",
+        "smart_resume",
+        "chapter_pause",
+        "chapter_tone",
+        "haptic_feedback",
+        "reduce_motion_enabled",
+        "tap_zone_scroll_enabled",
+        "vol_key_scroll",
+        "reading_time_tracking_enabled",
+        "reading_inactivity_timeout_sec",
+        "open_last",
+    )
+
+    private val FORBIDDEN_SECRET_PATTERNS = listOf(
+        "token", "bearer", "secret", "password", "auth", "server_url", "lan_url", "custom_voice", "voice_embedding",
+    )
+
+    fun filterSafePreferences(raw: Map<String, Any?>): Map<String, Any> {
+        val out = LinkedHashMap<String, Any>()
+        for ((k, v) in raw) {
+            if (v == null) continue
+            if (k !in SAFE_PREFERENCE_KEYS) continue
+            if (FORBIDDEN_SECRET_PATTERNS.any { k.contains(it, ignoreCase = true) }) continue
+            when (v) {
+                is Boolean, is Int, is Long, is Float, is Double, is String -> out[k] = v
+                is Number -> out[k] = v.toDouble()
+            }
+        }
+        return out
+    }
+
+    fun exportArchive(
+        store: LibraryBackupStore,
+        output: OutputStream,
+        includePublications: Boolean = false,
+        appVersion: String = "5.1",
+        createdAtMs: Long = System.currentTimeMillis(),
+    ): BackupManifest {
+        val books = store.snapshotBooks()
+        val bookmarks = store.snapshotBookmarks()
+        val annotations = store.snapshotAnnotations()
+        val activity = store.snapshotReadingActivity()
+        val safePrefs = filterSafePreferences(store.snapshotSafePreferences())
+
+        val payloadJson = serializePayload(books, bookmarks, annotations, activity, safePrefs)
+        val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
+        val payloadSha = sha256Hex(payloadBytes)
+
+        val pubRefs = LinkedHashMap<String, BackupPublicationRef>()
+        val pubBlobs = LinkedHashMap<String, ByteArray>()
+        if (includePublications) {
+            for (book in books) {
+                val safeId = sanitizeEntryId(book.id)
+                val bytes = store.readPublicationBytes(book.id) ?: continue
+                if (bytes.isEmpty()) continue
+                val entryName = "publications/$safeId.epub"
+                pubRefs[book.id] = BackupPublicationRef(book.id, entryName, sha256Hex(bytes), bytes.size.toLong())
+                pubBlobs[entryName] = bytes
+            }
+        }
+
+        val manifest = BackupManifest(
+            schemaVersion = SCHEMA_VERSION,
+            format = FORMAT_ID,
+            createdAt = isoUtc(createdAtMs),
+            appVersion = appVersion,
+            includePublications = includePublications,
+            excluded = DOCUMENTED_EXCLUSIONS,
+            payloadSha256 = payloadSha,
+            bookCount = books.size,
+            bookmarkCount = bookmarks.size,
+            annotationCount = annotations.size,
+            activityDayCount = activity.size,
+            publications = pubRefs,
+        )
+        val manifestBytes = serializeManifest(manifest).toByteArray(Charsets.UTF_8)
+
+        ZipOutputStream(output).use { zos ->
+            zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
+            zos.write(manifestBytes)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry(PAYLOAD_ENTRY))
+            zos.write(payloadBytes)
+            zos.closeEntry()
+
+            for ((entryName, bytes) in pubBlobs) {
+                zos.putNextEntry(ZipEntry(entryName))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return manifest
+    }
+
+    private data class ParsedArchive(
+        val manifest: BackupManifest,
+        val books: List<BackupBookEntry>,
+        val bookmarks: List<BackupBookmarkEntry>,
+        val annotations: List<BackupAnnotationEntry>,
+        val activity: List<BackupActivityEntry>,
+        val preferences: Map<String, Any>,
+        val publicationBytes: Map<String, ByteArray>,
+    )
+
+    fun inspectArchive(archiveFile: File): BackupPreview {
+        val parsed = readAndValidateArchive(archiveFile, loadPublications = false, isCancelled = { false })
+        return BackupPreview(
+            manifest = parsed.manifest,
+            bookTitles = parsed.books.map { it.title },
+            preferenceKeyCount = parsed.preferences.size,
+        )
+    }
+
+    fun restoreArchive(
+        store: LibraryBackupStore,
+        archiveFile: File,
+        mode: RestoreMode,
+        restorePreferences: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+    ): RestoreReport {
+        if (isCancelled()) throw BackupCancelledException()
+        val parsed = readAndValidateArchive(archiveFile, loadPublications = true, isCancelled = isCancelled)
+        if (isCancelled()) throw BackupCancelledException()
+
+        var booksCreated = 0
+        var booksMerged = 0
+        var booksReattached = 0
+        var booksDetached = 0
+        var bookmarksAdded = 0
+        var bookmarksSkippedDuplicate = 0
+        var annotationsAdded = 0
+        var annotationsUpdatedFromBackup = 0
+        var annotationsKeptLocalNewer = 0
+        var annotationsConflictPreserved = 0
+        var annotationsSkippedDuplicate = 0
+        var activityDaysMerged = 0
+        val outcomes = ArrayList<RestoreItemOutcome>()
+
+        store.runInTransaction { txn ->
+            if (isCancelled()) throw BackupCancelledException()
+            if (mode == RestoreMode.REPLACE) {
+                txn.clearAllData()
+            }
+
+            val idMap = HashMap<String, String>()
+            val shaMap = HashMap<String, String>()
+
+            for (incoming in parsed.books) {
+                if (isCancelled()) throw BackupCancelledException()
+                val existing = if (mode == RestoreMode.MERGE) {
+                    txn.findBookBySha256OrId(incoming.contentSha256, incoming.id)
+                } else null
+
+                val targetId: String
+                if (existing == null) {
+                    targetId = incoming.id
+                    txn.insertBook(incoming)
+                    booksCreated++
+                    val pubBytes = parsed.publicationBytes[incoming.id]
+                    if (pubBytes != null) {
+                        txn.installPublicationBytes(targetId, incoming.fileName, pubBytes)
+                        booksReattached++
+                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "created_with_epub"))
+                    } else if (!txn.hasPublicationFile(targetId)) {
+                        booksDetached++
+                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.DETACHED_NEEDS_EPUB, "metadata_restored"))
+                    } else {
+                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.CREATED, "existing_local_epub"))
+                    }
+                } else {
+                    targetId = existing.id
+                    val merged = mergeBook(existing, incoming)
+                    txn.updateBook(merged)
+                    booksMerged++
+                    val pubBytes = parsed.publicationBytes[incoming.id]
+                    if (!txn.hasPublicationFile(targetId) && pubBytes != null) {
+                        txn.installPublicationBytes(targetId, existing.fileName, pubBytes)
+                        booksReattached++
+                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "merged_and_reattached"))
+                    } else {
+                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.MERGED, "progress_and_tags_merged"))
+                    }
+                }
+                idMap[incoming.id] = targetId
+                if (!incoming.contentSha256.isNullOrBlank()) {
+                    shaMap[incoming.contentSha256.lowercase(Locale.US)] = targetId
+                }
+            }
+
+            val bmCache = HashMap<String, MutableList<BackupBookmarkEntry>>()
+            for (bm in parsed.bookmarks) {
+                if (isCancelled()) throw BackupCancelledException()
+                val targetBookId = resolveTargetBookId(bm.bookId, bm.bookContentSha256, idMap, shaMap, txn) ?: continue
+                val existingList = bmCache.getOrPut(targetBookId) { txn.listBookmarksForBook(targetBookId).toMutableList() }
+                val dup = existingList.any {
+                    it.chapterIndex == bm.chapterIndex && it.blockIndex == bm.blockIndex && it.excerpt == bm.excerpt
+                }
+                if (dup) {
+                    bookmarksSkippedDuplicate++
+                    outcomes.add(RestoreItemOutcome("bookmark", "$targetBookId:${bm.chapterIndex}:${bm.blockIndex}", RestoreItemStatus.SKIPPED_DUPLICATE))
+                } else {
+                    val remapped = bm.copy(bookId = targetBookId)
+                    txn.insertBookmark(targetBookId, remapped)
+                    existingList.add(remapped)
+                    bookmarksAdded++
+                    outcomes.add(RestoreItemOutcome("bookmark", "$targetBookId:${bm.chapterIndex}:${bm.blockIndex}", RestoreItemStatus.CREATED))
+                }
+            }
+
+            val annCache = HashMap<String, MutableList<BookAnnotation>>()
+            for (inc in parsed.annotations) {
+                if (isCancelled()) throw BackupCancelledException()
+                val targetBookId = resolveTargetBookId(inc.bookId, inc.bookContentSha256, idMap, shaMap, txn) ?: continue
+                val existingList = annCache.getOrPut(targetBookId) { txn.listAnnotationsForBook(targetBookId).toMutableList() }
+                val remappedLoc = remapLocatorPublicationId(inc.locatorJson, targetBookId)
+                val match = existingList.firstOrNull { isSameAnnotationAnchor(it, inc) }
+                if (match == null) {
+                    val inserted = BookAnnotation(
+                        id = 0L,
+                        bookId = targetBookId,
+                        kind = inc.kind,
+                        colorHex = inc.colorHex,
+                        noteText = inc.noteText,
+                        quote = inc.quote,
+                        spineIndex = inc.spineIndex,
+                        blockIndex = inc.blockIndex,
+                        startOffset = inc.startOffset,
+                        endOffset = inc.endOffset,
+                        locatorJson = remappedLoc,
+                        createdAtMs = inc.createdAtMs,
+                        updatedAtMs = inc.updatedAtMs,
+                    )
+                    val newId = txn.insertAnnotation(inserted)
+                    existingList.add(inserted.copy(id = newId))
+                    annotationsAdded++
+                    outcomes.add(RestoreItemOutcome("annotation", "$targetBookId:${inc.spineIndex}:${inc.blockIndex}", RestoreItemStatus.CREATED))
+                } else if (match.colorHex.equals(inc.colorHex, ignoreCase = true) && match.noteText == inc.noteText) {
+                    annotationsSkippedDuplicate++
+                    outcomes.add(RestoreItemOutcome("annotation", "$targetBookId:${inc.spineIndex}:${inc.blockIndex}", RestoreItemStatus.SKIPPED_DUPLICATE))
+                } else if (match.updatedAtMs > inc.updatedAtMs) {
+                    annotationsKeptLocalNewer++
+                    outcomes.add(
+                        RestoreItemOutcome(
+                            "annotation",
+                            "$targetBookId:${inc.spineIndex}:${inc.blockIndex}",
+                            RestoreItemStatus.KEPT_LOCAL_NEWER,
+                            "local=${match.updatedAtMs} > backup=${inc.updatedAtMs}",
+                        ),
+                    )
+                } else if (inc.updatedAtMs > match.updatedAtMs) {
+                    txn.updateAnnotation(match.id, inc.colorHex, inc.noteText, inc.updatedAtMs)
+                    val idx = existingList.indexOf(match)
+                    if (idx >= 0) {
+                        existingList[idx] = match.copy(
+                            kind = if (inc.noteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE,
+                            colorHex = inc.colorHex,
+                            noteText = inc.noteText,
+                            updatedAtMs = inc.updatedAtMs,
+                        )
+                    }
+                    annotationsUpdatedFromBackup++
+                    outcomes.add(
+                        RestoreItemOutcome(
+                            "annotation",
+                            "$targetBookId:${inc.spineIndex}:${inc.blockIndex}",
+                            RestoreItemStatus.UPDATED_FROM_BACKUP,
+                            "backup=${inc.updatedAtMs} > local=${match.updatedAtMs}",
+                        ),
+                    )
+                } else {
+                    val conflictCopy = BookAnnotation(
+                        id = 0L,
+                        bookId = targetBookId,
+                        kind = inc.kind,
+                        colorHex = inc.colorHex,
+                        noteText = inc.noteText,
+                        quote = inc.quote,
+                        spineIndex = inc.spineIndex,
+                        blockIndex = inc.blockIndex,
+                        startOffset = inc.startOffset,
+                        endOffset = inc.endOffset,
+                        locatorJson = remappedLoc,
+                        createdAtMs = inc.createdAtMs,
+                        updatedAtMs = inc.updatedAtMs,
+                    )
+                    val newId = txn.insertAnnotation(conflictCopy)
+                    existingList.add(conflictCopy.copy(id = newId))
+                    annotationsConflictPreserved++
+                    outcomes.add(
+                        RestoreItemOutcome(
+                            "annotation",
+                            "$targetBookId:${inc.spineIndex}:${inc.blockIndex}",
+                            RestoreItemStatus.CONFLICT_PRESERVED_BOTH,
+                            "equal_timestamp_diverging_note",
+                        ),
+                    )
+                }
+            }
+
+            for (act in parsed.activity) {
+                if (isCancelled()) throw BackupCancelledException()
+                txn.upsertReadingActivity(act.dayKey, act.seconds, act.pages, replace = (mode == RestoreMode.REPLACE))
+                activityDaysMerged++
+            }
+
+            if (isCancelled()) throw BackupCancelledException()
+        }
+
+        val prefsCount = if (restorePreferences && parsed.preferences.isNotEmpty()) {
+            store.applySafePreferences(parsed.preferences)
+            outcomes.add(RestoreItemOutcome("preferences", "reader_prefs", RestoreItemStatus.UPDATED_FROM_BACKUP, "${parsed.preferences.size} keys"))
+            parsed.preferences.size
+        } else 0
+
+        return RestoreReport(
+            mode = mode,
+            booksCreated = booksCreated,
+            booksMerged = booksMerged,
+            booksReattached = booksReattached,
+            booksDetached = booksDetached,
+            bookmarksAdded = bookmarksAdded,
+            bookmarksSkippedDuplicate = bookmarksSkippedDuplicate,
+            annotationsAdded = annotationsAdded,
+            annotationsUpdatedFromBackup = annotationsUpdatedFromBackup,
+            annotationsKeptLocalNewer = annotationsKeptLocalNewer,
+            annotationsConflictPreserved = annotationsConflictPreserved,
+            annotationsSkippedDuplicate = annotationsSkippedDuplicate,
+            activityDaysMerged = activityDaysMerged,
+            preferencesRestored = prefsCount,
+            outcomes = outcomes,
+        )
+    }
+
+    private fun resolveTargetBookId(
+        bookId: String,
+        contentSha256: String?,
+        idMap: Map<String, String>,
+        shaMap: Map<String, String>,
+        txn: LibraryBackupTxn,
+    ): String? {
+        idMap[bookId]?.let { return it }
+        if (!contentSha256.isNullOrBlank()) {
+            shaMap[contentSha256.lowercase(Locale.US)]?.let { return it }
+        }
+        return txn.findBookBySha256OrId(contentSha256, bookId)?.id
+    }
+
+    private fun isSameAnnotationAnchor(local: BookAnnotation, incoming: BackupAnnotationEntry): Boolean {
+        if (local.spineIndex == incoming.spineIndex &&
+            local.blockIndex == incoming.blockIndex &&
+            local.startOffset == incoming.startOffset &&
+            local.endOffset == incoming.endOffset &&
+            local.quote == incoming.quote
+        ) return true
+        val l1 = local.locator()
+        val l2 = PublicationLocator.fromJson(incoming.locatorJson)
+        if (l1 != null && l2 != null &&
+            l1.spineHref.isNotEmpty() &&
+            l1.spineHref == l2.spineHref &&
+            l1.blockIndex == l2.blockIndex &&
+            l1.startOffset == l2.startOffset &&
+            l1.endOffset == l2.endOffset &&
+            l1.quote == l2.quote
+        ) return true
+        return false
+    }
+
+    private fun remapLocatorPublicationId(locatorJson: String?, targetBookId: String): String? {
+        val loc = PublicationLocator.fromJson(locatorJson) ?: return locatorJson
+        return if (loc.publicationId == targetBookId) locatorJson else loc.copy(publicationId = targetBookId).toJson()
+    }
+
+    private fun mergeBook(existing: BackupBookEntry, incoming: BackupBookEntry): BackupBookEntry {
+        val useIncomingProgress = when {
+            incoming.lastReadAtMs > existing.lastReadAtMs -> true
+            incoming.lastReadAtMs < existing.lastReadAtMs -> false
+            else -> (incoming.lastChapterIndex > existing.lastChapterIndex) ||
+                (incoming.lastChapterIndex == existing.lastChapterIndex && incoming.lastBlockIndex > existing.lastBlockIndex)
+        }
+        val mergedTags = (existing.tags.split(',') + incoming.tags.split(','))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(", ")
+        val mergedStatus = when {
+            existing.status == ReadingStatus.FINISHED || incoming.status == ReadingStatus.FINISHED -> ReadingStatus.FINISHED
+            existing.status == ReadingStatus.READING || incoming.status == ReadingStatus.READING -> ReadingStatus.READING
+            else -> ReadingStatus.UNREAD
+        }
+        return existing.copy(
+            lastChapterIndex = if (useIncomingProgress) incoming.lastChapterIndex else existing.lastChapterIndex,
+            lastBlockIndex = if (useIncomingProgress) incoming.lastBlockIndex else existing.lastBlockIndex,
+            lastReadAtMs = maxOf(existing.lastReadAtMs, incoming.lastReadAtMs),
+            readingTimeSec = maxOf(existing.readingTimeSec, incoming.readingTimeSec),
+            tags = mergedTags,
+            status = mergedStatus,
+            contentSha256 = existing.contentSha256 ?: incoming.contentSha256,
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun readAndValidateArchive(
+        archiveFile: File,
+        loadPublications: Boolean,
+        isCancelled: () -> Boolean,
+    ): ParsedArchive {
+        if (!archiveFile.exists() || !archiveFile.isFile || archiveFile.length() == 0L) {
+            throw BackupValidationException("Backup file is missing or empty")
+        }
+        val zip = try {
+            ZipFile(archiveFile)
+        } catch (e: Exception) {
+            throw BackupValidationException("Backup archive is corrupted or unreadable ZIP", e)
+        }
+        zip.use { zf ->
+            val entries = zf.entries()
+            while (entries.hasMoreElements()) {
+                val name = entries.nextElement().name
+                if (name.startsWith("/") || name.contains("..")) {
+                    throw BackupValidationException("Unsafe archive entry path: $name")
+                }
+            }
+
+            val manifestEntry = zf.getEntry(MANIFEST_ENTRY)
+                ?: throw BackupValidationException("Backup archive is missing $MANIFEST_ENTRY")
+            val payloadEntry = zf.getEntry(PAYLOAD_ENTRY)
+                ?: throw BackupValidationException("Backup archive is missing $PAYLOAD_ENTRY")
+
+            val manifestBytes = readZipEntryBounded(zf, manifestEntry, MAX_JSON_BYTES)
+            val payloadBytes = readZipEntryBounded(zf, payloadEntry, MAX_JSON_BYTES)
+
+            val manifestRoot = try {
+                BoundedJson(manifestBytes.toString(Charsets.UTF_8)).read()
+            } catch (e: Exception) {
+                throw BackupValidationException("Malformed $MANIFEST_ENTRY", e)
+            }
+            val format = manifestRoot["format"] as? String
+            if (format != FORMAT_ID) {
+                throw BackupValidationException("Unexpected backup format: $format")
+            }
+            val version = (manifestRoot["schemaVersion"] as? Number)?.toInt()
+                ?: throw BackupValidationException("Missing schemaVersion in manifest")
+            if (version != SCHEMA_VERSION) {
+                throw BackupValidationException("Unsupported backup schemaVersion: $version (expected $SCHEMA_VERSION)")
+            }
+            val expectedPayloadSha = manifestRoot["payloadSha256"] as? String
+                ?: throw BackupValidationException("Missing payloadSha256 in manifest")
+            val actualPayloadSha = sha256Hex(payloadBytes)
+            if (!expectedPayloadSha.equals(actualPayloadSha, ignoreCase = true)) {
+                throw BackupValidationException("Backup payload checksum mismatch (partial or corrupted archive)")
+            }
+
+            val pubRefsMap = LinkedHashMap<String, BackupPublicationRef>()
+            val rawPubs = manifestRoot["publicationFiles"] as? Map<String, Any?> ?: emptyMap()
+            val pubBytesMap = LinkedHashMap<String, ByteArray>()
+            for ((bookId, rawRef) in rawPubs) {
+                if (isCancelled()) throw BackupCancelledException()
+                val m = rawRef as? Map<String, Any?>
+                    ?: throw BackupValidationException("Invalid publication entry metadata for $bookId")
+                val entryName = m["entryName"] as? String
+                    ?: throw BackupValidationException("Missing entryName for publication $bookId")
+                val expectedSha = m["sha256"] as? String
+                    ?: throw BackupValidationException("Missing sha256 for publication $bookId")
+                val expectedSize = (m["sizeBytes"] as? Number)?.toLong() ?: -1L
+                val zEntry = zf.getEntry(entryName)
+                    ?: throw BackupValidationException("Partial archive: missing declared publication entry $entryName")
+                val bytes = readZipEntryBounded(zf, zEntry, MAX_EPUB_BYTES)
+                if (expectedSize >= 0L && bytes.size.toLong() != expectedSize) {
+                    throw BackupValidationException("Publication size mismatch for $entryName")
+                }
+                val actualSha = sha256Hex(bytes)
+                if (!expectedSha.equals(actualSha, ignoreCase = true)) {
+                    throw BackupValidationException("Publication checksum mismatch for $entryName")
+                }
+                pubRefsMap[bookId] = BackupPublicationRef(bookId, entryName, expectedSha, bytes.size.toLong())
+                if (loadPublications) {
+                    pubBytesMap[bookId] = bytes
+                }
+            }
+
+            val payloadRoot = try {
+                BoundedJson(payloadBytes.toString(Charsets.UTF_8)).read()
+            } catch (e: Exception) {
+                throw BackupValidationException("Malformed $PAYLOAD_ENTRY", e)
+            }
+
+            val books = parseBooks(payloadRoot["books"] as? List<Any?> ?: emptyList())
+            val bookmarks = parseBookmarks(payloadRoot["bookmarks"] as? List<Any?> ?: emptyList())
+            val annotations = parseAnnotations(payloadRoot["annotations"] as? List<Any?> ?: emptyList())
+            val activity = parseActivity(payloadRoot["readingActivity"] as? List<Any?> ?: emptyList())
+            val rawPrefs = payloadRoot["preferences"] as? Map<String, Any?> ?: emptyMap()
+            val safePrefs = filterSafePreferences(rawPrefs)
+
+            val counts = manifestRoot["counts"] as? Map<String, Any?> ?: emptyMap()
+            val manifest = BackupManifest(
+                schemaVersion = version,
+                format = format,
+                createdAt = (manifestRoot["createdAt"] as? String).orEmpty(),
+                appVersion = (manifestRoot["appVersion"] as? String).orEmpty(),
+                includePublications = (manifestRoot["includePublications"] as? Boolean) ?: false,
+                excluded = (manifestRoot["excluded"] as? List<Any?>)?.mapNotNull { it as? String } ?: DOCUMENTED_EXCLUSIONS,
+                payloadSha256 = expectedPayloadSha,
+                bookCount = (counts["books"] as? Number)?.toInt() ?: books.size,
+                bookmarkCount = (counts["bookmarks"] as? Number)?.toInt() ?: bookmarks.size,
+                annotationCount = (counts["annotations"] as? Number)?.toInt() ?: annotations.size,
+                activityDayCount = (counts["readingActivityDays"] as? Number)?.toInt() ?: activity.size,
+                publications = pubRefsMap,
+            )
+
+            return ParsedArchive(manifest, books, bookmarks, annotations, activity, safePrefs, pubBytesMap)
+        }
+    }
+
+    private fun readZipEntryBounded(zf: ZipFile, entry: ZipEntry, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        try {
+            zf.getInputStream(entry).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw BackupValidationException("Archive entry ${entry.name} exceeds size limit")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        } catch (e: BackupValidationException) {
+            throw e
+        } catch (e: Exception) {
+            throw BackupValidationException("Failed to read archive entry ${entry.name}", e)
+        }
+        return out.toByteArray()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseBooks(raw: List<Any?>): List<BackupBookEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val id = (m["id"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BackupBookEntry(
+            id = id,
+            contentSha256 = (m["contentSha256"] as? String)?.takeIf { it.isNotBlank() },
+            title = (m["title"] as? String).orEmpty(),
+            author = (m["author"] as? String).orEmpty(),
+            description = (m["description"] as? String).orEmpty(),
+            language = (m["language"] as? String)?.ifBlank { "uk" } ?: "uk",
+            fileName = (m["fileName"] as? String)?.ifBlank { "$id.epub" } ?: "$id.epub",
+            chapterCount = (m["chapterCount"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 1,
+            lastChapterIndex = (m["lastChapterIndex"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+            lastBlockIndex = (m["lastBlockIndex"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+            status = ReadingStatus.fromCode(m["status"] as? String),
+            tags = (m["tags"] as? String).orEmpty(),
+            readingTimeSec = (m["readingTimeSec"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            addedAtMs = (m["addedAtMs"] as? Number)?.toLong() ?: 0L,
+            lastReadAtMs = (m["lastReadAtMs"] as? Number)?.toLong() ?: 0L,
+            spineHrefs = (m["spineHrefs"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList(),
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseBookmarks(raw: List<Any?>): List<BackupBookmarkEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val bookId = (m["bookId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BackupBookmarkEntry(
+            bookId = bookId,
+            bookContentSha256 = (m["bookContentSha256"] as? String)?.takeIf { it.isNotBlank() },
+            chapterIndex = (m["chapterIndex"] as? Number)?.toInt() ?: 0,
+            blockIndex = (m["blockIndex"] as? Number)?.toInt() ?: 0,
+            excerpt = (m["excerpt"] as? String).orEmpty(),
+            createdAtMs = (m["createdAtMs"] as? Number)?.toLong() ?: 0L,
+            locatorJson = (m["locatorJson"] as? String)?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseAnnotations(raw: List<Any?>): List<BackupAnnotationEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val bookId = (m["bookId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val created = (m["createdAtMs"] as? Number)?.toLong() ?: 0L
+        val updated = (m["updatedAtMs"] as? Number)?.toLong() ?: created
+        BackupAnnotationEntry(
+            bookId = bookId,
+            bookContentSha256 = (m["bookContentSha256"] as? String)?.takeIf { it.isNotBlank() },
+            kind = AnnotationKind.fromCode(m["kind"] as? String),
+            colorHex = AnnotationColor.fromHex(m["colorHex"] as? String).hex,
+            noteText = (m["noteText"] as? String).orEmpty(),
+            quote = (m["quote"] as? String).orEmpty(),
+            spineIndex = (m["spineIndex"] as? Number)?.toInt() ?: 0,
+            blockIndex = (m["blockIndex"] as? Number)?.toInt() ?: 0,
+            startOffset = (m["startOffset"] as? Number)?.toInt() ?: 0,
+            endOffset = (m["endOffset"] as? Number)?.toInt() ?: 0,
+            locatorJson = (m["locatorJson"] as? String)?.takeIf { it.isNotBlank() },
+            createdAtMs = created,
+            updatedAtMs = updated,
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseActivity(raw: List<Any?>): List<BackupActivityEntry> = raw.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val dayKey = (m["dayKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BackupActivityEntry(
+            dayKey = dayKey,
+            seconds = (m["seconds"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            pages = (m["pages"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+        )
+    }
+
+    private fun serializeManifest(m: BackupManifest): String = buildString {
+        append("{\n")
+        append("  \"schemaVersion\": ").append(m.schemaVersion).append(",\n")
+        append("  \"format\": ").append(jStr(m.format)).append(",\n")
+        append("  \"createdAt\": ").append(jStr(m.createdAt)).append(",\n")
+        append("  \"appVersion\": ").append(jStr(m.appVersion)).append(",\n")
+        append("  \"includePublications\": ").append(m.includePublications).append(",\n")
+        append("  \"payloadSha256\": ").append(jStr(m.payloadSha256)).append(",\n")
+        append("  \"excluded\": [").append(m.excluded.joinToString(", ") { jStr(it) }).append("],\n")
+        append("  \"counts\": {\n")
+        append("    \"books\": ").append(m.bookCount).append(",\n")
+        append("    \"bookmarks\": ").append(m.bookmarkCount).append(",\n")
+        append("    \"annotations\": ").append(m.annotationCount).append(",\n")
+        append("    \"readingActivityDays\": ").append(m.activityDayCount).append(",\n")
+        append("    \"publicationsIncluded\": ").append(m.publications.size).append("\n")
+        append("  },\n")
+        append("  \"publicationFiles\": {")
+        var first = true
+        for ((bookId, ref) in m.publications) {
+            if (!first) append(',')
+            first = false
+            append("\n    ").append(jStr(bookId)).append(": {")
+            append("\"entryName\": ").append(jStr(ref.entryName))
+            append(", \"sha256\": ").append(jStr(ref.sha256))
+            append(", \"sizeBytes\": ").append(ref.sizeBytes)
+            append("}")
+        }
+        if (m.publications.isNotEmpty()) append("\n  ")
+        append("}\n}\n")
+    }
+
+    private fun serializePayload(
+        books: List<BackupBookEntry>,
+        bookmarks: List<BackupBookmarkEntry>,
+        annotations: List<BackupAnnotationEntry>,
+        activity: List<BackupActivityEntry>,
+        preferences: Map<String, Any>,
+    ): String = buildString {
+        append("{\n  \"schemaVersion\": ").append(SCHEMA_VERSION).append(",\n")
+        append("  \"books\": [")
+        books.forEachIndexed { idx, b ->
+            if (idx > 0) append(',')
+            append("\n    {")
+            append("\"id\": ").append(jStr(b.id))
+            if (!b.contentSha256.isNullOrBlank()) append(", \"contentSha256\": ").append(jStr(b.contentSha256))
+            append(", \"title\": ").append(jStr(b.title))
+            append(", \"author\": ").append(jStr(b.author))
+            append(", \"description\": ").append(jStr(b.description))
+            append(", \"language\": ").append(jStr(b.language))
+            append(", \"fileName\": ").append(jStr(b.fileName))
+            append(", \"chapterCount\": ").append(b.chapterCount)
+            append(", \"lastChapterIndex\": ").append(b.lastChapterIndex)
+            append(", \"lastBlockIndex\": ").append(b.lastBlockIndex)
+            append(", \"status\": ").append(jStr(b.status.code))
+            append(", \"tags\": ").append(jStr(b.tags))
+            append(", \"readingTimeSec\": ").append(b.readingTimeSec)
+            append(", \"addedAtMs\": ").append(b.addedAtMs)
+            append(", \"lastReadAtMs\": ").append(b.lastReadAtMs)
+            append(", \"spineHrefs\": [").append(b.spineHrefs.joinToString(", ") { jStr(it) }).append("]")
+            append("}")
+        }
+        if (books.isNotEmpty()) append("\n  ")
+        append("],\n  \"bookmarks\": [")
+        bookmarks.forEachIndexed { idx, bm ->
+            if (idx > 0) append(',')
+            append("\n    {")
+            append("\"bookId\": ").append(jStr(bm.bookId))
+            if (!bm.bookContentSha256.isNullOrBlank()) append(", \"bookContentSha256\": ").append(jStr(bm.bookContentSha256))
+            append(", \"chapterIndex\": ").append(bm.chapterIndex)
+            append(", \"blockIndex\": ").append(bm.blockIndex)
+            append(", \"excerpt\": ").append(jStr(bm.excerpt))
+            append(", \"createdAtMs\": ").append(bm.createdAtMs)
+            if (!bm.locatorJson.isNullOrBlank()) append(", \"locatorJson\": ").append(jStr(bm.locatorJson))
+            append("}")
+        }
+        if (bookmarks.isNotEmpty()) append("\n  ")
+        append("],\n  \"annotations\": [")
+        annotations.forEachIndexed { idx, a ->
+            if (idx > 0) append(',')
+            append("\n    {")
+            append("\"bookId\": ").append(jStr(a.bookId))
+            if (!a.bookContentSha256.isNullOrBlank()) append(", \"bookContentSha256\": ").append(jStr(a.bookContentSha256))
+            append(", \"kind\": ").append(jStr(a.kind.code))
+            append(", \"colorHex\": ").append(jStr(a.colorHex))
+            append(", \"noteText\": ").append(jStr(a.noteText))
+            append(", \"quote\": ").append(jStr(a.quote))
+            append(", \"spineIndex\": ").append(a.spineIndex)
+            append(", \"blockIndex\": ").append(a.blockIndex)
+            append(", \"startOffset\": ").append(a.startOffset)
+            append(", \"endOffset\": ").append(a.endOffset)
+            if (!a.locatorJson.isNullOrBlank()) append(", \"locatorJson\": ").append(jStr(a.locatorJson))
+            append(", \"createdAtMs\": ").append(a.createdAtMs)
+            append(", \"updatedAtMs\": ").append(a.updatedAtMs)
+            append("}")
+        }
+        if (annotations.isNotEmpty()) append("\n  ")
+        append("],\n  \"readingActivity\": [")
+        activity.forEachIndexed { idx, act ->
+            if (idx > 0) append(',')
+            append("\n    {\"dayKey\": ").append(jStr(act.dayKey))
+            append(", \"seconds\": ").append(act.seconds)
+            append(", \"pages\": ").append(act.pages).append("}")
+        }
+        if (activity.isNotEmpty()) append("\n  ")
+        append("],\n  \"preferences\": {")
+        var firstPref = true
+        for ((k, v) in preferences) {
+            if (!firstPref) append(',')
+            firstPref = false
+            append("\n    ").append(jStr(k)).append(": ")
+            when (v) {
+                is Boolean -> append(v)
+                is Int, is Long -> append(v)
+                is Float, is Double -> append(v)
+                else -> append(jStr(v.toString()))
+            }
+        }
+        if (preferences.isNotEmpty()) append("\n  ")
+        append("}\n}\n")
+    }
+
+    private fun sanitizeEntryId(id: String): String =
+        id.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "book" }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) hex.append(((b.toInt() ushr 4) and 0xF).toString(16)).append((b.toInt() and 0xF).toString(16))
+        return hex.toString()
+    }
+
+    private fun isoUtc(ms: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date(ms))
+    }
+
+    private fun jStr(v: String): String = buildString(v.length + 2) {
+        append('"')
+        for (ch in v) when (ch) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code < 0x20) append("\\u").append(ch.code.toString(16).padStart(4, '0')) else append(ch)
+        }
+        append('"')
+    }
+}
