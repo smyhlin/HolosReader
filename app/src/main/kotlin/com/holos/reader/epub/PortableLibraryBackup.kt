@@ -150,6 +150,7 @@ interface LibraryBackupTxn {
     fun insertAnnotation(ann: BookAnnotation): Long
     fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long)
     fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean)
+    fun stageSafePreferences(prefs: Map<String, Any>) {}
 }
 
 interface LibraryBackupStore {
@@ -423,7 +424,10 @@ object PortableLibraryBackup {
                     bookmarksSkippedDuplicate++
                     outcomes.add(RestoreItemOutcome("bookmark", "$targetBookId:${bm.chapterIndex}:${bm.blockIndex}", RestoreItemStatus.SKIPPED_DUPLICATE))
                 } else {
-                    val remapped = bm.copy(bookId = targetBookId)
+                    val remapped = bm.copy(
+                        bookId = targetBookId,
+                        locatorJson = remapLocatorPublicationId(bm.locatorJson, targetBookId),
+                    )
                     txn.insertBookmark(targetBookId, remapped)
                     existingList.add(remapped)
                     bookmarksAdded++
@@ -528,6 +532,9 @@ object PortableLibraryBackup {
             }
 
             if (isCancelled()) throw BackupCancelledException()
+            if (restorePreferences && parsed.preferences.isNotEmpty()) {
+                txn.stageSafePreferences(parsed.preferences)
+            }
         }
 
         val prefsCount = if (restorePreferences && parsed.preferences.isNotEmpty()) {
@@ -581,6 +588,7 @@ object PortableLibraryBackup {
         if (l1 != null && l2 != null &&
             l1.spineHref.isNotEmpty() &&
             l1.spineHref == l2.spineHref &&
+            l1.hrefOccurrence == l2.hrefOccurrence &&
             l1.blockIndex == l2.blockIndex &&
             l1.startOffset == l2.startOffset &&
             l1.endOffset == l2.endOffset &&
@@ -956,7 +964,30 @@ object PortableLibraryBackup {
     private fun sanitizeEntryId(id: String): String =
         id.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "book" }
 
-    private fun sha256Hex(bytes: ByteArray): String {
+    internal fun serializeSafePreferencesJson(preferences: Map<String, Any>): String = buildString {
+        val safe = filterSafePreferences(preferences)
+        append('{')
+        var first = true
+        for ((k, v) in safe) {
+            if (!first) append(',')
+            first = false
+            append(jStr(k)).append(':')
+            when (v) {
+                is Boolean -> append(v)
+                is Int, is Long -> append(v)
+                is Float, is Double -> append(v)
+                else -> append(jStr(v.toString()))
+            }
+        }
+        append('}')
+    }
+
+    internal fun parseSafePreferencesJson(json: String): Map<String, Any> {
+        val parsed = BoundedJson(json).read()
+        return filterSafePreferences(parsed)
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val hex = StringBuilder(digest.size * 2)
         for (b in digest) hex.append(((b.toInt() ushr 4) and 0xF).toString(16)).append((b.toInt() and 0xF).toString(16))

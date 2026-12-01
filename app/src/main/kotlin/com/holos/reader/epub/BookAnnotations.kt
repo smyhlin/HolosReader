@@ -445,7 +445,15 @@ object AnnotationExporter {
             val createdMs = parseIsoUtc(map["createdAt"] as? String)
             val updatedMs = parseIsoUtc(map["updatedAt"] as? String).takeIf { it > 0L } ?: createdMs
             val locMap = map["locator"] as? Map<String, Any?>
-            val locatorJson = locMap?.let { serializeLocatorMap(it) }
+            val locatorJson = locMap?.let { rawLoc ->
+                val serialized = serializeLocatorMap(rawLoc)
+                val parsedLoc = PublicationLocator.fromJson(serialized)
+                if (parsedLoc != null && parsedLoc.publicationId != targetBookId) {
+                    parsedLoc.copy(publicationId = targetBookId).toJson()
+                } else {
+                    serialized
+                }
+            }
             out.add(
                 BookAnnotation(
                     id = 0L,

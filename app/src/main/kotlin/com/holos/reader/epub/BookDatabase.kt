@@ -43,6 +43,17 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         try { db.enableWriteAheadLogging() } catch (_: Exception) {}
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            SqliteLibraryBackupStore.recoverPendingRestore(
+                db = db,
+                booksDir = booksDir,
+                prefs = com.holos.reader.tts.ReaderPreferences(appCtx),
+            )
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE books (

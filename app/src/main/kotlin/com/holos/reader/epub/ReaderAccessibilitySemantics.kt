@@ -64,11 +64,66 @@ object ReaderAccessibilitySemantics {
         )
     }
 
+    data class GalleryItem(
+        val blockPosition: Int,
+        val entryPath: String,
+        val altText: String,
+        val captionText: String,
+    )
+
+    /**
+     * Extracts all non-decorative, addressable illustrations in chapter order for gallery navigation (#189).
+     * Pairs each illustration with an immediately following [BlockType.CAPTION] if present.
+     */
+    fun extractGalleryItems(blocks: List<ReaderBlock>): List<GalleryItem> {
+        val out = ArrayList<GalleryItem>()
+        for (i in blocks.indices) {
+            val b = blocks[i]
+            val path = b.imageEntryPath
+            if (b.type == BlockType.IMAGE && !b.isDecorativeImage && !path.isNullOrBlank()) {
+                val next = blocks.getOrNull(i + 1)
+                val caption = if (next?.type == BlockType.CAPTION) next.text.trim() else ""
+                out.add(
+                    GalleryItem(
+                        blockPosition = i,
+                        entryPath = path,
+                        altText = b.text.trim(),
+                        captionText = caption,
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    /** Human-readable and TalkBack-friendly gallery counter label (e.g. "Illustration 1 of 3"). */
+    fun galleryPositionLabel(index: Int, total: Int, en: Boolean = false): String {
+        val safeTotal = total.coerceAtLeast(1)
+        val safePos = (index + 1).coerceIn(1, safeTotal)
+        return if (en) "Illustration $safePos of $safeTotal" else "Ілюстрація $safePos із $safeTotal"
+    }
+
     /** Content description for the zoomed illustration inside the image viewer dialog. */
-    fun imageViewerContentDescription(altText: String?, en: Boolean = false): String {
-        val trimmed = altText?.trim().orEmpty()
-        if (trimmed.isNotEmpty()) return trimmed
-        return if (en) "Illustration" else "Ілюстрація"
+    fun imageViewerContentDescription(
+        altText: String?,
+        en: Boolean = false,
+        captionText: String? = null,
+        galleryIndex: Int = -1,
+        galleryTotal: Int = 0,
+    ): String {
+        val alt = altText?.trim().orEmpty()
+        val cap = captionText?.trim().orEmpty()
+        val body = when {
+            alt.isNotEmpty() && cap.isNotEmpty() && !alt.equals(cap, ignoreCase = true) -> "$alt. $cap"
+            alt.isNotEmpty() -> alt
+            cap.isNotEmpty() -> cap
+            else -> if (en) "Illustration" else "Ілюстрація"
+        }
+        return if (galleryTotal > 1 && galleryIndex in 0 until galleryTotal) {
+            "${galleryPositionLabel(galleryIndex, galleryTotal, en)}. $body"
+        } else {
+            body
+        }
     }
 
     /**
