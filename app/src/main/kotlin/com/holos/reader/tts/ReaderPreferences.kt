@@ -313,6 +313,14 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("tap_zone_scroll_enabled", false)
         set(v) = prefs.edit().putBoolean("tap_zone_scroll_enabled", v).apply()
 
+    var chapterSwipeEnabled: Boolean
+        get() = prefs.getBoolean("chapter_swipe_enabled", false)
+        set(v) = prefs.edit().putBoolean("chapter_swipe_enabled", v).apply()
+
+    var fullscreenStatusOverlayEnabled: Boolean
+        get() = prefs.getBoolean("fullscreen_status_overlay_enabled", false)
+        set(v) = prefs.edit().putBoolean("fullscreen_status_overlay_enabled", v).apply()
+
     fun shouldReduceMotion(context: Context): Boolean {
         if (reduceMotionEnabled) return true
         val scale = try {

@@ -317,6 +317,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var chapterLoadPending = false
     private lateinit var chapterPullLayout: ChapterPullLayout
     private var pendingPullEntrance: PullDirection? = null
+    private var pendingHorizontalEntrance: ChapterSwipeDirection? = null
     private var isUiVisible: Boolean = false
     private lateinit var followAudioChip: TextView
     private var followAudio = true
@@ -372,7 +373,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var scrubberPreviewLoading = false
     private var scrubberOriginTop = 0
     private val drawScrubberPreview = Runnable { renderScrubberPreview() }
+    private lateinit var footerRow: LinearLayout
+    private lateinit var fullscreenStatusTv: TextView
     private lateinit var footerCounterTv: TextView
+    private var statusReceiverRegistered: Boolean = false
+    private var lastBatteryPercent: Int? = null
+    private var lastBatteryCharging: Boolean = false
+    private val fullscreenStatusReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
+                updateBatteryFromIntent(intent)
+            }
+            updateFullscreenStatusOverlay()
+        }
+    }
     private lateinit var chapterProgressBar: ProgressBar
 
     // Floating Pill Mini-Player
@@ -493,6 +507,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStart() {
         super.onStart()
         isUiVisible = true
+        registerFullscreenStatusReceiver()
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
             updateBookmarkIcon()
@@ -537,6 +552,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     override fun onStop() {
         isUiVisible = false
+        unregisterFullscreenStatusReceiver()
         wordAnimator?.cancel()
         wordAnimator = null
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
@@ -685,16 +701,34 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             })
         }
 
+        fullscreenStatusTv = TextView(this).apply {
+            tag = "reader_fullscreen_status_overlay"
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(d(18), d(8), d(10), d(10))
+            visibility = View.GONE
+        }
         footerCounterTv = TextView(this).apply {
             tag = "reader_footer_counter"
             textSize = 11f
-            gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
             isClickable = true
-            setPadding(d(28), d(8), d(18), d(10))
+            setPadding(d(16), d(8), d(18), d(10))
             setOnClickListener {
                 prefs.footerTapHidden = !prefs.footerTapHidden
                 alpha = if (prefs.footerTapHidden) 0f else 1f
             }
+        }
+        footerRow = LinearLayout(this).apply {
+            tag = "reader_footer_row"
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(fullscreenStatusTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(footerCounterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
         readerCanvas.addView(topOverlayBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -736,10 +770,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             setOnClickListener { moveThroughHistory(undo = true) }
         }
         chapterPullLayout = ChapterPullLayout(this).apply {
+            tag = "reader_chapter_pull_layout"
             pullEnabled = { contentCommitted && !chapterLoadPending }
+            horizontalSwipeEnabled = {
+                prefs.chapterSwipeEnabled &&
+                    contentCommitted &&
+                    !chapterLoadPending &&
+                    scrubberPreview.active == null &&
+                    !isOverlaySheetVisible()
+            }
+            isHorizontalSwipeRtl = { isReaderContentRtl() }
+            hasActiveTextSelection = { hasActiveReaderTextSelection() }
+            reduceMotionProvider = { prefs.shouldReduceMotion(this@ReaderActivity) }
             bottomInsetProvider = {
                 val progressHeight = if (chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
-                (bottomDock.height - footerCounterTv.height - progressHeight).coerceAtLeast(0).toFloat()
+                (bottomDock.height - footerRow.height - progressHeight).coerceAtLeast(0).toFloat()
             }
             onPreviousChapter = {
                 edgeChapter(-1)?.let { prevIdx ->
@@ -752,6 +797,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     pendingPullEntrance = PullDirection.BOTTOM
                     navigateWithHistory(nextIdx)
                 }
+            }
+            onHorizontalPreviousChapter = {
+                edgeChapter(-1)?.let { prevIdx ->
+                    sessionTracker.recordUserActivity()
+                    pendingHorizontalEntrance = ChapterSwipeDirection.PREVIOUS
+                    navigateWithHistory(prevIdx)
+                }
+            }
+            onHorizontalNextChapter = {
+                edgeChapter(1)?.let { nextIdx ->
+                    sessionTracker.recordUserActivity()
+                    pendingHorizontalEntrance = ChapterSwipeDirection.NEXT
+                    navigateWithHistory(nextIdx)
+                }
+            }
+            onHorizontalBoundaryReached = { dir ->
+                notifyChapterBoundary(dir)
             }
             addView(blocksListView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
@@ -785,7 +847,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(scrubberPreviewStatus, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         readerCanvas.addView(chapterPullArea, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        readerCanvas.addView(footerCounterTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        readerCanvas.addView(footerRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         readerCanvas.addView(chapterProgressBar, LinearLayout.LayoutParams(MATCH_PARENT, d(3)))
 
         // Floating Pill Mini-Player + Bottom Icon Bar docked at bottom
@@ -1027,6 +1089,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         topOverlayBar.setBackgroundColor(p.canvasBg)
         bottomIconBar.setBackgroundColor(p.canvasBg)
         subtleHeaderTv.setTextColor(p.secondaryText)
+        fullscreenStatusTv.setTextColor(p.secondaryText)
         footerCounterTv.setTextColor(p.secondaryText)
         followAudioChip.setTextColor(p.primaryText)
         followAudioChip.background = UiTheme.rounded(p.cardBg, d(22).toFloat(), p.accentBlue, d(1))
@@ -1083,6 +1146,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         subtleHeaderTv.visibility = if (prefs.showHeader) View.VISIBLE else View.GONE
         footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
         footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
+        updateFullscreenStatusOverlay()
         chapterProgressBar.visibility = if (prefs.showProgressBar) View.VISIBLE else View.GONE
         chapterProgressBar.progressTintList = android.content.res.ColorStateList.valueOf(p.accentBlue)
         chapterProgressBar.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(p.divider)
@@ -1291,6 +1355,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         pendingPullEntrance = null
                         chapterPullLayout.animateChapterEntrance(dir)
                     }
+                    pendingHorizontalEntrance?.let { dir ->
+                        pendingHorizontalEntrance = null
+                        chapterPullLayout.animateHorizontalChapterEntrance(dir)
+                    }
                 }
                 if (::audioSheet.isInitialized) audioSheet.onChapterCommitted(chapterTimeline)
                 val openingFresh = !contentCommitted
@@ -1453,6 +1521,45 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun edgeChapter(direction: Int): Int? {
         if (!contentCommitted || chapterLoadPending) return null
         return if (direction < 0) previousLinearChapterIndex else nextLinearChapterIndex
+    }
+
+    private fun isOverlaySheetVisible(): Boolean =
+        (::tocSheet.isInitialized && tocSheet.isVisible()) ||
+            (::audioSheet.isInitialized && audioSheet.isVisible())
+
+    private fun hasActiveReaderTextSelection(): Boolean {
+        if (!::blocksListView.isInitialized) return false
+        for (i in 0 until blocksListView.childCount) {
+            val child = blocksListView.getChildAt(i)
+            if (child is TextView && child.hasSelection()) return true
+        }
+        return false
+    }
+
+    private fun isReaderContentRtl(): Boolean {
+        if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+            return true
+        }
+        val sample = currentBlocks.take(12)
+        val rtlCount = sample.count { it.dir == com.holos.reader.epub.TextDirectionHint.RTL }
+        val ltrCount = sample.count { it.dir == com.holos.reader.epub.TextDirectionHint.LTR }
+        return rtlCount > 0 && rtlCount >= ltrCount
+    }
+
+    private fun notifyChapterBoundary(direction: ChapterSwipeDirection) {
+        if (direction == ChapterSwipeDirection.NONE) return
+        val msg = when (direction) {
+            ChapterSwipeDirection.PREVIOUS -> tr("Початок книги", "Beginning of book")
+            ChapterSwipeDirection.NEXT -> tr("Кінець книги", "End of book")
+            ChapterSwipeDirection.NONE -> return
+        }
+        if (prefs.hapticFeedback && ::blocksListView.isInitialized) {
+            blocksListView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        }
+        if (::chapterPullLayout.isInitialized) {
+            chapterPullLayout.announceForAccessibility(msg)
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun jumpChapter(targetIndex: Int, autoPlay: Boolean) {
@@ -3051,7 +3158,79 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else if (controller.isPlaying || controller.isPaused) {
             miniPlayerPill.visibility = View.VISIBLE
         }
+        updateFullscreenStatusOverlay()
         refreshQuickPanelsUi()
+    }
+
+    private fun updateBatteryFromIntent(intent: Intent?) {
+        if (intent == null) return
+        val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+        val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+        lastBatteryPercent = FullscreenStatusOverlayPolicy.computeBatteryPercent(level, scale)
+        lastBatteryCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == android.os.BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    private fun registerFullscreenStatusReceiver() {
+        if (statusReceiverRegistered) return
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+        }
+        val sticky = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(fullscreenStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(fullscreenStatusReceiver, filter)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        statusReceiverRegistered = true
+        updateBatteryFromIntent(sticky)
+        updateFullscreenStatusOverlay()
+    }
+
+    private fun unregisterFullscreenStatusReceiver() {
+        if (!statusReceiverRegistered) return
+        statusReceiverRegistered = false
+        try {
+            unregisterReceiver(fullscreenStatusReceiver)
+        } catch (_: Throwable) {
+            // Receiver already unregistered.
+        }
+    }
+
+    private fun updateFullscreenStatusOverlay() {
+        if (!::fullscreenStatusTv.isInitialized || !::footerRow.isInitialized) return
+        val showOverlay = FullscreenStatusOverlayPolicy.shouldShow(
+            fullscreenMode = prefs.fullscreenMode,
+            overlayEnabled = prefs.fullscreenStatusOverlayEnabled,
+            chromeVisible = chromeVisible,
+        )
+        if (showOverlay) {
+            val timeText = android.text.format.DateFormat.getTimeFormat(this).format(java.util.Date())
+            val label = FullscreenStatusOverlayPolicy.formatCompactStatus(
+                timeText = timeText,
+                batteryPercent = lastBatteryPercent,
+                isCharging = lastBatteryCharging,
+            )
+            fullscreenStatusTv.text = label
+            fullscreenStatusTv.contentDescription = FullscreenStatusOverlayPolicy.formatAccessibilityDescription(
+                timeText = timeText,
+                batteryPercent = lastBatteryPercent,
+                isCharging = lastBatteryCharging,
+                english = AppStrings.isEnglish(this),
+            )
+            fullscreenStatusTv.visibility = View.VISIBLE
+        } else {
+            fullscreenStatusTv.visibility = View.GONE
+        }
+        footerRow.visibility = if (prefs.showFooter || showOverlay) View.VISIBLE else View.GONE
     }
 
     private fun cancelDelayedChapterPlayback() {

@@ -854,7 +854,25 @@ class ReaderSettingsActivity : Activity() {
                 subtitle = tr("Верхня/нижня зони гортають екран; центр керує панелями", "Top/bottom zones page-scroll; center toggles chrome"),
                 initial = prefs.tapZoneScrollEnabled,
                 onChanged = { prefs.tapZoneScrollEnabled = it },
-            ),
+            ).apply { tag = "settings_toggle_tap_zone_scroll" },
+            toggleRow(
+                label = tr("Гортання розділів свайпом", "Swipe between chapters"),
+                subtitle = tr(
+                    "Горизонтальний свайп переходить між розділами; краї екрана залишено для системного жесту «Назад»",
+                    "Horizontal swipe moves between chapters; screen edges stay reserved for system Back",
+                ),
+                initial = prefs.chapterSwipeEnabled,
+                onChanged = { prefs.chapterSwipeEnabled = it },
+            ).apply { tag = "settings_toggle_chapter_swipe" },
+            toggleRow(
+                label = tr("Годинник і заряд у повноекранному режимі", "Fullscreen clock & battery"),
+                subtitle = tr(
+                    "Компактний індикатор часу й батареї внизу, коли системна панель прихована",
+                    "Compact time and battery indicator in the footer while system bars are hidden",
+                ),
+                initial = prefs.fullscreenStatusOverlayEnabled,
+                onChanged = { prefs.fullscreenStatusOverlayEnabled = it },
+            ).apply { tag = "settings_toggle_fullscreen_status" },
             toggleRow(
                 label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
                 subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
