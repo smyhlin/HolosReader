@@ -21,6 +21,7 @@ import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import com.holos.reader.ui.HtmlImportInstrumentedTests
+import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -131,10 +132,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
-        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext)         } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
         ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
+            TxtImportInstrumentedTests::class.java.name,
+            "txtEncodingPreviewOverrideCancelAndRelink",
+        ) { TxtImportInstrumentedTests.txtEncodingPreviewOverrideCancelAndRelink(this) } + Case(
+            MarkdownImportInstrumentedTests::class.java.name,
+            "markdownImportOfflineBookmarkSearchReflowTtsAndReopen",
+        ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
         ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) }
@@ -163,6 +170,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
         ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) } + Case(
+            ReaderOpusLiveInstrumentedTests::class.java.name,
+            "verifiesThreeQualityModesUiConsentHandoffAndRecovery",
+        ) { ReaderOpusLiveInstrumentedTests.verifiesThreeQualityModesUiConsentHandoffAndRecovery(this) } + Case(
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
         ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
@@ -186,10 +196,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { Fb2ReaderInstrumentedTests.verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "stageDefaultOffMigrationAndEnableControls",
-        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
+        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this)         } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) }
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+            ReaderChapterSwipeInstrumentedTests::class.java.name,
+            "verifyLandscapeNarrationAndGestureMatrix",
+        ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

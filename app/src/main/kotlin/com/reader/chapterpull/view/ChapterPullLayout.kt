@@ -3,6 +3,7 @@ package com.reader.chapterpull.view
 import android.animation.ValueAnimator
 import android.content.Context
 import android.os.Build
+import android.os.Bundle
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -10,6 +11,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import com.holos.reader.ui.ChapterSwipeDirection
@@ -137,6 +139,75 @@ class ChapterPullLayout @JvmOverloads constructor(
         if (child !== indicatorView && indexOfChild(indicatorView) >= 0) {
             indicatorView.bringToFront()
         }
+    }
+
+    companion object {
+        val ACTION_PREVIOUS_CHAPTER_ID: Int = View.generateViewId()
+        val ACTION_NEXT_CHAPTER_ID: Int = View.generateViewId()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            if (isHorizontalDragging || isTouchDragging) {
+                isHorizontalDragging = false
+                isTouchDragging = false
+                isArmed = false
+                rawDragPx = 0f
+                visualOffsetPx = 0f
+                recycleHorizontalVelocityTracker()
+            }
+            settleAnimator?.cancel()
+            resetHorizontalTranslation(animate = false)
+            contentView()?.translationY = 0f
+        }
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (!pullEnabled()) return
+        if (previousChapter != null) {
+            info.addAction(
+                AccessibilityNodeInfo.AccessibilityAction(
+                    ACTION_PREVIOUS_CHAPTER_ID,
+                    strings.shortPreviousLabel,
+                ),
+            )
+        }
+        if (nextChapter != null) {
+            info.addAction(
+                AccessibilityNodeInfo.AccessibilityAction(
+                    ACTION_NEXT_CHAPTER_ID,
+                    strings.shortNextLabel,
+                ),
+            )
+        }
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        when (action) {
+            ACTION_PREVIOUS_CHAPTER_ID -> {
+                if (!pullEnabled()) return false
+                return if (previousChapter != null) {
+                    (onHorizontalPreviousChapter ?: onPreviousChapter)?.invoke()
+                    true
+                } else {
+                    onHorizontalBoundaryReached?.invoke(ChapterSwipeDirection.PREVIOUS)
+                    false
+                }
+            }
+            ACTION_NEXT_CHAPTER_ID -> {
+                if (!pullEnabled()) return false
+                return if (nextChapter != null) {
+                    (onHorizontalNextChapter ?: onNextChapter)?.invoke()
+                    true
+                } else {
+                    onHorizontalBoundaryReached?.invoke(ChapterSwipeDirection.NEXT)
+                    false
+                }
+            }
+        }
+        return super.performAccessibilityAction(action, arguments)
     }
 
     /** Plays a brief directional slide-in when a new chapter enters after a pull commit. */
@@ -279,7 +350,8 @@ class ChapterPullLayout @JvmOverloads constructor(
                 } else if (allowHorizontal) {
                     val (leftInset, rightInset) = systemHorizontalGestureInsetsPx()
                     val minEdgePx = ChapterSwipePolicy.DEFAULT_EDGE_EXCLUSION_DP * resources.displayMetrics.density
-                    val childHoriz = canDescendantScrollHorizontally(child, dx, ev.x, ev.y)
+                    val childHoriz = canDescendantScrollHorizontally(this, dx, downTouchX, downTouchY) ||
+                        canDescendantScrollHorizontally(this, dx, ev.x, ev.y)
                     val shouldStart = ChapterSwipePolicy.shouldBeginHorizontalDrag(
                         enabled = true,
                         startX = downTouchX,

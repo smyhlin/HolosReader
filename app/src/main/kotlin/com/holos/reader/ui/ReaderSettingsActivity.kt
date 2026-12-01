@@ -1106,20 +1106,22 @@ class ReaderSettingsActivity : Activity() {
                     }
                 },
             ),
-            toggleRow(
-                label = tr("Економія трафіку (Opus)", "Data Saver (Ogg Opus)"),
-                subtitle = tr(
-                    "Блокувати нестиснений PCM у лімітованій мережі, якщо сервер не підтримує Opus",
-                    "Block uncompressed PCM fallback on metered networks when the server lacks Opus",
+            pickerRow(
+                label = tr("Якість потоку сервера", "Server streaming quality"),
+                subtitle = remoteSettings.liveTransportPolicy().summary(en = AppStrings.isEnglish(this)),
+                currentLabel = { remoteSettings.liveTransportPolicy().label(en = AppStrings.isEnglish(this)) },
+                selectedKey = { remoteSettings.liveTransportPolicy().name },
+                options = listOf(
+                    LiveTransportPolicy.AUTOMATIC.name to LiveTransportPolicy.AUTOMATIC.label(en = AppStrings.isEnglish(this)),
+                    LiveTransportPolicy.DATA_SAVER.name to LiveTransportPolicy.DATA_SAVER.label(en = AppStrings.isEnglish(this)),
+                    LiveTransportPolicy.HIGH_QUALITY.name to LiveTransportPolicy.HIGH_QUALITY.label(en = AppStrings.isEnglish(this)),
                 ),
-                initial = remoteSettings.liveTransportPolicy() == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER,
-                onChanged = { enabled ->
-                    remoteSettings.setLiveTransportPolicy(
-                        if (enabled) LiveTransportPolicy.FORCE_OPUS_DATA_SAVER
-                        else LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM
-                    )
+                onPicked = { key ->
+                    val chosen = LiveTransportPolicy.fromPersisted(key).first
+                    remoteSettings.setLiveTransportPolicy(chosen)
+                    if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
                 },
-            ),
+            ).apply { tag = "settings_picker_streaming_quality" },
         )))
 
         host.addView(sectionLabel(if (remote == null) tr("Голос та рушій ONNX", "Voice & ONNX Engine")
