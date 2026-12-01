@@ -129,7 +129,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
-        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) }
+        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
+            TxtImportInstrumentedTests::class.java.name,
+            "txtEncodingPreviewOverrideCancelAndRelink",
+        ) { TxtImportInstrumentedTests.txtEncodingPreviewOverrideCancelAndRelink(this) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",

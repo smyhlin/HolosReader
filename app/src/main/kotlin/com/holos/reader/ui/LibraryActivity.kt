@@ -93,6 +93,8 @@ class LibraryActivity : Activity() {
     private var narrationChoiceDialog: AlertDialog? = null
     private var narrationSetupNeeded = false
     private var articleDialog: AlertDialog? = null
+    internal var txtPreviewDialog: AlertDialog? = null
+        private set
     private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
@@ -350,6 +352,7 @@ class LibraryActivity : Activity() {
         narrationChoiceDialog?.setOnDismissListener(null)
         narrationChoiceDialog?.dismiss()
         articleDialog?.dismiss()
+        txtPreviewDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -1250,6 +1253,25 @@ class LibraryActivity : Activity() {
             onImport = { importSession.importArticle(draft).also { if (!it) showImportBusy() } })
     }
 
+    private fun showTxtPreview(draft: LibraryImportSession.TxtImportDraft) {
+        if (txtPreviewDialog?.isShowing == true) return
+        txtPreviewDialog = showTxtEncodingPreviewDialog(
+            activity = this,
+            theme = prefs.theme,
+            draft = draft,
+            onCancel = {
+                txtPreviewDialog = null
+                importSession.discardTxtDraft(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            },
+            onConfirm = { charsetOverride ->
+                importSession.confirmTxtImport(draft, charsetOverride).also { started ->
+                    if (started) txtPreviewDialog = null else showImportBusy()
+                }
+            },
+        )
+    }
+
     private fun webErrorText(error: WebImportException): String = when (error.problem) {
         WebProblem.URL -> tr("Введіть адресу HTTPS без облікових даних.", "Enter an HTTPS URL without credentials.")
         WebProblem.OFFLINE -> tr("Не вдалося знайти сайт. Перевірте мережу й адресу.", "Could not reach the site. Check the network and address.")
@@ -1888,11 +1910,13 @@ class LibraryActivity : Activity() {
         val outcome = importSession.consumeOutcome()
         if (outcome == null) {
             importSession.articleDraft?.let(::showArticleReview)
+            importSession.txtDraft?.let(::showTxtPreview)
             return
         }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.txtPreview != null && !outcome.cancelled -> showTxtPreview(outcome.txtPreview)
             outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
             outcome.webError != null -> {
                 importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
