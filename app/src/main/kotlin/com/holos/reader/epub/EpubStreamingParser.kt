@@ -187,6 +187,11 @@ object EpubStreamingParser {
      *   image, and empty-element `id`/`name` anchors mapped to their target visible block.
      */
     fun parseHtmlToRichBlocksWithAnchors(rawHtml: String, chapterDir: String = ""): ParsedChapter {
+        val htmlAttrs = extractOpeningTagAttrs(rawHtml, "html")
+        val bodyAttrs = extractOpeningTagAttrs(rawHtml, "body")
+        val docLang = extractLangAttr(bodyAttrs) ?: extractLangAttr(htmlAttrs)
+        val docDir = extractDirAttr(bodyAttrs) ?: extractDirAttr(htmlAttrs)
+
         val bodyStart = rawHtml.indexOf("<body", ignoreCase = true)
         val body = if (bodyStart >= 0) {
             val openEnd = rawHtml.indexOf('>', bodyStart)
@@ -203,13 +208,36 @@ object EpubStreamingParser {
         val inlineSpans = ArrayList<InlineSpan>(8)
         val spanStack = ArrayDeque<Pair<SpanStyle, Int>>()
 
+        data class ContextFrame(val tag: String, val lang: String?, val dir: TextDirectionHint?)
+        val contextStack = ArrayList<ContextFrame>(8)
+        contextStack.add(ContextFrame("body", docLang, docDir))
+
+        data class OpenLangSpan(val tag: String, val lang: String?, val dir: TextDirectionHint?, val start: Int)
+        val inlineLangSpans = ArrayList<InlineLanguageSpan>(4)
+        val inlineLangStack = ArrayDeque<OpenLangSpan>()
+
+        data class OpenLink(val href: String, val isNoteRef: Boolean, val isBacklink: Boolean, val start: Int)
+        val inlineLinks = ArrayList<InlineLink>(4)
+        val linkStack = ArrayDeque<OpenLink>()
+
+        data class ListState(val tag: String, val ordered: Boolean, var nextNumber: Int, val step: Int)
+        val listStack = ArrayList<ListState>(4)
+
+        data class LiState(val depth: Int, var pendingMarker: String?)
+        val liStack = ArrayList<LiState>(4)
+
         data class TableRowState(
             val cells: MutableList<String> = ArrayList(8),
             var inCell: Boolean = false,
             val cellParts: MutableList<String> = ArrayList(4),
+            var hasHeaderCell: Boolean = false,
+            var hasDataCell: Boolean = false,
         )
         val tableRowStack = ArrayDeque<TableRowState>()
         var skipUntilCloseTag: String? = null
+
+        fun currentLang(): String? = contextStack.lastOrNull()?.lang
+        fun currentDir(): TextDirectionHint? = contextStack.lastOrNull()?.dir
 
         fun currentBlockType(): BlockType {
             for (k in blockStack.lastIndex downTo 0) {
@@ -237,6 +265,10 @@ object EpubStreamingParser {
             spans: List<InlineSpan> = emptyList(),
             imagePath: String? = null,
             isDecorativeImage: Boolean = false,
+            langSpans: List<InlineLanguageSpan> = emptyList(),
+            links: List<InlineLink> = emptyList(),
+            listDepth: Int = 0,
+            isTableHeader: Boolean = false,
         ) {
             val idx = blocks.size
             val primaryAnchor = bindAnchorsTo(idx)
@@ -249,6 +281,12 @@ object EpubStreamingParser {
                     imageEntryPath = imagePath,
                     anchorId = primaryAnchor,
                     isDecorativeImage = isDecorativeImage,
+                    lang = currentLang(),
+                    dir = currentDir(),
+                    langSpans = langSpans,
+                    links = links,
+                    listDepth = listDepth,
+                    isTableHeader = isTableHeader,
                 )
             )
         }
@@ -262,6 +300,23 @@ object EpubStreamingParser {
                 }
                 reopenedStyles.add(style)
             }
+            val reopenedLangs = ArrayList<OpenLangSpan>(inlineLangStack.size)
+            while (inlineLangStack.isNotEmpty()) {
+                val open = inlineLangStack.removeLast()
+                if (inlineBuf.length > open.start) {
+                    inlineLangSpans.add(InlineLanguageSpan(open.start, inlineBuf.length, open.lang, open.dir))
+                }
+                reopenedLangs.add(open)
+            }
+            val reopenedLinks = ArrayList<OpenLink>(linkStack.size)
+            while (linkStack.isNotEmpty()) {
+                val open = linkStack.removeLast()
+                if (inlineBuf.length > open.start) {
+                    inlineLinks.add(InlineLink(open.start, inlineBuf.length, open.href, open.isNoteRef, open.isBacklink))
+                }
+                reopenedLinks.add(open)
+            }
+
             val rawText = inlineBuf.toString()
             val leadTrim = rawText.indexOfFirst { !it.isWhitespace() }
             if (leadTrim >= 0) {
@@ -272,6 +327,16 @@ object EpubStreamingParser {
                     val e = (sp.end - leadTrim).coerceIn(0, trimmed.length)
                     if (e > s) InlineSpan(s, e, sp.style) else null
                 }
+                val adjustedLangSpans = inlineLangSpans.mapNotNull { sp ->
+                    val s = (sp.start - leadTrim).coerceIn(0, trimmed.length)
+                    val e = (sp.end - leadTrim).coerceIn(0, trimmed.length)
+                    if (e > s) InlineLanguageSpan(s, e, sp.lang, sp.dir) else null
+                }
+                val adjustedLinks = inlineLinks.mapNotNull { lk ->
+                    val s = (lk.start - leadTrim).coerceIn(0, trimmed.length)
+                    val e = (lk.end - leadTrim).coerceIn(0, trimmed.length)
+                    if (e > s) InlineLink(s, e, lk.href, lk.isNoteRef, lk.isBacklink) else null
+                }
                 val activeRow = tableRowStack.lastOrNull()
                 if (activeRow != null) {
                     if (activeRow.inCell) {
@@ -281,17 +346,52 @@ object EpubStreamingParser {
                     }
                 } else {
                     val bType = forceType ?: currentBlockType()
-                    val finalText = if (bType == BlockType.LIST_ITEM) "• $trimmed" else trimmed
-                    val finalSpans = if (bType == BlockType.LIST_ITEM) {
-                        adjustedSpans.map { it.copy(start = it.start + 2, end = it.end + 2) }
+                    var prefix = ""
+                    var depth = 0
+                    if (bType == BlockType.LIST_ITEM) {
+                        val activeLi = liStack.lastOrNull()
+                        depth = activeLi?.depth ?: 0
+                        val marker = activeLi?.pendingMarker
+                        if (marker != null) {
+                            prefix = marker
+                            activeLi.pendingMarker = null
+                        } else if (activeLi == null) {
+                            prefix = "• "
+                        }
+                    }
+                    val shift = prefix.length
+                    val finalText = if (shift > 0) "$prefix$trimmed" else trimmed
+                    val finalSpans = if (shift > 0) {
+                        adjustedSpans.map { it.copy(start = it.start + shift, end = it.end + shift) }
                     } else adjustedSpans
-                    emitBlock(bType, finalText, finalSpans)
+                    val finalLangSpans = if (shift > 0) {
+                        adjustedLangSpans.map { it.copy(start = it.start + shift, end = it.end + shift) }
+                    } else adjustedLangSpans
+                    val finalLinks = if (shift > 0) {
+                        adjustedLinks.map { it.copy(start = it.start + shift, end = it.end + shift) }
+                    } else adjustedLinks
+                    emitBlock(
+                        type = bType,
+                        text = finalText,
+                        spans = finalSpans,
+                        langSpans = finalLangSpans,
+                        links = finalLinks,
+                        listDepth = depth,
+                    )
                 }
             }
             inlineBuf.setLength(0)
             inlineSpans.clear()
+            inlineLangSpans.clear()
+            inlineLinks.clear()
             for (k in reopenedStyles.lastIndex downTo 0) {
                 spanStack.addLast(reopenedStyles[k] to 0)
+            }
+            for (k in reopenedLangs.lastIndex downTo 0) {
+                inlineLangStack.addLast(reopenedLangs[k].copy(start = 0))
+            }
+            for (k in reopenedLinks.lastIndex downTo 0) {
+                linkStack.addLast(reopenedLinks[k].copy(start = 0))
             }
         }
 
@@ -310,7 +410,11 @@ object EpubStreamingParser {
                 row.cellParts.clear()
             }
             if (row.cells.any { it.isNotEmpty() }) {
-                emitBlock(BlockType.TABLE_ROW, row.cells.joinToString("  |  "))
+                emitBlock(
+                    BlockType.TABLE_ROW,
+                    row.cells.joinToString("  |  "),
+                    isTableHeader = row.hasHeaderCell && !row.hasDataCell,
+                )
                 row.cells.clear()
             }
         }
@@ -319,7 +423,11 @@ object EpubStreamingParser {
             val row = tableRowStack.lastOrNull() ?: return
             finishCurrentCell(row)
             if (row.cells.any { it.isNotEmpty() }) {
-                emitBlock(BlockType.TABLE_ROW, row.cells.joinToString("  |  "))
+                emitBlock(
+                    BlockType.TABLE_ROW,
+                    row.cells.joinToString("  |  "),
+                    isTableHeader = row.hasHeaderCell && !row.hasDataCell,
+                )
             }
             tableRowStack.removeLast()
         }
@@ -344,7 +452,7 @@ object EpubStreamingParser {
             "h3", "h4", "h5", "h6" -> BlockType.HEADING_3
             "blockquote" -> BlockType.BLOCKQUOTE
             "li" -> BlockType.LIST_ITEM
-            "figcaption" -> BlockType.CAPTION
+            "figcaption", "caption" -> BlockType.CAPTION
             "aside" -> BlockType.FOOTNOTE
             "p", "div", "section", "article", "header", "footer", "main", "nav", "pre",
             "figure", "ul", "ol", "table", "tbody", "thead", "tfoot", "dl", "dt", "dd" ->
@@ -456,6 +564,9 @@ object EpubStreamingParser {
                 }
             }
 
+            val tagLang = if (!isClose && attrs.isNotEmpty()) extractLangAttr(attrs) else null
+            val tagDir = if (!isClose && attrs.isNotEmpty()) extractDirAttr(attrs) else null
+
             when (tagName) {
                 "br" -> {
                     if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
@@ -498,9 +609,16 @@ object EpubStreamingParser {
                             flushInlineText()
                         }
                         if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+                        if (!selfClose && (tagLang != null || tagDir != null)) {
+                            contextStack.add(ContextFrame(tagName, tagLang ?: currentLang(), tagDir ?: currentDir()))
+                        }
                         tableRowStack.addLast(TableRowState())
                     } else {
                         flushTableRow()
+                        val ctxIdx = contextStack.indexOfLast { it.tag == tagName }
+                        if (ctxIdx > 0) {
+                            while (contextStack.size > ctxIdx) contextStack.removeAt(contextStack.lastIndex)
+                        }
                     }
                     continue
                 }
@@ -510,6 +628,7 @@ object EpubStreamingParser {
                         if (row != null) {
                             if (row.inCell) finishCurrentCell(row) else flushInlineText()
                             if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+                            if (tagName == "th") row.hasHeaderCell = true else row.hasDataCell = true
                             row.inCell = true
                         } else {
                             flushInlineText()
@@ -537,11 +656,47 @@ object EpubStreamingParser {
                     if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
                     if (!selfClose) {
                         blockStack.add(tagName to blockType)
+                        if (tagLang != null || tagDir != null) {
+                            contextStack.add(ContextFrame(tagName, tagLang ?: currentLang(), tagDir ?: currentDir()))
+                        }
+                        when (tagName) {
+                            "ol" -> {
+                                val startNum = fastAttr(attrs, "start")?.trim()?.toIntOrNull() ?: 1
+                                val reversed = hasBooleanAttr(attrs, "reversed")
+                                listStack.add(ListState("ol", ordered = true, nextNumber = startNum, step = if (reversed) -1 else 1))
+                            }
+                            "ul" -> {
+                                listStack.add(ListState("ul", ordered = false, nextNumber = 0, step = 0))
+                            }
+                            "li" -> {
+                                val depth = (listStack.size - 1).coerceAtLeast(0)
+                                val parentList = listStack.lastOrNull()
+                                val marker = if (parentList != null && parentList.ordered) {
+                                    val explicitVal = fastAttr(attrs, "value")?.trim()?.toIntOrNull()
+                                    if (explicitVal != null) parentList.nextNumber = explicitVal
+                                    val num = parentList.nextNumber
+                                    parentList.nextNumber += parentList.step
+                                    "$num. "
+                                } else {
+                                    "• "
+                                }
+                                liStack.add(LiState(depth = depth, pendingMarker = marker))
+                            }
+                        }
                     }
                 } else {
                     flushInlineText()
                     if (tagName == "table" && tableRowStack.isNotEmpty()) {
                         flushTableRow()
+                    }
+                    when (tagName) {
+                        "li" -> if (liStack.isNotEmpty()) liStack.removeAt(liStack.lastIndex)
+                        "ol", "ul" -> {
+                            val listIdx = listStack.indexOfLast { it.tag == tagName }
+                            if (listIdx >= 0) {
+                                while (listStack.size > listIdx) listStack.removeAt(listStack.lastIndex)
+                            }
+                        }
                     }
                     val matchIdx = blockStack.indexOfLast { it.first == tagName }
                     if (matchIdx >= 0) {
@@ -549,11 +704,53 @@ object EpubStreamingParser {
                             blockStack.removeAt(blockStack.lastIndex)
                         }
                     }
+                    val ctxIdx = contextStack.indexOfLast { it.tag == tagName }
+                    if (ctxIdx > 0) {
+                        while (contextStack.size > ctxIdx) {
+                            contextStack.removeAt(contextStack.lastIndex)
+                        }
+                    }
                 }
                 continue
             }
 
             if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+
+            if (tagName == "a" && !selfClose) {
+                if (!isClose) {
+                    val href = fastAttr(attrs, "href")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+                    if (href != null) {
+                        val epubType = fastAttr(attrs, "epub:type").orEmpty()
+                        val role = fastAttr(attrs, "role").orEmpty()
+                        val isNoteRef = hasToken(epubType, "noteref") || role.equals("doc-noteref", ignoreCase = true)
+                        val isBacklink = hasToken(epubType, "backlink") ||
+                            role.equals("doc-backlink", ignoreCase = true) ||
+                            currentBlockType() == BlockType.FOOTNOTE
+                        linkStack.addLast(OpenLink(href, isNoteRef, isBacklink, inlineBuf.length))
+                    }
+                } else {
+                    if (linkStack.isNotEmpty()) {
+                        val open = linkStack.removeLast()
+                        if (inlineBuf.length > open.start) {
+                            inlineLinks.add(InlineLink(open.start, inlineBuf.length, open.href, open.isNoteRef, open.isBacklink))
+                        }
+                    }
+                }
+            }
+
+            if (!selfClose) {
+                if (!isClose && (tagLang != null || tagDir != null)) {
+                    inlineLangStack.addLast(OpenLangSpan(tagName, tagLang, tagDir, inlineBuf.length))
+                } else if (isClose) {
+                    val lIdx = inlineLangStack.indexOfLast { it.tag == tagName }
+                    if (lIdx >= 0) {
+                        val open = inlineLangStack.removeAt(lIdx)
+                        if (inlineBuf.length > open.start) {
+                            inlineLangSpans.add(InlineLanguageSpan(open.start, inlineBuf.length, open.lang, open.dir))
+                        }
+                    }
+                }
+            }
 
             val inlineStyle = mapInlineStyle(tagName)
             if (inlineStyle != null && !selfClose) {
@@ -577,7 +774,64 @@ object EpubStreamingParser {
         if (pendingAnchors.isNotEmpty() && blocks.isNotEmpty()) {
             bindAnchorsTo(blocks.lastIndex)
         }
-        return ParsedChapter(blocks, anchorToBlock)
+        return ParsedChapter(
+            blocks = blocks,
+            anchorToBlock = anchorToBlock,
+            documentLang = docLang,
+            documentDir = docDir,
+        )
+    }
+
+    private fun extractOpeningTagAttrs(html: String, tagName: String): String {
+        val openPrefix = "<$tagName"
+        var pos = 0
+        val len = html.length
+        while (pos < len) {
+            val idx = html.indexOf(openPrefix, pos, ignoreCase = true)
+            if (idx < 0) return ""
+            val after = idx + openPrefix.length
+            if (after < len && !html[after].isWhitespace() && html[after] != '>' && html[after] != '/') {
+                pos = after
+                continue
+            }
+            val gt = html.indexOf('>', after)
+            if (gt < 0) return ""
+            return html.substring(after, gt)
+        }
+        return ""
+    }
+
+    private fun extractLangAttr(attrs: String): String? {
+        if (attrs.isBlank()) return null
+        val raw = fastAttr(attrs, "xml:lang") ?: fastAttr(attrs, "lang") ?: return null
+        return decodeEntities(raw).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractDirAttr(attrs: String): TextDirectionHint? {
+        if (attrs.isBlank()) return null
+        return when (fastAttr(attrs, "dir")?.trim()?.lowercase()) {
+            "ltr" -> TextDirectionHint.LTR
+            "rtl" -> TextDirectionHint.RTL
+            "auto" -> TextDirectionHint.AUTO
+            else -> null
+        }
+    }
+
+    private fun hasBooleanAttr(attrs: String, name: String): Boolean {
+        if (attrs.isBlank()) return false
+        var pos = 0
+        val len = attrs.length
+        val nLen = name.length
+        while (pos < len) {
+            val idx = attrs.indexOf(name, pos, ignoreCase = true)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || attrs[idx - 1].isWhitespace()
+            val after = idx + nLen
+            val afterOk = after >= len || attrs[after].isWhitespace() || attrs[after] == '=' || attrs[after] == '/'
+            if (beforeOk && afterOk) return true
+            pos = after
+        }
+        return false
     }
 
     /**

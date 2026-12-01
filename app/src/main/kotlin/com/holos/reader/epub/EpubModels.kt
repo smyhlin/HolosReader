@@ -111,6 +111,27 @@ data class InlineSpan(
     val style: SpanStyle,
 )
 
+enum class TextDirectionHint {
+    LTR,
+    RTL,
+    AUTO,
+}
+
+data class InlineLanguageSpan(
+    val start: Int,
+    val end: Int,
+    val lang: String? = null,
+    val dir: TextDirectionHint? = null,
+)
+
+data class InlineLink(
+    val start: Int,
+    val end: Int,
+    val href: String,
+    val isNoteRef: Boolean = false,
+    val isBacklink: Boolean = false,
+)
+
 enum class BlockType {
     HEADING_1,
     HEADING_2,
@@ -133,6 +154,12 @@ data class ReaderBlock(
     val imageEntryPath: String? = null,
     val anchorId: String? = null,
     val isDecorativeImage: Boolean = false,
+    val lang: String? = null,
+    val dir: TextDirectionHint? = null,
+    val langSpans: List<InlineLanguageSpan> = emptyList(),
+    val links: List<InlineLink> = emptyList(),
+    val listDepth: Int = 0,
+    val isTableHeader: Boolean = false,
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
@@ -154,4 +181,6 @@ data class ParsedChapter(
     val blocks: List<ReaderBlock>,
     val anchorToBlock: Map<String, Int> = emptyMap(),
     val missingResource: Boolean = false,
+    val documentLang: String? = null,
+    val documentDir: TextDirectionHint? = null,
 )
