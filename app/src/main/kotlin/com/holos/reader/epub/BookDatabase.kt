@@ -230,9 +230,18 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun relinkBookFile(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): BookRecord {
-        val staged = File.createTempFile("relink-", ".part", booksDir)
+        val stagedRaw = File.createTempFile("relink-raw-", ".part", booksDir)
+        val stagedPackaged = File.createTempFile("relink-pkg-", ".part", booksDir)
         try {
-            val sha256 = copyUriBoundedWithSha256(uri, staged)
+            val rawSha256 = copyUriBoundedWithSha256(uri, stagedRaw)
+            val prepared = BookImportRegistry.prepareStagedFile(
+                stagedRawFile = stagedRaw,
+                rawSha256 = rawSha256,
+                displayName = uri.lastPathSegment,
+                packagedEpubTarget = stagedPackaged,
+            )
+            val staged = prepared.epubFile
+            val sha256 = prepared.contentSha256
             return synchronized(importIndexLock) {
                 val existing = getBook(bookId) ?: throw IllegalArgumentException("Книгу не знайдено")
                 check(isDetached(existing)) { "Файл книги вже доступний" }
@@ -243,13 +252,13 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     }
                 }
                 val meta = EpubStreamingParser.parsePackage(staged)
-                require(meta.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
+                require(meta.spine.isNotEmpty()) { "Книга не містить жодного розділу" }
                 if (originalHash.isNullOrBlank()) {
                     require(meta.spine.map { it.href } == getAllSpineHrefs(bookId)) {
-                        "Шляхи та порядок розділів EPUB не збігаються зі збереженою книгою (spine mismatch)"
+                        "Шляхи та порядок розділів не збігаються зі збереженою книгою (spine mismatch)"
                     }
                     require(confirmedLegacy) {
-                        "Для книги без SHA-256 підтвердьте, що вибрали оригінальний EPUB (confirmation required)"
+                        "Для книги без SHA-256 підтвердьте, що вибрали оригінальний файл (confirmation required)"
                     }
                 }
                 checkImportCancelled()
@@ -283,7 +292,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 restoreMissingCover(existing.copy(contentSha256 = sha256), dest, meta)
             }
         } finally {
-            staged.delete()
+            stagedRaw.delete()
+            stagedPackaged.delete()
         }
     }
 
@@ -396,14 +406,33 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private fun stageImport(displayName: String?, copy: (File) -> String): ImportedBook {
         val id = UUID.randomUUID().toString().substring(0, 12)
         val safeName = "$id.epub"
-        val stagedFile = File(booksDir, "$safeName.part")
-        val sha256 = try {
-            copy(stagedFile)
+        val stagedRaw = File(booksDir, "$id.raw.part")
+        val stagedPackaged = File(booksDir, "$safeName.part")
+        val rawSha256 = try {
+            copy(stagedRaw)
         } catch (t: Throwable) {
-            stagedFile.delete()
+            stagedRaw.delete()
             throw t
         }
-        return indexLocalEpubFile(id, safeName, stagedFile, displayName, sha256)
+        val prepared = try {
+            checkImportCancelled()
+            BookImportRegistry.prepareStagedFile(
+                stagedRawFile = stagedRaw,
+                rawSha256 = rawSha256,
+                displayName = displayName,
+                packagedEpubTarget = stagedPackaged,
+            )
+        } catch (t: Throwable) {
+            stagedRaw.delete()
+            stagedPackaged.delete()
+            throw t
+        }
+        if (prepared.ownsEpubFile) {
+            stagedRaw.delete()
+        } else {
+            stagedPackaged.delete()
+        }
+        return indexLocalEpubFile(id, safeName, prepared.epubFile, displayName, prepared.contentSha256)
     }
 
     /**
@@ -446,7 +475,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     } catch (error: Exception) {
                         result.recordFailure(name, error)
                     }
-                } else if (name.endsWith(".epub", ignoreCase = true) || mime == "application/epub+zip") {
+                } else if (BookImportRegistry.isSupportedFolderImportFile(name, mime)) {
                     val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                     onProgress(result.processed, name)
                     importBatchFile(fileUri, name, result)
@@ -674,7 +703,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return try {
             checkImportCancelled()
             coverName = storeCover(id, stagedFile, meta.coverEntryPath)
-            val fallbackTitle = displayName?.removeSuffix(".epub")?.takeIf { it.isNotBlank() }
+            val fallbackTitle = BookImportRegistry.stripKnownExtension(displayName)?.takeIf { it.isNotBlank() }
             val resolvedTitle = meta.title.ifBlank { fallbackTitle ?: "Без назви" }
 
             val record = BookRecord(
