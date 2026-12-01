@@ -533,6 +533,53 @@ internal class ReaderApiV1(
         }
     }
 
+    /**
+     * Downloads the optional `chapter.wav.timing.v1.json` sidecar for a completed chapter.
+     * Returns `true` when the sidecar was fetched and its length and SHA-256 matched, or `false`
+     * when the server returned 404 (backward-compatible fallback for older servers).
+     */
+    fun downloadOptionalTimingSidecar(
+        job: ReaderChapterJob,
+        sidecarName: String,
+        target: File,
+        cancel: ReaderRequestCancellation,
+    ): Boolean {
+        val maxBytes = 2L * 1024L * 1024L
+        return request(
+            "${job.path}/chapters/${job.chapterIndex}/$sidecarName",
+            "application/json",
+            null,
+            cancel,
+            allowMissing = true,
+        ) { connection, input ->
+            if (connection.responseCode == 404) return@request false
+            val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
+            val expectedHash = connection.getHeaderField("X-Holos-Content-SHA256")
+            validJob(length != null && length in 1..maxBytes &&
+                expectedHash != null && expectedHash.length == 64 && expectedHash.all { it in '0'..'9' || it in 'a'..'f' } &&
+                connection.getHeaderField("Content-Encoding").let { it == null || it.equals("identity", ignoreCase = true) })
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(16 * 1024)
+            var received = 0L
+            FileOutputStream(target).use { output ->
+                while (true) {
+                    cancel.check()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    received += count
+                    validJob(received <= checkNotNull(length))
+                    output.write(buffer, 0, count)
+                    digest.update(buffer, 0, count)
+                }
+                if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                validJob(digest.digest().readerHex() == expectedHash)
+                cancel.check()
+                output.fd.sync()
+            }
+            true
+        }
+    }
+
     fun release(job: ReaderChapterJob) {
         request(
             job.path, "application/json", null, ReaderRequestCancellation(),

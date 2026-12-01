@@ -13,6 +13,7 @@ import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
+import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
@@ -126,10 +127,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerDialogInstrumentedTests.preservesSavedNarrationAcrossEditorTransitions(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange",
-        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
+        ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext)         } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
-        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) }
+        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
+            TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
+            "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext) } + Case(
+            TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
+            "oldServer404SidecarFallsBackCleanlyOnDevice",
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",

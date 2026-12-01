@@ -4,6 +4,7 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.tts.NarrationPlan
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.OfflineStorageManager
+import com.holos.reader.tts.OfflineTimingSidecar
 import com.holos.reader.tts.TtsDiagnostics
 import java.io.File
 import java.io.IOException
@@ -70,6 +71,7 @@ internal class ReaderChapterJob(
     val recipe get() = flashSr?.offlineRecipe ?: adaptivePlan?.offlineRecipe ?: offline.voice.recipe
     val outputSampleRate get() = if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.offlineRate ?: offline.voice.sampleRate
     val blockIds = blocks.map { it.index }
+    val preparedBlockTexts: Map<Int, String>
     val body: ByteArray
     val requestSha256: String
     val voicePlanSha256: String?
@@ -99,6 +101,7 @@ internal class ReaderChapterJob(
             }
         }
         voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
+        val preparedTexts = HashMap<Int, String>(blocks.size)
         body = buildString {
             val mode = buildString {
                 if (adaptiveBlocks != null) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
@@ -111,7 +114,9 @@ internal class ReaderChapterJob(
                 if (i != 0) append(',')
                 append("""{"id":${block.index},""")
                 if (adaptiveBlocks != null) {
-                    adaptiveBlocks[i].second.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",") {
+                    val segs = adaptiveBlocks[i].second
+                    preparedTexts[block.index] = segs.joinToString(" ") { it.text }
+                    segs.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",") {
                         """{"text":${readerJsonQuote(it.text)},"voice":${readerJsonQuote(it.voice)},"recipe":${readerJsonQuote(it.recipe)}}"""
                     }
                 } else {
@@ -119,6 +124,7 @@ internal class ReaderChapterJob(
                         ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
                     if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                     if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                    preparedTexts[block.index] = segments.joinToString(" ")
                     if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
                     else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
                 }
@@ -128,6 +134,7 @@ internal class ReaderChapterJob(
             }
             append("]}]}")
         }.toByteArray(Charsets.UTF_8)
+        preparedBlockTexts = preparedTexts
         if (body.size > offline.maxRequestBytes) reject(ReaderSaveProblem.BYTE_LIMIT, offline.maxRequestBytes)
         requestSha256 = sha256(body)
     }
@@ -211,7 +218,13 @@ internal class ReaderChapterCache(
             ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
     }
 
-    fun publish(stagedWav: File, job: ReaderChapterJob, onValidated: () -> Unit = {}, checkActive: () -> Unit): File {
+    fun publish(
+        stagedWav: File,
+        job: ReaderChapterJob,
+        stagedRawTimingSidecar: File? = null,
+        onValidated: () -> Unit = {},
+        checkActive: () -> Unit,
+    ): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
             job.adaptivePlan == adaptivePlan && job.flashSr == flashSr && job.emotionPacing == emotionPacing)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
@@ -223,13 +236,33 @@ internal class ReaderChapterCache(
             val next = validated.entries.getOrNull(i + 1)?.startSample ?: validated.totalSamples
             require(next - entry.startSample - entry.speechSamples in pauseFrames)
         }
-        onValidated()
         // A fresh path leaves the previous ready generation intact through any interruption.
         val generation = sha256((job.recipe + ":" + job.requestSha256 + ":" + job.id).toByteArray(Charsets.UTF_8)).take(40)
+        // Optional versioned timing sidecar: validate & project to utf16_original; discard cleanly on any mismatch.
+        val stagedSidecar = OfflineAudioCache.timingSidecarFileFor(stagedWav)
+        var hasValidSidecar = false
+        if (stagedRawTimingSidecar != null && stagedRawTimingSidecar.isFile) {
+            val rawJson = runCatching { stagedRawTimingSidecar.readText(Charsets.UTF_8) }.getOrNull()
+            val projected = rawJson?.let {
+                OfflineTimingSidecar.parseAndProjectForSave(
+                    rawJson = it,
+                    validated = validated,
+                    blocks = spoken,
+                    preparedBlockTexts = job.preparedBlockTexts,
+                    expectedGeneration = generation,
+                )
+            }
+            if (projected != null) {
+                stagedSidecar.writeText(OfflineTimingSidecar.serialize(projected), Charsets.UTF_8)
+                hasValidSidecar = true
+            }
+        }
+        onValidated()
         val target = File(directory, "$prefix$generation.wav")
         val lease = OfflineStorageManager.acquireWrite(target) ?: error("Audio cache is in use")
         lease.use {
             val targetIndex = OfflineAudioCache.indexFileFor(target)
+            val targetSidecar = OfflineAudioCache.timingSidecarFileFor(target)
             val targetReady = OfflineAudioCache.readyFileFor(target)
             check(!target.exists() && !targetIndex.exists() && !targetReady.exists())
             var published = false
@@ -237,12 +270,16 @@ internal class ReaderChapterCache(
                 checkActive()
                 check(stagedWav.renameTo(target))
                 check(OfflineAudioCache.indexFileFor(stagedWav).renameTo(targetIndex))
+                if (hasValidSidecar) {
+                    check(stagedSidecar.renameTo(targetSidecar))
+                }
                 checkActive()
                 check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
                 published = true
             } finally {
                 if (!published) {
                     targetReady.delete()
+                    targetSidecar.delete()
                     targetIndex.delete()
                     target.delete()
                 }
@@ -359,6 +396,25 @@ internal class ReaderChapterRender(
                     api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
                 }
             }
+            // Optional timing sidecar: fetch if advertised; 404 or sidecar error never fails Save Audio.
+            val advertisedSidecar = (if (cache.flashSr != null) capabilities.flashSrOfflineVoice?.timing?.sidecar else null)
+                ?: offline.voice.timing.sidecar
+            var stagedRawTimingSidecar: File? = null
+            if (advertisedSidecar != null) {
+                checkActive()
+                val rawSidecarFile = File(directory, "chapter.wav.timing.v1.json.raw")
+                val downloaded = try {
+                    retryTransient(cancel) {
+                        api.downloadOptionalTimingSidecar(job, advertisedSidecar, rawSidecarFile, cancel)
+                    }
+                } catch (_: ReaderApiException) {
+                    rawSidecarFile.delete()
+                    false
+                }
+                if (downloaded && rawSidecarFile.isFile) {
+                    stagedRawTimingSidecar = rawSidecarFile
+                }
+            }
             enter(ReaderSaveStage.VALIDATE)
             val stagedWav = File(directory, ReaderChapterArtifact.WAV.nameOnServer)
             if (job.audioFormat == LiveAudioFormat.OGG_OPUS) {
@@ -371,6 +427,7 @@ internal class ReaderChapterRender(
             }
             return cache.publish(
                 stagedWav, job,
+                stagedRawTimingSidecar = stagedRawTimingSidecar,
                 onValidated = { enter(ReaderSaveStage.PUBLISH) }, checkActive = ::checkActive,
             ).also { trace(ReaderSaveOutcome.READY) }
         } catch (cancelled: InterruptedIOException) {

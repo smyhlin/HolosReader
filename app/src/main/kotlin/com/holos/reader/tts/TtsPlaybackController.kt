@@ -954,7 +954,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         val wavFile = validated.wavFile
         val index = validated.entries
         val sampleRate = validated.sampleRate
-        val chapterTiming = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks)
+        val expectedGeneration = OfflineTimingSidecar.extractRemoteGenerationFromFilename(validated.wavFile)
+        val chapterTiming = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks, expectedGeneration)
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         for (entry in index) {
@@ -1212,10 +1213,16 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 val resolved = PlaybackTimingResolver.resolveAtBlockElapsed(timedTrack, cm.blockIndex, elapsed)
                                 val ws = resolved.wordStart ?: -1
                                 val we = resolved.wordEnd ?: -1
-                                if (ws >= 0 && we > ws && (ws != lastWordStart || we != lastWordEnd)) {
-                                    lastWordStart = ws
-                                    lastWordEnd = we
-                                    listener?.onActiveWordChanged(cm.blockIndex, ws, we)
+                                if (ws >= 0 && we > ws) {
+                                    if (ws != lastWordStart || we != lastWordEnd) {
+                                        lastWordStart = ws
+                                        lastWordEnd = we
+                                        listener?.onActiveWordChanged(cm.blockIndex, ws, we)
+                                    }
+                                } else if (lastWordStart >= 0 || lastWordEnd >= 0) {
+                                    lastWordStart = -1
+                                    lastWordEnd = -1
+                                    listener?.onActiveWordChanged(cm.blockIndex, -1, -1)
                                 }
                             } else if (currentTimeline.isNotEmpty()) {
                                 val estFrames = ((cm.text.length / (14.5f * speed)) * sampleRate).toLong()
