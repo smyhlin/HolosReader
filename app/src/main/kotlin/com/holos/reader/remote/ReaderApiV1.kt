@@ -3,6 +3,7 @@ package com.holos.reader.remote
 import android.content.Context
 import android.media.MediaCodec
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.holos.reader.util.BoundedJson
 import com.holos.reader.tts.TimingCapability
 import java.io.ByteArrayOutputStream
@@ -127,10 +128,12 @@ internal class ReaderApiV1(
         }
     }
 
-    internal fun isMeteredNetwork(): Boolean = defaultIsMeteredNetwork(context)
+    internal fun networkCost(): NetworkCost = defaultNetworkCost(context)
+
+    internal fun isMeteredNetwork(): Boolean = networkCost() != NetworkCost.UNMETERED_WIFI
 
     internal fun defaultTransportPolicy(): LiveTransportPolicy =
-        context?.let { ReaderServerSettings(it).liveTransportPolicy() } ?: LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM
+        context?.let { ReaderServerSettings(it).liveTransportPolicy() } ?: LiveTransportPolicy.AUTOMATIC
 
     internal fun createOpusDecoderInstance(): MediaCodec = createOpusDecoder()
 
@@ -155,9 +158,12 @@ internal class ReaderApiV1(
         contextualSegments: List<PreparedStressOutputSegment>? = null,
         emotionPacing: ReaderEmotionProfile? = null,
         onPacedPause: (Int) -> Unit = {},
-        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM,
-        isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
+        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        isMeteredNetwork: (() -> Boolean)? = null,
+        networkCost: () -> NetworkCost = { defaultNetworkCost(context) },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
+        allowMeteredPcmFallback: Boolean = false,
+        onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         onRoleSwitchPause: (() -> Unit)? = null,
         onPcm: (FloatArray) -> Unit,
@@ -201,6 +207,13 @@ internal class ReaderApiV1(
             }
             coalesced.add(segment to voice)
         }
+        val liveNetworkCost: () -> NetworkCost = if (isMeteredNetwork != null) {
+            { if (isMeteredNetwork()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+        } else {
+            networkCost
+        }
+        // Snapshot network cost once per passage/block boundary so mid-block playback never oscillates codecs.
+        val blockNetworkCost = liveNetworkCost()
         var emittedOpusInBlock = false
         for ((idx, item) in coalesced.withIndex()) {
             val (segment, voice) = item
@@ -214,9 +227,12 @@ internal class ReaderApiV1(
             val usedOpus = stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
-                isMeteredNetwork = isMeteredNetwork,
+                blockNetworkCost = blockNetworkCost,
+                liveNetworkCost = liveNetworkCost,
                 deviceHasOpusDecoder = deviceHasOpusDecoder,
                 allowPcmFallback = !emittedOpusInBlock,
+                allowMeteredPcmFallback = allowMeteredPcmFallback,
+                onEffectiveTransport = onEffectiveTransport,
                 onTransportStats = onTransportStats)
             if (usedOpus) emittedOpusInBlock = true
         }
@@ -275,35 +291,53 @@ internal class ReaderApiV1(
         voice: ReaderVoice,
         adaptive: Boolean,
         flash: Boolean = false,
-        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM,
-        isMeteredNetwork: () -> Boolean = { defaultIsMeteredNetwork(context) },
+        liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        blockNetworkCost: NetworkCost = defaultNetworkCost(context),
+        liveNetworkCost: () -> NetworkCost = { blockNetworkCost },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
         allowPcmFallback: Boolean = true,
+        allowMeteredPcmFallback: Boolean = false,
+        onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
     ): Boolean {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
         val serverSupportsOpus = voice.supportsOggOpus &&
             (voice.sampleRate == 24000 || voice.sampleRate == 48000)
-        val metered = isMeteredNetwork()
         val decision = ReaderOpusNegotiator.chooseLiveFormat(
             policy = liveTransportPolicy,
             serverSupportsOpus = serverSupportsOpus,
             deviceHasOpusDecoder = deviceHasOpusDecoder(),
-            isMeteredNetwork = metered,
+            networkCost = blockNetworkCost,
+            allowMeteredPcmFallback = allowMeteredPcmFallback,
         )
-        val selectedFormat = when (decision) {
+        val selected = when (decision) {
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-            is LiveFormatDecision.Selected -> decision.format
+            is LiveFormatDecision.Selected -> decision
         }
-        if (selectedFormat == LiveAudioFormat.OGG_OPUS) {
+        var pcmFellBack = selected.fellBackToPcm
+        var pcmApprovedMeteredFallback = selected.userApprovedMeteredFallback
+        if (selected.format == LiveAudioFormat.OGG_OPUS) {
             var emittedFrames = 0L
             var postStartRetries = 0
+            var reportedOpusTransport = false
+            val opusTransport = EffectiveLiveTransport(
+                format = LiveAudioFormat.OGG_OPUS,
+                sampleRate = voice.sampleRate,
+                bitrateBps = voice.opusProfile?.bitrateBps ?: ReaderOpusProfile().bitrateBps,
+                policy = liveTransportPolicy,
+                networkCost = blockNetworkCost,
+                fellBackToPcm = false,
+            )
             while (true) {
                 cancel.check()
                 val skipFrames = emittedFrames
                 var skippedInAttempt = 0L
                 val filteringOnPcm: (FloatArray) -> Unit = { chunk ->
+                    if (!reportedOpusTransport) {
+                        reportedOpusTransport = true
+                        onEffectiveTransport?.invoke(opusTransport)
+                    }
                     if (skippedInAttempt >= skipFrames) {
                         emittedFrames += chunk.size
                         onPcm(chunk)
@@ -333,7 +367,7 @@ internal class ReaderApiV1(
                     val isPostStart = emittedFrames > 0L || e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED
                     if (isPostStart) {
                         // Post-start fault: never fall back to uncompressed PCM (guarantees zero PCM
-                        // retries on metered FORCE_OPUS_DATA_SAVER and prevents mid-block codec mixing).
+                        // retries on metered DATA_SAVER and prevents mid-block codec mixing).
                         // Perform at most one bounded Opus-only retry, skipping already-emitted frames
                         // so speech is neither duplicated nor skipped.
                         val retryable = e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED ||
@@ -346,15 +380,19 @@ internal class ReaderApiV1(
                         else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
                     }
                     // Fail-before-audio (emittedFrames == 0L):
-                    val meteredNow = metered || isMeteredNetwork()
+                    val meteredNow = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
+                        liveNetworkCost() != NetworkCost.UNMETERED_WIFI
                     val blockedByDataSaver = e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        liveTransportPolicy == LiveTransportPolicy.FORCE_OPUS_DATA_SAVER && meteredNow
+                        liveTransportPolicy == LiveTransportPolicy.DATA_SAVER && meteredNow && !allowMeteredPcmFallback
                     if (blockedByDataSaver) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
                     }
                     val canFallback = allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        (liveTransportPolicy != LiveTransportPolicy.FORCE_OPUS_DATA_SAVER || !meteredNow)
+                        (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER || !meteredNow || allowMeteredPcmFallback)
                     if (canFallback) {
+                        pcmFellBack = true
+                        pcmApprovedMeteredFallback = liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+                            meteredNow && allowMeteredPcmFallback
                         break
                     }
                     throw if (!allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE) {
@@ -365,8 +403,25 @@ internal class ReaderApiV1(
                 }
             }
         }
+        val pcmTransport = EffectiveLiveTransport(
+            format = LiveAudioFormat.PCM_S16LE,
+            sampleRate = voice.sampleRate,
+            bitrateBps = null,
+            policy = liveTransportPolicy,
+            networkCost = blockNetworkCost,
+            fellBackToPcm = pcmFellBack,
+            userApprovedMeteredFallback = pcmApprovedMeteredFallback,
+        )
+        var reportedPcmTransport = false
         streamWithFormat(
-            capabilities, text, speed, cancel, maySendText, onPcm,
+            capabilities, text, speed, cancel, maySendText,
+            onPcm = { chunk ->
+                if (!reportedPcmTransport) {
+                    reportedPcmTransport = true
+                    onEffectiveTransport?.invoke(pcmTransport)
+                }
+                onPcm(chunk)
+            },
             voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
             onTransportStats = onTransportStats,
         )
@@ -831,9 +886,26 @@ internal class ReaderApiV1(
         )
     }
 
-    private fun defaultIsMeteredNetwork(ctx: Context?): Boolean {
-        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
+    private fun defaultNetworkCost(ctx: Context?): NetworkCost {
+        ReaderNetworkCostProvider.override?.let { return it() }
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return NetworkCost.UNKNOWN
+        return runCatching {
+            val active = cm.activeNetwork ?: return@runCatching NetworkCost.UNKNOWN
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching NetworkCost.UNKNOWN
+            if (cm.isActiveNetworkMetered ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            ) {
+                NetworkCost.METERED
+            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) {
+                NetworkCost.UNMETERED_WIFI
+            } else {
+                NetworkCost.UNKNOWN
+            }
+        }.getOrDefault(NetworkCost.UNKNOWN)
     }
 
     private fun readAdaptiveCatalog(value: Map<*, *>, nested: Boolean = false): ReaderAdaptiveCatalog {

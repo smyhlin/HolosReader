@@ -14,6 +14,13 @@ import android.widget.TextView
  */
 class HighlightTextView(context: Context) : TextView(context) {
     data class AnnotationSpanHighlight(val start: Int, val end: Int, val colorArgb: Int)
+    private var dialogueHighlights: List<AnnotationSpanHighlight> = emptyList()
+    private val dialoguePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    fun setDialogueHighlights(items: List<AnnotationSpanHighlight>) {
+        if (dialogueHighlights != items) { dialogueHighlights = items; invalidate() }
+    }
+    fun currentDialogueHighlights(): List<AnnotationSpanHighlight> = dialogueHighlights
+
     private var annotationHighlights: List<AnnotationSpanHighlight> = emptyList()
     private val annotationPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     fun setAnnotationHighlights(items: List<AnnotationSpanHighlight>) {
@@ -34,6 +41,10 @@ class HighlightTextView(context: Context) : TextView(context) {
     private val paraBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val paraBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val wordPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val wordStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * dp
+    }
     private val rect = RectF()
 
     fun setParagraphHighlight(active: Boolean, cardColor: Int = 0, accentBarColor: Int = 0) {
@@ -84,6 +95,30 @@ class HighlightTextView(context: Context) : TextView(context) {
 
         val annLyt = layout
         val annTxtLen = text?.length ?: 0
+        if (annLyt != null && dialogueHighlights.isNotEmpty() && annTxtLen > 0) {
+            val padL = totalPaddingLeft.toFloat(); val padT = totalPaddingTop.toFloat()
+            val hPad = 2.5f * dp
+            for (dlg in dialogueHighlights) {
+                val st = dlg.start.coerceIn(0, annTxtLen); val en = dlg.end.coerceIn(st, annTxtLen)
+                if (en <= st) continue
+                dialoguePaint.color = dlg.colorArgb
+                val sl = annLyt.getLineForOffset(st); val el = annLyt.getLineForOffset((en - 1).coerceAtLeast(st))
+                for (line in sl..el) {
+                    val ls = if (line == sl) st else annLyt.getLineStart(line)
+                    val le = if (line == el) en else annLyt.getLineEnd(line)
+                    if (le <= ls) continue
+                    val x1 = padL + annLyt.getPrimaryHorizontal(ls)
+                    val x2 = if (line == el && le < annLyt.getLineEnd(line)) padL + annLyt.getPrimaryHorizontal(le) else padL + annLyt.getLineRight(line)
+                    rect.set(
+                        (minOf(x1, x2) - hPad).coerceAtLeast(0f),
+                        padT + annLyt.getLineTop(line) + dp,
+                        (maxOf(x1, x2) + hPad).coerceAtMost(width.toFloat()),
+                        padT + annLyt.getLineBaseline(line) + 3.2f * dp,
+                    )
+                    canvas.drawRoundRect(rect, 5f * dp, 5f * dp, dialoguePaint)
+                }
+            }
+        }
         if (annLyt != null && annotationHighlights.isNotEmpty() && annTxtLen > 0) {
             val padL = totalPaddingLeft.toFloat(); val padT = totalPaddingTop.toFloat()
             for (ann in annotationHighlights) {
@@ -137,12 +172,22 @@ class HighlightTextView(context: Context) : TextView(context) {
                     rect.set(left + hPad * 0.5f, bottom - barH, right - hPad * 0.5f, bottom)
                     canvas.drawRoundRect(rect, barH / 2f, barH / 2f, wordPaint)
                 } else {
-                    // Default: silky rounded pastel pill capsule (12% -> 28% alpha)
-                    val pAlpha = (24 + (48 * wordAlpha)).toInt().coerceIn(20, 76)
+                    // Default: silky rounded pastel pill capsule; boost contrast & add crisp outline when overlapping dialogue spans
+                    val overlapsDialogue = dialogueHighlights.any { it.start < wordEnd && it.end > wordStart }
+                    val pAlpha = if (overlapsDialogue) {
+                        (56 + (56 * wordAlpha)).toInt().coerceIn(52, 118)
+                    } else {
+                        (24 + (48 * wordAlpha)).toInt().coerceIn(20, 76)
+                    }
                     wordPaint.color = (pAlpha shl 24) or (wordHighlightColor and 0x00FFFFFF)
                     val pillR = 6f * dp
                     rect.set(left.coerceAtLeast(0f), top, right.coerceAtMost(width.toFloat()), bottom)
                     canvas.drawRoundRect(rect, pillR, pillR, wordPaint)
+                    if (overlapsDialogue) {
+                        val sAlpha = (140 + (80 * wordAlpha)).toInt().coerceIn(130, 225)
+                        wordStrokePaint.color = (sAlpha shl 24) or (wordHighlightColor and 0x00FFFFFF)
+                        canvas.drawRoundRect(rect, pillR, pillR, wordStrokePaint)
+                    }
                 }
             }
         }

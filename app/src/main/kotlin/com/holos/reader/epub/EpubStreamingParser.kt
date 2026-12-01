@@ -47,20 +47,70 @@ object EpubStreamingParser {
             val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
             val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
 
-            // Parse EPUB 3 <meta refines="#id" property="...">value</meta> and unrefined collection metadata
+            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collections, and EPUB Accessibility 1.1 metadata (#209)
             val refinesById = HashMap<String, MutableMap<String, String>>()
             val collections = ArrayList<String>()
-            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
-                val prop = fastAttr(attrs, "property")?.trim()?.lowercase() ?: return@scanTagElements
-                val value = bodyText.takeIf { it.isNotEmpty() } ?: return@scanTagElements
-                val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
-                if (refines != null) {
-                    val map = refinesById.getOrPut(refines) { HashMap() }
-                    map.putIfAbsent(prop, value)
-                } else if (prop == "belongs-to-collection") {
-                    collections.add(value)
+            val accessModes = ArrayList<String>()
+            val accessModeSufficient = ArrayList<String>()
+            val accessibilityFeatures = ArrayList<String>()
+            val accessibilityHazards = ArrayList<String>()
+            val accessibilitySummaries = ArrayList<String>()
+            val conformsTo = ArrayList<String>()
+            val certifiedBy = ArrayList<String>()
+            fun addUnique(target: MutableList<String>, raw: String) {
+                val clean = decodeEntities(raw).trim()
+                if (clean.isNotEmpty() && target.none { it.equals(clean, ignoreCase = true) }) {
+                    target.add(clean)
                 }
             }
+            fun recordA11yProperty(propLower: String, rawValue: String) {
+                when (propLower) {
+                    "schema:accessmode", "accessmode" -> addUnique(accessModes, rawValue)
+                    "schema:accessmodesufficient", "accessmodesufficient" -> addUnique(accessModeSufficient, rawValue)
+                    "schema:accessibilityfeature", "accessibilityfeature" -> addUnique(accessibilityFeatures, rawValue)
+                    "schema:accessibilityhazard", "accessibilityhazard" -> addUnique(accessibilityHazards, rawValue)
+                    "schema:accessibilitysummary", "accessibilitysummary" -> addUnique(accessibilitySummaries, rawValue)
+                    "dcterms:conformsto", "conformsto" -> addUnique(conformsTo, rawValue)
+                    "a11y:certifiedby", "certifiedby" -> addUnique(certifiedBy, rawValue)
+                }
+            }
+            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
+                val prop = fastAttr(attrs, "property")?.trim()?.lowercase()
+                val value = bodyText.takeIf { it.isNotEmpty() }
+                if (prop != null && value != null) {
+                    val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
+                    if (refines != null) {
+                        val map = refinesById.getOrPut(refines) { HashMap() }
+                        map.putIfAbsent(prop, value)
+                    } else if (prop == "belongs-to-collection") {
+                        collections.add(value)
+                    } else {
+                        recordA11yProperty(prop, value)
+                    }
+                }
+            }
+            // Also accept EPUB 2 / legacy self-closing <meta name="schema:..." content="..."/> and <link rel="dcterms:conformsTo" href="..."/>
+            scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
+                val name = fastAttr(attrs, "name")?.trim()?.lowercase() ?: return@scanTags
+                val content = fastAttr(attrs, "content")?.trim()?.takeIf { it.isNotEmpty() } ?: return@scanTags
+                recordA11yProperty(name, content)
+            }
+            scanTags(metaChunk, 0, metaChunk.length, "link") { attrs ->
+                val rel = fastAttr(attrs, "rel")?.trim()?.lowercase() ?: return@scanTags
+                val href = fastAttr(attrs, "href")?.trim()?.takeIf { it.isNotEmpty() } ?: return@scanTags
+                if (hasToken(rel, "dcterms:conformsto") || hasToken(rel, "conformsto")) {
+                    addUnique(conformsTo, href)
+                }
+            }
+            val publicationAccessibility = PublicationAccessibilityMetadata(
+                accessModes = accessModes,
+                accessModeSufficient = accessModeSufficient,
+                accessibilityFeatures = accessibilityFeatures,
+                accessibilityHazards = accessibilityHazards,
+                accessibilitySummary = accessibilitySummaries.joinToString("\n\n").takeIf { it.isNotBlank() },
+                conformsTo = conformsTo,
+                certifiedBy = certifiedBy,
+            )
 
             // Titles (prefer EPUB 3 title-type="main", preserve alternate titles)
             val titleEntries = extractAllTaggedValues(metaChunk, "dc:title").ifEmpty {
@@ -254,6 +304,7 @@ object EpubStreamingParser {
                     hasEncryptionXml = encryptionXml != null,
                     drmProtectedEntries = drmEntries,
                 ),
+                accessibility = publicationAccessibility,
             )
         }
     }

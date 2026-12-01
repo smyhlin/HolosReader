@@ -30,7 +30,7 @@ object AnnotationsDialog {
         initialColorHex: String = AnnotationColor.YELLOW.hex, initialNote: String = "",
         isEditing: Boolean = false, onSave: (String, String) -> Unit, onDelete: (() -> Unit)? = null,
     ) {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
@@ -87,7 +87,7 @@ object AnnotationsDialog {
         onExportMarkdown: () -> Unit, onExportJson: () -> Unit,
         unresolvedIds: Set<Long> = emptySet(),
     ) {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)

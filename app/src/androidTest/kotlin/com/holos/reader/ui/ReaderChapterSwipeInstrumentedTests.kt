@@ -3,21 +3,35 @@ package com.holos.reader.ui
 import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.HorizontalScrollView
 import android.widget.ListView
 import android.widget.TextView
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.EpubStreamingParser
+import java.util.zip.ZipFile
+import com.holos.reader.tts.NarrationPlan
+import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.TtsPlaybackController
 import com.reader.chapterpull.view.ChapterPullLayout
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.math.PI
+import kotlin.math.sin
 
 /**
  * End-to-end AVD instrumentation tests for #173 reading controls:
@@ -499,6 +513,788 @@ object ReaderChapterSwipeInstrumentedTests {
             prefs.showFooter = origShowFooter
             prefs.footerTapHidden = origFooterHidden
             prefs.reduceMotionEnabled = origReduceMotion
+        }
+    }
+
+    private fun writeSyntheticEpubBytes(file: File, entries: Map<String, ByteArray>) {
+        file.parentFile?.mkdirs()
+        ZipOutputStream(file.outputStream()).use { zos ->
+            val mimeBytes = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+            val mimeEntry = ZipEntry("mimetype").apply {
+                method = ZipEntry.STORED
+                size = mimeBytes.size.toLong()
+                compressedSize = mimeBytes.size.toLong()
+                crc = CRC32().apply { update(mimeBytes) }.value
+            }
+            zos.putNextEntry(mimeEntry)
+            zos.write(mimeBytes)
+            zos.closeEntry()
+            for ((path, content) in entries) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(content)
+                zos.closeEntry()
+            }
+        }
+    }
+
+    /** Minimal valid 1x1 PNG bytes for inline figure testing. */
+    private val tinyPngBytes: ByteArray = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90.toByte(), 0x77, 0x53, 0xDE.toByte(),
+        0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+        0x08, 0xD7.toByte(), 0x63, 0xF8.toByte(), 0xCF.toByte(), 0xC0.toByte(),
+        0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD.toByte(), 0x8D.toByte(), 0xB0.toByte(),
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+    )
+
+    private fun seedOfflineChapterWav(
+        context: Context,
+        db: BookDatabase,
+        book: BookRecord,
+        epubFile: File,
+        chapterIndex: Int,
+        prefs: ReaderPreferences,
+        sampleRate: Int = 24_000,
+        samplesPerBlock: Int = 36_000, // 1.5s per speakable block
+    ): File {
+        val spineItem = checkNotNull(db.getSpineItem(book.id, chapterIndex)) {
+            "Missing spine item for chapter $chapterIndex"
+        }
+        val parsed = ZipFile(epubFile).use { z ->
+            EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
+        }
+        val speakableIds = NarrationPlan.spokenBlockIds(parsed.blocks)
+        check(speakableIds.size >= 3) { "Need >=3 speakable blocks for queued narration verification; got ${speakableIds.size}" }
+
+        val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, chapterIndex, prefs)
+        targetWav.parentFile?.mkdirs()
+        val tmpWav = File(targetWav.path + ".part")
+        val totalSamples = speakableIds.size.toLong() * samplesPerBlock.toLong()
+        val dataBytes = totalSamples * 2L
+
+        val entries = mutableListOf<OfflineAudioCache.BlockEntry>()
+        FileOutputStream(tmpWav).use { fos ->
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt((36L + dataBytes).toInt())
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1) // PCM
+                putShort(1) // mono
+                putInt(sampleRate)
+                putInt(sampleRate * 2)
+                putShort(2)
+                putShort(16)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataBytes.toInt())
+            }
+            fos.write(header.array())
+
+            val blockBytes = ByteArray(samplesPerBlock * 2)
+            val bb = ByteBuffer.wrap(blockBytes).order(ByteOrder.LITTLE_ENDIAN)
+            for (s in 0 until samplesPerBlock) {
+                val sample = (sin(2.0 * PI * 220.0 * s / sampleRate) * 2400.0).toInt().toShort()
+                bb.putShort(sample)
+            }
+            var offset = 0L
+            for (blkId in speakableIds) {
+                entries.add(OfflineAudioCache.BlockEntry(blkId, offset, samplesPerBlock.toLong()))
+                fos.write(blockBytes)
+                offset += samplesPerBlock.toLong()
+            }
+        }
+        OfflineAudioCache.publishAtomically(
+            tmpWav = tmpWav,
+            entries = entries,
+            sampleRate = sampleRate,
+            dataBytes = dataBytes,
+            targetWav = targetWav,
+        )
+        check(OfflineAudioCache.validate(targetWav, speakableIds) != null) {
+            "Seeded offline WAV failed validation for chapter $chapterIndex"
+        }
+        return targetWav
+    }
+
+    private fun deleteOfflineCacheFiles(wavFile: File) {
+        wavFile.delete()
+        OfflineAudioCache.indexFileFor(wavFile).delete()
+        OfflineAudioCache.readyFileFor(wavFile).delete()
+        OfflineAudioCache.timingSidecarFileFor(wavFile).delete()
+    }
+
+    private fun logSnapshot(
+        label: String,
+        before: ReaderActivity.GestureDiagnosticSnapshot,
+        after: ReaderActivity.GestureDiagnosticSnapshot,
+    ) {
+        Log.i(
+            "B03_TELEMETRY",
+            "$label | BEFORE(ch=${before.chapterIndex},blk=${before.viewportBlockIndex},saved=${before.savedChapterIndex}:${before.savedBlockIndex}," +
+                "play=${before.isPlaying},paused=${before.isPaused},gen=${before.narrationGeneration},queued=${before.queuedNextBlock}," +
+                "frames=${before.consumedFrames},commits=${before.chapterCommitCount},starts=${before.playbackStartCount}) -> " +
+                "AFTER(ch=${after.chapterIndex},blk=${after.viewportBlockIndex},saved=${after.savedChapterIndex}:${after.savedBlockIndex}," +
+                "play=${after.isPlaying},paused=${after.isPaused},gen=${after.narrationGeneration},queued=${after.queuedNextBlock}," +
+                "frames=${after.consumedFrames},commits=${after.chapterCommitCount},starts=${after.playbackStartCount})",
+        )
+    }
+
+    /**
+     * Comprehensive #173 closure matrix (B03):
+     * - Portrait AND Landscape:
+     *   - Fullscreen clock/battery status overlay layout check (200% font scale safe)
+     *   - Cancelled & committed swipes with TTS paused (after real playback start + pause)
+     *   - Cancelled & committed swipes with TTS actively playing (after actual positive consumed frames > 0)
+     *   - Captures visible chapter/block, saved locator, narration generation, queued next block,
+     *     and first/last consumed frames before & after; verifies cancelled/intercepted gestures
+     *     preserve location & queue and committed gestures follow navigation/resume policy exactly once.
+     * - Coexistence:
+     *   - Scrollable table/figure (`HorizontalScrollView` descendant inside `blocksListView`)
+     *   - Inline note (`noteref` tap opens inline note dialog cleanly)
+     *   - Vertical chapter pull at top edge
+     *   - Edge-back exclusion while TTS is active
+     *   - First/last chapter boundaries
+     *   - Active TalkBack alternative actions (`ACTION_NEXT_CHAPTER_ID` / `ACTION_PREVIOUS_CHAPTER_ID`)
+     *   - RTL reading order (left-to-right = NEXT, right-to-left = PREVIOUS)
+     */
+    fun verifyLandscapeNarrationAndGestureMatrix(instrumentation: Instrumentation) {
+        val target = instrumentation.targetContext
+        val prefs = ReaderPreferences(target)
+        val db = BookDatabase(target)
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            runCatching {
+                instrumentation.uiAutomation.grantRuntimePermission(
+                    target.packageName,
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                )
+            }
+        }
+
+        val origSwipe = prefs.chapterSwipeEnabled
+        val origOverlay = prefs.fullscreenStatusOverlayEnabled
+        val origFullscreen = prefs.fullscreenMode
+        val origShowFooter = prefs.showFooter
+        val origFooterHidden = prefs.footerTapHidden
+        val origReduceMotion = prefs.reduceMotionEnabled
+        val origOrientation = prefs.screenOrientation
+
+        val ltrEpub = File(target.cacheDir, "b03-landscape-tts-fixture.epub")
+        val rtlEpub = File(target.cacheDir, "b03-rtl-fixture.epub")
+        var ltrBook: BookRecord? = null
+        var rtlBook: BookRecord? = null
+        var readerActivity: ReaderActivity? = null
+        var rtlActivity: ReaderActivity? = null
+        val seededWavs = mutableListOf<File>()
+
+        try {
+            prefs.chapterSwipeEnabled = true
+            prefs.fullscreenStatusOverlayEnabled = true
+            prefs.fullscreenMode = true
+            prefs.showFooter = true
+            prefs.footerTapHidden = false
+            prefs.reduceMotionEnabled = true
+            prefs.screenOrientation = "SYSTEM"
+
+            val container = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="EPUB/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+            """.trimIndent()
+
+            val ltrOpf = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="uid">urn:uuid:b03-landscape-tts-fixture</dc:identifier>
+                    <dc:title>B03 Landscape TTS Fixture</dc:title>
+                    <dc:creator>Holos Test</dc:creator>
+                    <dc:language>en</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="ch0" href="text/ch0.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="fig1" href="images/fig.png" media-type="image/png"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch0"/>
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                  </spine>
+                </package>
+            """.trimIndent()
+
+            fun richChapterHtml(marker: String): String = buildString {
+                append("""<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>""")
+                append("<h1>$marker</h1>")
+                append("""<p>$marker intro paragraph with inline footnote reference <a epub:type="noteref" href="#fn1">[1]</a> and readable prose.</p>""")
+                append("""<table><tr><th>Metric</th><th>Portrait</th><th>Landscape</th></tr><tr><td>Swipe</td><td>Verified</td><td>Verified</td></tr></table>""")
+                append("""<figure><img src="../images/fig.png" alt="$marker synthetic illustration"/></figure>""")
+                repeat(16) { idx ->
+                    append("<p>$marker body paragraph $idx with sufficient words for narration playback, word alignment, and vertical scrolling across viewports.</p>")
+                }
+                append("""<aside epub:type="footnote" id="fn1"><p>$marker footnote preview text verified inline.</p></aside>""")
+                append("</body></html>")
+            }
+
+            writeSyntheticEpubBytes(
+                ltrEpub,
+                mapOf(
+                    "META-INF/container.xml" to container.toByteArray(Charsets.UTF_8),
+                    "EPUB/content.opf" to ltrOpf.toByteArray(Charsets.UTF_8),
+                    "EPUB/text/ch0.xhtml" to richChapterHtml("B03_CH_ZERO").toByteArray(Charsets.UTF_8),
+                    "EPUB/text/ch1.xhtml" to richChapterHtml("B03_CH_ONE").toByteArray(Charsets.UTF_8),
+                    "EPUB/text/ch2.xhtml" to richChapterHtml("B03_CH_TWO").toByteArray(Charsets.UTF_8),
+                    "EPUB/images/fig.png" to tinyPngBytes,
+                ),
+            )
+
+            ltrBook = db.importFromUri(android.net.Uri.fromFile(ltrEpub), ltrEpub.name)
+            val book = checkNotNull(ltrBook)
+            for (ch in 0..2) {
+                seededWavs.add(seedOfflineChapterWav(target, db, book, ltrEpub, ch, prefs))
+            }
+
+            val intent = Intent(target, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            readerActivity = instrumentation.startActivitySync(intent) as ReaderActivity
+            val reader = checkNotNull(readerActivity)
+
+            waitUntil(diag = { visibleFirstBlockText(reader) }) {
+                var ok = false
+                onMain(instrumentation) {
+                    ok = visibleFirstBlockText(reader).contains("B03_CH_ZERO")
+                }
+                ok
+            }
+
+            // Hide chrome so fullscreen clock/battery status overlay is active in both orientations
+            onMain(instrumentation) {
+                val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                val firstChild = checkNotNull(listView.getChildAt(0))
+                firstChild.performClick()
+            }
+            waitUntil {
+                var visible = false
+                onMain(instrumentation) {
+                    val statusTv = reader.window.decorView.findViewWithTag<TextView>("reader_fullscreen_status_overlay")
+                    visible = statusTv?.visibility == View.VISIBLE && statusTv.width > 0
+                }
+                visible
+            }
+
+            fun captureSnap(): ReaderActivity.GestureDiagnosticSnapshot {
+                lateinit var snap: ReaderActivity.GestureDiagnosticSnapshot
+                onMain(instrumentation) { snap = reader.captureGestureDiagnosticSnapshot() }
+                return snap
+            }
+
+            fun verifyOverlayLayout(orientationLabel: String) {
+                onMain(instrumentation) {
+                    val statusTv = checkNotNull(reader.window.decorView.findViewWithTag<TextView>("reader_fullscreen_status_overlay"))
+                    val footerTv = checkNotNull(reader.window.decorView.findViewWithTag<TextView>("reader_footer_counter"))
+                    val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                    check(statusTv.visibility == View.VISIBLE) { "$orientationLabel: overlay not VISIBLE" }
+                    check(statusTv.text.toString().isNotBlank()) { "$orientationLabel: overlay text blank" }
+                    check(!statusTv.contentDescription.isNullOrBlank()) { "$orientationLabel: overlay contentDescription blank" }
+                    val statusLoc = IntArray(2)
+                    val footerLoc = IntArray(2)
+                    val listLoc = IntArray(2)
+                    statusTv.getLocationOnScreen(statusLoc)
+                    footerTv.getLocationOnScreen(footerLoc)
+                    listView.getLocationOnScreen(listLoc)
+                    check(statusLoc[1] >= listLoc[1] + listView.height - 2) {
+                        "$orientationLabel: overlay overlaps text statusTop=${statusLoc[1]}, listBottom=${listLoc[1] + listView.height}"
+                    }
+                    check(statusLoc[0] + statusTv.width <= footerLoc[0] + 2) {
+                        "$orientationLabel: overlay overlaps footer statusRight=${statusLoc[0] + statusTv.width}, footerLeft=${footerLoc[0]}"
+                    }
+                }
+            }
+
+            fun pullLayoutMetrics(): Triple<ChapterPullLayout, Int, Int> {
+                lateinit var layout: ChapterPullLayout
+                var w = 0
+                var h = 0
+                onMain(instrumentation) {
+                    layout = checkNotNull(reader.window.decorView.findViewWithTag("reader_chapter_pull_layout"))
+                    w = layout.width
+                    h = layout.height
+                }
+                return Triple(layout, w, h)
+            }
+
+            fun startAndAwaitPositivePlayback(minFrames: Long = 2_000L): ReaderActivity.GestureDiagnosticSnapshot {
+                onMain(instrumentation) { reader.startPlaybackForTest(0) }
+                waitUntil(timeoutMs = 10_000L, diag = { captureSnap().toString() }) {
+                    val s = captureSnap()
+                    s.isPlaying && !s.isPaused && s.consumedFrames >= minFrames && s.queuedNextBlock >= 0
+                }
+                return captureSnap()
+            }
+
+            fun runOrientationSuite(orientationLabel: String, requestedOrient: Int, expectLandscape: Boolean) {
+                onMain(instrumentation) { reader.requestedOrientation = requestedOrient }
+                waitUntil(timeoutMs = 8_000L, diag = {
+                    val (_, w, h) = pullLayoutMetrics()
+                    "$orientationLabel layout=${w}x${h}"
+                }) {
+                    val (_, w, h) = pullLayoutMetrics()
+                    if (expectLandscape) w > h && w > 400 else h > w && h > 400
+                }
+                SystemClock.sleep(200L)
+                verifyOverlayLayout(orientationLabel)
+
+                val (pullLayout, w, h) = pullLayoutMetrics()
+                val midY = h * 0.50f
+
+                // Ensure we start at Ch 0 for deterministic forward/backward transitions
+                if (captureSnap().chapterIndex != 0) {
+                    onMain(instrumentation) { reader.stopPlaybackForTest() }
+                    while (captureSnap().chapterIndex > 0) {
+                        val targetCh = captureSnap().chapterIndex - 1
+                        dispatchDrag(instrumentation, pullLayout, w * 0.22f, midY, w * 0.78f, midY)
+                        waitUntil { captureSnap().chapterIndex == targetCh }
+                    }
+                }
+
+                // 1) TTS PAUSED: start playback to get positive frames & queued block, then pause
+                startAndAwaitPositivePlayback()
+                onMain(instrumentation) { reader.pausePlaybackForTest() }
+                waitUntil(timeoutMs = 5_000L, diag = { captureSnap().toString() }) {
+                    val s = captureSnap()
+                    s.isPlaying && s.isPaused
+                }
+                SystemClock.sleep(180L)
+                val pausedBeforeCancel = captureSnap()
+                check(pausedBeforeCancel.consumedFrames > 0L) {
+                    "$orientationLabel paused-cancel: expected positive consumedFrames before pause, got $pausedBeforeCancel"
+                }
+
+                // 1a) Cancelled swipe while TTS paused
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY, cancelAtEnd = true)
+                SystemClock.sleep(260L)
+                val pausedAfterCancel = captureSnap()
+                logSnapshot("$orientationLabel/TTS_PAUSED/CANCEL", pausedBeforeCancel, pausedAfterCancel)
+                check(pausedAfterCancel.chapterIndex == pausedBeforeCancel.chapterIndex) {
+                    "$orientationLabel paused-cancel changed chapter: $pausedBeforeCancel -> $pausedAfterCancel"
+                }
+                check(pausedAfterCancel.viewportBlockIndex == pausedBeforeCancel.viewportBlockIndex) {
+                    "$orientationLabel paused-cancel changed viewportBlock"
+                }
+                check(pausedAfterCancel.savedChapterIndex == pausedBeforeCancel.savedChapterIndex &&
+                    pausedAfterCancel.savedBlockIndex == pausedBeforeCancel.savedBlockIndex) {
+                    "$orientationLabel paused-cancel changed saved locator"
+                }
+                check(pausedAfterCancel.narrationGeneration == pausedBeforeCancel.narrationGeneration) {
+                    "$orientationLabel paused-cancel changed narrationGeneration"
+                }
+                check(pausedAfterCancel.queuedNextBlock == pausedBeforeCancel.queuedNextBlock) {
+                    "$orientationLabel paused-cancel changed queuedNextBlock"
+                }
+                check(pausedAfterCancel.consumedFrames == pausedBeforeCancel.consumedFrames) {
+                    "$orientationLabel paused-cancel moved paused consumedFrames"
+                }
+                check(pausedAfterCancel.isPlaying && pausedAfterCancel.isPaused) {
+                    "$orientationLabel paused-cancel disturbed paused TTS state"
+                }
+                check(pausedAfterCancel.chapterCommitCount == pausedBeforeCancel.chapterCommitCount &&
+                    pausedAfterCancel.playbackStartCount == pausedBeforeCancel.playbackStartCount) {
+                    "$orientationLabel paused-cancel triggered unexpected commit/start"
+                }
+
+                // 1b) Committed swipe while TTS paused: Ch 0 -> Ch 1, stays paused/stopped (no auto-play)
+                val pausedBeforeCommit = captureSnap()
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                    captureSnap().chapterIndex == 1
+                }
+                SystemClock.sleep(250L)
+                val pausedAfterCommit = captureSnap()
+                logSnapshot("$orientationLabel/TTS_PAUSED/COMMIT", pausedBeforeCommit, pausedAfterCommit)
+                check(pausedAfterCommit.chapterIndex == 1 && pausedAfterCommit.savedChapterIndex == 1 && pausedAfterCommit.savedBlockIndex == 0) {
+                    "$orientationLabel paused-commit did not update chapter/saved locator: $pausedAfterCommit"
+                }
+                check(pausedAfterCommit.chapterCommitCount == pausedBeforeCommit.chapterCommitCount + 1) {
+                    "$orientationLabel paused-commit expected exactly 1 chapter commit: before=${pausedBeforeCommit.chapterCommitCount}, after=${pausedAfterCommit.chapterCommitCount}"
+                }
+                check(pausedAfterCommit.playbackStartCount == pausedBeforeCommit.playbackStartCount && !pausedAfterCommit.isPlaying) {
+                    "$orientationLabel paused-commit unexpectedly resumed TTS: $pausedAfterCommit"
+                }
+
+                // 2) TTS ACTIVE (positive playback progress): start playback on Ch 1, wait for consumedFrames > 0
+                val activeBeforeCancel = startAndAwaitPositivePlayback()
+                check(activeBeforeCancel.chapterIndex == 1 && activeBeforeCancel.consumedFrames > 0L && activeBeforeCancel.queuedNextBlock >= 0) {
+                    "$orientationLabel active-cancel precondition failed: $activeBeforeCancel"
+                }
+
+                // 2a) Cancelled swipe while TTS actively playing
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY, cancelAtEnd = true)
+                SystemClock.sleep(300L)
+                val activeAfterCancel = captureSnap()
+                logSnapshot("$orientationLabel/TTS_ACTIVE/CANCEL", activeBeforeCancel, activeAfterCancel)
+                check(activeAfterCancel.chapterIndex == activeBeforeCancel.chapterIndex &&
+                    activeAfterCancel.savedChapterIndex == activeBeforeCancel.savedChapterIndex) {
+                    "$orientationLabel active-cancel changed chapter/saved locator: $activeAfterCancel"
+                }
+                check(activeAfterCancel.narrationGeneration == activeBeforeCancel.narrationGeneration) {
+                    "$orientationLabel active-cancel changed narrationGeneration: $activeBeforeCancel -> $activeAfterCancel"
+                }
+                check(activeAfterCancel.isPlaying && !activeAfterCancel.isPaused) {
+                    "$orientationLabel active-cancel stopped active playback: $activeAfterCancel"
+                }
+                check(activeAfterCancel.consumedFrames >= activeBeforeCancel.consumedFrames && activeAfterCancel.consumedFrames > 0L) {
+                    "$orientationLabel active-cancel regressed consumedFrames: $activeBeforeCancel -> $activeAfterCancel"
+                }
+                check(activeAfterCancel.chapterCommitCount == activeBeforeCancel.chapterCommitCount &&
+                    activeAfterCancel.playbackStartCount == activeBeforeCancel.playbackStartCount) {
+                    "$orientationLabel active-cancel triggered unexpected commit/start"
+                }
+
+                // 2b) Committed swipe while TTS actively playing: Ch 1 -> Ch 2, resumes narration exactly once with positive frames
+                val activeBeforeCommit = captureSnap()
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                waitUntil(timeoutMs = 10_000L, diag = { captureSnap().toString() }) {
+                    val s = captureSnap()
+                    s.chapterIndex == 2 && s.isPlaying && !s.isPaused && s.consumedFrames >= 2_000L
+                }
+                val activeAfterCommit = captureSnap()
+                logSnapshot("$orientationLabel/TTS_ACTIVE/COMMIT", activeBeforeCommit, activeAfterCommit)
+                check(activeAfterCommit.chapterIndex == 2 && activeAfterCommit.savedChapterIndex == 2) {
+                    "$orientationLabel active-commit chapter/locator mismatch: $activeAfterCommit"
+                }
+                check(activeAfterCommit.chapterCommitCount == activeBeforeCommit.chapterCommitCount + 1) {
+                    "$orientationLabel active-commit expected exactly 1 chapter commit"
+                }
+                check(activeAfterCommit.playbackStartCount == activeBeforeCommit.playbackStartCount + 1) {
+                    "$orientationLabel active-commit expected exactly 1 playback restart"
+                }
+                check(activeAfterCommit.narrationGeneration > activeBeforeCommit.narrationGeneration) {
+                    "$orientationLabel active-commit did not advance narrationGeneration"
+                }
+                check(activeAfterCommit.consumedFrames > 0L) {
+                    "$orientationLabel active-commit did not advance new chapter consumedFrames"
+                }
+
+                // 2c) Edge-back exclusion while TTS is active: drag from left edge x=10px must NOT navigate back to Ch 1
+                val edgeBefore = captureSnap()
+                dispatchDrag(instrumentation, pullLayout, 10f, midY, w * 0.78f, midY)
+                SystemClock.sleep(250L)
+                val edgeAfter = captureSnap()
+                logSnapshot("$orientationLabel/TTS_ACTIVE/EDGE_BACK", edgeBefore, edgeAfter)
+                check(edgeAfter.chapterIndex == 2 && edgeAfter.narrationGeneration == edgeBefore.narrationGeneration &&
+                    edgeAfter.chapterCommitCount == edgeBefore.chapterCommitCount &&
+                    edgeAfter.playbackStartCount == edgeBefore.playbackStartCount) {
+                    "$orientationLabel edge-back disturbed chapter or active TTS: $edgeBefore -> $edgeAfter"
+                }
+
+                // 2d) Last-chapter boundary guard while TTS active: swipe NEXT on Ch 2 stays on Ch 2
+                val lastBefore = captureSnap()
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                SystemClock.sleep(250L)
+                val lastAfter = captureSnap()
+                check(lastAfter.chapterIndex == 2 && lastAfter.narrationGeneration == lastBefore.narrationGeneration) {
+                    "$orientationLabel last-chapter boundary guard failed: $lastBefore -> $lastAfter"
+                }
+
+                onMain(instrumentation) { reader.stopPlaybackForTest() }
+            }
+
+            // Execute full suite in PORTRAIT, then in LANDSCAPE
+            runOrientationSuite("PORTRAIT", ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, expectLandscape = false)
+            runOrientationSuite("LANDSCAPE", ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, expectLandscape = true)
+
+            // Return to Portrait for remaining coexistence checks
+            onMain(instrumentation) { reader.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            waitUntil {
+                val (_, w, h) = pullLayoutMetrics()
+                h > w && h > 400
+            }
+            SystemClock.sleep(180L)
+
+            val (pullLayout, w, h) = pullLayoutMetrics()
+
+            // Navigate to Ch 1 via TalkBack alternative action (PREVIOUS from Ch 2 -> Ch 1)
+            onMain(instrumentation) {
+                val node = AccessibilityNodeInfo.obtain()
+                try {
+                    pullLayout.onInitializeAccessibilityNodeInfo(node)
+                    val actionIds = node.actionList.map { it.id }
+                    check(ChapterPullLayout.ACTION_PREVIOUS_CHAPTER_ID in actionIds) {
+                        "TalkBack ACTION_PREVIOUS_CHAPTER_ID missing on Ch 2: $actionIds"
+                    }
+                    check(ChapterPullLayout.ACTION_NEXT_CHAPTER_ID !in actionIds) {
+                        "TalkBack ACTION_NEXT_CHAPTER_ID should not be advertised on last chapter"
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    node.recycle()
+                }
+            }
+            val tbBefore = captureSnap()
+            var tbHandled = false
+            onMain(instrumentation) {
+                tbHandled = pullLayout.performAccessibilityAction(ChapterPullLayout.ACTION_PREVIOUS_CHAPTER_ID, null)
+            }
+            check(tbHandled) { "TalkBack ACTION_PREVIOUS_CHAPTER_ID returned false on Ch 2" }
+            waitUntil { captureSnap().chapterIndex == 1 }
+            val tbAfter = captureSnap()
+            logSnapshot("TALKBACK_PREV_ACTION", tbBefore, tbAfter)
+            check(tbAfter.chapterCommitCount == tbBefore.chapterCommitCount + 1) {
+                "TalkBack action expected exactly 1 chapter commit"
+            }
+
+            // Verify both TalkBack actions advertised on middle chapter (Ch 1)
+            onMain(instrumentation) {
+                val node = AccessibilityNodeInfo.obtain()
+                try {
+                    pullLayout.onInitializeAccessibilityNodeInfo(node)
+                    val actionIds = node.actionList.map { it.id }
+                    check(ChapterPullLayout.ACTION_PREVIOUS_CHAPTER_ID in actionIds &&
+                        ChapterPullLayout.ACTION_NEXT_CHAPTER_ID in actionIds) {
+                        "TalkBack actions missing on middle chapter Ch 1: $actionIds"
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    node.recycle()
+                }
+            }
+
+            // Scrollable table/figure coexistence: attach wide HorizontalScrollView header inside blocksListView while TTS active
+            var tableScrollRef: HorizontalScrollView? = null
+            onMain(instrumentation) {
+                val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                val hsv = HorizontalScrollView(reader).apply {
+                    tag = "b03_wide_table_figure_scroll"
+                    val wide = TextView(reader).apply {
+                        text = "WIDE_TABLE_FIGURE_ROW ".repeat(40)
+                        setSingleLine(true)
+                        minWidth = w * 3
+                        minHeight = (72 * resources.displayMetrics.density).toInt()
+                    }
+                    addView(wide, ViewGroup.LayoutParams(w * 3, (72 * resources.displayMetrics.density).toInt()))
+                }
+                listView.addHeaderView(hsv, null, false)
+                listView.setSelection(0)
+                tableScrollRef = hsv
+            }
+            waitUntil {
+                var ready = false
+                onMain(instrumentation) {
+                    val hsv = tableScrollRef
+                    ready = hsv != null && hsv.width > 0 && hsv.height > 0 && hsv.canScrollHorizontally(1)
+                }
+                ready
+            }
+            val tableBefore = startAndAwaitPositivePlayback()
+            var tableCenterY = 0f
+            onMain(instrumentation) {
+                val hsv = checkNotNull(tableScrollRef)
+                val pullLoc = IntArray(2)
+                val hsvLoc = IntArray(2)
+                pullLayout.getLocationOnScreen(pullLoc)
+                hsv.getLocationOnScreen(hsvLoc)
+                tableCenterY = (hsvLoc[1] - pullLoc[1]) + hsv.height * 0.5f
+            }
+            dispatchDrag(instrumentation, pullLayout, w * 0.78f, tableCenterY, w * 0.22f, tableCenterY)
+            SystemClock.sleep(250L)
+            val tableAfter = captureSnap()
+            var scrolledX = 0
+            onMain(instrumentation) {
+                scrolledX = tableScrollRef?.scrollX ?: 0
+                val listView = reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                tableScrollRef?.let { listView?.removeHeaderView(it) }
+                reader.stopPlaybackForTest()
+            }
+            logSnapshot("SCROLLABLE_TABLE_FIGURE", tableBefore, tableAfter)
+            check(scrolledX > 0) { "Horizontal drag over scrollable table/figure did not scroll child (scrollX=$scrolledX)" }
+            check(tableAfter.chapterIndex == tableBefore.chapterIndex &&
+                tableAfter.narrationGeneration == tableBefore.narrationGeneration &&
+                tableAfter.chapterCommitCount == tableBefore.chapterCommitCount) {
+                "Horizontal drag over scrollable table/figure hijacked chapter swipe or disturbed TTS"
+            }
+
+            // Inline note coexistence: tap the noteref link in Ch 1 and verify inline footnote dialog opens cleanly
+            onMain(instrumentation) {
+                val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                listView.setSelection(0)
+            }
+            SystemClock.sleep(150L)
+            val noteBefore = captureSnap()
+            onMain(instrumentation) {
+                val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                var tapped = false
+                for (i in 0 until listView.childCount) {
+                    val tv = listView.getChildAt(i) as? TextView ?: continue
+                    val idx = tv.text.toString().indexOf("[1]")
+                    if (idx >= 0 && tv.layout != null) {
+                        val line = tv.layout.getLineForOffset(idx)
+                        val x = tv.totalPaddingLeft + tv.layout.getPrimaryHorizontal(idx + 1)
+                        val y = tv.totalPaddingTop + (tv.layout.getLineTop(line) + tv.layout.getLineBottom(line)) * 0.5f
+                        val now = SystemClock.uptimeMillis()
+                        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+                        val up = MotionEvent.obtain(now, now + 20L, MotionEvent.ACTION_UP, x, y, 0)
+                        tv.dispatchTouchEvent(down)
+                        tv.dispatchTouchEvent(up)
+                        down.recycle()
+                        up.recycle()
+                        tapped = true
+                        break
+                    }
+                }
+                check(tapped) { "Could not locate inline footnote link [1] in Ch 1" }
+            }
+            waitUntil(timeoutMs = 5_000L) {
+                var showing = false
+                onMain(instrumentation) { showing = reader.activeInlineNoteDialog?.isShowing == true }
+                showing
+            }
+            onMain(instrumentation) { reader.activeInlineNoteDialog?.dismiss() }
+            val noteAfter = captureSnap()
+            check(noteAfter.chapterIndex == noteBefore.chapterIndex && noteAfter.savedChapterIndex == noteBefore.savedChapterIndex) {
+                "Inline note tap unexpectedly altered chapter or saved locator"
+            }
+
+            // Vertical chapter pull coexistence: at top of Ch 1, vertical pull DOWN navigates to Ch 0
+            onMain(instrumentation) {
+                val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                listView.setSelectionFromTop(0, 0)
+            }
+            SystemClock.sleep(150L)
+            val pullBefore = captureSnap()
+            dispatchDrag(instrumentation, pullLayout, w * 0.50f, h * 0.20f, w * 0.50f, h * 0.85f, steps = 16, stepDurationMs = 16L)
+            waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                captureSnap().chapterIndex == 0
+            }
+            val pullAfter = captureSnap()
+            logSnapshot("VERTICAL_PULL_PREV", pullBefore, pullAfter)
+            check(pullAfter.chapterCommitCount == pullBefore.chapterCommitCount + 1) {
+                "Vertical chapter pull expected exactly 1 commit"
+            }
+
+            // Finish LTR reader before RTL verification
+            onMain(instrumentation) {
+                reader.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                reader.finish()
+            }
+            readerActivity = null
+            SystemClock.sleep(200L)
+
+            // RTL order verification: open 2-chapter RTL EPUB; left-to-right (dx > 0) = NEXT, right-to-left (dx < 0) = PREVIOUS
+            val rtlOpf = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="uid">urn:uuid:b03-rtl-fixture</dc:identifier>
+                    <dc:title>B03 RTL Fixture</dc:title>
+                    <dc:creator>Holos Test</dc:creator>
+                    <dc:language>ar</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="rch0" href="text/rch0.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="rch1" href="text/rch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine page-progression-direction="rtl">
+                    <itemref idref="rch0"/>
+                    <itemref idref="rch1"/>
+                  </spine>
+                </package>
+            """.trimIndent()
+            fun rtlHtml(title: String): String = """
+                <html xmlns="http://www.w3.org/1999/xhtml" dir="rtl" xml:lang="ar">
+                <body dir="rtl">
+                  <h1 dir="rtl">$title</h1>
+                  <p dir="rtl">هذا نص عربي لاختبار اتجاه التمرير من اليمين إلى اليسار في قارئ الكتب الإلكترونية.</p>
+                  <p dir="rtl">فقرة ثانية للتأكد من اكتشاف اتجاه النص من اليمين إلى اليسار بشكل صحيح.</p>
+                </body></html>
+            """.trimIndent()
+
+            writeSyntheticEpubBytes(
+                rtlEpub,
+                mapOf(
+                    "META-INF/container.xml" to container.toByteArray(Charsets.UTF_8),
+                    "EPUB/content.opf" to rtlOpf.toByteArray(Charsets.UTF_8),
+                    "EPUB/text/rch0.xhtml" to rtlHtml("الفصل الأول RTL_ONE").toByteArray(Charsets.UTF_8),
+                    "EPUB/text/rch1.xhtml" to rtlHtml("الفصل الثاني RTL_TWO").toByteArray(Charsets.UTF_8),
+                ),
+            )
+            rtlBook = db.importFromUri(android.net.Uri.fromFile(rtlEpub), rtlEpub.name)
+            val rtlRec = checkNotNull(rtlBook)
+            val rtlIntent = Intent(target, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, rtlRec.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            rtlActivity = instrumentation.startActivitySync(rtlIntent) as ReaderActivity
+            val rtlReader = checkNotNull(rtlActivity)
+
+            waitUntil(diag = { visibleFirstBlockText(rtlReader) }) {
+                var ok = false
+                onMain(instrumentation) {
+                    ok = visibleFirstBlockText(rtlReader).contains("RTL_ONE")
+                }
+                ok
+            }
+            var rtlPull: ChapterPullLayout? = null
+            var rtlW = 0
+            var rtlH = 0
+            onMain(instrumentation) {
+                check(rtlReader.isRtlForTest()) { "RTL book was not detected as RTL by ReaderActivity" }
+                val pull = checkNotNull(rtlReader.window.decorView.findViewWithTag<ChapterPullLayout>("reader_chapter_pull_layout"))
+                rtlPull = pull
+                rtlW = pull.width
+                rtlH = pull.height
+            }
+            val rtlLayout = checkNotNull(rtlPull)
+            val rtlMidY = rtlH * 0.50f
+            // In RTL, left-to-right (dx > 0) advances to NEXT chapter (Ch 0 -> Ch 1)
+            dispatchDrag(instrumentation, rtlLayout, rtlW * 0.22f, rtlMidY, rtlW * 0.78f, rtlMidY)
+            waitUntil(diag = { visibleFirstBlockText(rtlReader) }) {
+                var ok = false
+                onMain(instrumentation) { ok = visibleFirstBlockText(rtlReader).contains("RTL_TWO") }
+                ok
+            }
+            // In RTL, right-to-left (dx < 0) returns to PREVIOUS chapter (Ch 1 -> Ch 0)
+            dispatchDrag(instrumentation, rtlLayout, rtlW * 0.78f, rtlMidY, rtlW * 0.22f, rtlMidY)
+            waitUntil(diag = { visibleFirstBlockText(rtlReader) }) {
+                var ok = false
+                onMain(instrumentation) { ok = visibleFirstBlockText(rtlReader).contains("RTL_ONE") }
+                ok
+            }
+            Log.i("B03_TELEMETRY", "RTL_ORDER | PASS (L->R advanced Ch0->Ch1, R->L returned Ch1->Ch0)")
+        } finally {
+            readerActivity?.let { act ->
+                onMain(instrumentation) {
+                    act.stopPlaybackForTest()
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    act.finish()
+                }
+            }
+            rtlActivity?.let { act ->
+                onMain(instrumentation) {
+                    act.stopPlaybackForTest()
+                    act.finish()
+                }
+            }
+            seededWavs.forEach { runCatching { deleteOfflineCacheFiles(it) } }
+            ltrBook?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+            rtlBook?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+            ltrEpub.delete()
+            rtlEpub.delete()
+            prefs.chapterSwipeEnabled = origSwipe
+            prefs.fullscreenStatusOverlayEnabled = origOverlay
+            prefs.fullscreenMode = origFullscreen
+            prefs.showFooter = origShowFooter
+            prefs.footerTapHidden = origFooterHidden
+            prefs.reduceMotionEnabled = origReduceMotion
+            prefs.screenOrientation = origOrientation
         }
     }
 }

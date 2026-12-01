@@ -93,6 +93,9 @@ class LibraryActivity : Activity() {
     private var narrationChoiceDialog: AlertDialog? = null
     private var narrationSetupNeeded = false
     private var articleDialog: AlertDialog? = null
+    private var rtfPreviewDialog: AlertDialog? = null
+    internal var txtPreviewDialog: AlertDialog? = null
+        private set
     private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
@@ -350,6 +353,8 @@ class LibraryActivity : Activity() {
         narrationChoiceDialog?.setOnDismissListener(null)
         narrationChoiceDialog?.dismiss()
         articleDialog?.dismiss()
+        rtfPreviewDialog?.dismiss()
+        txtPreviewDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -1168,8 +1173,8 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt)", "From local file (.epub, .fb2, .txt)"),
-                    AppStrings.t(this, "Обрати EPUB, FB2, FB2.ZIP або TXT на пристрої", "Pick EPUB, FB2, FB2.ZIP, or TXT files"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .md, .html, .rtf)", "From local file (.epub, .fb2, .txt, .md, .html, .rtf)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2, TXT, MD, HTML або RTF на пристрої", "Pick EPUB, FB2, TXT, MD, HTML, or RTF files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -1185,7 +1190,7 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2 і TXT з папки", "Batch import EPUB, FB2, and TXT files from a folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2, TXT, MD, HTML і RTF з папки (з локальними ілюстраціями)", "Batch import EPUB, FB2, TXT, MD, HTML, and RTF files from a folder (with local images)")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
@@ -1248,6 +1253,77 @@ class LibraryActivity : Activity() {
         articleDialog = showWebArticleReview(this, prefs.theme, draft,
             onCancel = { importSession.discardArticle(draft) },
             onImport = { importSession.importArticle(draft).also { if (!it) showImportBusy() } })
+    }
+
+    private fun showRtfImportPreview(draft: LibraryImportSession.RtfDraft) {
+        if (rtfPreviewDialog?.isShowing == true) return
+        val p = draft.preview
+        val skippedLine = if (p.skippedDestinations.isNotEmpty()) {
+            tr(
+                "\nПропущені непідтримувані блоки: ${p.skippedDestinations.joinToString(", ")}",
+                "\nSkipped unsupported blocks: ${p.skippedDestinations.joinToString(", ")}",
+            )
+        } else {
+            ""
+        }
+        val sampleText = p.sampleParagraphs.joinToString("\n\n")
+        val body = buildString {
+            append(tr("Назва: ${p.title}", "Title: ${p.title}"))
+            p.author?.takeIf { it.isNotBlank() }?.let {
+                append('\n').append(tr("Автор: $it", "Author: $it"))
+            }
+            append('\n').append(
+                tr(
+                    "Кодування: ${p.charsetName} · Розділів: ${p.chapterCount} · Абзаців: ${p.paragraphCount}",
+                    "Encoding: ${p.charsetName} · Chapters: ${p.chapterCount} · Paragraphs: ${p.paragraphCount}",
+                ),
+            )
+            append(skippedLine)
+            if (sampleText.isNotBlank()) {
+                append("\n\n").append(sampleText)
+            }
+        }
+        val colors = UiTheme.palette(prefs.theme)
+        val tv = TextView(this).apply {
+            tag = "rtf_preview_dialog_text"
+            text = body
+            setTextColor(colors.primaryText)
+            setPadding(d(20), d(12), d(20), d(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        rtfPreviewDialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Попередній перегляд RTF", "RTF Import Preview"))
+            .setView(scroll)
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
+                importSession.discardRtf(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            }
+            .setOnCancelListener {
+                importSession.discardRtf(draft)
+            }
+            .setPositiveButton(tr("Імпортувати", "Import")) { _, _ ->
+                if (!importSession.confirmRtfImport(draft)) showImportBusy()
+            }
+            .showThemed()
+    }
+
+    private fun showTxtPreview(draft: LibraryImportSession.TxtImportDraft) {
+        if (txtPreviewDialog?.isShowing == true) return
+        txtPreviewDialog = showTxtEncodingPreviewDialog(
+            activity = this,
+            theme = prefs.theme,
+            draft = draft,
+            onCancel = {
+                txtPreviewDialog = null
+                importSession.discardTxtDraft(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            },
+            onConfirm = { charsetOverride ->
+                importSession.confirmTxtImport(draft, charsetOverride).also { started ->
+                    if (started) txtPreviewDialog = null else showImportBusy()
+                }
+            },
+        )
     }
 
     private fun webErrorText(error: WebImportException): String = when (error.problem) {
@@ -1430,16 +1506,23 @@ class LibraryActivity : Activity() {
 
     private fun showSelectedDetailsDialog() {
         val b = selectedIds.firstOrNull()?.let { db.getBook(it) } ?: return
-        val sizeMb = db.getBookFile(b).length() / (1024.0 * 1024.0)
-        val msg = tr(
-            "Назва: ${b.title}\nАвтор: ${b.author}\nРозділів: ${b.chapterCount}\nПрогрес: ${b.progressPercent}% (розд. ${b.lastChapterIndex + 1})\nСтатус: ${b.status.label(false)}\nТеги: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "Розмір файлу: %.2f МБ", sizeMb),
-            "Title: ${b.title}\nAuthor: ${b.author}\nChapters: ${b.chapterCount}\nProgress: ${b.progressPercent}% (ch. ${b.lastChapterIndex + 1})\nStatus: ${b.status.name}\nTags: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "File size: %.2f MB", sizeMb),
-        )
-        UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Деталі книги", "Book Details"))
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
-            .showThemed()
+        val file = db.getBookFile(b)
+        val sizeBytes = file.length()
+        worker.execute {
+            val a11yMeta = runCatching {
+                if (file.exists()) com.holos.reader.epub.EpubStreamingParser.parsePackage(file).accessibility else null
+            }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                BookInfoDialog.show(
+                    activity = this,
+                    theme = prefs.theme,
+                    book = b,
+                    fileSizeBytes = sizeBytes,
+                    accessibilityMetadata = a11yMeta,
+                )
+            }
+        }
     }
 
     private fun deleteSelectedBooks() {
@@ -1888,12 +1971,16 @@ class LibraryActivity : Activity() {
         val outcome = importSession.consumeOutcome()
         if (outcome == null) {
             importSession.articleDraft?.let(::showArticleReview)
+            importSession.rtfDraft?.let(::showRtfImportPreview)
+            importSession.txtDraft?.let(::showTxtPreview)
             return
         }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.txtPreview != null && !outcome.cancelled -> showTxtPreview(outcome.txtPreview)
             outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
+            outcome.rtfPreview != null && !outcome.cancelled -> showRtfImportPreview(importSession.reviewRtf(outcome.rtfPreview))
             outcome.webError != null -> {
                 importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
                     .setTitle(tr("Не вдалося завантажити сторінку", "Could not load the page"))
