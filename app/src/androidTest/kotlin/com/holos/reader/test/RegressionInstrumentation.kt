@@ -14,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
@@ -170,6 +171,12 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
+            ReaderCustomPaletteBackgroundInstrumentedTests::class.java.name,
+            "verifiesUpgradedPrefsCustomPaletteContrastRotationsLocalesAndReset",
+        ) { ReaderCustomPaletteBackgroundInstrumentedTests.verifiesUpgradedPrefsCustomPaletteContrastRotationsLocalesAndReset(this) } + Case(
+            ReaderCustomPaletteBackgroundInstrumentedTests::class.java.name,
+            "verifiesBackgroundBoundedDecodeFallbackPersistenceRemovalAndIllustrations",
+        ) { ReaderCustomPaletteBackgroundInstrumentedTests.verifiesBackgroundBoundedDecodeFallbackPersistenceRemovalAndIllustrations(this) } + Case(
             BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
             "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
         ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) } + Case(

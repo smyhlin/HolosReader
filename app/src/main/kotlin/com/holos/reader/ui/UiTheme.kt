@@ -208,9 +208,25 @@ object UiTheme {
         )
     }
 
+    fun readerPalette(prefs: ReaderPreferences): UiPalette {
+        return if (prefs.effectiveReaderCustomPaletteActive) {
+            ReaderCustomPalettePolicy.buildCustomUiPalette(
+                bgArgb = prefs.readerCustomBgColor,
+                textArgb = prefs.readerCustomTextColor,
+                accentArgb = prefs.readerCustomAccentColor,
+            )
+        } else {
+            palette(prefs.effectiveReaderTheme)
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun applySystemBars(activity: Activity, theme: ReaderTheme) {
-        val p = palette(theme)
+        applySystemBars(activity, palette(theme))
+    }
+
+    @Suppress("DEPRECATION")
+    fun applySystemBars(activity: Activity, p: UiPalette) {
         val window = activity.window ?: return
         try {
             window.statusBarColor = p.canvasBg
@@ -249,8 +265,10 @@ object UiTheme {
         }
     }
 
-    fun dialogBuilder(activity: Activity, theme: ReaderTheme): AlertDialog.Builder {
-        val p = palette(theme)
+    fun dialogBuilder(activity: Activity, theme: ReaderTheme): AlertDialog.Builder =
+        dialogBuilder(activity, palette(theme))
+
+    fun dialogBuilder(activity: Activity, p: UiPalette): AlertDialog.Builder {
         val styleRes = if (p.isDark) {
             android.R.style.Theme_Material_Dialog_Alert
         } else {
@@ -259,23 +277,31 @@ object UiTheme {
         return AlertDialog.Builder(activity, styleRes)
     }
 
-    fun showThemedDialog(builder: AlertDialog.Builder, theme: ReaderTheme): AlertDialog {
-        return showThemedDialog(builder.create(), theme)
-    }
+    fun showThemedDialog(builder: AlertDialog.Builder, theme: ReaderTheme): AlertDialog =
+        showThemedDialog(builder.create(), palette(theme))
 
-    internal fun modalDimAmount(theme: ReaderTheme): Float = if (palette(theme).isDark) 0.58f else 0.46f
+    fun showThemedDialog(builder: AlertDialog.Builder, p: UiPalette): AlertDialog =
+        showThemedDialog(builder.create(), p)
+
+    internal fun modalDimAmount(theme: ReaderTheme): Float = modalDimAmount(palette(theme))
+
+    internal fun modalDimAmount(p: UiPalette): Float = if (p.isDark) 0.58f else 0.46f
 
     /** Match the native modal dim for sheets drawn inside the reader, without tinting their content. */
-    internal fun modalScrimColor(theme: ReaderTheme): Int =
-        Color.argb((modalDimAmount(theme) * 255f + 0.5f).toInt(), 0, 0, 0)
+    internal fun modalScrimColor(theme: ReaderTheme): Int = modalScrimColor(palette(theme))
 
-    fun showThemedDialog(dialog: AlertDialog, theme: ReaderTheme): AlertDialog {
-        val p = palette(theme)
+    internal fun modalScrimColor(p: UiPalette): Int =
+        Color.argb((modalDimAmount(p) * 255f + 0.5f).toInt(), 0, 0, 0)
+
+    fun showThemedDialog(dialog: AlertDialog, theme: ReaderTheme): AlertDialog =
+        showThemedDialog(dialog, palette(theme))
+
+    fun showThemedDialog(dialog: AlertDialog, p: UiPalette): AlertDialog {
         // Let the WindowManager own the dim layer, including nested dialogs and Back/outside
         // dismissal. A view in the dialog would tint the foreground and outlive nested windows.
         dialog.window?.apply {
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            setDimAmount(modalDimAmount(theme))
+            setDimAmount(modalDimAmount(p))
         }
         dialog.show()
         val dp = dialog.context.resources.displayMetrics.density
@@ -298,8 +324,16 @@ object UiTheme {
         items: List<IconMenuItem>,
         cancelLabel: String? = null,
         singleChoice: Boolean = false,
+    ): AlertDialog = showIconMenuDialog(activity, palette(theme), title, items, cancelLabel, singleChoice)
+
+    fun showIconMenuDialog(
+        activity: Activity,
+        p: UiPalette,
+        title: String,
+        items: List<IconMenuItem>,
+        cancelLabel: String? = null,
+        singleChoice: Boolean = false,
     ): AlertDialog {
-        val p = palette(theme)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int): Int = (v * dp).toInt()
 
@@ -419,9 +453,9 @@ object UiTheme {
         }
 
         val scroll = ScrollView(activity).apply { addView(col) }
-        val builder = dialogBuilder(activity, theme).setView(scroll)
+        val builder = dialogBuilder(activity, p).setView(scroll)
         if (cancelLabel != null) builder.setNegativeButton(cancelLabel, null)
-        dialog = showThemedDialog(builder, theme)
+        dialog = showThemedDialog(builder, p)
         return dialog
     }
 

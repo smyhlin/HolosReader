@@ -108,7 +108,7 @@ class ReaderSettingsActivity : Activity() {
     private fun d(v: Int): Int = (v * dp).toInt()
     private val activeTheme: ReaderTheme
         get() = if (asBottomSheet) prefs.effectiveReaderTheme else prefs.theme
-    private val p get() = UiTheme.palette(activeTheme)
+    private val p get() = if (asBottomSheet) UiTheme.readerPalette(prefs) else UiTheme.palette(prefs.theme)
     private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -195,7 +195,7 @@ class ReaderSettingsActivity : Activity() {
         if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
-            UiTheme.applySystemBars(this, activeTheme)
+            UiTheme.applySystemBars(this, pal)
         }
         val activeTab = tabs[activeTabIndex]
 
@@ -203,7 +203,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(UiTheme.modalScrimColor(activeTheme))
+                setBackgroundColor(UiTheme.modalScrimColor(pal))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)
@@ -591,11 +591,16 @@ class ReaderSettingsActivity : Activity() {
             val scopeRows = mutableListOf<View>(
                 toggleRow(
                     label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
-                    subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
+                    subtitle = tr("Вимкніть, щоб налаштувати окрему палітру або фон читача", "Turn off to keep an independent palette or background for the reader"),
                     initial = prefs.readerThemeFollowsLibrary,
                     onChanged = { follow ->
-                        if (follow) prefs.resetReaderThemeToLibrary()
-                        else prefs.readerThemeOverride = prefs.effectiveReaderTheme
+                        if (follow) {
+                            prefs.readerThemeFollowsLibrary = true
+                        } else if (prefs.readerThemeOverride == null) {
+                            prefs.readerThemeOverride = prefs.theme
+                        } else {
+                            prefs.readerThemeFollowsLibrary = false
+                        }
                         rebuildFullUi()
                     },
                 )
@@ -604,9 +609,10 @@ class ReaderSettingsActivity : Activity() {
                 scopeRows.add(
                     actionRow(
                         label = tr("Скинути тему читача", "Reset Reader theme"),
-                        subtitle = tr("Повернути тему читача до теми бібліотеки", "Match the Library appearance again"),
+                        subtitle = tr("Повернути тему, власну палітру та фон читача до бібліотеки", "Reset Reader theme, custom palette, and background to match Library"),
                         trailing = tr("Скинути", "Reset"),
                         onClick = {
+                            ReaderBackgroundStore.clearAllReaderBackgrounds(this, prefs)
                             prefs.resetReaderThemeToLibrary()
                             rebuildFullUi()
                         },
@@ -627,7 +633,7 @@ class ReaderSettingsActivity : Activity() {
                 if (idx < themes.size) {
                     val t = themes[idx]
                     val tp = UiTheme.palette(t)
-                    val selected = t == activeTheme
+                    val selected = !(asBottomSheet && prefs.effectiveReaderCustomPaletteActive) && t == activeTheme
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
@@ -657,6 +663,7 @@ class ReaderSettingsActivity : Activity() {
                         })
                         setOnClickListener {
                             if (asBottomSheet && !prefs.readerThemeFollowsLibrary) {
+                                prefs.readerCustomPaletteEnabled = false
                                 prefs.readerThemeOverride = t
                             } else {
                                 prefs.theme = t
@@ -676,6 +683,11 @@ class ReaderSettingsActivity : Activity() {
             topMargin = d(8); bottomMargin = d(12)
         })
 
+        if (asBottomSheet) {
+            renderCustomReaderPaletteSection(host)
+            renderReaderBackgroundSection(host)
+        }
+
         host.addView(sectionLabel(tr("Ілюстрації та діалоги", "Illustrations & Dialogue")))
         host.addView(groupedCard(listOf(
             toggleRow(
@@ -691,6 +703,509 @@ class ReaderSettingsActivity : Activity() {
                 onChanged = { prefs.highlightDialogues = it },
             ),
         )))
+    }
+
+    private enum class CustomColorRole { BACKGROUND, TEXT, ACCENT }
+
+    private fun contrastBadgeText(assessment: ContrastAssessment): String {
+        val ratio = String.format(Locale.US, "%.1f:1", assessment.textRatio)
+        val accentRatio = String.format(Locale.US, "%.1f:1", assessment.accentRatio)
+        val levelLabel = when (assessment.textLevel) {
+            WcagContrastLevel.AAA -> tr("WCAG AAA · відмінно", "WCAG AAA · excellent")
+            WcagContrastLevel.AA -> tr("WCAG AA · добре", "WCAG AA · good")
+            WcagContrastLevel.LARGE_TEXT -> tr("⚠ Низький контраст (лише великий шрифт)", "⚠ Low contrast (large text only)")
+            WcagContrastLevel.LOW -> tr("⚠ Низький контраст — важко читати", "⚠ Low contrast — hard to read")
+        }
+        val accentLabel = tr("Акцент $accentRatio", "Accent $accentRatio")
+        return "$ratio · $levelLabel · $accentLabel"
+    }
+
+    private fun renderCustomReaderPaletteSection(host: LinearLayout) {
+        host.addView(sectionLabel(tr("Власна палітра читача", "Custom Reader Palette")))
+
+        val previewBg = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomBgColor else p.canvasBg
+        val previewText = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomTextColor else p.primaryText
+        val previewAccent = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomAccentColor else p.accentBlue
+        val assessment = ReaderCustomPalettePolicy.assessContrast(previewBg, previewText, previewAccent)
+
+        // Live preview card with active texture/image + dimming veil
+        val previewFrame = FrameLayout(this).apply {
+            tag = "custom_palette_live_preview"
+            background = UiTheme.rounded(previewBg, d(14).toFloat(), strokeColor = p.divider, strokeWidthPx = 1)
+            clipToOutline = true
+        }
+        val activeBg = ReaderBackgroundStore.loadActiveBackground(this, prefs)
+        if (activeBg != null) {
+            val previewBgIv = ImageView(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                if (activeBg.tiledDrawable != null) {
+                    background = activeBg.tiledDrawable
+                } else if (activeBg.bitmap != null) {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(activeBg.bitmap)
+                }
+            }
+            val previewDimView = View(this).apply {
+                setBackgroundColor(
+                    ReaderCustomPalettePolicy.dimmingScrimArgb(previewBg, prefs.readerBackgroundDimming)
+                )
+            }
+            previewFrame.addView(previewBgIv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            previewFrame.addView(previewDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        val previewContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+            addView(TextView(context).apply {
+                text = tr("Розділ 1 · Попередній перегляд", "Chapter 1 · Live Preview")
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(previewAccent)
+            })
+            addView(TextView(context).apply {
+                text = tr(
+                    "Тихі сторінки книги читаються легко, коли контраст тексту достатній.",
+                    "Quiet pages stay effortless to read when text contrast is strong.",
+                )
+                textSize = 15f
+                setTextColor(previewText)
+                setPadding(0, d(6), 0, d(10))
+            })
+            val badgeBg = if (assessment.isLowTextContrast) 0xFF8C1D18.toInt() else 0xFF1B5E20.toInt()
+            addView(TextView(context).apply {
+                tag = "custom_palette_contrast_badge"
+                text = contrastBadgeText(assessment)
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setPadding(d(10), d(6), d(10), d(6))
+                background = UiTheme.rounded(badgeBg, d(10).toFloat())
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        previewFrame.addView(previewContent, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        host.addView(previewFrame, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = d(10)
+        })
+
+        fun colorEditorRow(role: CustomColorRole, label: String, color: Int, viewTag: String): LinearLayout {
+            val hex = ReaderCustomPalettePolicy.formatHexColor(color)
+            return LinearLayout(this).apply {
+                tag = viewTag
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = d(52)
+                isClickable = true
+                isFocusable = true
+                setPadding(d(16), d(10), d(14), d(10))
+                addView(View(context).apply {
+                    background = UiTheme.rounded(color, d(8).toFloat(), strokeColor = p.divider, strokeWidthPx = 1)
+                }, LinearLayout.LayoutParams(d(28), d(28)).apply { rightMargin = d(12) })
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(context).apply {
+                        text = label
+                        textSize = 15f
+                        setTextColor(p.primaryText)
+                    })
+                    addView(TextView(context).apply {
+                        text = hex
+                        textSize = 12f
+                        setTextColor(p.secondaryText)
+                    })
+                }
+                addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(TextView(context).apply {
+                    text = tr("Змінити", "Edit")
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(p.accentBlue)
+                })
+                setOnClickListener { showReaderColorPickerDialog(role) }
+            }
+        }
+
+        host.addView(groupedCard(listOf(
+            toggleRow(
+                label = tr("Увімкнути власну палітру читача", "Use custom Reader palette"),
+                subtitle = tr("Лише для читача; палітра бібліотеки не змінюється", "Reader only; Library palette stays unchanged"),
+                initial = prefs.effectiveReaderCustomPaletteActive,
+                onChanged = { enabled ->
+                    if (enabled) {
+                        prefs.readerThemeFollowsLibrary = false
+                        prefs.readerCustomPaletteEnabled = true
+                    } else {
+                        prefs.readerCustomPaletteEnabled = false
+                    }
+                    rebuildFullUi()
+                },
+            ).apply { tag = "toggle_custom_reader_palette" },
+            colorEditorRow(CustomColorRole.BACKGROUND, tr("Колір фону", "Background color"), prefs.readerCustomBgColor, "custom_color_bg"),
+            colorEditorRow(CustomColorRole.TEXT, tr("Колір тексту", "Text color"), prefs.readerCustomTextColor, "custom_color_text"),
+            colorEditorRow(CustomColorRole.ACCENT, tr("Колір акценту", "Accent color"), prefs.readerCustomAccentColor, "custom_color_accent"),
+        )))
+    }
+
+    private fun showReaderColorPickerDialog(role: CustomColorRole) {
+        val roleTitle = when (role) {
+            CustomColorRole.BACKGROUND -> tr("Колір фону читача", "Reader Background Color")
+            CustomColorRole.TEXT -> tr("Колір тексту читача", "Reader Text Color")
+            CustomColorRole.ACCENT -> tr("Колір акценту читача", "Reader Accent Color")
+        }
+        var currentColor = when (role) {
+            CustomColorRole.BACKGROUND -> prefs.readerCustomBgColor
+            CustomColorRole.TEXT -> prefs.readerCustomTextColor
+            CustomColorRole.ACCENT -> prefs.readerCustomAccentColor
+        }
+        val swatches = when (role) {
+            CustomColorRole.BACKGROUND -> intArrayOf(
+                0xFFFFFFFF.toInt(), 0xFFF6EFE0.toInt(), 0xFFEDE4D3.toInt(), 0xFFE8F0E6.toInt(), 0xFF2B2B2E.toInt(),
+                0xFF161618.toInt(), 0xFF000000.toInt(), 0xFF1D241C.toInt(), 0xFF131B26.toInt(), 0xFF2E3440.toInt(),
+            )
+            CustomColorRole.TEXT -> intArrayOf(
+                0xFF141416.toInt(), 0xFF2B2219.toInt(), 0xFF1F2D24.toInt(), 0xFF333333.toInt(), 0xFF555555.toInt(),
+                0xFFFFFFFF.toInt(), 0xFFF2F2F7.toInt(), 0xFFE2ECE0.toInt(), 0xFFE8F0FA.toInt(), 0xFFD8DEE9.toInt(),
+            )
+            CustomColorRole.ACCENT -> intArrayOf(
+                0xFF2962FF.toInt(), 0xFFB06824.toInt(), 0xFF2E7D32.toInt(), 0xFFC2185B.toInt(), 0xFF6A1B9A.toInt(),
+                0xFF5E9BFF.toInt(), 0xFF7CC874.toInt(), 0xFFE86A82.toInt(), 0xFF88C0D0.toInt(), 0xFFFFB74D.toInt(),
+            )
+        }
+
+        val pal = p
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(10))
+        }
+
+        val previewCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(12), d(14), d(12))
+        }
+        val previewAccentTv = TextView(this).apply {
+            text = tr("Розділ 1 · Зразок", "Chapter 1 · Sample")
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        }
+        val previewBodyTv = TextView(this).apply {
+            text = tr("Швидкий попередній перегляд контрасту тексту.", "Live text contrast preview.")
+            textSize = 14f
+            setPadding(0, d(4), 0, d(8))
+        }
+        val contrastTv = TextView(this).apply {
+            tag = "color_picker_contrast_readout"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(d(10), d(5), d(10), d(5))
+        }
+        previewCard.addView(previewAccentTv)
+        previewCard.addView(previewBodyTv)
+        previewCard.addView(contrastTv)
+        col.addView(previewCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
+
+        val hexInput = android.widget.EditText(this).apply {
+            tag = "color_picker_hex_input"
+            hint = "#RRGGBB"
+            setText(ReaderCustomPalettePolicy.formatHexColor(currentColor))
+            setTextColor(pal.primaryText)
+            setHintTextColor(pal.mutedText)
+            isSingleLine = true
+            background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+            setPadding(d(12), d(10), d(12), d(10))
+        }
+        val hexErrorTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFFD32F2F.toInt())
+            visibility = View.GONE
+            setPadding(d(4), d(4), d(4), 0)
+        }
+        col.addView(hexInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        col.addView(hexErrorTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+
+        var updatingUi = false
+        val seekBars = ArrayList<android.widget.SeekBar>(3)
+        val channelLabels = ArrayList<TextView>(3)
+
+        fun refreshDialogPreview(syncHex: Boolean, syncSliders: Boolean) {
+            updatingUi = true
+            val bg = if (role == CustomColorRole.BACKGROUND) currentColor else prefs.readerCustomBgColor
+            val tx = if (role == CustomColorRole.TEXT) currentColor else prefs.readerCustomTextColor
+            val ac = if (role == CustomColorRole.ACCENT) currentColor else prefs.readerCustomAccentColor
+            val assess = ReaderCustomPalettePolicy.assessContrast(bg, tx, ac)
+            previewCard.background = UiTheme.rounded(bg, d(12).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+            previewAccentTv.setTextColor(ac)
+            previewBodyTv.setTextColor(tx)
+            contrastTv.text = contrastBadgeText(assess)
+            contrastTv.background = UiTheme.rounded(
+                if (assess.isLowTextContrast) 0xFF8C1D18.toInt() else 0xFF1B5E20.toInt(),
+                d(8).toFloat(),
+            )
+            if (syncHex) {
+                val formatted = ReaderCustomPalettePolicy.formatHexColor(currentColor)
+                if (hexInput.text?.toString() != formatted) {
+                    hexInput.setText(formatted)
+                    hexInput.setSelection(formatted.length)
+                }
+                hexErrorTv.visibility = View.GONE
+            }
+            if (syncSliders && seekBars.size == 3) {
+                val r = Color.red(currentColor)
+                val g = Color.green(currentColor)
+                val b = Color.blue(currentColor)
+                seekBars[0].progress = r
+                seekBars[1].progress = g
+                seekBars[2].progress = b
+                channelLabels[0].text = "R $r"
+                channelLabels[1].text = "G $g"
+                channelLabels[2].text = "B $b"
+            }
+            updatingUi = false
+        }
+
+        // Swatch grid (2 rows of 5)
+        for (rowStart in 0 until swatches.size step 5) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            for (i in rowStart until minOf(rowStart + 5, swatches.size)) {
+                val swatchColor = swatches[i]
+                val swatchBtn = View(this).apply {
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = ReaderCustomPalettePolicy.formatHexColor(swatchColor)
+                    background = UiTheme.rounded(swatchColor, d(10).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+                    setOnClickListener {
+                        currentColor = swatchColor
+                        refreshDialogPreview(syncHex = true, syncSliders = true)
+                    }
+                }
+                row.addView(swatchBtn, LinearLayout.LayoutParams(0, d(40), 1f).apply {
+                    if (i > rowStart) leftMargin = d(8)
+                })
+            }
+            col.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
+        }
+
+        // RGB sliders
+        val names = listOf("R", "G", "B")
+        val initialVals = listOf(Color.red(currentColor), Color.green(currentColor), Color.blue(currentColor))
+        for (idx in 0 until 3) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val labelTv = TextView(this).apply {
+                text = "${names[idx]} ${initialVals[idx]}"
+                textSize = 13f
+                setTextColor(pal.secondaryText)
+                minWidth = d(54)
+            }
+            val sb = android.widget.SeekBar(this).apply {
+                max = 255
+                progress = initialVals[idx]
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (updatingUi) return
+                        val r = seekBars[0].progress
+                        val g = seekBars[1].progress
+                        val b = seekBars[2].progress
+                        currentColor = Color.rgb(r, g, b)
+                        channelLabels[0].text = "R $r"
+                        channelLabels[1].text = "G $g"
+                        channelLabels[2].text = "B $b"
+                        refreshDialogPreview(syncHex = true, syncSliders = false)
+                    }
+                    override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                    override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                })
+            }
+            channelLabels.add(labelTv)
+            seekBars.add(sb)
+            row.addView(labelTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            row.addView(sb, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            col.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
+        }
+
+        hexInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (updatingUi) return
+                val parsed = ReaderCustomPalettePolicy.parseHexColor(s?.toString())
+                if (parsed != null) {
+                    currentColor = parsed
+                    hexErrorTv.visibility = View.GONE
+                    refreshDialogPreview(syncHex = false, syncSliders = true)
+                } else {
+                    hexErrorTv.text = tr("Введіть колір у форматі #RRGGBB", "Enter a valid #RRGGBB hex color")
+                    hexErrorTv.visibility = View.VISIBLE
+                }
+            }
+        })
+
+        refreshDialogPreview(syncHex = true, syncSliders = true)
+
+        val scroll = ScrollView(this).apply { addView(col) }
+        val builder = UiTheme.dialogBuilder(this, pal)
+            .setTitle(roleTitle)
+            .setView(scroll)
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                val finalColor = ReaderCustomPalettePolicy.parseHexColor(hexInput.text?.toString()) ?: currentColor
+                prefs.readerThemeFollowsLibrary = false
+                prefs.readerCustomPaletteEnabled = true
+                when (role) {
+                    CustomColorRole.BACKGROUND -> prefs.readerCustomBgColor = finalColor
+                    CustomColorRole.TEXT -> prefs.readerCustomTextColor = finalColor
+                    CustomColorRole.ACCENT -> prefs.readerCustomAccentColor = finalColor
+                }
+                rebuildFullUi()
+            }
+        UiTheme.showThemedDialog(builder, pal)
+    }
+
+    private fun renderReaderBackgroundSection(host: LinearLayout) {
+        host.addView(sectionLabel(tr("Фон сторінки читача", "Reader Surface Background")))
+
+        val activeMode = prefs.effectiveReaderBackgroundMode
+        val storedMode = ReaderBackgroundMode.fromKey(prefs.readerBackgroundMode)
+        val hasLocalPath = !prefs.readerBackgroundImagePath.isNullOrBlank()
+        val hasValidLocal = ReaderBackgroundStore.hasValidStoredLocalImage(prefs)
+
+        val modeChoices = listOf(
+            ReaderBackgroundMode.NONE to tr("Без фону", "None"),
+            ReaderBackgroundMode.TEXTURE_PAPER to tr("Папір", "Paper"),
+            ReaderBackgroundMode.TEXTURE_LINEN to tr("Льон", "Linen"),
+            ReaderBackgroundMode.TEXTURE_PARCHMENT to tr("Пергамент", "Parchment"),
+        )
+        val chipGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(12), d(14), d(12))
+        }
+        for (rowStart in 0 until modeChoices.size step 2) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (i in rowStart until minOf(rowStart + 2, modeChoices.size)) {
+                val (mode, label) = modeChoices[i]
+                val selected = activeMode == mode
+                val chip = TextView(this).apply {
+                    tag = "bg_mode_${mode.key}"
+                    text = label
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    minimumHeight = d(48)
+                    setPadding(d(10), d(10), d(10), d(10))
+                    isSelected = selected
+                    setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(if (selected) p.accentBlue else p.primaryText)
+                    background = UiTheme.rounded(
+                        if (selected) p.activeCardBg else p.sheetBg,
+                        d(12).toFloat(),
+                        strokeColor = if (selected) p.accentBlue else p.divider,
+                        strokeWidthPx = if (selected) d(2) else 1,
+                    )
+                    setOnClickListener {
+                        if (mode != ReaderBackgroundMode.NONE) {
+                            prefs.readerThemeFollowsLibrary = false
+                        }
+                        prefs.readerBackgroundMode = mode.key
+                        rebuildFullUi()
+                    }
+                }
+                row.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (i > rowStart) leftMargin = d(8)
+                })
+            }
+            chipGrid.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                if (rowStart > 0) topMargin = d(8)
+            })
+        }
+
+        val imageSubtitle = when {
+            activeMode == ReaderBackgroundMode.LOCAL_IMAGE && hasValidLocal ->
+                tr("Активне · лише на фоні тексту (ілюстрації без змін)", "Active · reading surface only (illustrations unchanged)")
+            storedMode == ReaderBackgroundMode.LOCAL_IMAGE && !hasValidLocal ->
+                tr("Файл недоступний — використовується суцільний фон", "Image unavailable — using solid palette color")
+            else ->
+                tr("Обрати зображення з пристрою (ілюстрації залишаються без змін)", "Choose a local image (book illustrations stay intact)")
+        }
+
+        val bgRows = mutableListOf<View>(
+            chipGrid,
+            actionRow(
+                label = tr("Локальне фонове зображення", "Local background image"),
+                subtitle = imageSubtitle,
+                trailing = tr("Обрати", "Choose"),
+                onClick = { launchAddonFilePicker(REQ_IMPORT_READER_BG, "image/*") },
+            ).apply { tag = "action_import_bg_image" },
+        )
+
+        if (hasLocalPath || storedMode == ReaderBackgroundMode.LOCAL_IMAGE) {
+            bgRows.add(
+                actionRow(
+                    label = tr("Видалити фонове зображення", "Remove background image"),
+                    subtitle = tr("Видаляє збережену копію та повертає суцільний фон", "Deletes saved copy and returns to solid background"),
+                    trailing = tr("Видалити", "Remove"),
+                    onClick = {
+                        ReaderBackgroundStore.removeLocalImage(this, prefs)
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "action_remove_bg_image" }
+            )
+        }
+
+        if (activeMode != ReaderBackgroundMode.NONE) {
+            bgRows.add(
+                stepperRow(
+                    label = tr("Приглушення фону", "Background dimming"),
+                    valueText = { "${prefs.readerBackgroundDimming}%" },
+                    onMinus = {
+                        prefs.readerBackgroundDimming -= ReaderCustomPalettePolicy.DIMMING_STEP_PERCENT
+                        rebuildFullUi()
+                    },
+                    onPlus = {
+                        prefs.readerBackgroundDimming += ReaderCustomPalettePolicy.DIMMING_STEP_PERCENT
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "reader_bg_dimming_row" }
+            )
+        }
+
+        host.addView(groupedCard(bgRows).apply { tag = "reader_background_card" })
+    }
+
+    private fun importReaderBackgroundFromUri(uri: Uri) {
+        val context = applicationContext
+        Thread({
+            val result = ReaderBackgroundStore.importFromUri(context, uri, prefs)
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                when (result) {
+                    is ReaderBackgroundStore.ImportResult.Success -> {
+                        Toast.makeText(
+                            this,
+                            tr("Фонове зображення застосовано (${result.width}×${result.height})", "Background image applied (${result.width}×${result.height})"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        rebuildFullUi()
+                    }
+                    is ReaderBackgroundStore.ImportResult.TooLarge -> {
+                        Toast.makeText(
+                            this,
+                            tr("Зображення занадто велике (ліміт 20 МБ / 64 МП).", "Image is too large (20 MB / 64 MP limit)."),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    is ReaderBackgroundStore.ImportResult.InvalidImage -> {
+                        Toast.makeText(
+                            this,
+                            tr("Не вдалося прочитати зображення — використано суцільний фон.", "Could not decode image — keeping solid background."),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }, "HolosReaderBgImport").start()
     }
 
     // ==================== TAB 3: BEHAVIOR ====================
@@ -878,8 +1393,13 @@ class ReaderSettingsActivity : Activity() {
                 subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
                 initial = prefs.readerThemeFollowsLibrary,
                 onChanged = { follow ->
-                    if (follow) prefs.resetReaderThemeToLibrary()
-                    else prefs.readerThemeOverride = prefs.effectiveReaderTheme
+                    if (follow) {
+                        prefs.readerThemeFollowsLibrary = true
+                    } else if (prefs.readerThemeOverride == null) {
+                        prefs.readerThemeOverride = prefs.theme
+                    } else {
+                        prefs.readerThemeFollowsLibrary = false
+                    }
                 },
             ),
             pickerRow(
@@ -1849,6 +2369,7 @@ class ReaderSettingsActivity : Activity() {
             REQ_IMPORT_VOICE_ENCODER_ONNX -> importAddonFromUri(OnnxAddonId.VOICE_ENCODER, uri)
             REQ_CLONE_WAV -> cloneVoiceFromWavUri(uri)
             REQ_IMPORT_LITERT -> importLiteRt(uri)
+            REQ_IMPORT_READER_BG -> importReaderBackgroundFromUri(uri)
         }
     }
 
@@ -2417,6 +2938,7 @@ class ReaderSettingsActivity : Activity() {
         private const val REQ_IMPORT_VOICE_ENCODER_ONNX = 9402
         private const val REQ_CLONE_WAV = 9403
         private const val REQ_IMPORT_LITERT = 9404
+        private const val REQ_IMPORT_READER_BG = 9405
                 const val EXTRA_TAB_INDEX = "tab_index"
         const val EXTRA_AS_SHEET = "as_sheet"
         private const val STATE_TAB_SCROLL_POSITIONS = "tab_scroll_positions"

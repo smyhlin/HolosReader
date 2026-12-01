@@ -203,7 +203,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var lastTapY: Float = -1f
     private var hasValidTouchTap: Boolean = false
     private fun setActiveReaderTheme(t: ReaderTheme) {
-        if (prefs.readerThemeFollowsLibrary) prefs.theme = t else prefs.readerThemeOverride = t
+        if (prefs.readerThemeFollowsLibrary) {
+            prefs.theme = t
+        } else {
+            prefs.readerCustomPaletteEnabled = false
+            prefs.readerThemeOverride = t
+        }
     }
     private fun handleReaderTap() {
         sessionTracker.recordUserActivity()
@@ -329,6 +334,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var currentChapterAnchors: Map<String, Int> = emptyMap()
     private lateinit var bottomDock: LinearLayout
     private lateinit var warmTintView: View
+    private lateinit var readerBgImageView: ImageView
+    private lateinit var readerBgDimView: View
     private var chapterTitle: String = ""
     private var currentBlocks: List<ReaderBlock> = emptyList()
     private var currentAnchorToBlock: Map<String, Int> = emptyMap()
@@ -670,6 +677,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             tag = "reader_blocks_list"
             divider = null
             dividerHeight = 0
+            cacheColorHint = Color.TRANSPARENT
+            setBackgroundColor(Color.TRANSPARENT)
             isVerticalScrollBarEnabled = true
             adapter = blocksAdapter
             setPadding(d(18), d(4), d(18), d(130))
@@ -834,7 +843,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             visibility = View.GONE
         }
+        readerBgImageView = ImageView(this).apply {
+            tag = "reader_bg_image_view"
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        readerBgDimView = View(this).apply {
+            tag = "reader_bg_dim_view"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        chapterPullLayout.setBackgroundColor(Color.TRANSPARENT)
         val chapterPullArea = FrameLayout(this).apply {
+            addView(readerBgImageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = d(8)
@@ -1082,10 +1109,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun applyTheme() {
         if (quickTypographyWrite) return
-        UiTheme.applySystemBars(this, prefs.effectiveReaderTheme)
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
+        UiTheme.applySystemBars(this, p)
         frameRoot.setBackgroundColor(p.canvasBg)
         readerCanvas.setBackgroundColor(p.canvasBg)
+        applyReaderBackgroundSurface(p)
         topOverlayBar.setBackgroundColor(p.canvasBg)
         bottomIconBar.setBackgroundColor(p.canvasBg)
         subtleHeaderTv.setTextColor(p.secondaryText)
@@ -1192,6 +1220,37 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshQuickPanelsUi()
         audioSheet.applyPalette()
         blocksAdapter.notifyDataSetChanged()
+    }
+
+    private fun applyReaderBackgroundSurface(p: UiPalette) {
+        if (!::readerBgImageView.isInitialized || !::readerBgDimView.isInitialized) return
+        val loaded = ReaderBackgroundStore.loadActiveBackground(this, prefs)
+        if (loaded == null) {
+            readerBgImageView.setImageDrawable(null)
+            readerBgImageView.background = null
+            readerBgImageView.visibility = View.GONE
+            readerBgDimView.visibility = View.GONE
+            return
+        }
+        if (loaded.tiledDrawable != null) {
+            readerBgImageView.setImageDrawable(null)
+            readerBgImageView.background = loaded.tiledDrawable
+        } else if (loaded.bitmap != null) {
+            readerBgImageView.background = null
+            readerBgImageView.scaleType = ImageView.ScaleType.CENTER_CROP
+            readerBgImageView.setImageBitmap(loaded.bitmap)
+        } else {
+            readerBgImageView.setImageDrawable(null)
+            readerBgImageView.background = null
+            readerBgImageView.visibility = View.GONE
+            readerBgDimView.visibility = View.GONE
+            return
+        }
+        readerBgImageView.visibility = View.VISIBLE
+        readerBgDimView.setBackgroundColor(
+            ReaderCustomPalettePolicy.dimmingScrimArgb(p.canvasBg, prefs.readerBackgroundDimming)
+        )
+        readerBgDimView.visibility = View.VISIBLE
     }
 
     private fun computeBookPageMap(b: BookRecord, session: EpubSession) {
@@ -1704,7 +1763,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val child = blocksListView.getChildAt(idx - first) as? HighlightTextView ?: return
         val block = currentBlocks[idx]
         if (block.type == BlockType.IMAGE || block.type == BlockType.HR) return
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         applyBlockHighlightToView(child, idx, p)
         if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
             child.text = buildBlockSpannable(block, idx, p)
@@ -2044,7 +2103,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     // --- Dialogs (Typography, Speed, Sleep, Image Zoom) ---
 
-    private fun AlertDialog.Builder.showThemed(): AlertDialog = UiTheme.showThemedDialog(this, prefs.effectiveReaderTheme)
+    private fun AlertDialog.Builder.showThemed(): AlertDialog = UiTheme.showThemedDialog(this, UiTheme.readerPalette(prefs))
 
     private fun showTocDialog() {
         val b = book ?: return
@@ -2090,7 +2149,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(420)))
         }
 
-        val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+        val dialog = UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Зміст (${b.chapterCount} розд.)", "Contents (${b.chapterCount} ch.)"))
             .setView(container)
             .create()
@@ -2105,7 +2164,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(chosen.spineIndex, scrollToBlock = 0, autoPlay = controller.isPlaying, targetFragment = frag)
             }
         }
-        UiTheme.showThemedDialog(dialog, prefs.effectiveReaderTheme)
+        UiTheme.showThemedDialog(dialog, UiTheme.readerPalette(prefs))
     }
 
     private fun toggleCurrentBookmark() {
@@ -2143,7 +2202,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val isBookmarked = db.findBookmarkId(b.id, chapterIndex, idx) != null
         topBookmarkBtn.contentDescription = if (isBookmarked) tr("Видалити закладку", "Remove bookmark") else tr("Додати закладку", "Add bookmark")
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         if (isBookmarked) {
             topBookmarkBtn.setImageResource(R.drawable.ic_bookmark_filled)
             topBookmarkBtn.setColorFilter(0xFFE53935.toInt())
@@ -2161,7 +2220,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         val labels = list.map { "${tr("Розд.", "Ch.")} ${it.chapterIndex + 1}: ${it.excerpt}" }.toTypedArray()
-        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+        UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Закладки", "Bookmarks"))
             .setItems(labels) { _, which ->
                 val bm = list[which]
@@ -2189,7 +2248,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ),
             "${if (prefs.bionicReading) "✓ " else ""}${tr("Біонічне читання (жирний початок слів)", "Bionic Reading (bold word prefixes)")}",
         )
-        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+        UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Вигляд тексту", "Text Appearance"))
             .setItems(opts) { _, which ->
                 when (which) {
@@ -2209,7 +2268,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun showSpeedDialog() {
         val speeds = floatArrayOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
         val labels = speeds.map { String.format(Locale.US, "%.2f×", it) }.toTypedArray()
-        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+        UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Швидкість озвучення", "Speech Speed"))
             .setItems(labels) { _, which ->
                 prefs.speechSpeed = speeds[which]
@@ -2228,7 +2287,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             tr("60 хвилин", "60 minutes"),
             tr("Кінець розділу", "End of chapter"),
         )
-        UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+        UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Таймер сну", "Sleep Timer"))
             .setItems(labels) { _, which ->
                 when (which) {
@@ -2274,7 +2333,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (isFinishing || isDestroyed || epubSession !== session || chapterGeneration != chapterLoadGen.get()) {
                     return@runOnUiThread
                 }
-                val pal = UiTheme.palette(prefs.effectiveReaderTheme)
+                val pal = UiTheme.readerPalette(prefs)
                 val en = AppStrings.isEnglish(this@ReaderActivity)
                 val container = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -2385,7 +2444,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 }
 
-                val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
+                val dialog = UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
                     .setView(container)
                     .setPositiveButton(tr("Закрити", "Close"), null)
                     .showThemed()
@@ -2430,7 +2489,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            val p = UiTheme.readerPalette(prefs)
             val type = getItemViewType(position)
 
             if (type == 2) {
@@ -2510,9 +2569,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                         iv.setImageBitmap(bmp)
                                     } else {
                                         iv.setImageDrawable(null)
-                                        iv.setBackgroundColor(UiTheme.palette(prefs.effectiveReaderTheme).cardBg)
+                                        iv.setBackgroundColor(UiTheme.readerPalette(prefs).cardBg)
                                     }
-                                    iv.colorFilter = if (prefs.invertImagesInDark && UiTheme.palette(prefs.effectiveReaderTheme).isDark) {
+                                    iv.colorFilter = if (prefs.invertImagesInDark && UiTheme.readerPalette(prefs).isDark) {
                                         ColorMatrixColorFilter(floatArrayOf(
                                             -1f, 0f, 0f, 0f, 255f,
                                             0f, -1f, 0f, 0f, 255f,
@@ -2938,7 +2997,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun refreshQuickPanelsUi() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         if (::bottomSunBtn.isInitialized && ::lightThemeBar.isInitialized) {
             bottomSunBtn.setColorFilter(if (lightThemeBar.visibility == View.VISIBLE) p.accentBlue else p.primaryText)
         }
@@ -2957,7 +3016,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val tv = themeCardsRow.getChildAt(i) as? TextView ?: continue
                 val t = tv.tag as? ReaderTheme ?: continue
                 val tp = UiTheme.palette(t)
-                val isSelected = t == prefs.effectiveReaderTheme
+                val isSelected = !prefs.effectiveReaderCustomPaletteActive && t == prefs.effectiveReaderTheme
                 tv.text = AppStrings.themeLabel(this, t)
                 tv.background = UiTheme.rounded(
                     tp.canvasBg,
@@ -2983,10 +3042,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun showReaderMenu() {
-        val darkOn = UiTheme.palette(prefs.effectiveReaderTheme).isDark
+        val readerPal = UiTheme.readerPalette(prefs)
+        val darkOn = readerPal.isDark
         UiTheme.showIconMenuDialog(
             this,
-            prefs.effectiveReaderTheme,
+            readerPal,
             tr("Меню читання", "Reading Menu"),
             listOf(
                 IconMenuItem(R.drawable.ic_settings, tr("Налаштування читання", "Reading Settings"), tr("Шрифт, макет, тема, поведінка, TTS", "Font, layout, theme, behavior, TTS")) {
@@ -3570,7 +3630,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun showScrubberPreviewStatus(message: String) {
-        val palette = UiTheme.palette(prefs.effectiveReaderTheme)
+        val palette = UiTheme.readerPalette(prefs)
         scrubberPreviewList.visibility = View.GONE
         scrubberPreviewStatus.apply {
             text = message
@@ -3587,7 +3647,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             scrubberPreviewAdapter.notifyDataSetChanged()
         }
         scrubberPreviewList.apply {
-            setBackgroundColor(UiTheme.palette(prefs.effectiveReaderTheme).canvasBg)
+            setBackgroundColor(UiTheme.readerPalette(prefs).canvasBg)
             setPadding(blocksListView.paddingLeft, blocksListView.paddingTop, blocksListView.paddingRight, blocksListView.paddingBottom)
             visibility = View.VISIBLE
             setSelection(target.blockIndex(blocks.size))
@@ -3706,7 +3766,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun refreshBookScrubberUi() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         if (::bottomScrubberBtn.isInitialized && ::bookScrubberBar.isInitialized) {
             val open = bookScrubberBar.visibility == View.VISIBLE
             bottomScrubberBtn.setColorFilter(if (open) p.accentBlue else p.primaryText)

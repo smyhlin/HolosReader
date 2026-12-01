@@ -135,7 +135,7 @@ class TocSheetController(
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            val p = UiTheme.readerPalette(prefs)
             val en = isEn()
             val row = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -525,7 +525,7 @@ class TocSheetController(
                 TAB_LANDMARKS -> reloadLandmarks()
                 else -> adapter.notifyDataSetChanged()
             }
-            styleTabs(UiTheme.palette(prefs.effectiveReaderTheme))
+            styleTabs(UiTheme.readerPalette(prefs))
         }
     }
 
@@ -582,7 +582,7 @@ class TocSheetController(
     private fun reloadCurrentFilter() = reloadToc(searchInput.text.toString())
 
     fun applyPalette() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         root.setBackgroundColor(p.sheetBg)
         sheet.setBackgroundColor(p.sheetBg)
         backBtn.setColorFilter(p.primaryText)
@@ -655,7 +655,7 @@ class TocSheetController(
                 reloadLandmarks()
             }
         }
-        styleTabs(UiTheme.palette(prefs.effectiveReaderTheme))
+        styleTabs(UiTheme.readerPalette(prefs))
     }
 
     private fun reloadPrintPages(query: String) {
