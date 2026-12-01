@@ -116,6 +116,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     private val sleepTracker = SleepDeadlineTracker()
     private val sleepAtChapterEnd = AtomicBoolean(false)
     private val activeBlock = AtomicInteger(-1)
+    private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     @Volatile private var diagnosticSystemSession = 0L
     private val producedSamplesAtomic = AtomicLong(0L)
@@ -150,6 +151,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     val isPlaying: Boolean get() = playingFlag.get()
     val isPaused: Boolean get() = pausedFlag.get()
     val currentBlockIndex: Int get() = activeBlock.get()
+    internal val consumedFrames: Long get() = playedSamplesAtomic.get()
+    internal val producedFrames: Long get() = producedSamplesAtomic.get()
+    internal val queuedNextBlockIndex: Int get() = queuedNextBlockAtomic.get()
 
     fun setAbLoop(startBlock: Int, endBlock: Int) {
         if (startBlock >= 0 && endBlock >= startBlock) {
@@ -293,6 +297,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         sessionStartMs = SystemClock.elapsedRealtime()
         producedSamplesAtomic.set(0L)
         playedSamplesAtomic.set(0L)
+        queuedNextBlockAtomic.set(-1)
         val diagnosticSession = if (TtsDiagnostics.ENABLED) TtsDiagnostics.now() else 0L
         if (TtsDiagnostics.ENABLED) diagnosticSystemSession = diagnosticSession
         val startIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
@@ -1192,6 +1197,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             val head = pendingMarkers.peek() ?: break
                             if (playedFrames >= head.startFrame) {
                                 pendingMarkers.poll()
+                                queuedNextBlockAtomic.set(pendingMarkers.peek()?.blockIndex ?: -1)
                                 currentMarker = head
                                 currentTimeline = BionicTextHelper.buildWordTimeline(head.text)
                                 lastWordStart = -1
@@ -1301,6 +1307,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     lastEnqueuedBlock = ap.blockIndex
                     val txt = blocks.getOrNull(ap.blockIndex)?.text.orEmpty()
                     pendingMarkers.add(BlockMarker(ap.blockIndex, totalFramesWritten, txt))
+                    queuedNextBlockAtomic.set(pendingMarkers.peek()?.blockIndex ?: -1)
                 }
                 var offset = 0
                 val total = ap.samples.size
@@ -1710,6 +1717,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         activeCancel = null
         activeRemote?.disconnect()
         activeRemote = null
+        queuedNextBlockAtomic.set(-1)
         if (TtsDiagnostics.ENABLED) {
             TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
             diagnosticSystemSession = 0L
