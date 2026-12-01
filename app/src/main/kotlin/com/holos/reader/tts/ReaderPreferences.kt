@@ -389,7 +389,7 @@ class ReaderPreferences(context: Context) {
     fun exportSafePreferences(): Map<String, Any> =
         com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(prefs.all)
 
-    fun applySafePreferences(values: Map<String, Any>) {
+    fun applySafePreferences(values: Map<String, Any>, synchronous: Boolean = false) {
         val safe = com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(values)
         if (safe.isEmpty()) return
         val editor = prefs.edit()
@@ -410,6 +410,10 @@ class ReaderPreferences(context: Context) {
                 v is Double -> editor.putFloat(k, v.toFloat())
             }
         }
-        editor.apply()
+        if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 }

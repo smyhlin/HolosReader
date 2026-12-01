@@ -125,4 +125,53 @@ class ReaderAccessibilitySemanticsTest {
         assertEquals(-1, ReaderAccessibilitySemantics.resolveVisibleChildIndex(targetAdapterPosition = 11, firstVisiblePosition = 5, childCount = 6))
         assertEquals(-1, ReaderAccessibilitySemantics.resolveVisibleChildIndex(targetAdapterPosition = -1, firstVisiblePosition = 0, childCount = 4))
     }
+
+    @Test
+    fun extractsGalleryItemsSkippingDecorativeAndBuildsViewerDescriptions() {
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.HEADING_1, "Chapter 1"),
+            ReaderBlock(1, BlockType.IMAGE, "Map of peaks", imageEntryPath = "OEBPS/fig1.png"),
+            ReaderBlock(2, BlockType.CAPTION, "Figure 1. Ridge route"),
+            ReaderBlock(3, BlockType.IMAGE, "", imageEntryPath = "OEBPS/dec.png", isDecorativeImage = true),
+            ReaderBlock(4, BlockType.IMAGE, "Sunrise ridge", imageEntryPath = "OEBPS/fig2.png"),
+            ReaderBlock(5, BlockType.CAPTION, "Sunrise ridge"),
+            ReaderBlock(6, BlockType.IMAGE, "", imageEntryPath = "OEBPS/fig3.png"),
+        )
+        val gallery = ReaderAccessibilitySemantics.extractGalleryItems(blocks)
+        assertEquals(listOf(1, 4, 6), gallery.map { it.blockPosition })
+        assertEquals("Figure 1. Ridge route", gallery[0].captionText)
+        assertEquals("", gallery[2].captionText)
+
+        assertEquals(
+            "Illustration 1 of 3. Map of peaks. Figure 1. Ridge route",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[0].altText,
+                en = true,
+                captionText = gallery[0].captionText,
+                galleryIndex = 0,
+                galleryTotal = gallery.size,
+            ),
+        )
+        // Duplicate alt and caption is not spoken twice
+        assertEquals(
+            "Illustration 2 of 3. Sunrise ridge",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[1].altText,
+                en = true,
+                captionText = gallery[1].captionText,
+                galleryIndex = 1,
+                galleryTotal = gallery.size,
+            ),
+        )
+        assertEquals(
+            "Ілюстрація 3 із 3. Ілюстрація",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[2].altText,
+                en = false,
+                captionText = gallery[2].captionText,
+                galleryIndex = 2,
+                galleryTotal = gallery.size,
+            ),
+        )
+    }
 }

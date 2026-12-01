@@ -361,12 +361,36 @@ object Fb2Importer {
         }
         val mainBodies = bodies.filterNot { it in notesBodies }.ifEmpty { listOf(bodies.first()) }
 
-        // Index note target IDs so <a type="note" l:href="#id"> resolves cleanly to ch_notes.xhtml#id
-        val noteIds = LinkedHashSet<String>()
-        for (nb in notesBodies) {
-            collectSectionIds(nb, noteIds)
-        }
+        // Pre-map note target IDs with a dedicated anchor namespace so every
+        // <a type="note" l:href="#id"> resolves cleanly to ch_notes.xhtml#<safeId>
+        // and records its first referencing chapter/anchor for semantic backlinks.
         val notesChapterHref = if (notesBodies.isNotEmpty()) "ch_notes.xhtml" else null
+        val usedNoteAnchors = HashSet<String>()
+        val noteAnchorByRawId = LinkedHashMap<String, String>()
+        val noteSectionSafeIds = ArrayList<String>()
+        var preNoteIdx = 0
+        for (nb in notesBodies) {
+            val noteSections = childElements(nb, "section")
+            for (ns in noteSections) {
+                preNoteIdx++
+                val rawId = ns.getAttribute("id").trim().ifEmpty { "note-$preNoteIdx" }
+                val safeId = uniqueAnchor(rawId, usedNoteAnchors)
+                noteSectionSafeIds.add(safeId)
+                if (rawId.isNotEmpty() && !noteAnchorByRawId.containsKey(rawId)) {
+                    noteAnchorByRawId[rawId] = safeId
+                }
+            }
+            val nestedIds = LinkedHashSet<String>()
+            collectSectionIds(nb, nestedIds)
+            for (nid in nestedIds) {
+                if (!noteAnchorByRawId.containsKey(nid)) {
+                    noteAnchorByRawId[nid] = uniqueAnchor(nid, usedNoteAnchors)
+                }
+            }
+        }
+        val noteBacklinks = LinkedHashMap<String, String>()
+        val usedNoteRefIds = HashSet<String>()
+        val noteIds: Set<String> = noteAnchorByRawId.keys
 
         // 4. Render main chapters and nested TOC tree
         val chapters = mutableListOf<ChapterSpec>()
@@ -397,6 +421,9 @@ object Fb2Importer {
                         notesChapterHref = notesChapterHref,
                         usedAnchors = usedAnchors,
                         sectionPath = "$chapterCounter",
+                        noteAnchorByRawId = noteAnchorByRawId,
+                        noteBacklinks = noteBacklinks,
+                        usedNoteRefIds = usedNoteRefIds,
                     )
                 }
                 if (html.isNotBlank()) {
@@ -418,6 +445,9 @@ object Fb2Importer {
                                 notesChapterHref = notesChapterHref,
                                 usedAnchors = usedAnchors,
                                 sectionPath = "0",
+                                noteAnchorByRawId = noteAnchorByRawId,
+                                noteBacklinks = noteBacklinks,
+                                usedNoteRefIds = usedNoteRefIds,
                             )
                         }
                     }
@@ -450,6 +480,9 @@ object Fb2Importer {
                             usedAnchors = usedAnchors,
                             sectionPath = "$chapterCounter",
                             isChapterRoot = true,
+                            noteAnchorByRawId = noteAnchorByRawId,
+                            noteBacklinks = noteBacklinks,
+                            usedNoteRefIds = usedNoteRefIds,
                         )
                     }
                     if (secHtml.isNotBlank()) {
@@ -485,9 +518,12 @@ object Fb2Importer {
                         )
                     } else {
                         for (ns in noteSections) {
+                            val safeId = noteSectionSafeIds.getOrElse(noteIndex) {
+                                val rawId = ns.getAttribute("id").trim().ifEmpty { "note-${noteIndex + 1}" }
+                                uniqueAnchor(rawId, usedNoteAnchors)
+                            }
                             noteIndex++
-                            val rawId = ns.getAttribute("id").trim().ifEmpty { "note-$noteIndex" }
-                            val safeId = uniqueAnchor(rawId, usedAnchors)
+                            val backHref = noteBacklinks[safeId]
                             val nTitle = firstChildElement(ns, "title")?.let(::extractTitleText)?.takeIf { it.isNotBlank() }
                             append("""<aside epub:type="footnote" id="${xmlEscape(safeId)}">""")
                             val parts = childElements(ns).filter { !localNameOf(it).equals("title", ignoreCase = true) }
@@ -495,17 +531,50 @@ object Fb2Importer {
                                 append("""<p class="footnote"><strong>${xmlEscape(nTitle)}</strong>""")
                                 if (parts.size == 1 && localNameOf(parts.first()).equals("p", ignoreCase = true)) {
                                     append(" ")
-                                    renderInlineChildren(parts.first(), this, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                    renderInlineChildren(
+                                        parts.first(), this, noteIds, notesChapterHref, binaries, missingImageRefs,
+                                        chapterHref = notesChapterHref, noteAnchorByRawId = noteAnchorByRawId,
+                                        noteBacklinks = noteBacklinks, usedNoteRefIds = usedNoteRefIds,
+                                    )
+                                    if (backHref != null) {
+                                        append(""" <a epub:type="backlink" href="${xmlEscape(backHref)}">↩</a>""")
+                                    }
                                     append("</p>")
                                 } else {
                                     append("</p>")
-                                    for (p in parts) {
-                                        renderFootnoteBlock(p, this, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                    var appendedBacklink = false
+                                    val lastTextIdx = parts.indexOfLast {
+                                        val ln = localNameOf(it).lowercase(Locale.ROOT)
+                                        ln == "p" || ln == "subtitle" || ln == "v"
+                                    }
+                                    for ((idx, p) in parts.withIndex()) {
+                                        val trail = if (idx == lastTextIdx) backHref else null
+                                        if (trail != null) appendedBacklink = true
+                                        renderFootnoteBlock(
+                                            p, this, noteIds, notesChapterHref, binaries, missingImageRefs,
+                                            trailingBacklinkHref = trail,
+                                        )
+                                    }
+                                    if (backHref != null && !appendedBacklink) {
+                                        append("""<p class="footnote"><a epub:type="backlink" href="${xmlEscape(backHref)}">↩</a></p>""")
                                     }
                                 }
                             } else {
-                                for (p in parts) {
-                                    renderFootnoteBlock(p, this, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                var appendedBacklink = false
+                                val lastTextIdx = parts.indexOfLast {
+                                    val ln = localNameOf(it).lowercase(Locale.ROOT)
+                                    ln == "p" || ln == "subtitle" || ln == "v"
+                                }
+                                for ((idx, p) in parts.withIndex()) {
+                                    val trail = if (idx == lastTextIdx) backHref else null
+                                    if (trail != null) appendedBacklink = true
+                                    renderFootnoteBlock(
+                                        p, this, noteIds, notesChapterHref, binaries, missingImageRefs,
+                                        trailingBacklinkHref = trail,
+                                    )
+                                }
+                                if (backHref != null && !appendedBacklink) {
+                                    append("""<p class="footnote"><a epub:type="backlink" href="${xmlEscape(backHref)}">↩</a></p>""")
                                 }
                             }
                             append("</aside>\n")
@@ -612,6 +681,9 @@ object Fb2Importer {
         usedAnchors: MutableSet<String>,
         sectionPath: String,
         isChapterRoot: Boolean,
+        noteAnchorByRawId: Map<String, String> = emptyMap(),
+        noteBacklinks: MutableMap<String, String> = LinkedHashMap(),
+        usedNoteRefIds: MutableSet<String> = HashSet(),
     ) {
         val rawId = section.getAttribute("id").trim()
         val anchorId = if (rawId.isNotEmpty()) {
@@ -677,6 +749,9 @@ object Fb2Importer {
                     notesChapterHref = notesChapterHref,
                     usedAnchors = usedAnchors,
                     sectionPath = sectionPath,
+                    noteAnchorByRawId = noteAnchorByRawId,
+                    noteBacklinks = noteBacklinks,
+                    usedNoteRefIds = usedNoteRefIds,
                 )
             }
         }
@@ -694,6 +769,9 @@ object Fb2Importer {
         notesChapterHref: String?,
         usedAnchors: MutableSet<String>,
         sectionPath: String,
+        noteAnchorByRawId: Map<String, String> = emptyMap(),
+        noteBacklinks: MutableMap<String, String> = LinkedHashMap(),
+        usedNoteRefIds: MutableSet<String> = HashSet(),
     ) {
         for (child in childElements(parent)) {
             renderBlockElement(
@@ -724,6 +802,9 @@ object Fb2Importer {
         notesChapterHref: String?,
         usedAnchors: MutableSet<String>,
         sectionPath: String,
+        noteAnchorByRawId: Map<String, String> = emptyMap(),
+        noteBacklinks: MutableMap<String, String> = LinkedHashMap(),
+        usedNoteRefIds: MutableSet<String> = HashSet(),
     ) {
         val idAttr = el.getAttribute("id").trim().takeIf { it.isNotEmpty() }
             ?.let { """ id="${xmlEscape(uniqueAnchor(it, usedAnchors))}"""" }.orEmpty()
@@ -737,12 +818,12 @@ object Fb2Importer {
             }
             "subtitle" -> {
                 sb.append("<h3$idAttr>")
-                renderInlineChildren(el, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                renderInlineChildren(el, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                 sb.append("</h3>\n")
             }
             "p" -> {
                 sb.append("<p$idAttr>")
-                renderInlineChildren(el, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                renderInlineChildren(el, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                 sb.append("</p>\n")
             }
             "empty-line" -> {
@@ -754,12 +835,12 @@ object Fb2Importer {
                     val childTag = localNameOf(child).lowercase(Locale.ROOT)
                     if (childTag == "text-author") {
                         sb.append("<p><em>")
-                        renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                        renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                         sb.append("</em></p>\n")
                     } else {
                         renderBlockElement(
                             child, sb, depth + 1, chapterHref, tocParent,
-                            binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath,
+                            binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath, noteAnchorByRawId, noteBacklinks, usedNoteRefIds,
                         )
                     }
                 }
@@ -779,19 +860,19 @@ object Fb2Importer {
                                 sb.append("<p>")
                                 lines.forEachIndexed { idx, vEl ->
                                     if (idx > 0) sb.append("<br/>")
-                                    renderInlineChildren(vEl, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                    renderInlineChildren(vEl, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                                 }
                                 sb.append("</p>\n")
                             }
                         }
                         "text-author", "date" -> {
                             sb.append("<p><em>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</em></p>\n")
                         }
                         else -> renderBlockElement(
                             child, sb, depth + 1, chapterHref, tocParent,
-                            binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath,
+                            binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath, noteAnchorByRawId, noteBacklinks, usedNoteRefIds,
                         )
                     }
                 }
@@ -808,7 +889,7 @@ object Fb2Importer {
                         val ct = localNameOf(cell).lowercase(Locale.ROOT)
                         if (ct == "th" || ct == "td") {
                             sb.append("<$ct>")
-                            renderInlineChildren(cell, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(cell, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</$ct>")
                         }
                     }
@@ -820,7 +901,7 @@ object Fb2Importer {
                 sb.append("<blockquote$idAttr>\n")
                 renderElementChildren(
                     el, sb, depth + 1, chapterHref, tocParent,
-                    binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath,
+                    binaries, missingImageRefs, noteIds, notesChapterHref, usedAnchors, sectionPath, noteAnchorByRawId, noteBacklinks, usedNoteRefIds,
                 )
                 sb.append("</blockquote>\n")
             }
@@ -840,11 +921,15 @@ object Fb2Importer {
         notesChapterHref: String?,
         binaries: Map<String, BinaryAsset>,
         missingImageRefs: MutableSet<String>,
+        trailingBacklinkHref: String? = null,
     ) {
         when (localNameOf(el).lowercase(Locale.ROOT)) {
             "p", "subtitle", "v" -> {
                 sb.append("""<p class="footnote">""")
                 renderInlineChildren(el, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                if (trailingBacklinkHref != null) {
+                    sb.append(""" <a epub:type="backlink" href="${xmlEscape(trailingBacklinkHref)}">↩</a>""")
+                }
                 sb.append("</p>")
             }
             "image" -> renderImageBlock(el, sb, binaries, missingImageRefs)
@@ -886,6 +971,10 @@ object Fb2Importer {
         notesChapterHref: String?,
         binaries: Map<String, BinaryAsset>,
         missingImageRefs: MutableSet<String>,
+        chapterHref: String? = null,
+        noteAnchorByRawId: Map<String, String> = emptyMap(),
+        noteBacklinks: MutableMap<String, String> = LinkedHashMap(),
+        usedNoteRefIds: MutableSet<String> = HashSet(),
     ) {
         val children = el.childNodes
         for (i in 0 until children.length) {
@@ -899,32 +988,32 @@ object Fb2Importer {
                     when (localNameOf(child).lowercase(Locale.ROOT)) {
                         "strong" -> {
                             sb.append("<strong>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</strong>")
                         }
                         "emphasis" -> {
                             sb.append("<em>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</em>")
                         }
                         "strikethrough" -> {
                             sb.append("<s>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</s>")
                         }
                         "code" -> {
                             sb.append("<code>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</code>")
                         }
                         "sup" -> {
                             sb.append("<sup>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</sup>")
                         }
                         "sub" -> {
                             sb.append("<sub>")
-                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                            renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             sb.append("</sub>")
                         }
                         "a" -> {
@@ -932,15 +1021,25 @@ object Fb2Importer {
                             val isNote = child.getAttribute("type").equals("note", ignoreCase = true)
                             val targetId = rawHref.removePrefix("#").trim()
                             if (isNote && notesChapterHref != null && targetId in noteIds) {
-                                sb.append("""<a epub:type="noteref" href="${xmlEscape("$notesChapterHref#$targetId")}"><sup>""")
-                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                val safeNoteId = noteAnchorByRawId[targetId] ?: targetId
+                                val refIdAttr = if (chapterHref != null && chapterHref != notesChapterHref) {
+                                    val refId = uniqueAnchor("noteref-$safeNoteId", usedNoteRefIds)
+                                    if (!noteBacklinks.containsKey(safeNoteId)) {
+                                        noteBacklinks[safeNoteId] = "$chapterHref#$refId"
+                                    }
+                                    " id=\"${xmlEscape(refId)}\""
+                                } else {
+                                    ""
+                                }
+                                sb.append("""<a$refIdAttr epub:type="noteref" href="${xmlEscape("$notesChapterHref#$safeNoteId")}"><sup>""")
+                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                                 sb.append("</sup></a>")
                             } else if (rawHref.isNotBlank()) {
                                 sb.append("""<a href="${xmlEscape(rawHref)}">""")
-                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                                 sb.append("</a>")
                             } else {
-                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                                renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                             }
                         }
                         "image" -> {
@@ -949,7 +1048,7 @@ object Fb2Importer {
                                 missingImageRefs.add(refId)
                             }
                         }
-                        else -> renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs)
+                        else -> renderInlineChildren(child, sb, noteIds, notesChapterHref, binaries, missingImageRefs, chapterHref, noteAnchorByRawId, noteBacklinks, usedNoteRefIds)
                     }
                 }
             }

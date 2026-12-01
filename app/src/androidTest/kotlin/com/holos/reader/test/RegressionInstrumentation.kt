@@ -4,7 +4,9 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
+import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
+import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
@@ -12,7 +14,9 @@ import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
+import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
@@ -42,6 +46,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalOpdsUser: String? = null
     private var externalOpdsPass: String? = null
     private var externalOpdsExpiredPass: String? = null
+    private var externalOpdsDropUrl: String? = null
     private var w11BenchmarkEpub: String? = null
     private var w11BenchmarkRuns: Int = 3
     private var w11DamagedEpub: String? = null
@@ -69,6 +74,7 @@ class RegressionInstrumentation : Instrumentation() {
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
         externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
         externalOpdsExpiredPass = arguments?.getString("externalOpdsExpiredPass")?.takeIf { it.isNotBlank() }
+        externalOpdsDropUrl = arguments?.getString("externalOpdsDropUrl")?.takeIf { it.isNotBlank() }
         w11BenchmarkEpub = arguments?.getString("w11BenchmarkEpub")?.takeIf { it.isNotBlank() }
         w11BenchmarkRuns = arguments?.getString("w11BenchmarkRuns")?.toIntOrNull()?.coerceIn(1, 10) ?: 3
         w11DamagedEpub = arguments?.getString("w11DamagedEpub")?.takeIf { it.isNotBlank() }
@@ -89,6 +95,8 @@ class RegressionInstrumentation : Instrumentation() {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
+        } + PortableBackupRecoveryInstrumentedTests.cases(targetContext).map {
+            Case(PortableBackupRecoveryInstrumentedTests::class.java.name, it.name, it.run)
         } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "narrationConsentIsBoundToTheSavedOriginAndToken",
@@ -145,6 +153,21 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderNavigationInstrumentedTests::class.java.name,
             "epub2NcxPageTargetsAndNoMetadataBook",
         ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesPackagedFontsLicensesAndBoldFallback",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesPackagedFontsLicensesAndBoldFallback(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesIndependentReaderThemeModeAndReset",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
+            BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
+            "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
+        ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) } + Case(
+            Fb2ReaderInstrumentedTests::class.java.name,
+            "verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl",
+        ) { Fb2ReaderInstrumentedTests.verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "stageDefaultOffMigrationAndEnableControls",
         ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
@@ -190,7 +213,18 @@ class RegressionInstrumentation : Instrumentation() {
                     check(samples > 2400 && nonzero)
                 }
             })
-        } else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
+        } else if (externalOpdsOrigin != null && externalOpdsDropUrl != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesNativeServer20OpdsResilienceAndPreservedState") {
+            withTemporaryFixtureTrust {
+                OpdsInstrumentedTests.verifiesNativeServer20OpdsResilienceAndPreservedState(
+                    targetContext,
+                    checkNotNull(externalOpdsOrigin),
+                    checkNotNull(externalOpdsUser),
+                    checkNotNull(externalOpdsPass),
+                    checkNotNull(externalOpdsExpiredPass),
+                    checkNotNull(externalOpdsDropUrl),
+                )
+            }
+        }) else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
             withTemporaryFixtureTrust {
                 OpdsInstrumentedTests.verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials(
                     targetContext,
