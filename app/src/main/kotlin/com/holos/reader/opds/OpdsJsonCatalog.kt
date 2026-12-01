@@ -20,12 +20,14 @@ internal object OpdsJsonCatalog {
         val title = localized(metadata["title"]).orEmpty()
         require(title.isNotBlank()) { "Missing OPDS title" }
         val entries = mutableListOf<OpdsEntry>()
+        val facets = mutableListOf<OpdsFacet>()
+        val unsupported = mutableListOf<OpdsUnsupportedEntry>()
         fun collect(collection: Map<*, *>, section: String?) {
             collection.objects("navigation").forEach { link ->
                 navigation(link, source, section)?.let(entries::add)
             }
             collection.objects("publications").forEach { item ->
-                publication(item, source, section)?.let(entries::add)
+                publication(item, source, section, unsupported)?.let(entries::add)
             }
         }
         val hasCollection = listOf("navigation", "publications", "groups").any { root[it] is List<*> }
@@ -42,13 +44,22 @@ internal object OpdsJsonCatalog {
             }
             root.objects("facets").forEach { facet ->
                 val section = localized(facet.obj("metadata")?.get("title"))
+                val group = section ?: "Filter"
                 facet.objects("links").forEach { link ->
+                    val href = link.href(source)
+                    val facetTitle = localized(link["title"])?.takeIf(String::isNotBlank)
+                    val count = (link.obj("properties")?.get("numberOfItems") as? BigDecimal)?.let {
+                        try { it.longValueExact().takeIf { c -> c >= 0 } } catch (_: ArithmeticException) { null }
+                    }
+                    if (href != null && facetTitle != null && link.mime() in catalogs && link["templated"] != true) {
+                        facets += OpdsFacet(group, facetTitle, href, active = link.rel("self"), count = count)
+                    }
                     if (!link.rel("self")) navigation(link, source, section)?.let(entries::add)
                 }
             }
         } else {
             // A partial publication may lead to its full OPDS publication document.
-            entries += publication(root, source, null)
+            entries += publication(root, source, null, unsupported)
                 ?: throw IllegalArgumentException("Expected an OPDS feed or downloadable publication")
         }
         val links = root.objects("links")
@@ -66,6 +77,8 @@ internal object OpdsJsonCatalog {
             total = (metadata["numberOfItems"] as? BigDecimal)?.let {
                 try { it.longValueExact().takeIf { count -> count >= 0 } } catch (_: ArithmeticException) { null }
             },
+            facets = facets,
+            unsupported = unsupported,
         )
     }
 
@@ -76,23 +89,28 @@ internal object OpdsJsonCatalog {
         return OpdsEntry(title, emptyList(), null, href, null, section)
     }
 
-    private fun publication(publication: Map<*, *>, source: URI, section: String?): OpdsEntry? {
+    private fun publication(
+        publication: Map<*, *>,
+        source: URI,
+        section: String?,
+        unsupported: MutableList<OpdsUnsupportedEntry>,
+    ): OpdsEntry? {
         val metadata = publication.obj("metadata") ?: return null
         val title = localized(metadata["title"])?.takeIf(String::isNotBlank) ?: return null
         val links = publication.objects("links")
-        val epub = links.firstNotNullOfOrNull { link ->
-            if (link.mime() !in setOf("application/epub+zip", "application/x-epub+zip") ||
-                link["templated"] == true || downloads.none { link.rel(it) } ||
-                link.obj("properties")?.containsKey("indirectAcquisition") == true ||
-                link.obj("properties")?.containsKey("price") == true
-            ) null else link.href(source)
-        }
+        val directEpubs = links.filter { link ->
+            link.mime() in setOf("application/epub+zip", "application/x-epub+zip") &&
+                link["templated"] != true && downloads.any { link.rel(it) } &&
+                link.obj("properties")?.containsKey("indirectAcquisition") != true &&
+                link.obj("properties")?.containsKey("price") != true
+        }.sortedByDescending { it.rel("http://opds-spec.org/acquisition/open-access") }
+            .mapNotNull { it.href(source) }.distinct()
+        val epub = directEpubs.firstOrNull()
         val catalog = links.firstNotNullOfOrNull { link ->
             if (link.mime() !in catalogs || link["templated"] == true ||
                 (!link.rel("alternate") && !link.rel("self") && !link.rel("subsection"))
             ) null else link.href(source)?.takeIf { it != source }
         }
-        if (epub == null && catalog == null) return null
         val contributors = when (val author = metadata["author"]) {
             is List<*> -> author
             null -> emptyList<Any?>()
@@ -100,7 +118,57 @@ internal object OpdsJsonCatalog {
         }.mapNotNull { author ->
             localized(if (author is Map<*, *>) author["name"] else author)?.takeIf(String::isNotBlank)
         }
-        return OpdsEntry(title, contributors, localized(metadata["description"]), catalog, epub, section)
+        if (epub == null && catalog == null) {
+            val reason = links.firstNotNullOfOrNull { link ->
+                when {
+                    link.rel("borrow") || link.rel("http://opds-spec.org/acquisition/borrow") -> OpdsUnsupportedReason.LOAN
+                    link.rel("buy") || link.rel("http://opds-spec.org/acquisition/buy") ||
+                        link.rel("subscribe") || link.rel("http://opds-spec.org/acquisition/subscribe") ||
+                        link.obj("properties")?.containsKey("price") == true -> OpdsUnsupportedReason.PURCHASE
+                    link.obj("properties")?.containsKey("indirectAcquisition") == true -> OpdsUnsupportedReason.PROTECTED_OR_INDIRECT
+                    else -> null
+                }
+            }
+            if (reason != null) unsupported += OpdsUnsupportedEntry(title, contributors, reason)
+            return null
+        }
+        val cover = publication.objects("images").firstNotNullOfOrNull { image ->
+            if (image.mime()?.startsWith("image/") == true) image.href(source) else null
+        }
+        val (series, seriesPosition) = parseSeries(metadata.obj("belongsTo")?.get("series"))
+        return OpdsEntry(
+            title = title,
+            authors = contributors,
+            summary = localized(metadata["description"]),
+            catalog = catalog,
+            epub = epub,
+            section = section,
+            cover = cover,
+            series = series,
+            seriesPosition = seriesPosition,
+            epubAlternates = directEpubs.drop(1),
+        )
+    }
+
+    private fun parseSeries(raw: Any?): Pair<String?, String?> {
+        val item = when (raw) {
+            is List<*> -> raw.firstOrNull()
+            else -> raw
+        } ?: return null to null
+        return when (item) {
+            is String -> item.trim().takeIf(String::isNotBlank) to null
+            is Map<*, *> -> {
+                val name = localized(item["name"])?.takeIf(String::isNotBlank) ?: return null to null
+                val pos = when (val p = item["position"]) {
+                    is BigDecimal -> p.stripTrailingZeros().toPlainString()
+                    is Number -> p.toString()
+                    is String -> p.trim().takeIf(String::isNotBlank)
+                    else -> null
+                }
+                name to pos
+            }
+            else -> null to null
+        }
     }
 
     /** Expands the keyword subset of RFC 6570 used by OPDS. Unset advanced filters are omitted. */

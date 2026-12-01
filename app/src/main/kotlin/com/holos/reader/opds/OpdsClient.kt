@@ -10,7 +10,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 
-internal class OpdsHttpException(val status: Int) : IOException("Catalog HTTP status $status")
+internal class OpdsHttpException(
+    val status: Int,
+    val authDocument: OpdsAuthDocument? = null,
+) : IOException("Catalog HTTP status $status")
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
 
 /** Cancellation actively closes a blocked socket, as well as preventing later redirects/search requests. */
@@ -45,13 +48,14 @@ internal class OpdsRequest {
 internal data class WebDocument(val contentType: String?, val status: Int, val etag: String?, val lastModified: String?)
 
 internal class OpdsClient(
-    private val source: URI,
+    internal val origin: URI,
     username: String = "",
     password: String = "",
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
+    private val source: URI get() = origin
     init {
-        requireHttps(source)
+        requireHttps(origin)
         require(':' !in username && (username.isNotBlank() || password.isEmpty()) &&
             username.none { it.isISOControl() } && password.none { it == '\r' || it == '\n' }
         ) { "Invalid OPDS username" }
@@ -82,6 +86,25 @@ internal class OpdsClient(
 
     fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
         get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
+
+    fun <T> acquireAny(urls: List<URI>, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T {
+        require(urls.isNotEmpty()) { "No EPUB acquisition URL" }
+        var lastError: Throwable? = null
+        for ((index, url) in urls.withIndex()) {
+            try {
+                return acquire(url, request, consume)
+            } catch (error: InterruptedIOException) {
+                throw error
+            } catch (error: OpdsHttpException) {
+                if (error.status == 401 || error.status == 403 || index == urls.lastIndex) throw error
+                lastError = error
+            } catch (error: IOException) {
+                if (index == urls.lastIndex) throw error
+                lastError = error
+            }
+        }
+        throw lastError ?: IOException("EPUB acquisition failed")
+    }
 
     fun <T> document(
         url: URI,
@@ -133,7 +156,17 @@ internal class OpdsClient(
                         connection.getHeaderField("Last-Modified").safeValidator(),
                     )
                     if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
-                    if (status != 200) throw OpdsHttpException(status)
+                    if (status != 200) {
+                        val authDoc = if (status == 401 && response.contentType == OpdsAuthDocument.MIME) {
+                            runCatching {
+                                connection.errorStream?.use { err ->
+                                    val text = BoundedInput(err, 64L * 1024, deadline, request).readBytes().toString(Charsets.UTF_8)
+                                    OpdsAuthDocument.parse(text)
+                                }
+                            }.getOrNull()
+                        } else null
+                        throw OpdsHttpException(status, authDoc)
+                    }
                     if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
                     connection.inputStream.use {
                         return consume(BoundedInput(it, maxBytes, deadline, request), url,
