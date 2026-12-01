@@ -91,6 +91,7 @@ class AudioSheetController(
     private val callbacks: Callbacks,
 ) {
     interface Callbacks {
+        fun isUiVisible(): Boolean = true
         fun onPlayPause()
         fun onJumpBlock(delta: Int)
         fun onSeekBlock(blockIndex: Int)
@@ -2264,8 +2265,17 @@ class AudioSheetController(
         offlineSubTv.text = status.message
     }
 
+    fun onActivityResumed() {
+        val status = RemoteSaveService.status ?: return
+        if (status.running) { applyRemoteSaveStatus(status); return }
+        if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
+            applyRemoteSaveStatus(status)
+            if (presentRemoteSaveTerminal(status)) RemoteSaveService.markResultPresented(status.operationId)
+        }
+    }
+
     private fun presentRemoteSaveTerminal(status: RemoteSaveStatus): Boolean {
-        if (activity.isDestroyed || activity.isFinishing) return false
+        if (activity.isDestroyed || activity.isFinishing || !callbacks.isUiVisible()) return false
         if (!status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) return false
         if (status.resultPresented) return true
         if (status.terminal == RemoteSaveTerminal.FAILED || status.terminal == RemoteSaveTerminal.TIMED_OUT) {

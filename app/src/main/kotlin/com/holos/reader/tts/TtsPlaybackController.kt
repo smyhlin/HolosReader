@@ -71,6 +71,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         fun onError(message: String)
         /** Pause lasted long enough that the current paragraph should be spoken again. */
         fun onLongResumeRewind(generation: Long) {}
+        /** Generation-scoped AudioTrack refill buffering state (#172). */
+        fun onAudioBufferingChanged(generation: Long, isBuffering: Boolean) {}
     }
 
     data class OfflineBlockIndex(
@@ -1373,6 +1375,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 } else if (TtsDiagnostics.ENABLED) {
                     TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 0, b = totalFramesWritten, c = sampleRate.toLong())
                 }
+                if (recovering) {
+                    listener?.onAudioBufferingChanged(gen, false)
+                }
                 recovering = false
                 return true
             }
@@ -1406,6 +1411,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                         if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
                             recovering = true
                             playbackStarted = false
+                            listener?.onAudioBufferingChanged(gen, true)
                             if (TtsDiagnostics.ENABLED) {
                                 TtsDiagnostics.event(TtsTraceStage.TRACK_REFILL, a = 1, b = totalFramesWritten, c = sampleRate.toLong())
                             }
@@ -1516,6 +1522,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                     }
                 }
                 if (sessionGen.get() == gen) {
+                    listener?.onAudioBufferingChanged(gen, false)
                     playingFlag.set(false)
                     pausedFlag.set(false)
                     if (chapterEndedNaturally && !sessionCancel.get()) {
