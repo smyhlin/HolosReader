@@ -3077,6 +3077,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    internal fun isChapterCommittedForTest(expectedChapter: Int): Boolean =
+        contentCommitted && !chapterLoadPending && chapterIndex == expectedChapter &&
+            ::blocksListView.isInitialized && blocksListView.childCount > 0
+
+    internal fun getBlocksListViewForTest(): ListView = blocksListView
+
+    internal fun jumpToSearchHitForTest(hit: com.holos.reader.epub.BookSearchHit) {
+        activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
+        loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
+    }
+
     companion object {
         private const val REQ_EXPORT_ANNOTATIONS_MD = 9215
         private const val REQ_EXPORT_ANNOTATIONS_JSON = 9216
