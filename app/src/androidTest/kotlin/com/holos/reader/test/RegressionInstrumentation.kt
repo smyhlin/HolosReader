@@ -20,6 +20,7 @@ import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -54,6 +55,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var w11SearchOnly: Boolean = false
     private var stageTxtE2e: Boolean = false
     private var verifyTxtE2e: Boolean = false
+    private var stageRtfE2e: Boolean = false
+    private var verifyRtfE2e: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -84,6 +87,8 @@ class RegressionInstrumentation : Instrumentation() {
         w11SearchOnly = arguments?.getString("w11SearchOnly") == "yes"
         stageTxtE2e = arguments?.getString("stageTxtE2e") == "yes"
         verifyTxtE2e = arguments?.getString("verifyTxtE2e") == "yes"
+        stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
+        verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
         start()
     }
 
@@ -129,7 +134,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderServerInstrumentedTests.verifiedVoiceChoicesPersistAndFailClosedWhenServerRecipesChange(targetContext) } + Case(
             TxtImportInstrumentedTests::class.java.name,
             "txtImportOpenTocSearchAndReopen",
-        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) }
+        ) { TxtImportInstrumentedTests.txtImportOpenTocSearchAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfImportPreviewCancelSearchRotateAndReopen",
+        ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -196,6 +204,18 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(TxtImportInstrumentedTests::class.java.name, "verifyTxtColdReopenAfterForceStop") {
                     TxtImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "stageRtfImportPreviewCancelSearchRotate") {
+                    RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (verifyRtfE2e) {
+            listOf(
+                Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
+                    RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {

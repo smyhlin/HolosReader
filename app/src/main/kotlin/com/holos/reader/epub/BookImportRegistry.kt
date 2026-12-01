@@ -18,6 +18,7 @@ object BookImportRegistry {
         FB2,
         FB2_ZIP,
         TXT,
+        RTF,
     }
 
     data class PreparedImport(
@@ -34,6 +35,9 @@ object BookImportRegistry {
         "application/x-fictionbook+xml",
         "application/fb2+xml",
         "text/plain",
+        "application/rtf",
+        "text/rtf",
+        "text/richtext",
         "text/xml",
         "application/xml",
         "application/zip",
@@ -47,7 +51,7 @@ object BookImportRegistry {
      */
     fun isSupportedFolderImportFile(displayName: String, mimeType: String?): Boolean {
         val lower = displayName.lowercase(Locale.ROOT)
-        if (lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".fb2.zip") || lower.endsWith(".txt")) {
+        if (lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".fb2.zip") || lower.endsWith(".txt") || lower.endsWith(".rtf")) {
             return true
         }
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
@@ -55,7 +59,10 @@ object BookImportRegistry {
             mime == "application/x-epub+zip" ||
             mime == "application/x-fictionbook+xml" ||
             mime == "application/fb2+xml" ||
-            mime == "text/plain"
+            mime == "text/plain" ||
+            mime == "application/rtf" ||
+            mime == "text/rtf" ||
+            mime == "text/richtext"
     }
 
     fun stripKnownExtension(displayName: String?): String? {
@@ -66,6 +73,7 @@ object BookImportRegistry {
             lower.endsWith(".fb2") -> displayName.dropLast(4)
             lower.endsWith(".epub") -> displayName.dropLast(5)
             lower.endsWith(".txt") -> displayName.dropLast(4)
+            lower.endsWith(".rtf") -> displayName.dropLast(4)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
@@ -128,6 +136,17 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
+            Format.RTF -> {
+                val source = RtfImporter.readRawRtfFile(stagedRawFile)
+                val packaged = RtfImporter.packageToEpub(source, displayName, packagedEpubTarget)
+                PreparedImport(
+                    format = Format.RTF,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = stripKnownExtension(displayName),
+                    ownsEpubFile = true,
+                )
+            }
         }
     }
 
@@ -151,6 +170,8 @@ object BookImportRegistry {
         }
 
         val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
+        if (lowerName.endsWith(".rtf")) return Format.RTF
+        if (RtfImporter.looksLikeRtfHeader(header)) return Format.RTF
         if (lowerName.endsWith(".fb2")) return Format.FB2
         if (looksLikeFb2Xml(header)) return Format.FB2
         if (lowerName.endsWith(".txt") || lowerName.endsWith(".text")) return Format.TXT
