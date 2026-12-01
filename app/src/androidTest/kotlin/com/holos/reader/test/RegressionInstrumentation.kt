@@ -45,6 +45,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalOpdsUser: String? = null
     private var externalOpdsPass: String? = null
     private var externalOpdsExpiredPass: String? = null
+    private var externalOpdsDropUrl: String? = null
     private var w11BenchmarkEpub: String? = null
     private var w11BenchmarkRuns: Int = 3
     private var w11DamagedEpub: String? = null
@@ -72,6 +73,7 @@ class RegressionInstrumentation : Instrumentation() {
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
         externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
         externalOpdsExpiredPass = arguments?.getString("externalOpdsExpiredPass")?.takeIf { it.isNotBlank() }
+        externalOpdsDropUrl = arguments?.getString("externalOpdsDropUrl")?.takeIf { it.isNotBlank() }
         w11BenchmarkEpub = arguments?.getString("w11BenchmarkEpub")?.takeIf { it.isNotBlank() }
         w11BenchmarkRuns = arguments?.getString("w11BenchmarkRuns")?.toIntOrNull()?.coerceIn(1, 10) ?: 3
         w11DamagedEpub = arguments?.getString("w11DamagedEpub")?.takeIf { it.isNotBlank() }
@@ -204,7 +206,18 @@ class RegressionInstrumentation : Instrumentation() {
                     check(samples > 2400 && nonzero)
                 }
             })
-        } else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
+        } else if (externalOpdsOrigin != null && externalOpdsDropUrl != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesNativeServer20OpdsResilienceAndPreservedState") {
+            withTemporaryFixtureTrust {
+                OpdsInstrumentedTests.verifiesNativeServer20OpdsResilienceAndPreservedState(
+                    targetContext,
+                    checkNotNull(externalOpdsOrigin),
+                    checkNotNull(externalOpdsUser),
+                    checkNotNull(externalOpdsPass),
+                    checkNotNull(externalOpdsExpiredPass),
+                    checkNotNull(externalOpdsDropUrl),
+                )
+            }
+        }) else if (externalOpdsOrigin != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials") {
             withTemporaryFixtureTrust {
                 OpdsInstrumentedTests.verifiesEndToEndOpdsCatalogAcquisitionOfflineAndCredentials(
                     targetContext,

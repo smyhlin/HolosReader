@@ -272,7 +272,7 @@ internal class OpdsLibraryDialog(
                     action,
                 ).joinToString(" · ")
                 add(Choice(entry.title, detail, if (entry.epub != null) R.drawable.ic_book else R.drawable.ic_link) {
-                    openEntry(client, entry, ::current)
+                    openEntry(client, entry) { active -> openFeed(active, feed, remember = false) }
                 })
             }
             feed.unsupported.forEach { item ->
@@ -358,11 +358,11 @@ internal class OpdsLibraryDialog(
         }
     }
 
-    private fun openEntry(client: OpdsClient, entry: OpdsEntry, back: () -> Unit) {
+    private fun openEntry(client: OpdsClient, entry: OpdsEntry, back: (OpdsClient) -> Unit) {
         val epubLinks = entry.allEpubLinks
         val catalog = entry.catalog
         if (epubLinks.isEmpty() && catalog != null) {
-            load(client, { c, req -> c.feed(catalog, req) }, back) { activeClient, nextFeed ->
+            load(client, { c, req -> c.feed(catalog, req) }, { back(client) }) { activeClient, nextFeed ->
                 openFeed(activeClient, nextFeed)
             }
             return
@@ -374,17 +374,17 @@ internal class OpdsLibraryDialog(
         }
         builder(entry.title.take(200))
             .setMessage((entry.authors + listOfNotNull(seriesLine, summary)).joinToString("\n").take(12000).ifBlank { tr("Формат EPUB", "EPUB format") })
-            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
-            .setOnCancelListener { back() }
+            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back(client) }
+            .setOnCancelListener { back(client) }
             .apply {
                 if (epubLinks.isNotEmpty()) setPositiveButton(tr("Додати EPUB", "Add EPUB")) { _, _ ->
                     load(
                         client = client,
                         action = { c, request -> c.acquireAny(epubLinks, request) { input -> importEpub(input, entry.title) } },
-                        back = back,
+                        back = { back(client) },
                         changesLibrary = true,
                         title = tr("Додавання EPUB…", "Adding EPUB…"),
-                    ) { _, imported ->
+                    ) { activeClient, imported ->
                         val toast = when (imported.status) {
                             BookDatabase.ImportStatus.DUPLICATE -> tr(
                                 "Книга вже в бібліотеці — прогрес і закладки збережено",
@@ -400,11 +400,11 @@ internal class OpdsLibraryDialog(
                             )
                         }
                         Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
-                        back()
+                        back(activeClient)
                     }
                 }
                 if (catalog != null) setNeutralButton(tr("Відкрити каталог", "Browse catalog")) { _, _ ->
-                    load(client, { c, req -> c.feed(catalog, req) }, back) { activeClient, nextFeed ->
+                    load(client, { c, req -> c.feed(catalog, req) }, { back(client) }) { activeClient, nextFeed ->
                         openFeed(activeClient, nextFeed)
                     }
                 }
