@@ -212,7 +212,7 @@ internal class LanReaderHttpConnection(
     }
 
     private companion object {
-        val REQUEST_HEADERS = setOf("accept", "accept-encoding", "authorization", "content-type")
+        val REQUEST_HEADERS = setOf("accept", "accept-encoding", "authorization", "content-type", "x-holos-voice-catalog")
         val STATUS = Regex("HTTP/1\\.[01] ([0-9]{3})(?: .*)?")
         val HEADER_NAME = Regex("[a-z0-9!#$%&'*+.^_`|~-]+")
         val DECIMAL_LENGTH = Regex("[0-9]{1,12}")

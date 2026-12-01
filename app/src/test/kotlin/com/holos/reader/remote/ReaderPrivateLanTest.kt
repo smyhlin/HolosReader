@@ -151,6 +151,20 @@ class ReaderPrivateLanTest {
         incomplete.disconnect()
     }
 
+    @Test fun allowsVoiceCatalogRequestHeaderOverPrivateLan() {
+        val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        val socket = Fixed(wire)
+        val origin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val conn = LanReaderHttpConnection(origin.uri.resolve("/v1/voices")) { socket }
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("X-Holos-Voice-Catalog", "2")
+        assertEquals(200, conn.responseCode)
+        assertEquals("{}", conn.inputStream.readBytes().decodeToString())
+        val rawReq = socket.request.toString(Charsets.US_ASCII.name())
+        assertTrue(rawReq.contains("X-Holos-Voice-Catalog: 2\r\n"))
+        conn.disconnect()
+    }
+
     private class Fixed(wire: String) : Socket() {
         val request = ByteArrayOutputStream()
         var peer: SocketAddress? = null
