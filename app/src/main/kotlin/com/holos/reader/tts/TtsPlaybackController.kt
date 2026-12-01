@@ -97,6 +97,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     @Volatile
     private var activeCancel: AtomicBoolean? = null
     @Volatile private var activeRemote: ReaderRequestCancellation? = null
+    @Volatile private var activeFlashSrPipeline: PipelinedFlashSrStream? = null
     private val pausedFlag = AtomicBoolean(false)
     private val pauseLock = ReentrantLock()
     private val pauseChanged = pauseLock.newCondition()
@@ -489,14 +490,82 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
             } else null
             val flashSr = flashSrLease?.engine
+            val outputSampleRate = roleEngines.outputRate(flashSr != null)
+            val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
+            val queue = LinkedBlockingQueue<Packet>(48)
+            val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+            val workerTotalProducedFrames = AtomicLong(0L)
+            val holosInputRate = (engine as? HolosTtsEngine.Holos)?.sampleRate
+                ?: VoiceRole.entries.firstNotNullOfOrNull { (roleEngines.route(it).engine as? HolosTtsEngine.Holos)?.sampleRate }
+                ?: 24_000
+            var workerBlockIndex = -1
+            var workerBlockSpeechFrames = 0L
+            val flashSrPipeline = if (flashSr != null) {
+                PipelinedFlashSrStream(
+                    inputRate = holosInputRate,
+                    isCancelled = { !isCurrent(gen, sessionCancel) },
+                    enhanceWithDry = { samples, dry ->
+                        traceTts(TtsTraceStage.FLASHSR) {
+                            flashSr.enhanceTo48k(samples, holosInputRate, { !isCurrent(gen, sessionCancel) }, dryReference = dry)
+                        }
+                    },
+                    onOutput = { pcm, final ->
+                        if (final) HolosSafeSynthesizer.softClampAndFadeTail(pcm, fadeSamples = minOf(144, pcm.size))
+                        workerBlockSpeechFrames += pcm.size.toLong()
+                        offerBlocking(queue, Packet.Audio(workerBlockIndex, pcm), gen, sessionCancel)
+                    },
+                    onPassthrough = { samples ->
+                        workerBlockSpeechFrames += samples.size.toLong()
+                        offerBlocking(queue, Packet.Audio(workerBlockIndex, samples), gen, sessionCancel)
+                    },
+                    onBlockBegin = { blockIdx, _ ->
+                        workerBlockIndex = blockIdx
+                        workerBlockSpeechFrames = 0L
+                    },
+                    onBlockBoundary = { blockIdx, startedAtMs ->
+                        if (isCurrent(gen, sessionCancel) && workerBlockSpeechFrames > 0L) {
+                            workerTotalProducedFrames.addAndGet(workerBlockSpeechFrames)
+                            blockSpeechFrames[blockIdx] = workerBlockSpeechFrames
+                            val paraPause = FloatArray((outputSampleRate * 260) / 1000)
+                            producedSamplesAtomic.addAndGet(workerBlockSpeechFrames + paraPause.size.toLong())
+                            val synthMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)
+                            val audioMs = (workerBlockSpeechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
+                            if (audioMs > 0L) {
+                                val rtf = synthMs.toDouble() / audioMs.toDouble()
+                                Log.i(
+                                    PERF_TAG,
+                                    String.format(
+                                        java.util.Locale.US,
+                                        "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
+                                        blockIdx, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                                    ),
+                                )
+                            }
+                            offerBlocking(queue, Packet.Audio(blockIdx, paraPause), gen, sessionCancel)
+                            offerBlocking(queue, Packet.BlockEnd(blockIdx, workerBlockSpeechFrames), gen, sessionCancel)
+                        }
+                        workerBlockSpeechFrames = 0L
+                    },
+                    onWorkerEnter = {
+                        if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
+                    },
+                    onWorkerExit = {
+                        if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
+                        flashSrLease.close()
+                    },
+                )
+            } else null
             val releaseAllLeases = {
                 liveEmotion?.close()
-                flashSrLease?.close()
+                if (flashSrPipeline != null) {
+                    if (activeFlashSrPipeline === flashSrPipeline) activeFlashSrPipeline = null
+                    flashSrPipeline.close()
+                } else {
+                    flashSrLease?.close()
+                }
                 roleEngines.close()
                 engineLease.close()
             }
-            val outputSampleRate = roleEngines.outputRate(flashSr != null)
-            val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
 
             val hasSpeakable = (startIdx until blocks.size).any { blocks[it].isSpeakable }
             if (!hasSpeakable) {
@@ -507,9 +576,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                 }
                 return@Thread
             }
+            if (isCurrent(gen, sessionCancel)) {
+                activeFlashSrPipeline = flashSrPipeline
+            }
 
-            val queue = LinkedBlockingQueue<Packet>(48)
-            val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
             listener?.onPlaybackStateChanged(
                 isPlaying = true,
                 isPaused = false,
@@ -572,17 +642,71 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                 liveEmotion.prefetch(upcoming.asReversed())
                             }
                             var speechFrames = 0L
+                            flashSrPipeline?.beginBlock(i, blockSynthStartMs)
                             try {
                                 if (voicePlan.enabled) {
                                     val segments = AdaptiveVoiceRouter.segmentParagraph(block.text)
                                     for ((segIdx, seg) in segments.withIndex()) {
                                         if (!isCurrent(gen, sessionCancel)) return@Thread
                                         val route = roleEngines.route(seg.role)
-                                        HolosSafeSynthesizer.synthesizeParagraphStreaming(
-                                            engine = route.engine,
+                                        if (flashSrPipeline != null) {
+                                            HolosSafeSynthesizer.synthesizeParagraphPipelined(
+                                                engine = route.engine,
+                                                stressifier = stressifier,
+                                                rawParagraph = seg.text,
+                                                voice = route.voice,
+                                                speed = speed,
+                                                cancelled = sessionCancel,
+                                                customVoicesDir = customDir,
+                                                supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                                                supertonicSteps = prefs.supertonicSteps,
+                                                flashSr = flashSr,
+                                                readyEmotion = pacing,
+                                                flashSrPipeline = flashSrPipeline,
+                                                onPipelinedOutputFrames = { speechFrames += it },
+                                            ) { chunk ->
+                                                val output = roleEngines.toOutput(chunk, route, true, outputSampleRate)
+                                                speechFrames += output.size.toLong()
+                                                flashSrPipeline.passthrough(output)
+                                            }
+                                            if (segIdx < segments.lastIndex && isCurrent(gen, sessionCancel)) {
+                                                val rolePause = FloatArray((outputSampleRate * 135) / 1000)
+                                                speechFrames += rolePause.size.toLong()
+                                                flashSrPipeline.passthrough(rolePause)
+                                            }
+                                        } else {
+                                            HolosSafeSynthesizer.synthesizeParagraphStreaming(
+                                                engine = route.engine,
+                                                stressifier = stressifier,
+                                                rawParagraph = seg.text,
+                                                voice = route.voice,
+                                                speed = speed,
+                                                cancelled = sessionCancel,
+                                                customVoicesDir = customDir,
+                                                supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                                                supertonicSteps = prefs.supertonicSteps,
+                                                flashSr = null,
+                                                readyEmotion = pacing,
+                                                streamLiveFlashSr = true,
+                                            ) { chunk ->
+                                                val output = roleEngines.toOutput(chunk, route, false, outputSampleRate)
+                                                speechFrames += output.size.toLong()
+                                                offerBlocking(queue, Packet.Audio(i, output), gen, sessionCancel)
+                                            }
+                                            if (segIdx < segments.lastIndex && isCurrent(gen, sessionCancel)) {
+                                                val rolePause = FloatArray((outputSampleRate * 135) / 1000)
+                                                speechFrames += rolePause.size.toLong()
+                                                offerBlocking(queue, Packet.Audio(i, rolePause), gen, sessionCancel)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if (flashSrPipeline != null) {
+                                        HolosSafeSynthesizer.synthesizeParagraphPipelined(
+                                            engine = engine,
                                             stressifier = stressifier,
-                                            rawParagraph = seg.text,
-                                            voice = route.voice,
+                                            rawParagraph = block.text,
+                                            voice = defaultVoice,
                                             speed = speed,
                                             cancelled = sessionCancel,
                                             customVoicesDir = customDir,
@@ -590,63 +714,63 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                                             supertonicSteps = prefs.supertonicSteps,
                                             flashSr = flashSr,
                                             readyEmotion = pacing,
+                                            flashSrPipeline = flashSrPipeline,
+                                            onPipelinedOutputFrames = { speechFrames += it },
+                                        ) { chunk ->
+                                            speechFrames += chunk.size.toLong()
+                                            flashSrPipeline.passthrough(chunk)
+                                        }
+                                    } else {
+                                        HolosSafeSynthesizer.synthesizeParagraphStreaming(
+                                            engine = engine,
+                                            stressifier = stressifier,
+                                            rawParagraph = block.text,
+                                            voice = defaultVoice,
+                                            speed = speed,
+                                            cancelled = sessionCancel,
+                                            customVoicesDir = customDir,
+                                            supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                                            supertonicSteps = prefs.supertonicSteps,
+                                            flashSr = null,
+                                            readyEmotion = pacing,
                                             streamLiveFlashSr = true,
                                         ) { chunk ->
-                                            val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
-                                            speechFrames += output.size.toLong()
-                                            offerBlocking(queue, Packet.Audio(i, output), gen, sessionCancel)
+                                            speechFrames += chunk.size.toLong()
+                                            offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
                                         }
-                                        if (segIdx < segments.lastIndex && isCurrent(gen, sessionCancel)) {
-                                            val rolePause = FloatArray((outputSampleRate * 135) / 1000)
-                                            speechFrames += rolePause.size.toLong()
-                                            offerBlocking(queue, Packet.Audio(i, rolePause), gen, sessionCancel)
-                                        }
-                                    }
-                                } else {
-                                    HolosSafeSynthesizer.synthesizeParagraphStreaming(
-                                        engine = engine,
-                                        stressifier = stressifier,
-                                        rawParagraph = block.text,
-                                        voice = defaultVoice,
-                                        speed = speed,
-                                        cancelled = sessionCancel,
-                                        customVoicesDir = customDir,
-                                        supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
-                                        supertonicSteps = prefs.supertonicSteps,
-                                        flashSr = flashSr,
-                                        readyEmotion = pacing,
-                                        streamLiveFlashSr = true,
-                                    ) { chunk ->
-                                        speechFrames += chunk.size.toLong()
-                                        offerBlocking(queue, Packet.Audio(i, chunk), gen, sessionCancel)
                                     }
                                 }
                             } catch (blockErr: Throwable) {
                                 if (!isCurrent(gen, sessionCancel)) return@Thread
+                                if (flashSrPipeline?.hasFailed() == true) throw blockErr
                                 Log.w(TAG, "Skipping failed block #$i: ${blockErr.message}", blockErr)
                             }
 
                             if (isCurrent(gen, sessionCancel) && speechFrames > 0L) {
                                 totalProducedFrames += speechFrames
                                 loopIterationsWithoutSpeech = 0
-                                blockSpeechFrames[i] = speechFrames
-                                val paraPause = FloatArray((outputSampleRate * 260) / 1000)
-                                producedSamplesAtomic.addAndGet(speechFrames + paraPause.size.toLong())
-                                val synthMs = (SystemClock.elapsedRealtime() - blockSynthStartMs).coerceAtLeast(1L)
-                                val audioMs = (speechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
-                                if (audioMs > 0L) {
-                                    val rtf = synthMs.toDouble() / audioMs.toDouble()
-                                    Log.i(
-                                        PERF_TAG,
-                                        String.format(
-                                            java.util.Locale.US,
-                                            "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
-                                            i, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
-                                        ),
-                                    )
+                                if (flashSrPipeline != null) {
+                                    flashSrPipeline.markBlockEnd(i, blockSynthStartMs)
+                                } else {
+                                    blockSpeechFrames[i] = speechFrames
+                                    val paraPause = FloatArray((outputSampleRate * 260) / 1000)
+                                    producedSamplesAtomic.addAndGet(speechFrames + paraPause.size.toLong())
+                                    val synthMs = (SystemClock.elapsedRealtime() - blockSynthStartMs).coerceAtLeast(1L)
+                                    val audioMs = (speechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
+                                    if (audioMs > 0L) {
+                                        val rtf = synthMs.toDouble() / audioMs.toDouble()
+                                        Log.i(
+                                            PERF_TAG,
+                                            String.format(
+                                                java.util.Locale.US,
+                                                "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
+                                                i, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                                            ),
+                                        )
+                                    }
+                                    offerBlocking(queue, Packet.Audio(i, paraPause), gen, sessionCancel)
+                                    offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
                                 }
-                                offerBlocking(queue, Packet.Audio(i, paraPause), gen, sessionCancel)
-                                offerBlocking(queue, Packet.BlockEnd(i, speechFrames), gen, sessionCancel)
                             }
                             if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(speechFrames, outputSampleRate)
                         }
@@ -668,8 +792,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
                             i++
                         }
                     }
+                    if (flashSrPipeline != null && isCurrent(gen, sessionCancel)) {
+                        flashSrPipeline.finish()
+                    }
+                    val finalProducedFrames = if (flashSrPipeline != null) workerTotalProducedFrames.get() else totalProducedFrames
                     if (isCurrent(gen, sessionCancel)) {
-                        if (totalProducedFrames > 0L) {
+                        if (finalProducedFrames > 0L) {
                             offerBlocking(queue, Packet.ChapterEnd, gen, sessionCancel)
                         } else {
                             sessionCancel.set(true)
@@ -1672,6 +1800,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         activeCancel = null
         activeRemote?.disconnect()
         activeRemote = null
+        activeFlashSrPipeline?.cancel()
+        activeFlashSrPipeline = null
         if (TtsDiagnostics.ENABLED) {
             TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
             diagnosticSystemSession = 0L
