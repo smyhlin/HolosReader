@@ -304,4 +304,115 @@ $binaryBlock
         assertEquals("Звичайний EPUB", meta.title)
         assertEquals(1, meta.spine.size)
     }
+
+    @Test
+    fun inlineNoteRef_emitsCrossFileNoterefAndBacklinkWhilePreservingSourceCoordinates() {
+        val rawBytes = sampleCyrillicFb2Xml("UTF-8").toByteArray(Charsets.UTF_8)
+        val fb2File = tempFolder.newFile("kobzar_noteref.fb2").apply { writeBytes(rawBytes) }
+        val outEpub = tempFolder.newFile("kobzar_noteref.epub")
+
+        val prepared = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = fb2File,
+            rawSha256 = "ignored",
+            displayName = "kobzar_noteref.fb2",
+            packagedEpubTarget = outEpub,
+        )
+
+        val meta = EpubStreamingParser.parsePackage(outEpub)
+        ZipFile(outEpub).use { zip ->
+            // Source bytes preserved byte-for-byte
+            assertArrayEquals(rawBytes, EpubStreamingParser.extractEntryBytes(zip, Fb2Importer.SOURCE_ENTRY_PATH))
+            assertEquals(prepared.contentSha256, BookImportRegistry.prepareStagedFile(fb2File, "ignored-2", "kobzar_noteref.fb2", tempFolder.newFile("det.epub")).contentSha256)
+
+            val ch1 = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
+            val refBlock = ch1.blocks.first { it.text.contains("Дніпр широкий") }
+            val noteRef = refBlock.links.firstOrNull { it.isNoteRef }
+            assertNotNull("Expected inline noteref link in FB2 chapter 1", noteRef)
+            assertEquals("ch_notes.xhtml#n1", noteRef!!.href)
+            assertEquals(refBlock.index, ch1.anchorToBlock["noteref-n1"])
+
+            // Resolve cross-file noteref target from ch0001.xhtml -> ch_notes.xhtml#n1
+            val resolvedNote = EpubNavigationHelper.resolveInternalLinkTarget(
+                rawHref = noteRef.href,
+                currentSpineIndex = 0,
+                currentChapterHref = meta.spine[0].href,
+                spine = meta.spine,
+            )
+            assertNotNull(resolvedNote)
+            assertEquals(2, resolvedNote!!.spineIndex)
+            assertEquals("n1", resolvedNote.fragment)
+            assertEquals(false, resolvedNote.isSameChapter)
+
+            val notes = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[resolvedNote.spineIndex])
+            val noteBlockIdx = EpubNavigationHelper.resolveFragmentBlock(notes, resolvedNote.fragment)
+            assertNotNull(noteBlockIdx)
+            val preview = EpubNavigationHelper.extractFootnotePreviewText(notes, noteBlockIdx!!)
+            assertTrue(preview.contains("головна річка України"))
+            assertTrue(!preview.endsWith("↩"))
+
+            // Semantic backlink resolves back to exact source block in chapter 1
+            val noteBlock = notes.blocks[noteBlockIdx]
+            val backlink = noteBlock.links.firstOrNull { it.isBacklink }
+            assertNotNull("Expected semantic backlink in ch_notes.xhtml", backlink)
+            assertEquals("ch0001.xhtml#noteref-n1", backlink!!.href)
+
+            val resolvedBack = EpubNavigationHelper.resolveInternalLinkTarget(
+                rawHref = backlink.href,
+                currentSpineIndex = 2,
+                currentChapterHref = meta.spine[2].href,
+                spine = meta.spine,
+            )
+            assertNotNull(resolvedBack)
+            assertEquals(0, resolvedBack!!.spineIndex)
+            assertEquals("noteref-n1", resolvedBack.fragment)
+            assertEquals(false, resolvedBack.isSameChapter)
+            assertEquals(refBlock.index, EpubNavigationHelper.resolveFragmentBlock(ch1, resolvedBack.fragment))
+
+            // External links are ignored by internal link resolver
+            assertNull(
+                EpubNavigationHelper.resolveInternalLinkTarget(
+                    rawHref = "https://example.org/note#n1",
+                    currentSpineIndex = 0,
+                    currentChapterHref = meta.spine[0].href,
+                    spine = meta.spine,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun noteIdCollidingWithMainSectionId_resolvesDeterministicallyWithoutBrokenHref() {
+        val xml = """<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description><title-info><book-title>Collision Test</book-title><lang>uk</lang></title-info></description>
+  <body>
+    <section id="n1">
+      <title><p>Розділ</p></title>
+      <p>Текст із приміткою<a l:href="#n1" type="note">[1]</a>.</p>
+    </section>
+  </body>
+  <body name="notes">
+    <title><p>Примітки</p></title>
+    <section id="n1">
+      <title><p>1</p></title>
+      <p>Текст примітки попри збіг id.</p>
+    </section>
+  </body>
+</FictionBook>"""
+        val fb2File = tempFolder.newFile("collision.fb2").apply { writeText(xml, Charsets.UTF_8) }
+        val outEpub = tempFolder.newFile("collision.epub")
+        BookImportRegistry.prepareStagedFile(fb2File, "ignored", "collision.fb2", outEpub)
+
+        val meta = EpubStreamingParser.parsePackage(outEpub)
+        ZipFile(outEpub).use { zip ->
+            val ch1 = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
+            val noteRef = ch1.blocks.flatMap { it.links }.first { it.isNoteRef }
+            val resolved = EpubNavigationHelper.resolveInternalLinkTarget(noteRef.href, 0, meta.spine[0].href, meta.spine)
+            assertNotNull(resolved)
+            val notes = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[resolved!!.spineIndex])
+            val noteIdx = EpubNavigationHelper.resolveFragmentBlock(notes, resolved.fragment)
+            assertNotNull("Expected note fragment to resolve despite main-section id collision", noteIdx)
+            assertTrue(notes.blocks[noteIdx!!].text.contains("Текст примітки попри збіг id"))
+        }
+    }
 }

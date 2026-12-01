@@ -16,6 +16,7 @@ import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
+import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
@@ -160,7 +161,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
             BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name,
             "bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen",
-        ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) }
+        ) { BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(this) } + Case(
+            Fb2ReaderInstrumentedTests::class.java.name,
+            "verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl",
+        ) { Fb2ReaderInstrumentedTests.verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
