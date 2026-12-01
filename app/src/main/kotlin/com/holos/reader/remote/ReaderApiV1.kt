@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaCodec
 import android.net.ConnectivityManager
 import com.holos.reader.util.BoundedJson
+import com.holos.reader.tts.TimingCapability
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -66,6 +67,7 @@ internal data class ReaderVoice(
     val model: String? = null,
     val supportsOggOpus: Boolean = false,
     val opusProfile: ReaderOpusProfile? = null,
+    val timing: TimingCapability = TimingCapability.BLOCK_LEGACY,
 )
 
 internal data class ReaderOfflineVoice(
@@ -822,9 +824,10 @@ internal class ReaderApiV1(
                 )
             }.getOrNull()
         }
+        val timing = TimingCapability.fromMap(this["timing"] as? Map<*, *>)
         return ReaderVoice(
             text("voice"), text("recipe"), text("backend"), sampleRate, mode,
-            this["model"]?.let { text("model") }, hasOpus, opusProfile,
+            this["model"]?.let { text("model") }, hasOpus, opusProfile, timing,
         )
     }
 
