@@ -168,6 +168,108 @@ object EpubNavigationHelper {
         return null
     }
 
+    data class ResolvedInternalLink(
+        val spineIndex: Int,
+        val fragment: String?,
+        val isSameChapter: Boolean,
+    )
+
+    private val EXTERNAL_SCHEMES = listOf("http:", "https:", "mailto:", "tel:", "javascript:", "data:")
+
+    private fun normalizeRelativePath(baseDir: String, hrefPath: String): String {
+        val combined = if (baseDir.isEmpty() || hrefPath.startsWith("/")) {
+            hrefPath.trimStart('/')
+        } else {
+            "$baseDir/$hrefPath"
+        }
+        val stack = ArrayDeque<String>()
+        for (part in combined.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                else -> stack.addLast(part)
+            }
+        }
+        return stack.joinToString("/")
+    }
+
+    /**
+     * Resolves an internal EPUB/FB2-derived link [rawHref] relative to the active chapter
+     * ([currentSpineIndex], [currentChapterHref]) against [spine].
+     *
+     * Supports same-chapter fragment links (`#fn1`) and cross-file links (`ch_notes.xhtml#n1`,
+     * `../notes/endnotes.xhtml#e2`). Returns null for external URIs or unresolvable paths.
+     */
+    fun resolveInternalLinkTarget(
+        rawHref: String,
+        currentSpineIndex: Int,
+        currentChapterHref: String?,
+        spine: List<SpineItem>,
+    ): ResolvedInternalLink? {
+        val trimmed = rawHref.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        if (EXTERNAL_SCHEMES.any { lower.startsWith(it) }) return null
+
+        val (rawPath, fragment) = EpubStreamingParser.splitRawHref(trimmed)
+        if (rawPath.isEmpty()) {
+            if (fragment.isNullOrBlank()) return null
+            if (currentSpineIndex !in spine.indices) return null
+            return ResolvedInternalLink(
+                spineIndex = currentSpineIndex,
+                fragment = fragment,
+                isSameChapter = true,
+            )
+        }
+
+        val currentDir = currentChapterHref
+            ?.takeIf { it.contains('/') }
+            ?.substringBeforeLast('/')
+            .orEmpty()
+        val resolvedPath = normalizeRelativePath(currentDir, rawPath)
+
+        val matched = spine.firstOrNull { normalizeRelativePath("", it.href) == resolvedPath }
+            ?: spine.firstOrNull { normalizeRelativePath("", it.href).equals(resolvedPath, ignoreCase = true) }
+            ?: run {
+                val targetName = resolvedPath.substringAfterLast('/')
+                val byName = spine.filter {
+                    it.href.substringAfterLast('/').equals(targetName, ignoreCase = true)
+                }
+                if (byName.size == 1) byName.first() else null
+            }
+            ?: return null
+
+        return ResolvedInternalLink(
+            spineIndex = matched.index,
+            fragment = fragment,
+            isSameChapter = matched.index == currentSpineIndex,
+        )
+    }
+
+    /**
+     * Extracts readable footnote preview text starting at [targetBlockIdx] inside [chapter],
+     * joining consecutive [BlockType.FOOTNOTE] paragraphs belonging to the same note (until the
+     * next anchored note or non-footnote block) and stripping trailing backlink glyphs (`↩`).
+     */
+    fun extractFootnotePreviewText(chapter: ParsedChapter, targetBlockIdx: Int): String {
+        val first = chapter.blocks.getOrNull(targetBlockIdx) ?: return ""
+        if (first.type != BlockType.FOOTNOTE) {
+            return first.text.trimEnd(' ', '↩').trim()
+        }
+        val parts = ArrayList<String>()
+        var idx = targetBlockIdx
+        while (idx < chapter.blocks.size) {
+            val blk = chapter.blocks[idx]
+            if (idx > targetBlockIdx && (blk.type != BlockType.FOOTNOTE || !blk.anchorId.isNullOrBlank())) {
+                break
+            }
+            val cleaned = blk.text.trimEnd(' ', '↩').trim()
+            if (cleaned.isNotEmpty()) parts.add(cleaned)
+            idx++
+        }
+        return parts.joinToString("\n\n")
+    }
+
     /**
      * Resolves the active [PageIndicator] at `(spineIndex, blockIndex)`:
      * returns [PageIndicator.Printed] if a publisher page-list target maps to or precedes [blockIndex]

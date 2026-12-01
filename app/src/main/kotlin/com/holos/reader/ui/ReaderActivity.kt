@@ -332,6 +332,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var currentBlocks: List<ReaderBlock> = emptyList()
     private var currentAnchorToBlock: Map<String, Int> = emptyMap()
     private var footnoteReturnBlockIndex: Int? = null
+    @Volatile internal var activeInlineNoteDialog: AlertDialog? = null
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -447,6 +448,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val restoredCh = savedInstanceState?.getInt(STATE_CHAPTER_IDX, loaded.lastChapterIndex) ?: loaded.lastChapterIndex
         val restoredBlock = savedInstanceState?.getInt(STATE_BLOCK_IDX, loaded.lastBlockIndex) ?: loaded.lastBlockIndex
         chapterIndex = restoredCh.coerceIn(0, (loaded.chapterCount - 1).coerceAtLeast(0))
+        if (savedInstanceState != null) {
+            val backChapters = savedInstanceState.getIntArray(STATE_NAV_BACK_CHAPTERS)
+            val backBlocks = savedInstanceState.getIntArray(STATE_NAV_BACK_BLOCKS)
+            if (backChapters != null && backBlocks != null && backChapters.size == backBlocks.size && backChapters.isNotEmpty()) {
+                val entries = backChapters.indices.map { i -> backChapters[i] to backBlocks[i] }
+                navigationHistory.restoreBack(entries)
+                showReturnNavChip = savedInstanceState.getBoolean(STATE_SHOW_RETURN_CHIP, false)
+            }
+        }
 
         buildUi()
         applyTheme()
@@ -573,6 +583,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_CHAPTER_IDX, chapterIndex)
         outState.putInt(STATE_BLOCK_IDX, currentAnchorBlock())
+        val backSnap = navigationHistory.snapshotBack()
+        if (backSnap.isNotEmpty()) {
+            outState.putIntArray(STATE_NAV_BACK_CHAPTERS, backSnap.map { it.first }.toIntArray())
+            outState.putIntArray(STATE_NAV_BACK_BLOCKS, backSnap.map { it.second }.toIntArray())
+        }
+        outState.putBoolean(STATE_SHOW_RETURN_CHIP, showReturnNavChip)
     }
 
     override fun onDestroy() {
@@ -1640,31 +1656,173 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }, 2_250L)
     }
 
+    private fun activeSpineForLinkResolution(): List<SpineItem> {
+        if (epubSpine.isNotEmpty()) return epubSpine
+        val b = book ?: return emptyList()
+        return db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+            SpineItem(i, "s$i", h, "application/xhtml+xml")
+        }
+    }
+
     private fun handleInlineLinkTap(link: com.holos.reader.epub.InlineLink, sourceBlockPosition: Int) {
-        val targetIdx = resolveInternalFragmentBlock(link.href)
+        val spine = activeSpineForLinkResolution()
+        val currentHref = spine.getOrNull(chapterIndex)?.href
+        val resolved = EpubNavigationHelper.resolveInternalLinkTarget(
+            rawHref = link.href,
+            currentSpineIndex = chapterIndex,
+            currentChapterHref = currentHref,
+            spine = spine,
+        )
+
         if (link.isNoteRef) {
-            if (targetIdx == null) {
+            if (resolved == null) {
                 Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
                 return
             }
-            val noteText = currentBlocks.getOrNull(targetIdx)?.text.orEmpty()
-            AlertDialog.Builder(this)
-                .setTitle(tr("Примітка", "Footnote"))
-                .setMessage(noteText)
-                .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
-                    footnoteReturnBlockIndex = sourceBlockPosition
-                    jumpToBlockWithPulse(targetIdx)
+            if (resolved.isSameChapter) {
+                val targetIdx = resolveInternalFragmentBlock(link.href)
+                if (targetIdx == null) {
+                    Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
+                    return
                 }
-                .setNegativeButton(tr("Закрити", "Close"), null)
-                .show()
+                val noteText = EpubNavigationHelper.extractFootnotePreviewText(
+                    ParsedChapter(currentBlocks, currentAnchorToBlock),
+                    targetIdx,
+                )
+                AlertDialog.Builder(this)
+                    .setTitle(tr("Примітка", "Footnote"))
+                    .setMessage(noteText)
+                    .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                        footnoteReturnBlockIndex = sourceBlockPosition
+                        navigateWithHistory(
+                            targetChapter = chapterIndex,
+                            targetBlock = targetIdx,
+                            targetFragment = resolved.fragment,
+                            origin = chapterIndex to sourceBlockPosition,
+                            offerReturnChip = true,
+                        )
+                        jumpToBlockWithPulse(targetIdx)
+                    }
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+                    .create()
+                    .also { dlg ->
+                        activeInlineNoteDialog = dlg
+                        dlg.setOnDismissListener { if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null }
+                        dlg.show()
+                    }
+                return
+            }
+
+            // Cross-file note reference (e.g. FB2 ch_notes.xhtml#note1 or EPUB 3 endnotes.xhtml#fn1)
+            val targetSpineItem = spine.getOrNull(resolved.spineIndex)
+            val session = epubSession
+            if (targetSpineItem == null || session == null) {
+                Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
+                return
+            }
+            val originChapter = chapterIndex
+            val originLoadGen = chapterLoadGen.get()
+            bgExecutor.execute {
+                val parsed = runCatching {
+                    session.borrowZip { zip -> EpubStreamingParser.parseChapterWithAnchors(zip, targetSpineItem) }
+                }.getOrNull()
+                val targetIdx = parsed?.let { EpubNavigationHelper.resolveFragmentBlock(it, resolved.fragment) }
+                val noteText = if (parsed != null && targetIdx != null) {
+                    EpubNavigationHelper.extractFootnotePreviewText(parsed, targetIdx)
+                } else {
+                    ""
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || chapterLoadGen.get() != originLoadGen) return@runOnUiThread
+                    if (targetIdx == null || noteText.isBlank()) {
+                        Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("Примітка", "Footnote"))
+                        .setMessage(noteText)
+                        .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                            navigateWithHistory(
+                                targetChapter = resolved.spineIndex,
+                                targetBlock = targetIdx,
+                                targetFragment = resolved.fragment,
+                                origin = originChapter to sourceBlockPosition,
+                                offerReturnChip = true,
+                            )
+                        }
+                        .setNegativeButton(tr("Закрити", "Close"), null)
+                        .create()
+                        .also { dlg ->
+                            activeInlineNoteDialog = dlg
+                            dlg.setOnDismissListener { if (activeInlineNoteDialog === dlg) activeInlineNoteDialog = null }
+                            dlg.show()
+                        }
+                }
+            }
             return
         }
-        val jumpTarget = targetIdx ?: if (link.isBacklink) footnoteReturnBlockIndex else null
-        if (jumpTarget != null) {
-            if (link.isBacklink) footnoteReturnBlockIndex = null
-            jumpToBlockWithPulse(jumpTarget)
-        } else {
+
+        if (link.isBacklink) {
+            if (navigationHistory.canUndo && (resolved == null || navigationHistory.peekUndo()?.first == resolved.spineIndex)) {
+                moveThroughHistory(undo = true)
+                return
+            }
+            if (resolved != null) {
+                if (resolved.isSameChapter) {
+                    val jumpTarget = resolveInternalFragmentBlock(link.href) ?: footnoteReturnBlockIndex
+                    if (jumpTarget != null) {
+                        footnoteReturnBlockIndex = null
+                        jumpToBlockWithPulse(jumpTarget)
+                        return
+                    }
+                } else {
+                    showReturnNavChip = false
+                    loadChapter(
+                        resolved.spineIndex,
+                        scrollToBlock = 0,
+                        autoPlay = controller.isPlaying && !controller.isPaused,
+                        targetFragment = resolved.fragment,
+                        onCommitted = { updateReturnNavChip() },
+                    )
+                    return
+                }
+            }
+            val fallback = footnoteReturnBlockIndex
+            if (fallback != null) {
+                footnoteReturnBlockIndex = null
+                jumpToBlockWithPulse(fallback)
+                return
+            }
             Toast.makeText(this, tr("Посилання не знайдено", "Link target not found"), Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (resolved == null) {
+            Toast.makeText(this, tr("Посилання не знайдено", "Link target not found"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (resolved.isSameChapter) {
+            val targetIdx = resolveInternalFragmentBlock(link.href)
+            if (targetIdx != null) {
+                navigateWithHistory(
+                    targetChapter = chapterIndex,
+                    targetBlock = targetIdx,
+                    targetFragment = resolved.fragment,
+                    origin = chapterIndex to sourceBlockPosition,
+                    offerReturnChip = true,
+                )
+                jumpToBlockWithPulse(targetIdx)
+            } else {
+                Toast.makeText(this, tr("Посилання не знайдено", "Link target not found"), Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            navigateWithHistory(
+                targetChapter = resolved.spineIndex,
+                targetBlock = 0,
+                targetFragment = resolved.fragment,
+                origin = chapterIndex to sourceBlockPosition,
+                offerReturnChip = true,
+            )
         }
     }
 
@@ -3506,6 +3664,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         const val EXTRA_BOOK_ID = "book_id"
         private const val STATE_CHAPTER_IDX = "state_chapter_idx"
         private const val STATE_BLOCK_IDX = "state_block_idx"
+        private const val STATE_NAV_BACK_CHAPTERS = "state_nav_back_chapters"
+        private const val STATE_NAV_BACK_BLOCKS = "state_nav_back_blocks"
+        private const val STATE_SHOW_RETURN_CHIP = "state_show_return_chip"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002
