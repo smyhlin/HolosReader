@@ -918,27 +918,7 @@ class ReaderSettingsActivity : Activity() {
             val result = runCatching {
                 val caps = ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan)
                     .discover(request)
-                val catalog = caps.adaptive
-                val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
-                val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
-                fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
-                    voices.groupBy { voice ->
-                        voice.model ?: when {
-                            voice.voice.startsWith("holos-uk") -> "holos-tts"
-                            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
-                            else -> voice.backend
-                        }
-                    }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
-                        val name = when (model) {
-                            "holos-tts" -> "Holos FP32"
-                            "supertonic-3" -> "Supertonic 3"
-                            else -> model
-                        }
-                        val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
-                        "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
-                    }
-                tr("Відтворення", "Play") + "\n" + describe(live) + "\n\n" + tr("Зберегти аудіо", "Save Audio") +
-                    "\n" + describe(offline).ifEmpty { tr("Недоступно", "Unavailable") }
+                com.holos.reader.remote.formatServerModelInventory(caps, AppStrings.isEnglish(this))
             }
             runOnUiThread {
                 if (!closed && !isFinishing && !isDestroyed && settings.isAllowed(endpoint)) {
@@ -1189,10 +1169,16 @@ class ReaderSettingsActivity : Activity() {
             ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
-                subtitle = tr(
-                    "Поточний диктор: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                    "Active voice: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                ),
+                subtitle = run {
+                    val activeVoiceName = if (remote != null) {
+                        val remoteId = savedVoicePlan?.voiceIds?.first() ?: remoteSettings.overview()?.voice?.name
+                        remoteId?.let { HolosVoiceCatalog.displayName(com.holos.reader.remote.remoteVoiceLocalKey(it)) }
+                            ?: tr("Голос сервера", "Server voice")
+                    } else {
+                        HolosVoiceCatalog.displayName(prefs.selectedVoice)
+                    }
+                    tr("Поточний диктор: $activeVoiceName", "Active voice: $activeVoiceName")
+                },
                 trailing = "›",
                 onClick = { startActivity(Intent(this, StressEditorActivity::class.java)) },
             ),
