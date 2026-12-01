@@ -85,6 +85,7 @@ object AnnotationsDialog {
         activity: Activity, db: BookDatabase, prefs: ReaderPreferences, book: BookRecord,
         onJump: (BookAnnotation) -> Unit, onChanged: () -> Unit,
         onExportMarkdown: () -> Unit, onExportJson: () -> Unit,
+        unresolvedIds: Set<Long> = emptySet(),
     ) {
         val p = UiTheme.palette(prefs.effectiveReaderTheme)
         val dp = activity.resources.displayMetrics.density
@@ -111,7 +112,11 @@ object AnnotationsDialog {
                 val ann = items[pos]
                 val ch = titles[ann.spineIndex] ?: tr("Розділ ${ann.spineIndex + 1}", "Chapter ${ann.spineIndex + 1}")
                 val badge = if (ann.kind == AnnotationKind.NOTE) tr("Нотатка", "Note") else tr("Виділення", "Highlight")
-                box.findViewWithTag<TextView>("m").apply { text = "$badge · $ch"; setTextColor(p.accentBlue) }
+                val unresolvedTag = if (ann.id in unresolvedIds) " · " + tr("Не знайдено у виданні", "Unresolved anchor") else ""
+                box.findViewWithTag<TextView>("m").apply {
+                    text = "$badge · $ch$unresolvedTag"
+                    setTextColor(if (ann.id in unresolvedIds) p.secondaryText else p.accentBlue)
+                }
                 box.findViewWithTag<TextView>("q").apply { text = "«${ann.quote}»"; setTextColor(p.primaryText) }
                 box.findViewWithTag<TextView>("n").apply {
                     visibility = if (ann.noteText.isNotBlank()) View.VISIBLE else View.GONE

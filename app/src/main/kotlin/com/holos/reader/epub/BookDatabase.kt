@@ -209,6 +209,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    internal fun booksDirectory(): File = booksDir
+
+    fun createBackupStore(prefs: com.holos.reader.tts.ReaderPreferences): LibraryBackupStore =
+        SqliteLibraryBackupStore(this, prefs)
+
     fun getBookFile(record: BookRecord): File = File(booksDir, record.fileName)
 
     fun getCoverFile(record: BookRecord): File? =

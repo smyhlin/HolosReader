@@ -377,4 +377,31 @@ class ReaderPreferences(context: Context) {
             prefs.getInt("download_concurrency", VerifiedHttpDownloader.DEFAULT_CONCURRENCY),
         )
         set(v) = prefs.edit().putInt("download_concurrency", VerifiedHttpDownloader.normalizeConcurrency(v)).apply()
+
+    fun exportSafePreferences(): Map<String, Any> =
+        com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(prefs.all)
+
+    fun applySafePreferences(values: Map<String, Any>) {
+        val safe = com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(values)
+        if (safe.isEmpty()) return
+        val editor = prefs.edit()
+        val floatKeys = setOf("font_sp", "line_spacing", "letter_spacing", "speed")
+        val intKeys = setOf(
+            "theme", "reader_theme_override", "font_weight", "para_margin_dp",
+            "text_indent_dp", "side_margin_dp", "tts_hl_color", "reading_inactivity_timeout_sec",
+        )
+        for ((k, v) in safe) {
+            when {
+                v is Boolean -> editor.putBoolean(k, v)
+                v is String -> editor.putString(k, v)
+                v is Number && k in floatKeys -> editor.putFloat(k, v.toFloat())
+                v is Number && k in intKeys -> editor.putInt(k, v.toInt())
+                v is Int -> editor.putInt(k, v)
+                v is Long -> editor.putLong(k, v)
+                v is Float -> editor.putFloat(k, v)
+                v is Double -> editor.putFloat(k, v.toFloat())
+            }
+        }
+        editor.apply()
+    }
 }
