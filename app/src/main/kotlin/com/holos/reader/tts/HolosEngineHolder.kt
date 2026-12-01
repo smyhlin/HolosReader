@@ -155,19 +155,25 @@ object HolosEngineHolder {
         label: String,
         threads: Int = prefs.cpuThreads,
         retainCpuBuffers: Boolean = true,
+        allowNnapi: Boolean = true,
         factory: (OrtSession.SessionOptions) -> T,
     ): T? {
         val wantAccel = prefs.onnxAccelerator
-        val candidates: List<String> = when (wantAccel) {
-            EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
-            EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
-            EP_CPU -> listOf(EP_CPU)
-            else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+        val candidates: List<String> = if (!allowNnapi) {
+            listOf(EP_CPU)
+        } else {
+            when (wantAccel) {
+                EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+                EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
+                EP_CPU -> listOf(EP_CPU)
+                else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+            }
         }
         for (ep in candidates) {
             val opts = OrtSession.SessionOptions()
             try {
                 opts.setIntraOpNumThreads(threads)
+                if (threads <= 1) opts.setInterOpNumThreads(1)
                 if (!retainCpuBuffers) releaseDynamicCpuMemory(opts)
                 opts.addConfigEntry("session.intra_op.allow_spinning", "0")
                 when (ep) {
@@ -203,19 +209,37 @@ object HolosEngineHolder {
         }
     }
 
-    fun acquireEmotionLease(context: Context): EngineLeasePool.Lease<UkrainianEmotionOnnx>? {
-        val appCtx = context.applicationContext
-        val prefs = ReaderPreferences(appCtx)
+    private fun emotionLeaseKey(appCtx: Context, prefs: ReaderPreferences): String? {
         if (!prefs.emotionPacingEnabled || !OnnxAddonManager.isAddonReady(appCtx, OnnxAddonId.UK_EMOTION)) {
             return null
         }
         val dir = OnnxAddonManager.getAddonDir(appCtx, OnnxAddonId.UK_EMOTION)
         val modelFile = File(dir, "model_quantized.onnx")
-        val key = "emo|${prefs.onnxAccelerator}|1|${modelFile.length()}|${modelFile.lastModified()}"
+        return "emo|$EP_CPU|1|${modelFile.length()}|${modelFile.lastModified()}"
+    }
+
+    fun isEmotionSessionWarm(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        val key = emotionLeaseKey(appCtx, prefs) ?: return false
+        return emotionPool.isWarm(key)
+    }
+
+    fun acquireEmotionLease(context: Context): EngineLeasePool.Lease<UkrainianEmotionOnnx>? {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        val key = emotionLeaseKey(appCtx, prefs) ?: return null
+        val dir = OnnxAddonManager.getAddonDir(appCtx, OnnxAddonId.UK_EMOTION)
         return emotionPool.acquire(key) {
             try {
                 traceTts(TtsTraceStage.EMOTION_INIT) {
-                    tryCreateAddon(prefs, "Emotion", threads = 1, retainCpuBuffers = false) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
+                    tryCreateAddon(
+                        prefs,
+                        "Emotion",
+                        threads = 1,
+                        retainCpuBuffers = false,
+                        allowNnapi = false,
+                    ) { opts -> UkrainianEmotionOnnx(dir, options = opts, closeOptionsOnClose = true) }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to load UkrainianEmotionOnnx", t)
