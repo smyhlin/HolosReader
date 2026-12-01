@@ -217,9 +217,9 @@ object HolosSafeSynthesizer {
             FlashSrPcmStream(
                 inputRate = engine.sampleRate,
                 isCancelled = cancelled::get,
-                enhance = { samples ->
+                enhanceWithDry = { samples, dry ->
                     traceTts(TtsTraceStage.FLASHSR) {
-                        flashSr.enhanceTo48k(samples, engine.sampleRate, cancelled::get)
+                        flashSr.enhanceTo48k(samples, engine.sampleRate, cancelled::get, dryReference = dry)
                     }
                 },
             ) { pcm, final ->
