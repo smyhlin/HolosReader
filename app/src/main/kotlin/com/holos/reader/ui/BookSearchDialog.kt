@@ -78,7 +78,7 @@ object BookSearchDialog {
         beforeQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
         afterQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
     ): DialogHandle {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)

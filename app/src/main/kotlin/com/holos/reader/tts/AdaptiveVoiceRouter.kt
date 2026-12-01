@@ -1,5 +1,7 @@
 package com.holos.reader.tts
 
+import com.holos.reader.epub.InlineLanguageSpan
+
 enum class VoiceRole(
     val labelUk: String,
     val shortLabelUk: String,
@@ -38,6 +40,14 @@ data class VoiceSegment(
     val text: String,
 )
 
+data class VoiceSegmentWithSpans(
+    val role: VoiceRole,
+    val text: String,
+    val sourceStart: Int,
+    val sourceEnd: Int,
+    val langSpans: List<InlineLanguageSpan> = emptyList(),
+)
+
 /**
  * Context-aware adaptive narration router for Ukrainian light novels & LitRPG:
  * - `[СИСТЕМА]`, `[...]`, `【...】`, `《...》`, `『...』` and LitRPG status/skill lines → [VoiceRole.SYSTEM]
@@ -69,6 +79,74 @@ object AdaptiveVoiceRouter {
     )
 
     private val RE_LEADING_ATTRIBUTION_DASH = Regex("""^\s*[—–]\s*""")
+
+    /**
+     * Segments [raw] into adaptive voice roles while preserving monotonic source offsets and
+     * remapping any overlapping [InlineLanguageSpan]s into each segment's local coordinates
+     * (safe with repeated words).
+     */
+    fun segmentParagraphWithSpans(
+        raw: String,
+        langSpans: List<InlineLanguageSpan>,
+    ): List<VoiceSegmentWithSpans> {
+        val segments = segmentParagraph(raw)
+        if (segments.isEmpty()) return emptyList()
+        val out = ArrayList<VoiceSegmentWithSpans>(segments.size)
+        var cursor = 0
+        for (seg in segments) {
+            val segText = seg.text
+            var segStart = raw.indexOf(segText, cursor)
+            var segEnd = if (segStart >= 0) segStart + segText.length else -1
+            if (segStart < 0) {
+                // Fallback when punctuation/quotes were normalized: bound using monotonic first/last token.
+                val tokens = segText.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val firstTok = tokens.firstOrNull()
+                val lastTok = tokens.lastOrNull()
+                val firstPos = if (firstTok != null) raw.indexOf(firstTok, cursor) else -1
+                if (firstPos >= 0) {
+                    segStart = firstPos
+                    val lastPos = if (lastTok != null) raw.indexOf(lastTok, firstPos) else -1
+                    segEnd = if (lastPos >= 0 && lastTok != null) (lastPos + lastTok.length).coerceAtMost(raw.length)
+                        else (firstPos + segText.length).coerceAtMost(raw.length)
+                } else {
+                    segStart = cursor.coerceAtMost(raw.length)
+                    segEnd = (segStart + segText.length).coerceAtMost(raw.length)
+                }
+            }
+            val remapped = if (langSpans.isEmpty()) {
+                emptyList()
+            } else {
+                val localSpans = ArrayList<InlineLanguageSpan>()
+                var spanLocalCursor = 0
+                for (sp in langSpans) {
+                    val ovStart = maxOf(sp.start, segStart)
+                    val ovEnd = minOf(sp.end, segEnd)
+                    if (ovEnd <= ovStart) continue
+                    val directStart = ovStart - segStart
+                    val directEnd = ovEnd - segStart
+                    if (
+                        directStart >= 0 &&
+                        directEnd <= segText.length &&
+                        segText.substring(directStart, directEnd) == raw.substring(ovStart, ovEnd)
+                    ) {
+                        localSpans.add(InlineLanguageSpan(directStart, directEnd, sp.lang, sp.dir))
+                        spanLocalCursor = maxOf(spanLocalCursor, directEnd)
+                    } else {
+                        val needle = raw.substring(ovStart, ovEnd)
+                        val localPos = segText.indexOf(needle, spanLocalCursor)
+                        if (localPos >= 0) {
+                            localSpans.add(InlineLanguageSpan(localPos, localPos + needle.length, sp.lang, sp.dir))
+                            spanLocalCursor = localPos + needle.length
+                        }
+                    }
+                }
+                localSpans
+            }
+            out.add(VoiceSegmentWithSpans(seg.role, segText, segStart, segEnd, remapped))
+            cursor = maxOf(cursor, segEnd)
+        }
+        return out
+    }
 
     fun segmentParagraph(raw: String): List<VoiceSegment> {
         val text = raw.trim()

@@ -302,7 +302,7 @@ class ReaderChapterRenderTest {
         var decodedOggBytes = 0L
         val renderer = ReaderChapterRender(
             api = fixture.client(),
-            transportPolicy = { LiveTransportPolicy.PREFER_OPUS_FALLBACK_PCM },
+            transportPolicy = { LiveTransportPolicy.AUTOMATIC },
             isMeteredNetwork = { true },
             deviceHasOpusDecoder = { true },
             decodeOggToWav = { oggFile, wavFile, rate, _ ->
@@ -334,11 +334,11 @@ class ReaderChapterRenderTest {
     fun compressedSaveCompatibilityMatrixHandlesLegacyServerDataSaverAndPcmOnly() = temp { directory ->
         val cache = cache(directory)
 
-        // 1. Legacy PCM-only server + FORCE_OPUS_DATA_SAVER on metered network -> blocked before PUT
+        // 1. Legacy PCM-only server + DATA_SAVER on metered network -> blocked before PUT
         val legacyFixture = Fixture(advertiseOpusOffline = false)
         val blockedRenderer = ReaderChapterRender(
             api = legacyFixture.client(),
-            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            transportPolicy = { LiveTransportPolicy.DATA_SAVER },
             isMeteredNetwork = { true },
             deviceHasOpusDecoder = { true },
             stressify = { it },
@@ -351,10 +351,10 @@ class ReaderChapterRenderTest {
         assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blocked.api?.problem)
         assertTrue(legacyFixture.puts.isEmpty())
 
-        // 2. Legacy PCM-only server + FORCE_OPUS_DATA_SAVER on unmetered network -> falls back to PCM WAV
+        // 2. Legacy PCM-only server + DATA_SAVER on unmetered network -> falls back to PCM WAV
         val unmeteredRenderer = ReaderChapterRender(
             api = legacyFixture.client(),
-            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            transportPolicy = { LiveTransportPolicy.DATA_SAVER },
             isMeteredNetwork = { false },
             deviceHasOpusDecoder = { true },
             stressify = { it },
@@ -365,11 +365,11 @@ class ReaderChapterRenderTest {
         assertFalse(legacyFixture.puts.single().second.toString(Charsets.UTF_8).contains("audioFormat"))
         assertEquals(legacyWav, cache.find())
 
-        // 3. Opus-capable server + PCM_ONLY policy -> stays on PCM WAV
+        // 3. Opus-capable server + HIGH_QUALITY policy -> stays on PCM WAV
         val opusServer = Fixture(advertiseOpusOffline = true)
         val pcmOnlyRenderer = ReaderChapterRender(
             api = opusServer.client(),
-            transportPolicy = { LiveTransportPolicy.PCM_ONLY },
+            transportPolicy = { LiveTransportPolicy.HIGH_QUALITY },
             isMeteredNetwork = { true },
             deviceHasOpusDecoder = { true },
             stressify = { it },
@@ -379,11 +379,11 @@ class ReaderChapterRenderTest {
         assertEquals(0, opusServer.oggRequests)
         assertFalse(opusServer.puts.single().second.toString(Charsets.UTF_8).contains("audioFormat"))
 
-        // 4. Opus-capable server + FORCE_OPUS_DATA_SAVER on metered network -> uses Ogg Opus
+        // 4. Opus-capable server + DATA_SAVER on metered network -> uses Ogg Opus
         val dataSaverOpus = Fixture(advertiseOpusOffline = true)
         val dataSaverRenderer = ReaderChapterRender(
             api = dataSaverOpus.client(),
-            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            transportPolicy = { LiveTransportPolicy.DATA_SAVER },
             isMeteredNetwork = { true },
             deviceHasOpusDecoder = { true },
             decodeOggToWav = { _, wavFile, _, _ -> wavFile.writeBytes(artifactBytes(ReaderChapterArtifact.WAV)) },
@@ -406,7 +406,7 @@ class ReaderChapterRenderTest {
             },
         ) = ReaderChapterRender(
             api = fixture.client(),
-            transportPolicy = { LiveTransportPolicy.FORCE_OPUS_DATA_SAVER },
+            transportPolicy = { LiveTransportPolicy.DATA_SAVER },
             isMeteredNetwork = { true },
             deviceHasOpusDecoder = { true },
             decodeOggToWav = decode,

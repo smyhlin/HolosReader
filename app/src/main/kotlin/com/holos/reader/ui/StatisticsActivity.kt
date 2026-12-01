@@ -145,16 +145,41 @@ class StatisticsActivity : Activity() {
             topMargin = d(8); bottomMargin = d(20)
         })
 
-        // 3. Overview Section
+        // 3. Overview & Optional Goals Section (#226)
+        val activityRecords = db.getDailyActivityRecords()
+        val goalConfig = com.holos.reader.tts.ReadingGoalConfig(
+            dailyMinutes = prefs.dailyGoalMinutes,
+            weeklyMinutes = prefs.weeklyGoalMinutes,
+            hideStreaks = prefs.hideStreaks,
+            hideGoalNotifications = prefs.hideGoalNotifications,
+        )
+        val goalSnap = com.holos.reader.tts.ReadingStatsAggregator.computeGoalProgress(activityRecords, goalConfig)
+        val totalReadModSec = activityRecords.sumOf { it.readingSec }
+        val totalListenModSec = activityRecords.sumOf { it.listeningSec }
+        val pace = com.holos.reader.tts.ReadingStatsAggregator.computePaceEstimate(
+            loggedReadingSec = totalReadModSec,
+            loggedListeningSec = totalListenModSec,
+            completedChapters = stats.totalChaptersRead,
+        )
+        val overviewRows = ArrayList<Pair<String, String>>()
+        overviewRows.add(tr("Сьогодні", "Today") to formatDuration(todaySec))
+        if (goalConfig.hasDailyGoal) {
+            overviewRows.add(tr("Денна ціль", "Daily Goal") to "${goalSnap.dailyPercent}% (${formatDuration(goalSnap.todaySec)} / ${goalConfig.dailyMinutes} ${tr("хв", "m")})")
+        }
+        if (goalConfig.hasWeeklyGoal) {
+            overviewRows.add(tr("Тижнева ціль", "Weekly Goal") to "${goalSnap.weeklyPercent}% (${formatDuration(goalSnap.weekSec)} / ${goalConfig.weeklyMinutes} ${tr("хв", "m")})")
+        }
+        overviewRows.add(tr("Читання / Прослуховування", "Reading / Listening") to "${formatDuration(totalReadModSec)} / ${formatDuration(totalListenModSec)}")
+        pace.estimatedSecPerChapter?.let { est ->
+            overviewRows.add(tr("Оцінка темпу (розділ)", "Pace Estimate (chapter)") to "~${formatDuration(est)}")
+        }
+        if (!prefs.hideStreaks) {
+            overviewRows.add(tr("Поточна серія", "Current Streak") to formatDays(currentStreak))
+            overviewRows.add(tr("Найдовша серія", "Longest Streak") to formatDays(longestStreak))
+        }
         root.addView(sectionLabel(tr("Огляд", "Overview")))
         root.addView(
-            buildGroupedRowsCard(
-                listOf(
-                    tr("Сьогодні", "Today") to formatDuration(todaySec),
-                    tr("Поточна серія", "Current Streak") to formatDays(currentStreak),
-                    tr("Найдовша серія", "Longest Streak") to formatDays(longestStreak),
-                )
-            ),
+            buildGroupedRowsCard(overviewRows),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = d(8); bottomMargin = d(20)
             }

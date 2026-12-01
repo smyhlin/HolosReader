@@ -100,6 +100,7 @@ class EpubSession(private val epubFile: File) : Closeable {
         maxWidthPx: Int,
         maxHeightPx: Int = (maxWidthPx.coerceAtLeast(64) * 3).coerceAtMost(4096),
     ): Bitmap? {
+        if (EpubSvgAndImageHelper.isRemoteOrUnsafeUri(entryPath)) return null
         val safeMaxWidth = maxWidthPx.coerceIn(64, 2048)
         val safeMaxHeight = maxHeightPx.coerceIn(64, 4096)
         val key = "$entryPath@${safeMaxWidth}x$safeMaxHeight"
@@ -113,6 +114,34 @@ class EpubSession(private val epubFile: File) : Closeable {
         } ?: return null
 
         return try {
+            val maxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / 4L)
+                .coerceIn(500_000L, BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
+
+            if (EpubSvgAndImageHelper.isSvgEntry(entryPath, bytes)) {
+                val svgBmp = EpubSvgRenderer.renderSvgToBitmap(
+                    svgBytes = bytes,
+                    svgEntryPath = entryPath,
+                    maxWidthPx = safeMaxWidth,
+                    maxHeightPx = safeMaxHeight,
+                    maxPixels = maxHeapPixels,
+                    loadLocalAsset = { localEntry ->
+                        if (EpubSvgAndImageHelper.isRemoteOrUnsafeUri(localEntry)) {
+                            null
+                        } else {
+                            try {
+                                borrowZip { z -> EpubStreamingParser.extractEntryBytes(z, localEntry) }
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
+                    },
+                ) ?: return null
+                if (!isRetired) {
+                    bitmapCache.put(key, svgBmp)
+                }
+                return svgBmp
+            }
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -121,7 +150,7 @@ class EpubSession(private val epubFile: File) : Closeable {
                 entryPath.endsWith(".webp", ignoreCase = true) ||
                 entryPath.endsWith(".gif", ignoreCase = true)
             val bytesPerPx = if (hasAlpha) 4L else 2L
-            val maxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / bytesPerPx)
+            val rasterMaxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / bytesPerPx)
                 .coerceIn(500_000L, BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
 
             val sampleSize = BoundedImageSizing.computeSampleSize(
@@ -129,7 +158,7 @@ class EpubSession(private val epubFile: File) : Closeable {
                 srcHeight = bounds.outHeight,
                 maxWidthPx = safeMaxWidth,
                 maxHeightPx = safeMaxHeight,
-                maxPixels = maxHeapPixels,
+                maxPixels = rasterMaxHeapPixels,
             )
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize

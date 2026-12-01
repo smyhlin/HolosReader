@@ -296,7 +296,8 @@ internal class ReaderChapterRender(
     private val collectDiagnostics: Boolean = false,
     private val contextualStress: ReaderContextualStressSession? = null,
     private val transportPolicy: () -> LiveTransportPolicy = { api.defaultTransportPolicy() },
-    private val isMeteredNetwork: () -> Boolean = { api.isMeteredNetwork() },
+    private val isMeteredNetwork: (() -> Boolean)? = null,
+    private val networkCost: () -> NetworkCost = { api.networkCost() },
     private val deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
     private val decodeOggToWav: (File, File, Int, ReaderRequestCancellation) -> Unit = { ogg, wav, rate, cancel ->
         OggOpusLiveDecoder.decodeToWavFile(ogg, wav, rate, cancel, api::createOpusDecoderInstance)
@@ -352,11 +353,13 @@ internal class ReaderChapterRender(
                 }
             }
             val serverSupportsOpus = offlineSupportsOggOpus(capabilities, offline, cache.adaptivePlan, cache.flashSr)
+            val cost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+                ?: networkCost()
             val formatDecision = ReaderOpusNegotiator.chooseLiveFormat(
                 policy = transportPolicy(),
                 serverSupportsOpus = serverSupportsOpus,
                 deviceHasOpusDecoder = deviceHasOpusDecoder(),
-                isMeteredNetwork = isMeteredNetwork(),
+                networkCost = cost,
             )
             val audioFormat = when (formatDecision) {
                 is LiveFormatDecision.Selected -> formatDecision.format

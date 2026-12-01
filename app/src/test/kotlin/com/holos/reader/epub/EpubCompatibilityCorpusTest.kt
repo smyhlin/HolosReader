@@ -598,7 +598,9 @@ class EpubCompatibilityCorpusTest {
             assertTrue(ch1Blocks.last().index in NarrationPlan.spokenBlockIds(ch1Blocks))
 
             val svgBlocks = EpubStreamingParser.parseChapterBlocks(epub, meta.spine[1])
-            assertTrue("Vector-only SVG spine item currently produces no blocks", svgBlocks.isEmpty())
+            assertEquals("SVG content document spine item produces a single IMAGE block", 1, svgBlocks.size)
+            assertEquals(BlockType.IMAGE, svgBlocks[0].type)
+            assertEquals("OEBPS/vector.svg", svgBlocks[0].imageEntryPath)
             assertTrue(NarrationPlan.spokenBlockIds(svgBlocks).isEmpty())
         } finally {
             epub.delete()
