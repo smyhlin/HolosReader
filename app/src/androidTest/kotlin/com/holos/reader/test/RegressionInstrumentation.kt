@@ -13,6 +13,7 @@ import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.ui.ReaderModalInstrumentedTests
+import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -35,6 +36,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var fixtureCa: String? = null
     private var externalOpusOrigin: String? = null
     private var externalOpusToken: String? = null
+    private var testFilter: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -53,6 +55,7 @@ class RegressionInstrumentation : Instrumentation() {
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
         start()
     }
 
@@ -106,10 +109,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext) } + Case(
             BookSearchInstrumentedTests::class.java.name,
             "verifiesDeleteCancelsIndexAtBatchBoundary",
-        ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext) } + Case(
+        ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext)         } + Case(
             ReaderOpusLiveInstrumentedTests::class.java.name,
             "verifiesOpusDecoderAndDataSaverGuard",
-        ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) }
+        ) { ReaderOpusLiveInstrumentedTests.verifiesOpusDecoderAndDataSaverGuard(targetContext) } + Case(
+            ReaderNavigationInstrumentedTests::class.java.name,
+            "epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen",
+        ) { ReaderNavigationInstrumentedTests.epub3LandmarksPrintPagesJumpReturnFontChangeAndColdReopen(this) } + Case(
+            ReaderNavigationInstrumentedTests::class.java.name,
+            "epub2NcxPageTargetsAndNoMetadataBook",
+        ) { ReaderNavigationInstrumentedTests.epub2NcxPageTargetsAndNoMetadataBook(this) }
         val cases = if (verifyLiteRt) {
             listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
                 check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
@@ -147,6 +156,8 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(Case(ReaderServerInstrumentedTests::class.java.name, "discoversExternalReaderAdvertisement") {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
+        } ?: testFilter?.let { filter ->
+            ordinaryCases.filter { it.suiteName.contains(filter, ignoreCase = true) || it.name.contains(filter, ignoreCase = true) }
         } ?: ordinaryCases
         var failed = 0
         val started = System.nanoTime()
