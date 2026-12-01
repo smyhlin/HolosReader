@@ -315,6 +315,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var nextLinearChapterIndex: Int? = null
     private var previousLinearChapterIndex: Int? = null
     private var chapterLoadPending = false
+    internal val chapterCommitCount = java.util.concurrent.atomic.AtomicInteger(0)
+    internal val playbackStartCount = java.util.concurrent.atomic.AtomicInteger(0)
     private lateinit var chapterPullLayout: ChapterPullLayout
     private var pendingPullEntrance: PullDirection? = null
     private var pendingHorizontalEntrance: ChapterSwipeDirection? = null
@@ -1405,6 +1407,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
                 viewportBlockIndex = resolvedBlock
                 activeBlockIndex = resolvedBlock
+                chapterCommitCount.incrementAndGet()
                 suppressViewportScroll = true
                 blocksAdapter.notifyDataSetChanged()
                 if (resolvedBlock in blocks.indices) {
@@ -1472,6 +1475,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             remoteCacheBook = book?.let { it.id to chapterIndex },
         )
         if (gen > 0L) {
+            playbackStartCount.incrementAndGet()
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
             val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
                 ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
@@ -1527,14 +1531,65 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         (::tocSheet.isInitialized && tocSheet.isVisible()) ||
             (::audioSheet.isInitialized && audioSheet.isVisible())
 
-    private fun hasActiveReaderTextSelection(): Boolean {
-        if (!::blocksListView.isInitialized) return false
-        for (i in 0 until blocksListView.childCount) {
-            val child = blocksListView.getChildAt(i)
-            if (child is TextView && child.hasSelection()) return true
+    private fun hasActiveTextSelectionInTree(view: View): Boolean {
+        if (view is TextView && view.hasSelection()) return true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                if (hasActiveTextSelectionInTree(view.getChildAt(i))) return true
+            }
         }
         return false
     }
+
+    private fun hasActiveReaderTextSelection(): Boolean {
+        if (!::blocksListView.isInitialized) return false
+        return hasActiveTextSelectionInTree(blocksListView)
+    }
+
+    internal data class GestureDiagnosticSnapshot(
+        val chapterIndex: Int,
+        val viewportBlockIndex: Int,
+        val activeBlockIndex: Int,
+        val savedChapterIndex: Int,
+        val savedBlockIndex: Int,
+        val isPlaying: Boolean,
+        val isPaused: Boolean,
+        val narrationGeneration: Long,
+        val queuedNextBlock: Int,
+        val consumedFrames: Long,
+        val producedFrames: Long,
+        val chapterCommitCount: Int,
+        val playbackStartCount: Int,
+    )
+
+    internal fun captureGestureDiagnosticSnapshot(): GestureDiagnosticSnapshot {
+        val saved = book?.id?.let { db.getBookForReader(it) }
+        return GestureDiagnosticSnapshot(
+            chapterIndex = chapterIndex,
+            viewportBlockIndex = viewportBlockIndex,
+            activeBlockIndex = activeBlockIndex,
+            savedChapterIndex = saved?.lastChapterIndex ?: -1,
+            savedBlockIndex = saved?.lastBlockIndex ?: -1,
+            isPlaying = ::controller.isInitialized && controller.isPlaying,
+            isPaused = ::controller.isInitialized && controller.isPaused,
+            narrationGeneration = if (::controller.isInitialized) controller.currentSessionGeneration else 0L,
+            queuedNextBlock = if (::controller.isInitialized) controller.queuedNextBlockIndex else -1,
+            consumedFrames = if (::controller.isInitialized) controller.consumedFrames else 0L,
+            producedFrames = if (::controller.isInitialized) controller.producedFrames else 0L,
+            chapterCommitCount = chapterCommitCount.get(),
+            playbackStartCount = playbackStartCount.get(),
+        )
+    }
+
+    internal fun startPlaybackForTest(blockIdx: Int) = startPlaybackAt(blockIdx)
+    internal fun pausePlaybackForTest() {
+        if (::controller.isInitialized) controller.pauseIfPlaying(immediate = true)
+    }
+    internal fun stopPlaybackForTest() {
+        if (::controller.isInitialized) controller.stop()
+    }
+    internal fun currentBlocksForTest(): List<ReaderBlock> = currentBlocks
+    internal fun isRtlForTest(): Boolean = isReaderContentRtl()
 
     private fun isReaderContentRtl(): Boolean {
         if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {

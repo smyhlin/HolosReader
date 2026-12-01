@@ -178,10 +178,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { Fb2ReaderInstrumentedTests.verifiesFb2ImportInlineNoterefReturnAfterReflowAndEpubControl(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "stageDefaultOffMigrationAndEnableControls",
-        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
+        ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this)         } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) }
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+            ReaderChapterSwipeInstrumentedTests::class.java.name,
+            "verifyLandscapeNarrationAndGestureMatrix",
+        ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
