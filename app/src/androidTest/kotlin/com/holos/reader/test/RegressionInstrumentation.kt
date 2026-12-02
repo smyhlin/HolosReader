@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.epub.LibraryCollectionsSeriesInstrumentedTests
 import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
+import com.holos.reader.epub.PreferenceUpgradeInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
@@ -68,6 +69,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyHtmlE2e: Boolean = false
     private var stageRtfE2e: Boolean = false
     private var verifyRtfE2e: Boolean = false
+    private var stageC02Upgrade: Boolean = false
+    private var verifyC02Upgrade: Boolean = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -102,6 +105,8 @@ class RegressionInstrumentation : Instrumentation() {
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
         stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
         verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
+        stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
+        verifyC02Upgrade = arguments?.getString("verifyC02Upgrade") == "yes"
         start()
     }
 
@@ -246,7 +251,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(
             MixedLanguageRoutingInstrumentedTests::class.java.name,
             "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
-        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
@@ -279,6 +293,18 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "stageRtfImportPreviewCancelSearchRotate") {
                     RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
+                },
+            )
+        } else if (stageC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "stagePre58565088Upgrade") {
+                    PreferenceUpgradeInstrumentedTests.stagePre58565088Upgrade(this)
+                },
+            )
+        } else if (verifyC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "verifyPostUpgradeReadAndUi") {
+                    PreferenceUpgradeInstrumentedTests.verifyPostUpgradeReadAndUi(this)
                 },
             )
         } else if (verifyRtfE2e) {
