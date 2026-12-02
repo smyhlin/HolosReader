@@ -22,19 +22,42 @@ class EpubCssStylesheet(
     private val rules: List<CssRule>,
     val diagnostics: CssStyleDiagnostics,
 ) {
+    data class SimpleSelector(
+        val tag: String? = null,
+        val className: String? = null,
+        val id: String? = null,
+    ) {
+        val specificity: Int
+            get() = (if (id != null) 100 else 0) +
+                (if (className != null) 10 else 0) +
+                (if (tag != null) 1 else 0)
+
+        fun matches(el: ElementCssHint): Boolean {
+            if (tag != null && tag != el.tag) return false
+            if (id != null && id != el.id) return false
+            if (className != null && className !in el.classes) return false
+            return true
+        }
+    }
+
     data class CssSelector(
         val tag: String? = null,
         val className: String? = null,
         val id: String? = null,
         val ancestorTag: String? = null,
         val ancestorClass: String? = null,
+        val ancestorChain: List<SimpleSelector> = emptyList(),
     ) {
         val specificity: Int
-            get() = (if (id != null) 100 else 0) +
-                (if (className != null) 10 else 0) +
-                (if (ancestorClass != null) 10 else 0) +
-                (if (tag != null) 1 else 0) +
-                (if (ancestorTag != null) 1 else 0)
+            get() {
+                val base = (if (id != null) 100 else 0) +
+                    (if (className != null) 10 else 0) +
+                    (if (tag != null) 1 else 0)
+                if (ancestorChain.isNotEmpty()) {
+                    return base + ancestorChain.sumOf { it.specificity }
+                }
+                return base + (if (ancestorClass != null) 10 else 0) + (if (ancestorTag != null) 1 else 0)
+            }
     }
 
     data class CssRule(
@@ -83,6 +106,7 @@ class EpubCssStylesheet(
         var marginStartEm: Float? = null
         var marginEndEm: Float? = null
         var lineHeightMult = inherited.lineHeightMult
+        var fontSizeEm = inherited.fontSizeEm
         var whiteSpace = if (element.tag == "pre") WhiteSpaceHint.PRE else inherited.whiteSpace
         var writingMode = inherited.writingMode
         var hyphensNone = inherited.hyphensNone
@@ -138,6 +162,9 @@ class EpubCssStylesheet(
                 "line-height" -> parseLineHeight(lower)?.let {
                     lineHeightMult = it.coerceIn(1.0f, 2.6f)
                 }
+                "font-size" -> parseRelativeFontSizeEm(lower, inherited.fontSizeEm ?: 1f)?.let {
+                    fontSizeEm = it.coerceIn(0.8f, 1.4f)
+                }
                 "white-space" -> when (lower) {
                     "pre" -> whiteSpace = WhiteSpaceHint.PRE
                     "pre-wrap", "break-spaces" -> whiteSpace = WhiteSpaceHint.PRE_WRAP
@@ -182,6 +209,7 @@ class EpubCssStylesheet(
                 marginStartEm = marginStartEm,
                 marginEndEm = marginEndEm,
                 lineHeightMult = lineHeightMult,
+                fontSizeEm = fontSizeEm,
                 whiteSpace = whiteSpace,
                 writingMode = writingMode,
                 hyphensNone = hyphensNone,
@@ -203,6 +231,20 @@ class EpubCssStylesheet(
         if (sel.tag != null && sel.tag != el.tag) return false
         if (sel.id != null && sel.id != el.id) return false
         if (sel.className != null && sel.className !in el.classes) return false
+        if (sel.ancestorChain.isNotEmpty()) {
+            var ancIdx = 0
+            for (req in sel.ancestorChain) {
+                var matched = false
+                while (ancIdx < ancestors.size) {
+                    if (req.matches(ancestors[ancIdx++])) {
+                        matched = true
+                        break
+                    }
+                }
+                if (!matched) return false
+            }
+            return true
+        }
         if (sel.ancestorTag != null || sel.ancestorClass != null) {
             val ancMatch = ancestors.any { anc ->
                 (sel.ancestorTag == null || anc.tag == sel.ancestorTag) &&
@@ -347,11 +389,20 @@ class EpubCssStylesheet(
         private fun parseSingleSelector(raw: String): CssSelector? {
             if (raw.isEmpty() || raw.contains(':') || raw.contains('[')) return null
             val parts = raw.replace('>', ' ').split(RE_WS).filter { it.isNotEmpty() }
-            if (parts.isEmpty() || parts.size > 2) return null
+            if (parts.isEmpty() || parts.size > 3) return null
             val target = parseSimpleToken(parts.last()) ?: return null
             if (parts.size == 1) return target
-            val anc = parseSimpleToken(parts[0]) ?: return null
-            return target.copy(ancestorTag = anc.tag, ancestorClass = anc.className)
+            val chain = ArrayList<SimpleSelector>(parts.size - 1)
+            for (k in 0 until parts.size - 1) {
+                val anc = parseSimpleToken(parts[k]) ?: return null
+                chain.add(SimpleSelector(tag = anc.tag, className = anc.className, id = anc.id))
+            }
+            val firstAnc = chain.last()
+            return target.copy(
+                ancestorTag = firstAnc.tag,
+                ancestorClass = firstAnc.className,
+                ancestorChain = chain,
+            )
         }
 
         private fun parseSimpleToken(token: String): CssSelector? {
@@ -413,6 +464,21 @@ class EpubCssStylesheet(
                 s.endsWith("em") -> s.removeSuffix("em").trim().toFloatOrNull()
                 s.endsWith("rem") -> s.removeSuffix("rem").trim().toFloatOrNull()
                 else -> s.toFloatOrNull()
+            }
+        }
+
+        internal fun parseRelativeFontSizeEm(raw: String, parentEm: Float): Float? {
+            val s = raw.trim().lowercase()
+            return when {
+                s == "smaller" || s == "small" -> parentEm * 0.88f
+                s == "x-small" -> parentEm * 0.82f
+                s == "larger" || s == "large" -> parentEm * 1.15f
+                s == "x-large" -> parentEm * 1.3f
+                s == "medium" -> 1.0f
+                s.endsWith("rem") -> s.removeSuffix("rem").trim().toFloatOrNull()
+                s.endsWith("em") -> s.removeSuffix("em").trim().toFloatOrNull()?.times(parentEm)
+                s.endsWith("%") -> s.removeSuffix("%").trim().toFloatOrNull()?.div(100f)?.times(parentEm)
+                else -> null
             }
         }
     }

@@ -3,6 +3,7 @@ package com.holos.reader.web
 import android.app.Instrumentation
 import android.content.Intent
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ListView
@@ -14,10 +15,15 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.opds.OpdsRequest
 import com.holos.reader.ui.ReaderActivity
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,9 +35,12 @@ import java.util.concurrent.atomic.AtomicReference
  * - Synthetic local HTTP 1,000-chapter feed with duplicate URLs, out-of-order entries, rename, deletion, and revision
  * - Resumable bounded offline queue on real Android SQLite with per-source pacing, HTTP 429 Retry-After, cancellation, and restart recovery
  * - Real ReaderActivity UI verification that downloads, exact reading location, annotations, and manual bookmarks survive refresh,
- *   interrupted transfers, and zero-network offline reopen, plus explicit revision diff & replacement.
+ *   interrupted transfers, restart, and zero-network offline reopen (verified at 100% and 200% font scale with a fixture request counter),
+ *   plus explicit revision diff & replacement.
  */
 object SerialUpdatesInstrumentedTests {
+
+    private const val TAG = "SerialUpdatesTest"
 
     private class LocalHttpServer(
         private val handler: (path: String, headers: Map<String, String>) -> Reply,
@@ -46,7 +55,12 @@ object SerialUpdatesInstrumentedTests {
 
         private val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
         private val running = AtomicBoolean(true)
+        private val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+        private val workerThreads = CopyOnWriteArrayList<Thread>()
+        private val requests = AtomicInteger(0)
+
         val port: Int get() = server.localPort
+        val requestCount: Int get() = requests.get()
 
         private val thread = Thread({
             while (running.get()) {
@@ -55,42 +69,66 @@ object SerialUpdatesInstrumentedTests {
                 } catch (_: Exception) {
                     break
                 }
-                Thread {
-                    socket.use { s ->
-                        s.soTimeout = 5_000
-                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
-                        val line = reader.readLine() ?: return@use
-                        val path = line.split(' ').getOrNull(1) ?: "/"
-                        val headers = LinkedHashMap<String, String>()
-                        while (true) {
-                            val h = reader.readLine() ?: break
-                            if (h.isEmpty()) break
-                            val sep = h.indexOf(':')
-                            if (sep > 0) headers[h.substring(0, sep).trim().lowercase()] = h.substring(sep + 1).trim()
-                        }
-                        val reply = handler(path, headers)
-                        val out = s.getOutputStream()
-                        val head = buildString {
-                            append("HTTP/1.1 ").append(reply.status).append(' ').append(reply.reason).append("\r\n")
-                            append("Content-Type: ").append(reply.contentType).append("\r\n")
-                            append("Content-Length: ").append(reply.body.size).append("\r\n")
-                            append("Connection: close\r\n")
-                            for ((k, v) in reply.headers) {
-                                append(k).append(": ").append(v).append("\r\n")
+                activeSockets.add(socket)
+                lateinit var worker: Thread
+                worker = Thread({
+                    try {
+                        socket.use { s ->
+                            s.soTimeout = 5_000
+                            val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
+                            val line = reader.readLine() ?: return@use
+                            val path = line.split(' ').getOrNull(1) ?: "/"
+                            requests.incrementAndGet()
+                            val headers = LinkedHashMap<String, String>()
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                val sep = h.indexOf(':')
+                                if (sep > 0) headers[h.substring(0, sep).trim().lowercase()] = h.substring(sep + 1).trim()
                             }
-                            append("\r\n")
+                            val reply = handler(path, headers)
+                            val out = s.getOutputStream()
+                            val head = buildString {
+                                append("HTTP/1.1 ").append(reply.status).append(' ').append(reply.reason).append("\r\n")
+                                append("Content-Type: ").append(reply.contentType).append("\r\n")
+                                append("Content-Length: ").append(reply.body.size).append("\r\n")
+                                append("Connection: close\r\n")
+                                for ((k, v) in reply.headers) {
+                                    append(k).append(": ").append(v).append("\r\n")
+                                }
+                                append("\r\n")
+                            }
+                            out.write(head.toByteArray(Charsets.ISO_8859_1))
+                            out.write(reply.body)
+                            out.flush()
                         }
-                        out.write(head.toByteArray(Charsets.ISO_8859_1))
-                        out.write(reply.body)
-                        out.flush()
+                    } catch (_: IOException) {
+                        // Expected when a cancelled client closes the socket mid-transfer (e.g., Broken pipe).
+                    } catch (_: InterruptedException) {
+                        // Expected when the fixture server shuts down while a slow handler is sleeping.
+                    } finally {
+                        activeSockets.remove(socket)
+                        workerThreads.remove(worker)
                     }
-                }.apply { isDaemon = true; start() }
+                }, "AvdSerialFeedWorker")
+                worker.isDaemon = true
+                workerThreads.add(worker)
+                worker.start()
             }
         }, "AvdSerialFeedServer").apply { isDaemon = true; start() }
 
         override fun close() {
             running.set(false)
             runCatching { server.close() }
+            for (s in activeSockets.toList()) {
+                runCatching { s.close() }
+            }
+            for (w in workerThreads.toList()) {
+                w.interrupt()
+            }
+            for (w in workerThreads.toList()) {
+                runCatching { w.join(500L) }
+            }
             thread.join(1_000)
         }
     }
@@ -292,14 +330,18 @@ object SerialUpdatesInstrumentedTests {
         fun feedJson(v: Int): String {
             val title1 = if (v >= 2) "Chapter 1: Starlight Harbor (Director Cut)" else "Chapter 1: Starlight Harbor"
             val updated1 = if (v >= 2) "2026-12-02T15:00:00Z" else "2026-12-01T10:00:00Z"
+            val items = mutableListOf(
+                """{"id":"star-1","url":"/ch/1","title":"$title1","summary":"Harbor opening","date_modified":"$updated1"}""",
+                """{"id":"star-2","url":"/ch/2","title":"Chapter 2: Fog Bell","summary":"Second chapter","date_modified":"2026-12-01T11:00:00Z"}""",
+            )
+            if (v == 1) {
+                items += """{"id":"star-3","url":"/ch/3","title":"Chapter 3: Lantern Watch","summary":"Removed in v2","date_modified":"2026-12-01T12:00:00Z"}"""
+            }
             return """
                 {
                   "version": "https://jsonfeed.org/version/1.1",
                   "title": "Starlight Serial",
-                  "items": [
-                    {"id":"star-1","url":"/ch/1","title":"$title1","summary":"Harbor opening","date_modified":"$updated1"},
-                    {"id":"star-2","url":"/ch/2","title":"Chapter 2: Fog Bell","summary":"Second chapter","date_modified":"2026-12-01T11:00:00Z"}
-                  ]
+                  "items": [${items.joinToString(",")}]
                 }
             """.trimIndent()
         }
@@ -308,6 +350,7 @@ object SerialUpdatesInstrumentedTests {
         val sourceId: Long
         val ch1Key: String
         val ch2Key: String
+        val ch3Key: String
         val bookmarkExcerpt = "Third paragraph where the reader pauses"
         val annotationQuote = "quiet stone pier at dusk"
         val annotationNote = "Key harbor clue from chapter 1"
@@ -322,8 +365,8 @@ object SerialUpdatesInstrumentedTests {
                         (if (feedVersion.get() >= 2) ch1HtmlV2 else ch1HtmlV1).toByteArray(Charsets.UTF_8),
                     )
                     "/ch/2" -> {
-                        // Slow response to allow mid-transfer cancellation check.
-                        SystemClock.sleep(800L)
+                        // Interruptible slow response to allow mid-transfer cancellation check.
+                        Thread.sleep(800L)
                         LocalHttpServer.Reply(200, "OK", "text/html; charset=utf-8", "<html><body><h1>Chapter 2: Fog Bell</h1><p>Fog bell text long enough for extraction in test.</p></body></html>".toByteArray())
                     }
                     else -> LocalHttpServer.Reply(404, "Not Found", "text/plain", "missing".toByteArray())
@@ -336,8 +379,10 @@ object SerialUpdatesInstrumentedTests {
                     val src = store.sources().single()
                     sourceId = src.id
                     val entries = store.entries(src)
+                    check(entries.size == 3) { "Expected 3 initial serial entries, got ${entries.size}" }
                     ch1Key = entries[0].ref.key
                     ch2Key = entries[1].ref.key
+                    ch3Key = entries[2].ref.key
 
                     val article1 = WebArticles.fetch(checkNotNull(entries[0].url), OpdsRequest(), allowLoopbackHttp = true)
                     val book = bookDb.importReviewedArticle(article1, entries[0].title, article1.blocks).first
@@ -352,17 +397,20 @@ object SerialUpdatesInstrumentedTests {
                     )
                 }
 
-                // Phase 2: Open real ReaderActivity UI, verify render, persist exact reading location, manual bookmark, and annotation.
+                // Phase 2: Open real ReaderActivity UI, verify render & navigation between both markers (works at 100% and 200% font scale).
                 val firstActivity = launchReader(instrumentation, savedBookId)
                 try {
-                    waitUntil("initial chapter render") {
+                    waitUntil("initial chapter render (Starlight Harbor)") {
                         var rendered = false
                         onMain(instrumentation) {
-                            rendered = visibleBlocksText(firstActivity).contains("Starlight Harbor") &&
-                                visibleBlocksText(firstActivity).contains("quiet stone pier at dusk")
+                            rendered = visibleBlocksText(firstActivity).contains("Starlight Harbor")
                         }
                         rendered
                     }
+                    Log.i(TAG, "Phase 2 initial viewport: ${viewportSummary(instrumentation, firstActivity)}")
+                    navigateToMarker(instrumentation, firstActivity, "quiet stone pier at dusk")
+                    Log.i(TAG, "Phase 2 navigated to pier marker: ${viewportSummary(instrumentation, firstActivity)}")
+                    navigateToMarker(instrumentation, firstActivity, "Starlight Harbor")
                 } finally {
                     onMain(instrumentation) { firstActivity.finish() }
                     instrumentation.waitForIdleSync()
@@ -389,12 +437,15 @@ object SerialUpdatesInstrumentedTests {
                     ),
                 )
 
-                // Phase 3: Refresh feed (ch1 revised + renamed) AND run an interrupted/cancelled queue transfer on ch2.
+                // Phase 3: Refresh changed fixture feed (ch1 edited/revised + renamed, ch3 deleted) AND run an interrupted queue transfer on ch2.
                 feedVersion.set(2)
                 val page2 = checkNotNull(WebFeeds.fetch(feedUrl, OpdsRequest(), allowLoopbackHttp = true))
                 FeedStore(ctx, dbName).use { store ->
                     val src = store.sources().single()
-                    store.refreshed(src, page2)
+                    val refreshSummary = checkNotNull(store.refreshed(src, page2))
+                    check(refreshSummary.revisedCount == 1) { "Expected 1 revised entry, got $refreshSummary" }
+                    check(refreshSummary.removedCount == 1) { "Expected 1 deleted entry, got $refreshSummary" }
+
                     store.enqueue(sourceId, listOf(ch2Key), false, 200, System.currentTimeMillis())
                     val engine = SerialQueueEngine(
                         backend = store,
@@ -417,46 +468,84 @@ object SerialUpdatesInstrumentedTests {
                     workerThread.join(3_000L)
 
                     val ch1AfterRefresh = checkNotNull(store.entry(FeedRef(sourceId, ch1Key)))
+                    check(ch1AfterRefresh.ref.key == ch1Key) { "Feed chapter key drifted: ${ch1AfterRefresh.ref.key} != $ch1Key" }
+                    check(ch1AfterRefresh.savedBookId == savedBookId) { "Saved book ID lost after refresh: ${ch1AfterRefresh.savedBookId}" }
                     check(ch1AfterRefresh.status == SerialChapterStatus.REVISED) { "Expected REVISED status on ch1, got ${ch1AfterRefresh.status}" }
-                }
-            } // <-- Local HTTP server is now CLOSED (zero network)!
-
-            // Phase 4: Zero-network offline reopen in real ReaderActivity UI!
-            val bookBeforeReopen = checkNotNull(bookDb.getBook(savedBookId))
-            check(bookBeforeReopen.title == "Chapter 1: Starlight Harbor") { "Original download title must survive refresh" }
-            check(bookBeforeReopen.lastChapterIndex == 0 && bookBeforeReopen.lastBlockIndex == 3) {
-                "Exact reading location must survive refresh & interrupted queue: (${bookBeforeReopen.lastChapterIndex}, ${bookBeforeReopen.lastBlockIndex})"
-            }
-            val bookmarksOffline = bookDb.listBookmarks(savedBookId)
-            check(bookmarksOffline.any { it.blockIndex == 3 && it.excerpt.contains(bookmarkExcerpt) }) {
-                "Manual bookmark lost: $bookmarksOffline"
-            }
-            val annotationsOffline = bookDb.listAnnotations(savedBookId)
-            check(annotationsOffline.any { it.noteText == annotationNote && it.quote == annotationQuote }) {
-                "Annotation lost: $annotationsOffline"
-            }
-
-            val offlineActivity = launchReader(instrumentation, savedBookId)
-            try {
-                waitUntil("zero-network offline reopen render") {
-                    var ok = false
-                    onMain(instrumentation) {
-                        val txt = visibleBlocksText(offlineActivity)
-                        ok = txt.contains("Starlight Harbor") &&
-                            txt.contains("Fourth closing paragraph") &&
-                            !txt.contains("Director Cut")
+                    val ch3AfterRefresh = checkNotNull(store.entry(FeedRef(sourceId, ch3Key)))
+                    check(ch3AfterRefresh.removedFromFeed && ch3AfterRefresh.status == SerialChapterStatus.REMOVED) {
+                        "Expected ch3 marked REMOVED after deletion, got $ch3AfterRefresh"
                     }
-                    ok
                 }
-                var restoredBlock = -1
-                onMain(instrumentation) {
-                    restoredBlock = currentBlockIndex(offlineActivity)
+
+                // Simulate app restart by reopening FeedStore and running interrupted-queue recovery.
+                FeedStore(ctx, dbName).use { restarted ->
+                    restarted.recoverInterruptedQueue()
+                    val ch1Restarted = checkNotNull(restarted.entry(FeedRef(sourceId, ch1Key)))
+                    check(ch1Restarted.ref.key == ch1Key && ch1Restarted.savedBookId == savedBookId) {
+                        "Stable feed key / savedBookId did not survive restart: $ch1Restarted"
+                    }
+                    check(ch1Restarted.status == SerialChapterStatus.REVISED) {
+                        "Expected REVISED status on ch1 after restart, got ${ch1Restarted.status}"
+                    }
+                    val ch3Restarted = checkNotNull(restarted.entry(FeedRef(sourceId, ch3Key)))
+                    check(ch3Restarted.removedFromFeed && ch3Restarted.status == SerialChapterStatus.REMOVED) {
+                        "Deleted entry status did not survive restart: $ch3Restarted"
+                    }
                 }
-                check(restoredBlock >= 0) { "ReaderActivity did not restore valid block index offline" }
-            } finally {
-                onMain(instrumentation) { offlineActivity.finish() }
-                instrumentation.waitForIdleSync()
-            }
+
+                // Phase 4: Zero-request offline reopen in real ReaderActivity UI (verified via fixture server request counter!).
+                val requestsBeforeOfflineReopen = server.requestCount
+                val bookBeforeReopen = checkNotNull(bookDb.getBook(savedBookId))
+                check(bookBeforeReopen.title == "Chapter 1: Starlight Harbor") { "Original download title must survive refresh" }
+                check(bookBeforeReopen.lastChapterIndex == 0 && bookBeforeReopen.lastBlockIndex == 3) {
+                    "Exact reading location must survive refresh, interrupt & restart: (${bookBeforeReopen.lastChapterIndex}, ${bookBeforeReopen.lastBlockIndex})"
+                }
+                val bookmarksOffline = bookDb.listBookmarks(savedBookId)
+                check(bookmarksOffline.any { it.blockIndex == 3 && it.excerpt.contains(bookmarkExcerpt) }) {
+                    "Manual bookmark lost: $bookmarksOffline"
+                }
+                val annotationsOffline = bookDb.listAnnotations(savedBookId)
+                check(annotationsOffline.any { it.noteText == annotationNote && it.quote == annotationQuote }) {
+                    "Annotation lost: $annotationsOffline"
+                }
+
+                val offlineActivity = launchReader(instrumentation, savedBookId)
+                try {
+                    waitUntil("offline reopen restored block render") {
+                        var ok = false
+                        onMain(instrumentation) {
+                            val txt = visibleBlocksText(offlineActivity)
+                            ok = txt.isNotBlank() &&
+                                (txt.contains("Third paragraph") || txt.contains("Fourth closing paragraph")) &&
+                                !txt.contains("Director Cut")
+                        }
+                        ok
+                    }
+                    var restoredBlock = -1
+                    onMain(instrumentation) {
+                        restoredBlock = currentBlockIndex(offlineActivity)
+                    }
+                    check(restoredBlock >= 0) { "ReaderActivity did not restore valid block index offline" }
+                    Log.i(TAG, "Phase 4 offline reopened at block=$restoredBlock: ${viewportSummary(instrumentation, offlineActivity)}")
+
+                    // Navigate through the full offline chapter at 100%/200% font scale to verify all markers and absence of revised v2 text.
+                    val allOfflineText = collectChapterRenderedText(instrumentation, offlineActivity)
+                    check(allOfflineText.contains("Starlight Harbor")) { "Offline chapter missing 'Starlight Harbor': $allOfflineText" }
+                    check(allOfflineText.contains("quiet stone pier at dusk")) { "Offline chapter missing 'quiet stone pier at dusk': $allOfflineText" }
+                    check(allOfflineText.contains("Fourth closing paragraph")) { "Offline chapter missing 'Fourth closing paragraph': $allOfflineText" }
+                    check(!allOfflineText.contains("Director Cut")) { "Offline chapter unexpectedly showed unconfirmed Director Cut text" }
+                } finally {
+                    onMain(instrumentation) { offlineActivity.finish() }
+                    instrumentation.waitForIdleSync()
+                    waitUntil("offlineActivity destroyed") { offlineActivity.isDestroyed }
+                }
+
+                val offlineReopenRequests = server.requestCount - requestsBeforeOfflineReopen
+                check(offlineReopenRequests == 0) {
+                    "Expected 0 HTTP requests during offline reopen, got $offlineReopenRequests (before=$requestsBeforeOfflineReopen, after=${server.requestCount})"
+                }
+                Log.i(TAG, "Verified 0 fixture server requests during offline reopen (total requests=${server.requestCount})")
+            } // <-- Local HTTP server cleanly closed (no lingering worker threads).
 
             // Phase 5: Explicit user-confirmed replacement after revision diff preserves book ID, bookmark, and annotation.
             val revisedArticle = WebArticles.fromFeed(
@@ -523,6 +612,66 @@ object SerialUpdatesInstrumentedTests {
             list.getChildAt(i)?.let(::collect)
         }
         return sb.toString()
+    }
+
+    private fun viewportSummary(instrumentation: Instrumentation, activity: ReaderActivity): String {
+        var summary = ""
+        onMain(instrumentation) {
+            val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+            summary = if (list == null) {
+                "list=null"
+            } else {
+                "pos=${list.firstVisiblePosition}..${list.lastVisiblePosition}/${list.count} text=${visibleBlocksText(activity).replace('\n', '|')}"
+            }
+        }
+        return summary
+    }
+
+    private fun navigateToMarker(instrumentation: Instrumentation, activity: ReaderActivity, marker: String) {
+        var alreadyVisible = false
+        onMain(instrumentation) {
+            alreadyVisible = visibleBlocksText(activity).contains(marker)
+        }
+        if (alreadyVisible) return
+
+        var totalCount = 0
+        onMain(instrumentation) {
+            val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+            totalCount = list?.count ?: 0
+        }
+        for (pos in 0 until totalCount) {
+            onMain(instrumentation) {
+                val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                list?.setSelection(pos)
+            }
+            instrumentation.waitForIdleSync()
+            var found = false
+            onMain(instrumentation) {
+                found = visibleBlocksText(activity).contains(marker)
+            }
+            if (found) return
+        }
+        error("Could not navigate to marker '$marker' in ReaderActivity (count=$totalCount, last=${viewportSummary(instrumentation, activity)})")
+    }
+
+    private fun collectChapterRenderedText(instrumentation: Instrumentation, activity: ReaderActivity): String {
+        var totalCount = 0
+        onMain(instrumentation) {
+            val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+            totalCount = list?.count ?: 0
+        }
+        val combined = StringBuilder()
+        for (pos in 0 until totalCount) {
+            onMain(instrumentation) {
+                val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                list?.setSelection(pos)
+            }
+            instrumentation.waitForIdleSync()
+            onMain(instrumentation) {
+                combined.append(visibleBlocksText(activity)).append('\n')
+            }
+        }
+        return combined.toString()
     }
 
     private fun currentBlockIndex(activity: ReaderActivity): Int {

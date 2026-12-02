@@ -85,6 +85,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var c12SyncPhase: String? = null
     private var c12SyncOrigin: String? = null
     private var c12SyncToken: String? = null
+    private var externalDictionaryOrigin: String? = null
+    private var externalDictionaryToken: String? = null
     private var stageBookmarkReopen: Boolean = false
     private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
@@ -93,6 +95,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var realTimingOrigin: String? = null
     private var realTimingToken: String? = null
     private var realTimingExpectFlashSr: Boolean = false
+    private var realTimingUseOpus: Boolean = false
     private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
@@ -114,6 +117,8 @@ class RegressionInstrumentation : Instrumentation() {
         externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        externalDictionaryOrigin = arguments?.getString("externalDictionaryOrigin")?.takeIf { it.isNotBlank() }
+        externalDictionaryToken = arguments?.getString("externalDictionaryToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
@@ -141,6 +146,7 @@ class RegressionInstrumentation : Instrumentation() {
         realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
         realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
         realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
+        realTimingUseOpus = arguments?.getString("realTimingUseOpus") == "yes"
         realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
@@ -198,10 +204,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
-        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false)         } + Case(
             RtfImportInstrumentedTests::class.java.name,
             "rtfImportPreviewCancelSearchRotateAndReopen",
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfCancellationIntegrityControlMatrix",
+        ) { RtfImportInstrumentedTests.rtfCancellationIntegrityControlMatrix(this) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
         ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
@@ -326,6 +335,9 @@ class RegressionInstrumentation : Instrumentation() {
             XhtmlTypographyRtlInstrumentedTests::class.java.name,
             "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
         ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability(this) } + Case(
             FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
             "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
         ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
@@ -367,6 +379,18 @@ class RegressionInstrumentation : Instrumentation() {
                             this,
                             checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_latency_trace" },
                             checkNotNull(realTimingToken) { "realTimingToken is required for live_latency_trace" },
+                            realTimingTag,
+                        )
+                    }
+                })
+                "live_play" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runLivePlayPhase") {
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runLivePlayPhase(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_play phase" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for live_play phase" },
+                            realTimingExpectFlashSr,
+                            realTimingUseOpus,
                             realTimingTag,
                         )
                     }
@@ -423,6 +447,16 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (externalDictionaryOrigin != null) {
+            listOf(
+                Case(DictionaryGlossaryInstrumentedTests::class.java.name, "optInServerDictionaryAndTranslationLiveJoin") {
+                    DictionaryGlossaryInstrumentedTests.optInServerDictionaryAndTranslationLiveJoin(
+                        this,
+                        serverOrigin = externalDictionaryOrigin!!,
+                        bearerToken = externalDictionaryToken.orEmpty(),
+                    )
                 },
             )
         } else if (stageBookmarkReopen) {

@@ -374,14 +374,12 @@ class LocalAudiobookPlaybackController(
 
     fun release(stopService: Boolean) {
         stop()
-        if (stopService) {
-            if (ReaderAudioService.activeController === this) {
-                ReaderAudioService.activeController = null
-                ReaderAudioService.onSkipNextAction = null
-                ReaderAudioService.onSkipPrevAction = null
-                ReaderAudioService.onSeekFractionAction = null
-                ReaderAudioService.activeNotificationTargetActivity = null
-            }
+        if (stopService && ReaderAudioService.activeController === this) {
+            ReaderAudioService.activeController = null
+            ReaderAudioService.onSkipNextAction = null
+            ReaderAudioService.onSkipPrevAction = null
+            ReaderAudioService.onSeekFractionAction = null
+            ReaderAudioService.activeNotificationTargetActivity = null
             ReaderAudioService.stop(appCtx)
         }
     }

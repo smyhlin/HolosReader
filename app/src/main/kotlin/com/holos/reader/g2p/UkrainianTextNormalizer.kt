@@ -569,6 +569,7 @@ object UkrainianTextNormalizer {
 
         // 15. Upstream patriotyk Space prosody rules: unify dashes & convert ` - ` to `: `
         text = RE_ALL_DASHES.replace(text, "-")
+        text = Regex("""\s*\|\s*""").replace(text, "; ")
         text = RE_SPACES.replace(text, " ").trim()
         text = text.replace(" - ", ": ")
         text = Regex("\\s+([,.;:!?…])").replace(text, "$1").replace(",.", ".").replace(";.", ".").trim()

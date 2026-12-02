@@ -9,8 +9,12 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.TextView
 import com.holos.reader.tts.NarrationPlan
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.ui.HighlightTextView
@@ -79,8 +83,10 @@ object XhtmlTypographyRtlInstrumentedTests {
             val epub2ParaIdx = blocks.indexOfFirst { it.text.contains("EPUB 2 виноскою") }
             val epub3ParaIdx = blocks.indexOfFirst { it.text.contains("EPUB 3 виноскою") }
             val poemIdx = blocks.indexOfFirst { it.text.contains("Реве та стогне") }
-            val bidiIdx = blocks.indexOfFirst { it.text.contains("Київ 42") && it.text.contains("API v3.5") }
-            val jpIdx = blocks.indexOfFirst { it.text.contains("東京から京都へ") }
+            val authorStyledIdx = blocks.indexOfFirst { it.text.contains("Авторський стиль абзацу") }
+            val bidiIdx = blocks.indexOfFirst { it.text.contains("Київ 42") && it.text.contains("API v3.5") && it.lang == "ar" }
+            val hebrewIdx = blocks.indexOfFirst { it.text.contains("שלום 2026") && it.lang == "he" }
+            val jpIdx = blocks.indexOfFirst { it.text.contains("「東京」から『京都』へ") }
             val fnE2Idx = blocks.indexOfFirst { it.type == BlockType.FOOTNOTE && it.text.contains("Примітка EPUB 2") }
             val fnE3Idx = blocks.indexOfFirst { it.type == BlockType.FOOTNOTE && it.text.contains("Примітка EPUB 3") }
 
@@ -88,9 +94,10 @@ object XhtmlTypographyRtlInstrumentedTests {
             assertTrue(tableHeaderIdx > headingIdx, "Table header must follow heading")
             assertTrue(tableRow1Idx > tableHeaderIdx, "Table row 1 must follow table header")
             assertTrue(cellImgIdx > tableRow1Idx && cellImgIdx < tableRow2Idx, "Cell illustration must remain between row 1 and row 2")
-            assertTrue(poemIdx > epub3ParaIdx, "Poem must follow note-ref paragraphs")
-            assertTrue(bidiIdx > poemIdx, "Mixed BiDi paragraph must follow poem")
-            assertTrue(jpIdx > bidiIdx, "Japanese ruby paragraph must follow BiDi paragraph")
+            assertTrue(authorStyledIdx > poemIdx, "Author-styled paragraph must follow poem")
+            assertTrue(bidiIdx > authorStyledIdx, "Mixed Arabic BiDi paragraph must follow author-styled paragraph")
+            assertTrue(hebrewIdx > bidiIdx, "Mixed Hebrew BiDi paragraph must follow Arabic paragraph")
+            assertTrue(jpIdx > hebrewIdx, "Japanese ruby paragraph must follow Hebrew BiDi paragraph")
             assertTrue(fnE2Idx >= 0 && fnE3Idx >= 0, "EPUB 2 and EPUB 3 footnote blocks must be parsed")
 
             val spokenIds = NarrationPlan.spokenBlockIds(blocks)
@@ -119,6 +126,7 @@ object XhtmlTypographyRtlInstrumentedTests {
             }
 
             val thView = renderAdapterView(instrumentation, listView, tableHeaderIdx)
+            assertTrue(thView is HorizontalScrollView, "Structured table header row must render inside HorizontalScrollView for 2D scrolling")
             val thNode = obtainNodeInfo(instrumentation, thView)
             val thColInfo = thNode.collectionItemInfo
             assertTrue(thColInfo != null, "Table header must expose CollectionItemInfo for TalkBack")
@@ -127,11 +135,18 @@ object XhtmlTypographyRtlInstrumentedTests {
             assertEq(3, thColInfo.columnSpan, "Table header columnCount must be 3")
 
             val tr1View = renderAdapterView(instrumentation, listView, tableRow1Idx)
+            assertTrue(tr1View is HorizontalScrollView, "Structured table data row must render inside HorizontalScrollView")
             val tr1Node = obtainNodeInfo(instrumentation, tr1View)
             val tr1ColInfo = tr1Node.collectionItemInfo
             assertTrue(tr1ColInfo != null, "Table row 1 must expose CollectionItemInfo")
             assertEq(1, tr1ColInfo!!.rowIndex, "Table row 1 rowIndex must be 1")
             assertEq(2, tr1ColInfo.rowSpan, "Table row 1 rowspan=2 must be exposed to TalkBack")
+            val tr1InlineThumb = findFirstImageView(tr1View)
+            assertTrue(tr1InlineThumb != null, "Table row 1 must render inline cell illustration thumbnail inside the 2D grid")
+            assertTrue(
+                tr1InlineThumb!!.contentDescription?.toString()?.contains("Графік у клітинці") == true,
+                "Inline cell thumbnail must expose alt-text to TalkBack: ${tr1InlineThumb.contentDescription}",
+            )
 
             val imgView = renderAdapterView(instrumentation, listView, cellImgIdx)
             assertTrue(imgView is ImageView, "Cell illustration must render as ImageView")
@@ -171,10 +186,24 @@ object XhtmlTypographyRtlInstrumentedTests {
             // Reflow at narrower width=420px + larger 28sp (simulating orientation/reflow + large font)
             verifySelectionMatchesHighlights(instrumentation, bidiView, widthPx = 420, textSizeSp = 28f, ranges = listOf(ukStart to ukEnd, enStart to enEnd, crossStart to crossEnd), label = "after-reflow")
 
-            // 5. Verify Japanese ruby spans & UTF-16 base offsets before/after reflow
+            // 4b. Verify Hebrew mixed-direction UTF-16 ranges & paragraph-level textLocale switching
+            val heBlock = blocks[hebrewIdx]
+            val heView = renderAdapterView(instrumentation, listView, hebrewIdx) as HighlightTextView
+            assertEq(View.TEXT_DIRECTION_RTL, heView.textDirection, "Hebrew RTL block must use TEXT_DIRECTION_RTL")
+            assertEq("he", heView.textLocale.language.let { if (it == "iw") "he" else it }, "Hebrew block must set textLocale=he")
+            assertEq("ar", bidiView.textLocale.language, "Arabic block must set textLocale=ar")
+            val heUkStart = heBlock.text.indexOf("Київ 42")
+            val heUkEnd = heUkStart + "Київ 42".length
+            val heNumStart = heBlock.text.indexOf("2026")
+            val heNumEnd = heNumStart + "2026".length
+            verifySelectionMatchesHighlights(instrumentation, heView, widthPx = 720, textSizeSp = 18f, ranges = listOf(heUkStart to heUkEnd, heNumStart to heNumEnd), label = "he-before-reflow")
+            verifySelectionMatchesHighlights(instrumentation, heView, widthPx = 420, textSizeSp = 28f, ranges = listOf(heUkStart to heUkEnd, heNumStart to heNumEnd), label = "he-after-reflow")
+
+            // 5. Verify Japanese ruby spans, CJK punctuation, textLocale=ja & UTF-16 base offsets before/after reflow
             val jpBlock = blocks[jpIdx]
-            assertEq("東京から京都へ。", jpBlock.text, "Japanese ruby base text must stay clean UTF-16")
+            assertEq("「東京」から『京都』へ、静かに。", jpBlock.text, "Japanese ruby + CJK punctuation base text must stay clean UTF-16")
             val jpView = renderAdapterView(instrumentation, listView, jpIdx) as HighlightTextView
+            assertEq("ja", jpView.textLocale.language, "Japanese block must set textLocale=ja")
             val spanned = jpView.text as android.text.Spanned
             val rubySpans = spanned.getSpans(0, spanned.length, RubyAnnotationSpan::class.java)
             assertEq(2, rubySpans.size, "Expected 2 RubyAnnotationSpan instances on Japanese block")
@@ -182,6 +211,41 @@ object XhtmlTypographyRtlInstrumentedTests {
             val kyotoStart = jpBlock.text.indexOf("京都")
             verifySelectionMatchesHighlights(instrumentation, jpView, widthPx = 720, textSizeSp = 18f, ranges = listOf(tokyoStart to (tokyoStart + 2), kyotoStart to (kyotoStart + 2)), label = "jp-before-reflow")
             verifySelectionMatchesHighlights(instrumentation, jpView, widthPx = 360, textSizeSp = 28f, ranges = listOf(tokyoStart to (tokyoStart + 2), kyotoStart to (kyotoStart + 2)), label = "jp-after-reflow")
+
+            // 6. Verify OPF RTL page progression, vertical-rl writing mode diagnostics & typography notice
+            var isRtl = false
+            var writingMode = WritingModeHint.HORIZONTAL_TB
+            var notice: ReaderTypographyNotice.Notice? = null
+            instrumentation.runOnMainSync {
+                isRtl = activity.isRtlForTest()
+                writingMode = activity.currentWritingModeForTest()
+                notice = activity.currentTypographyNoticeForTest()
+            }
+            assertTrue(isRtl, "OPF page-progression-direction='rtl' + vertical-rl must drive isRtlForTest() == true")
+            assertEq(WritingModeHint.VERTICAL_RL, writingMode, "Chapter writing mode must surface VERTICAL_RL")
+            assertTrue(notice != null && notice!!.hasVerticalFallback, "Vertical writing fallback notice must be surfaced truthfully")
+
+            // 7. Verify author-vs-user precedence (respectPublisherStyles=true vs false)
+            val styledAuthorView = renderAdapterView(instrumentation, listView, authorStyledIdx) as HighlightTextView
+            val authorPadStart = styledAuthorView.paddingStart
+            val authorLineMult = styledAuthorView.lineSpacingMultiplier
+            val authorTextSizePx = styledAuthorView.textSize
+            assertTrue(authorLineMult >= 1.75f, "Author line-height 1.8 must apply when respectPublisherStyles=true (got $authorLineMult)")
+
+            prefs.respectPublisherStyles = false
+            val overriddenView = renderAdapterView(instrumentation, listView, authorStyledIdx) as HighlightTextView
+            assertTrue(
+                overriddenView.paddingStart < authorPadStart,
+                "Disabling respectPublisherStyles must remove author CSS start margin (before=$authorPadStart, after=${overriddenView.paddingStart})",
+            )
+            assertTrue(
+                overriddenView.lineSpacingMultiplier < authorLineMult,
+                "Disabling respectPublisherStyles must restore user lineSpacingMult (before=$authorLineMult, after=${overriddenView.lineSpacingMultiplier})",
+            )
+            assertTrue(
+                overriddenView.textSize < authorTextSizePx,
+                "Disabling respectPublisherStyles must restore user fontSizeSp over author 1.25em (before=$authorTextSizePx, after=${overriddenView.textSize})",
+            )
         } finally {
             activity?.let { act ->
                 instrumentation.runOnMainSync { if (!act.isFinishing) act.finish() }
@@ -343,6 +407,7 @@ object XhtmlTypographyRtlInstrumentedTests {
 
         val css = """
             .poem { white-space: pre-wrap; margin-left: 1.5em; }
+            section.callout div.inner p { margin-left: 2.5em; line-height: 1.8; font-size: 1.25em; }
             .jp-vert { writing-mode: vertical-rl; }
         """.trimIndent()
 
@@ -374,8 +439,10 @@ object XhtmlTypographyRtlInstrumentedTests {
               <p>Абзац із EPUB 3 виноскою<a id="ref-e3" epub:type="noteref" href="#fn-e3">[2]</a>.</p>
               <div class="poem">  Реве та стогне Дніпр широкий,
                 Сердитий вітер завива.</div>
+              <section class="callout"><div class="inner"><p>Авторський стиль абзацу з відступом та інтервалом.</p></div></section>
               <p lang="ar" dir="rtl">العدد 2026: <span lang="uk" dir="ltr">Київ 42</span> و <span lang="en" dir="ltr">API v3.5</span> في النص.</p>
-              <p class="jp-vert" lang="ja" dir="ltr"><ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>から<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>へ。</p>
+              <p lang="he" dir="rtl">שלום 2026: <span lang="uk" dir="ltr">Київ 42</span> בעברית.</p>
+              <p class="jp-vert" lang="ja" dir="ltr">「<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>」から『<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>』へ、静かに。</p>
               <div id="fn-e2" class="footnote"><p>Примітка EPUB 2. <a href="#ref-e2">↩</a></p></div>
               <aside id="fn-e3" epub:type="footnote"><p>Примітка EPUB 3. <a epub:type="backlink" href="#ref-e3">↩</a></p></aside>
             </body></html>
@@ -398,6 +465,223 @@ object XhtmlTypographyRtlInstrumentedTests {
             put("OEBPS/styles.css", css.toByteArray())
             put("OEBPS/ch1.xhtml", xhtml.toByteArray())
             put("OEBPS/img/cell.png", pngBytes)
+        }
+    }
+
+    fun verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability(instrumentation: Instrumentation) {
+        val ctx = instrumentation.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val savedFontSize = prefs.fontSizeSp
+        val savedRespectStyles = prefs.respectPublisherStyles
+        val savedBionic = prefs.bionicReading
+
+        val epubFile = File(ctx.cacheDir, "d07_xhtml_grid_${UUID.randomUUID().toString().take(8)}.epub")
+        val db = BookDatabase(ctx)
+        var importedBook: BookRecord? = null
+        var activity: ReaderActivity? = null
+
+        try {
+            buildD07StructuredEpub(epubFile)
+            val book = checkNotNull(db.importFromUri(android.net.Uri.fromFile(epubFile), epubFile.name)) {
+                "Failed to import D07 structured XHTML EPUB"
+            }
+            importedBook = book
+
+            prefs.respectPublisherStyles = true
+            prefs.bionicReading = false
+            prefs.fontSizeSp = 18f
+
+            val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            activity = instrumentation.startActivitySync(intent) as ReaderActivity
+
+            val listView = waitForListViewPopulated(instrumentation, activity, minCount = 10)
+            val blocks = readCurrentBlocks(instrumentation, activity)
+
+            val wideHeaderIdx = blocks.indexOfFirst { it.type == BlockType.TABLE_ROW && it.isTableHeader }
+            val wideRow1Idx = blocks.indexOfFirst { it.type == BlockType.TABLE_ROW && !it.isTableHeader && it.tableRowIndex == 1 }
+            val wideRow2Idx = blocks.indexOfFirst { it.type == BlockType.TABLE_ROW && !it.isTableHeader && it.tableRowIndex == 2 }
+            val calloutIdx = blocks.indexOfFirst { it.type == BlockType.BLOCKQUOTE && it.text.contains("Врізка D07") }
+            val codeIdx = blocks.indexOfFirst { it.typography.isMonospace && it.text.contains("fun renderGrid") }
+            val footnoteIdx = blocks.indexOfFirst { it.type == BlockType.FOOTNOTE && it.text.contains("Примітка D07") }
+
+            assertTrue(wideHeaderIdx >= 0 && wideRow1Idx >= 0 && wideRow2Idx >= 0, "4-column table rows missing")
+            assertTrue(calloutIdx >= 0, "Sidebar/callout block missing")
+            assertTrue(codeIdx >= 0, "Preformatted code block missing")
+            assertTrue(footnoteIdx >= 0, "Footnote block missing")
+
+            // Callout & code remain in TTS order; footnote is excluded
+            val spokenIds = NarrationPlan.spokenBlockIds(blocks)
+            assertTrue(calloutIdx in spokenIds, "Callout/sidebar must remain in TTS reading order")
+            assertTrue(codeIdx in spokenIds, "Code block must remain in TTS reading order")
+            assertTrue(footnoteIdx !in spokenIds, "Inline footnote must be excluded from normal TTS reading order")
+
+            val viewportW = (ctx.resources.displayMetrics.widthPixels - (32 * ctx.resources.displayMetrics.density).toInt()).coerceAtLeast(320)
+            val fontScale = ctx.resources.configuration.fontScale
+
+            // Measure 4-column table rows at device viewport width (verifies 2D horizontal scroll & zero clipping at 1.0x and 2.0x)
+            val headerHsv = renderAdapterView(instrumentation, listView, wideHeaderIdx) as HorizontalScrollView
+            val row1Hsv = renderAdapterView(instrumentation, listView, wideRow1Idx) as HorizontalScrollView
+            val row2Hsv = renderAdapterView(instrumentation, listView, wideRow2Idx) as HorizontalScrollView
+
+            instrumentation.runOnMainSync {
+                val wSpec = View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY)
+                val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                for (hsv in listOf(headerHsv, row1Hsv, row2Hsv)) {
+                    hsv.measure(wSpec, hSpec)
+                    hsv.layout(0, 0, hsv.measuredWidth, hsv.measuredHeight)
+                    val inner = hsv.getChildAt(0)
+                    assertTrue(hsv.measuredHeight > 0, "Table row measuredHeight must be > 0 (fontScale=$fontScale)")
+                    assertTrue(inner.measuredWidth >= viewportW, "4-column 2D table grid must expand >= viewport width for horizontal scrolling (inner=${inner.measuredWidth}, viewport=$viewportW, fontScale=$fontScale)")
+                    if (fontScale >= 1.5f) {
+                        assertTrue(inner.measuredWidth > viewportW, "At 200% fontScale=$fontScale, 4-column table must overflow horizontally into HorizontalScrollView instead of clipping (inner=${inner.measuredWidth}, viewport=$viewportW)")
+                    }
+                }
+            }
+
+            // Verify inline thumbnail inside cell (col 1) and per-cell TalkBack CollectionItemInfo
+            val inlineThumb = findFirstImageView(row1Hsv)
+            assertTrue(inlineThumb != null, "Row 1 cell illustration thumbnail missing inside HorizontalScrollView")
+            assertTrue(
+                inlineThumb!!.contentDescription?.toString()?.contains("Схема клітинки D07") == true,
+                "Row 1 cell thumbnail alt-text missing: ${inlineThumb.contentDescription}",
+            )
+            val row1Inner = row1Hsv.getChildAt(0) as LinearLayout
+            val cellNodes = ArrayList<AccessibilityNodeInfo>()
+            for (c in 0 until row1Inner.childCount) {
+                val child = row1Inner.getChildAt(c)
+                if (child is LinearLayout) {
+                    cellNodes.add(obtainNodeInfo(instrumentation, child))
+                }
+            }
+            assertEq(4, cellNodes.size, "Row 1 must render 4 structured cell containers")
+            assertTrue(cellNodes[0].collectionItemInfo?.isHeading == true, "Row header cell must expose isHeading=true")
+            assertEq(2, cellNodes[0].collectionItemInfo?.rowSpan, "Row header cell must expose rowSpan=2")
+            assertEq(3, cellNodes[3].collectionItemInfo?.columnIndex, "Image cell must expose columnIndex=3")
+
+            // Verify callout, code, and footnote render cleanly with zero line clipping at current fontScale (1.0x & 2.0x)
+            for ((label, idx) in listOf("callout" to calloutIdx, "code" to codeIdx, "footnote" to footnoteIdx)) {
+                val tv = renderAdapterView(instrumentation, listView, idx) as TextView
+                instrumentation.runOnMainSync {
+                    val wSpec = View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY)
+                    val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    tv.measure(wSpec, hSpec)
+                    tv.layout(0, 0, tv.measuredWidth, tv.measuredHeight)
+                    val lyt = tv.layout ?: throw AssertionError("$label layout is null")
+                    assertTrue(tv.measuredHeight >= lyt.height, "$label clipped vertically: measured=${tv.measuredHeight} < layout=${lyt.height} (fontScale=$fontScale)")
+                    assertTrue(lyt.lineCount >= 1, "$label must render >= 1 line")
+                }
+            }
+        } finally {
+            activity?.let { act ->
+                instrumentation.runOnMainSync { if (!act.isFinishing) act.finish() }
+            }
+            prefs.fontSizeSp = savedFontSize
+            prefs.respectPublisherStyles = savedRespectStyles
+            prefs.bionicReading = savedBionic
+            importedBook?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+            epubFile.delete()
+        }
+    }
+
+    private fun findFirstImageView(root: View): ImageView? {
+        if (root is ImageView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findFirstImageView(root.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun buildD07StructuredEpub(target: File) {
+        val pngBytes = ByteArrayOutputStream().also { out ->
+            val bmp = Bitmap.createBitmap(64, 40, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(0xFF2E7D32.toInt())
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            bmp.recycle()
+        }.toByteArray()
+
+        val containerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+        """.trimIndent()
+
+        val opfXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:identifier id="uid">urn:uuid:d07-xhtml-grid-fixture</dc:identifier>
+                <dc:title>D07 Structured XHTML Fixture</dc:title>
+                <dc:creator>HolosReader QA</dc:creator>
+                <dc:language>uk</dc:language>
+              </metadata>
+              <manifest>
+                <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="img1" href="img/d07_cell.png" media-type="image/png"/>
+              </manifest>
+              <spine>
+                <itemref idref="ch1"/>
+              </spine>
+            </package>
+        """.trimIndent()
+
+        val xhtml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="uk" dir="ltr">
+            <body>
+              <h1>Таблиці та структурований вміст D07</h1>
+              <table>
+                <caption>Чотириколонкова таблиця D07</caption>
+                <thead>
+                  <tr><th>Регіон</th><th>Ілюстрація</th><th colspan="2">Показники за роками</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" rowspan="2">Київ</th>
+                    <td>2026: 120</td>
+                    <td>2027: 145</td>
+                    <td><img src="img/d07_cell.png" alt="Схема клітинки D07"/></td>
+                  </tr>
+                  <tr>
+                    <td>2026: 130</td>
+                    <td>2027: 155</td>
+                    <td>Текстова клітинка</td>
+                  </tr>
+                </tbody>
+              </table>
+              <aside epub:type="sidebar"><p>Врізка D07: важлива порада для читача, що залишається в порядку читання.</p></aside>
+              <pre><code>fun renderGrid(cols: Int) {
+    println("cols=${'$'}cols")
+}</code></pre>
+              <p>Абзац із посиланням на примітку<a id="d07-ref" epub:type="noteref" href="#d07-fn">[1]</a>.</p>
+              <aside id="d07-fn" epub:type="footnote"><p>Примітка D07 не повинна дублюватися у звичайному озвученні. <a epub:type="backlink" href="#d07-ref">↩</a></p></aside>
+            </body></html>
+        """.trimIndent()
+
+        ZipOutputStream(FileOutputStream(target)).use { zos ->
+            val mime = "application/epub+zip".toByteArray()
+            val me = ZipEntry("mimetype").apply {
+                method = ZipEntry.STORED
+                size = mime.size.toLong()
+                compressedSize = mime.size.toLong()
+                crc = CRC32().apply { update(mime) }.value
+            }
+            zos.putNextEntry(me); zos.write(mime); zos.closeEntry()
+            fun put(name: String, bytes: ByteArray) {
+                zos.putNextEntry(ZipEntry(name)); zos.write(bytes); zos.closeEntry()
+            }
+            put("META-INF/container.xml", containerXml.toByteArray())
+            put("OEBPS/content.opf", opfXml.toByteArray())
+            put("OEBPS/ch1.xhtml", xhtml.toByteArray())
+            put("OEBPS/img/d07_cell.png", pngBytes)
         }
     }
 
