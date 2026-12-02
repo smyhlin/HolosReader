@@ -495,4 +495,23 @@ class VersionedTimingContractTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun timingSourceClassifiesValidatedSentenceBlockOnlyAndEstimatedFallback() {
+        val sentenceTrack = BlockTimingTrack(
+            blockId = 1,
+            granularity = TimingGranularity.SENTENCE,
+            startFrame = 0L,
+            speechFrames = 24000L,
+            spans = listOf(TimedTextSpan(0, 10, 0L, 12000L)),
+        )
+        val wordTrack = sentenceTrack.copy(granularity = TimingGranularity.WORD)
+        val blockTrack = sentenceTrack.copy(granularity = TimingGranularity.BLOCK, spans = emptyList())
+
+        assertEquals(TimingSource.VALIDATED_SENTENCE, TimingSource.forTrack(sentenceTrack, hasEstimatedTimeline = true))
+        assertEquals(TimingSource.VALIDATED_WORD, TimingSource.forTrack(wordTrack, hasEstimatedTimeline = true))
+        assertEquals(TimingSource.BLOCK_ONLY, TimingSource.forTrack(blockTrack, hasEstimatedTimeline = true))
+        assertEquals(TimingSource.ESTIMATED_FALLBACK, TimingSource.forTrack(null, hasEstimatedTimeline = true))
+        assertEquals(TimingSource.BLOCK_ONLY, TimingSource.forTrack(null, hasEstimatedTimeline = false))
+    }
 }
