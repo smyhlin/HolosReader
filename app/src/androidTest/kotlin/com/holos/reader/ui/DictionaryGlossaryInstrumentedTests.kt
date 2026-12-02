@@ -7,9 +7,15 @@ import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import com.holos.reader.dictionary.DictionaryLookupMode
 import com.holos.reader.dictionary.DictionaryLookupRequest
 import com.holos.reader.dictionary.DictionaryLookupStatus
 import com.holos.reader.dictionary.LocalDictionaryEngine
+import com.holos.reader.dictionary.OptionalServerDictionaryClient
+import com.holos.reader.dictionary.OptionalServerLookupConfig
+import com.holos.reader.dictionary.ServerDictionaryCache
+import com.holos.reader.dictionary.ServerLookupOutcome
+import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.glossary.BookLocation
 import com.holos.reader.glossary.GlossaryCategory
@@ -210,6 +216,189 @@ object DictionaryGlossaryInstrumentedTests {
             db.deleteBooks(listOf(bookA.id, bookB.id))
             epubA.delete()
             epubB.delete()
+        }
+    }
+
+    fun optInServerDictionaryAndTranslationLiveJoin(
+        inst: Instrumentation,
+        serverOrigin: String = "http://127.0.0.1:18509",
+        bearerToken: String = "d09-live-dict-token-0123456789abcdef",
+    ) {
+        val ctx = inst.targetContext
+        val db = BookDatabase(ctx)
+        val prefs = ReaderPreferences(ctx)
+        val engine = LocalDictionaryEngine.loadDefault(ctx)
+        val cache = ServerDictionaryCache()
+
+        val prevDictServer = prefs.dictionaryServerLookupEnabled
+        val prevOrigin = prefs.dictionaryServerOrigin
+        val prevToken = prefs.dictionaryServerToken
+
+        val epubFile = createSyntheticUkrainianEpub(ctx, "d09_server_dict_join.epub")
+        val book = epubFile.inputStream().use { db.importAcquiredEpub(it, epubFile.name) }
+        try {
+            // 1. Separate consent from remote narration: server dictionary disabled -> Disabled (zero requests)
+            prefs.dictionaryServerLookupEnabled = false
+            prefs.dictionaryServerOrigin = serverOrigin
+            prefs.dictionaryServerToken = bearerToken
+
+            val disabledOutcome = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(
+                    enabled = prefs.dictionaryServerLookupEnabled,
+                    baseOrigin = serverOrigin,
+                    bearerToken = bearerToken,
+                ),
+                request = DictionaryLookupRequest("м’ячем", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                cache = cache,
+            )
+            check(disabledOutcome is ServerLookupOutcome.Disabled) {
+                "Expected Disabled when dictionary opt-in is off (even with remote narration on), got $disabledOutcome"
+            }
+
+            // 2. Enable opt-in server dictionary and verify live join against HolosReaderServer on port 18509
+            prefs.dictionaryServerLookupEnabled = true
+            val cfg = OptionalServerLookupConfig(
+                enabled = true,
+                baseOrigin = serverOrigin,
+                bearerToken = bearerToken,
+                allowExternalProviderTransfer = false,
+            )
+
+            // 2a. Lookup mode with inflected Ukrainian + curly apostrophe (м’ячем -> м'яч)
+            val ballLookup = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("м’ячем", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            )
+            check(ballLookup is ServerLookupOutcome.Success && !ballLookup.fromCache) {
+                "Expected live server lookup Success (miss), got $ballLookup"
+            }
+            check(ballLookup.result.entries.first().lemma == "м'яч") {
+                "Expected lemma м'яч, got ${ballLookup.result.entries.first().lemma}"
+            }
+            check(ballLookup.sourceVersion.startsWith("sha256:")) {
+                "Expected sha256 sourceVersion, got ${ballLookup.sourceVersion}"
+            }
+
+            // 2b. Straight apostrophe variant hits cache (same normalized form, source, direction, privacy)
+            val ballCached = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("м'ячем", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            )
+            check(ballCached is ServerLookupOutcome.Success && ballCached.fromCache) {
+                "Expected cache hit for straight apostrophe variant, got $ballCached"
+            }
+
+            // 2c. Translate mode with stressed homographs (замо́к lock vs за́мок castle)
+            val lockTrans = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("замо\u0301к", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.TRANSLATE,
+                cache = cache,
+            )
+            check(lockTrans is ServerLookupOutcome.Success && lockTrans.mode == DictionaryLookupMode.TRANSLATE) {
+                "Expected live translate Success for замо́к, got $lockTrans"
+            }
+            check(lockTrans.translationText.contains("lock", ignoreCase = true)) {
+                "Expected lock translation, got ${lockTrans.translationText}"
+            }
+
+            val castleTrans = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("за\u0301мок", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.TRANSLATE,
+                cache = cache,
+            )
+            check(castleTrans is ServerLookupOutcome.Success && castleTrans.translationText.contains("castle", ignoreCase = true)) {
+                "Expected castle translation for за́мок, got $castleTrans"
+            }
+
+            // 2d. Separately approved context sends distinct privacy-scoped request (never logged by server)
+            val ctxLookup = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg.copy(allowApprovedContext = true),
+                request = DictionaryLookupRequest("світанок", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                approvedContext = "AVD_PRIVATE_CANARY_40912",
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            )
+            check(ctxLookup is ServerLookupOutcome.Success && ctxLookup.result.entries.first().translation.contains("dawn", ignoreCase = true)) {
+                "Expected dawn lookup with approved context, got $ctxLookup"
+            }
+
+            // 2e. Unsupported language pair (uk -> de) -> Unsupported + clean local fallback
+            val unsup = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "de"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.TRANSLATE,
+                cache = cache,
+            )
+            check(unsup is ServerLookupOutcome.Unsupported) {
+                "Expected Unsupported for uk->de, got $unsup"
+            }
+
+            // 2f. Cancellation -> Cancelled + clean local fallback
+            val cancelled = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = DictionaryLookupRequest("столом", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                cancelled = AtomicBoolean(true),
+                cache = cache,
+            )
+            check(cancelled is ServerLookupOutcome.Cancelled && cancelled.fallback.entries.first().lemma == "стіл") {
+                "Expected Cancelled with local fallback стіл, got $cancelled"
+            }
+
+            // 3. UI check in ReaderActivity: popup shows separate Server Lookup & Server Translate buttons when opted in, and preserves reading position
+            db.updateProgress(book.id, 1, 1, addSeconds = 0, reachedEnd = false)
+            val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+            }
+            val activity = inst.startActivitySync(intent) as ReaderActivity
+            try {
+                waitUntil(10_000L) { activity.isChapterCommittedForTest(1) }
+                val posBefore = onUi(inst) { activity.getCurrentReadingPositionForTest() }
+                val dialog = onUi(inst) { activity.openDictionaryForTest("м’ячем", blockPosition = 1) }
+                    ?: error("Dictionary dialog did not open")
+                val lookupBtn = onUi(inst) { findViewByTag(dialog, "dict_server_lookup_btn") }
+                val transBtn = onUi(inst) { findViewByTag(dialog, "dict_server_translate_btn") }
+                check(lookupBtn != null && lookupBtn.visibility == View.VISIBLE) {
+                    "Expected visible Server Lookup button when opted in"
+                }
+                check(transBtn != null && transBtn.visibility == View.VISIBLE) {
+                    "Expected visible Server Translate button when opted in"
+                }
+                onUi(inst) { dialog.dismiss() }
+                val posAfter = onUi(inst) { activity.getCurrentReadingPositionForTest() }
+                check(posAfter == posBefore) { "Reading position changed: $posBefore -> $posAfter" }
+            } finally {
+                onUi(inst) { activity.finish() }
+                inst.waitForIdleSync()
+            }
+        } finally {
+            prefs.dictionaryServerLookupEnabled = prevDictServer
+            prefs.dictionaryServerOrigin = prevOrigin
+            prefs.dictionaryServerToken = prevToken
+            db.deleteBooks(listOf(book.id))
+            epubFile.delete()
         }
     }
 
