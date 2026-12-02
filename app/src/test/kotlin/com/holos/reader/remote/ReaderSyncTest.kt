@@ -1,0 +1,421 @@
+package com.holos.reader.remote
+
+import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.PublicationLocator
+import com.holos.reader.epub.PublicationLocatorResolver
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.epub.SpineItem
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+
+class ReaderSyncTest {
+
+    /** In-memory reference server mirroring HolosReaderServer /v1/sync endpoints. */
+    private class InMemorySyncServer {
+        val requestCount = AtomicInteger(0)
+        var failAfterCommitOnce = false
+
+        private var latestSeq = 0L
+        private val entities = LinkedHashMap<String, MutableMap<String, Any?>>()
+        private val events = ArrayList<SyncRemoteEvent>()
+        private val applied = HashMap<String, SyncPushResultItem>()
+
+        fun push(bodyJson: String): SyncPushResponse {
+            requestCount.incrementAndGet()
+            @Suppress("UNCHECKED_CAST")
+            val root = SyncWireCodec.parseJsonObject(bodyJson)!!
+            val deviceId = root["deviceId"] as String
+            val deviceLabel = (root["deviceLabel"] as? String).orEmpty()
+            @Suppress("UNCHECKED_CAST")
+            val rawEvents = root["events"] as List<Map<String, Any?>>
+            val results = ArrayList<SyncPushResultItem>()
+
+            for (ev in rawEvents) {
+                val eventId = ev["eventId"] as String
+                val entityType = SyncEntityType.fromWire(ev["entityType"] as String)!!
+                val syncId = ev["syncId"] as String
+                val op = SyncOp.fromWire(ev["op"] as String)!!
+                val baseRev = (ev["baseRevision"] as Number).toLong()
+                val bookSha = ev["bookSha256"] as? String
+                val editionGroupId = ev["editionGroupId"] as String
+                val clientMs = (ev["clientUpdatedAtMs"] as Number).toLong()
+                @Suppress("UNCHECKED_CAST")
+                val payload = (ev["payload"] as? Map<String, Any?>) ?: emptyMap()
+                val payloadJson = SyncWireCodec.encodeAny(payload)
+
+                val prev = applied[eventId]
+                if (prev != null) {
+                    results.add(prev.copy(status = "duplicate"))
+                    continue
+                }
+
+                val key = "${entityType.wire}:$syncId"
+                val cur = entities[key]
+                val curRev = (cur?.get("revision") as? Number)?.toLong() ?: 0L
+
+                if (baseRev == curRev) {
+                    val newRev = curRev + 1L
+                    val seq = ++latestSeq
+                    val record = linkedMapOf<String, Any?>(
+                        "entityType" to entityType.wire,
+                        "syncId" to syncId,
+                        "bookSha256" to (bookSha ?: ""),
+                        "editionGroupId" to editionGroupId,
+                        "revision" to newRev,
+                        "deleted" to (op == SyncOp.DELETE),
+                        "deviceId" to deviceId,
+                        "deviceLabel" to deviceLabel,
+                        "clientUpdatedAtMs" to clientMs,
+                        "lastServerSeq" to seq,
+                        "payload" to payload,
+                    )
+                    entities[key] = record
+                    events.add(
+                        SyncRemoteEvent(
+                            seq, eventId, deviceId, deviceLabel, entityType, syncId,
+                            bookSha, editionGroupId, op, newRev, clientMs, clientMs, payloadJson,
+                        ),
+                    )
+                    val r = SyncPushResultItem(eventId, entityType, syncId, "applied", seq, newRev, null)
+                    applied[eventId] = r
+                    results.add(r)
+                } else {
+                    val serverEntityJson = cur?.let { SyncWireCodec.encodeAny(it) }
+                    val r = SyncPushResultItem(
+                        eventId, entityType, syncId, "conflict",
+                        (cur?.get("lastServerSeq") as? Number)?.toLong() ?: 0L,
+                        curRev,
+                        serverEntityJson,
+                    )
+                    applied[eventId] = r
+                    results.add(r)
+                }
+            }
+
+            if (failAfterCommitOnce) {
+                failAfterCommitOnce = false
+                throw IOException("simulated lost HTTP response after server commit")
+            }
+            return SyncPushResponse(latestSeq, results)
+        }
+
+        fun pull(sinceSeq: Long, limit: Int): SyncPullResponse {
+            requestCount.incrementAndGet()
+            val matching = events.filter { it.serverSeq > sinceSeq }
+            val page = matching.take(limit)
+            return SyncPullResponse(sinceSeq, latestSeq, matching.size > page.size, page)
+        }
+
+        fun transport(): SyncTransport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse = push(bodyJson)
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = pull(sinceSeq, limit)
+        }
+    }
+
+    /** In-memory SyncBookStore for fast deterministic JVM tests. */
+    private class FakeSyncBookStore : SyncBookStore {
+        val books = LinkedHashMap<String, SyncBookRef>()
+        val spines = HashMap<String, List<SpineItem>>()
+        val chapters = HashMap<Pair<String, Int>, List<ReaderBlock>>()
+        var lastSeq = 0L
+        val outbox = LinkedHashMap<String, SyncOutboxEvent>()
+        val conflicts = ArrayList<SyncConflictRecord>()
+        private var nextConflictId = 1L
+        val posRevs = HashMap<String, Long>()
+        val bookmarks = LinkedHashMap<String, Triple<Int, Int, String>>() // syncId -> (ch, blk, excerpt)
+        val bookmarkRevs = HashMap<String, Long>()
+        val annotations = LinkedHashMap<String, BookAnnotation>() // syncId -> ann
+        val annotationRevs = HashMap<String, Long>()
+        val annIdToSyncId = HashMap<Long, String>()
+
+        fun addBook(ref: SyncBookRef, spine: List<SpineItem>, chapterMap: Map<Int, List<ReaderBlock>>) {
+            books[ref.bookId] = ref
+            spines[ref.bookId] = spine
+            chapterMap.forEach { (idx, blocks) -> chapters[ref.bookId to idx] = blocks }
+        }
+
+        override fun findBookForSync(bookSha256: String?, editionGroupId: String): SyncBookRef? {
+            if (!bookSha256.isNullOrBlank()) {
+                books.values.firstOrNull { it.contentSha256.equals(bookSha256, ignoreCase = true) }?.let { return it }
+            }
+            return books.values.firstOrNull { it.editionGroupId == editionGroupId }
+        }
+
+        override fun loadSpine(bookId: String): List<SpineItem> = spines[bookId].orEmpty()
+        override fun loadChapterBlocks(bookId: String, spineIndex: Int): List<ReaderBlock> = chapters[bookId to spineIndex].orEmpty()
+        override fun getLastServerSeq(): Long = lastSeq
+        override fun setLastServerSeq(seq: Long) { lastSeq = seq }
+        override fun enqueueOutbox(event: SyncOutboxEvent) { outbox[event.eventId] = event }
+        override fun listOutbox(limit: Int): List<SyncOutboxEvent> = outbox.values.take(limit)
+        override fun removeOutbox(eventId: String) { outbox.remove(eventId) }
+        override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
+            outbox.values.any { it.entityType == entityType && it.syncId == syncId }
+        override fun recordConflict(conflict: SyncConflictRecord): Long {
+            val id = nextConflictId++
+            conflicts.add(conflict.copy(id = id))
+            return id
+        }
+        override fun listUnresolvedConflicts(): List<SyncConflictRecord> = conflicts.filter { !it.resolved }
+        override fun markConflictResolved(conflictId: Long) {
+            val idx = conflicts.indexOfFirst { it.id == conflictId }
+            if (idx >= 0) conflicts[idx] = conflicts[idx].copy(resolved = true)
+        }
+        override fun getBookProgress(bookId: String): Pair<Int, Int> {
+            val b = books[bookId] ?: return 0 to 0
+            return b.lastChapter to b.lastBlock
+        }
+        override fun getBookPositionRevision(bookId: String): Long = posRevs[bookId] ?: 0L
+        override fun updatePositionRevision(bookId: String, revision: Long, locatorJson: String?) { posRevs[bookId] = revision }
+        override fun applyRemotePosition(bookId: String, spineIndex: Int, blockIndex: Int, revision: Long, locatorJson: String?, updatedAtMs: Long) {
+            books[bookId]?.let { books[bookId] = it.copy(lastChapter = spineIndex, lastBlock = blockIndex) }
+            posRevs[bookId] = revision
+        }
+        override fun ensureBookmarkSyncId(bookmarkId: Long): Pair<String, Long> = "bm-$bookmarkId" to (bookmarkRevs["bm-$bookmarkId"] ?: 0L)
+        override fun updateBookmarkRevision(syncId: String, revision: Long) { bookmarkRevs[syncId] = revision }
+        override fun upsertSyncedBookmark(syncId: String, bookId: String, chapterIndex: Int, blockIndex: Int, excerpt: String, locatorJson: String?, revision: Long, createdAtMs: Long) {
+            bookmarks[syncId] = Triple(chapterIndex, blockIndex, excerpt)
+            bookmarkRevs[syncId] = revision
+        }
+        override fun deleteSyncedBookmark(syncId: String) { bookmarks.remove(syncId) }
+        override fun ensureAnnotationSyncId(annotationId: Long): Pair<String, Long> {
+            val sid = annIdToSyncId.getOrPut(annotationId) { "ann-$annotationId" }
+            return sid to (annotationRevs[sid] ?: 0L)
+        }
+        override fun updateAnnotationRevision(syncId: String, revision: Long) { annotationRevs[syncId] = revision }
+        override fun upsertSyncedAnnotation(
+            syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String, quote: String,
+            spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?, revision: Long, updatedAtMs: Long,
+        ) {
+            annotations[syncId] = BookAnnotation(
+                id = syncId.hashCode().toLong(), bookId = bookId, kind = kind, colorHex = colorHex,
+                noteText = noteText, quote = quote, spineIndex = spineIndex, blockIndex = blockIndex,
+                startOffset = startOffset, endOffset = endOffset, locatorJson = locatorJson,
+                createdAtMs = updatedAtMs, updatedAtMs = updatedAtMs,
+            )
+            annotationRevs[syncId] = revision
+        }
+        override fun deleteSyncedAnnotation(syncId: String) { annotations.remove(syncId) }
+    }
+
+    @Test
+    fun syncOffIssuesZeroOutgoingRequests() {
+        val server = InMemorySyncServer()
+        val store = FakeSyncBookStore()
+        val book = SyncBookRef("b1", "a".repeat(64), "Test Book", "Author", 0, 0)
+        store.addBook(book, emptyList(), emptyMap())
+
+        val coord = ReaderSyncCoordinator("dev-a", "A", store) { null }
+        coord.queuePositionUpdate(book, 1, 3)
+
+        val result = coord.syncNow()
+        assertEquals(SyncRunResult.Disabled, result)
+        assertEquals(0, server.requestCount.get())
+        assertEquals(1, store.outbox.size)
+    }
+
+    @Test
+    fun lostResponseRetryIsIdempotentAndDoesNotDuplicateEvents() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val book = SyncBookRef("b1", "a".repeat(64), "Shared Work", "Author", 0, 0)
+        storeA.addBook(book, emptyList(), emptyMap())
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
+        coordA.queuePositionUpdate(book, 2, 5, eventId = "ev-lost-resp-1")
+
+        // Server commits, then drops response -> client treats as offline & keeps outbox item.
+        server.failAfterCommitOnce = true
+        val first = coordA.syncNow()
+        assertTrue(first is SyncRunResult.Offline)
+        assertEquals(1, storeA.outbox.size)
+
+        // Retry with same eventId -> server returns duplicate, outbox clears cleanly, seq stays 1.
+        val second = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(1, second.duplicates)
+        assertEquals(0, second.applied)
+        assertEquals(1L, second.latestSeq)
+        assertTrue(storeA.outbox.isEmpty())
+    }
+
+    @Test
+    fun offlineEditVsDeleteConflictResistsWallClockSkewInBothReconnectOrders() {
+        // Order 1: B deletes first, then A reconnects with +24h skewed offline edit.
+        run {
+            val server = InMemorySyncServer()
+            val storeA = FakeSyncBookStore()
+            val storeB = FakeSyncBookStore()
+            val bookA = SyncBookRef("ba", "a".repeat(64), "Conflict Book", "Author", 0, 0)
+            val bookB = SyncBookRef("bb", "a".repeat(64), "Conflict Book", "Author", 0, 0)
+            storeA.addBook(bookA, emptyList(), emptyMap())
+            storeB.addBook(bookB, emptyList(), emptyMap())
+            val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
+            val coordB = ReaderSyncCoordinator("dev-b", "B", storeB) { server.transport() }
+
+            // A creates note at rev 1, B pulls it.
+            val ann1 = BookAnnotation(id = 10L, bookId = "ba", kind = AnnotationKind.NOTE, noteText = "Original", quote = "Quote", spineIndex = 0, blockIndex = 1, startOffset = 0, endOffset = 5)
+            storeA.annotations["ann-10"] = ann1
+            coordA.queueAnnotationUpsert(bookA, ann1, clientUpdatedAtMs = 1_700_000_000_000L)
+            coordA.syncNow()
+            coordB.syncNow()
+            assertEquals("Original", storeB.annotations["ann-10"]?.noteText)
+
+            // Offline divergence: B deletes (earlier clock), A edits (skewed +24h future clock).
+            storeB.deleteSyncedAnnotation("ann-10")
+            coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = 1L, clientUpdatedAtMs = 1_700_000_001_000L)
+            coordA.queueAnnotationUpsert(bookA, ann1.copy(noteText = "A offline +24h"), clientUpdatedAtMs = 1_700_086_400_000L)
+
+            // B reconnects first -> delete commits at rev 2.
+            val bSync = coordB.syncNow() as SyncRunResult.Synced
+            assertEquals(1, bSync.applied)
+
+            // A reconnects second -> conflict detected (no wall-clock auto-win), tombstone stays authoritative, A's edit preserved in conflicts!
+            val aSync = coordA.syncNow() as SyncRunResult.Synced
+            assertEquals(1, aSync.conflicts)
+            assertFalse(storeA.annotations.containsKey("ann-10"))
+            val openConflicts = storeA.listUnresolvedConflicts()
+            assertEquals(1, openConflicts.size)
+            assertTrue(openConflicts[0].localJson.contains("A offline +24h"))
+        }
+
+        // Order 2: A reconnects first (rev 2), then B reconnects with delete (baseRevision=1) -> conflict detected on B!
+        run {
+            val server = InMemorySyncServer()
+            val storeA = FakeSyncBookStore()
+            val storeB = FakeSyncBookStore()
+            val bookA = SyncBookRef("ba", "a".repeat(64), "Conflict Book", "Author", 0, 0)
+            val bookB = SyncBookRef("bb", "a".repeat(64), "Conflict Book", "Author", 0, 0)
+            storeA.addBook(bookA, emptyList(), emptyMap())
+            storeB.addBook(bookB, emptyList(), emptyMap())
+            val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
+            val coordB = ReaderSyncCoordinator("dev-b", "B", storeB) { server.transport() }
+
+            val ann1 = BookAnnotation(id = 10L, bookId = "ba", kind = AnnotationKind.NOTE, noteText = "Original", quote = "Quote", spineIndex = 0, blockIndex = 1, startOffset = 0, endOffset = 5)
+            storeA.annotations["ann-10"] = ann1
+            coordA.queueAnnotationUpsert(bookA, ann1, clientUpdatedAtMs = 1_700_000_000_000L)
+            coordA.syncNow()
+            coordB.syncNow()
+
+            // Offline divergence: A edits (skewed -24h past clock!), B deletes (+24h future clock!).
+            coordA.queueAnnotationUpsert(bookA, ann1.copy(noteText = "A offline -24h"), clientUpdatedAtMs = 1_699_913_600_000L)
+            storeB.deleteSyncedAnnotation("ann-10")
+            coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = 1L, clientUpdatedAtMs = 1_700_086_400_000L)
+
+            // A reconnects first -> commits at rev 2.
+            val aSync = coordA.syncNow() as SyncRunResult.Synced
+            assertEquals(1, aSync.applied)
+
+            // B reconnects second -> conflict detected regardless of B's +24h clock; A's rev 2 note is preserved on B!
+            val bSync = coordB.syncNow() as SyncRunResult.Synced
+            assertEquals(1, bSync.conflicts)
+            assertEquals("A offline -24h", storeB.annotations["ann-10"]?.noteText)
+            assertEquals(1, storeB.listUnresolvedConflicts().size)
+        }
+    }
+
+    @Test
+    fun backwardRemotePositionCreatesConflictInsteadOfAutoJumpingBackward() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+        val bookA = SyncBookRef("ba", "a".repeat(64), "Progress Book", "Author", lastChapter = 1, lastBlock = 2)
+        val bookB = SyncBookRef("bb", "a".repeat(64), "Progress Book", "Author", lastChapter = 3, lastBlock = 10)
+        storeA.addBook(bookA, emptyList(), emptyMap())
+        storeB.addBook(bookB, emptyList(), emptyMap())
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB) { server.transport() }
+
+        coordA.queuePositionUpdate(bookA, spineIndex = 1, blockIndex = 2, clientUpdatedAtMs = 1_700_086_400_000L)
+        coordA.syncNow()
+
+        // B is at (3, 10) and pulls A's earlier position (1, 2) -> must NOT jump backward; must record conflict!
+        val bSync = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(1, bSync.conflicts)
+        assertEquals(3 to 10, storeB.getBookProgress("bb"))
+        val conflict = storeB.listUnresolvedConflicts().single()
+        assertEquals(SyncEntityType.POSITION, conflict.entityType)
+
+        // Explicitly accepting remote resolves conflict and moves B to (1, 2).
+        coordB.resolveConflict(conflict, SyncConflictResolution.KEEP_REMOTE)
+        assertEquals(1 to 2, storeB.getBookProgress("bb"))
+        assertTrue(storeB.listUnresolvedConflicts().isEmpty())
+    }
+
+    @Test
+    fun crossEditionSyncPreservesRepeatedSpineHrefOccurrence() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+
+        val sharedBlocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Shared interlude heading."),
+            ReaderBlock(1, BlockType.PARAGRAPH, "Repeated interlude body with occurrence-sensitive bookmark anchor."),
+        )
+        // Edition 1 on A: spine [ch0.xhtml, shared.xhtml (occ=0), shared.xhtml (occ=1)]
+        val spineA = listOf(
+            SpineItem(0, "s0", "ch0.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "shared.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s2", "shared.xhtml", "application/xhtml+xml"),
+        )
+        val bookA = SyncBookRef("book-ed1", "1".repeat(64), "Repeated Href Novel", "C12 Author", 0, 0)
+        storeA.addBook(bookA, spineA, mapOf(0 to listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Ch0")), 1 to sharedBlocks, 2 to sharedBlocks))
+
+        // Edition 2 on B (different SHA, same title/author, shifted spine!):
+        // spine [ch0.xhtml, intro.xhtml, shared.xhtml (occ=0), shared.xhtml (occ=1)]
+        val spineB = listOf(
+            SpineItem(0, "s0", "ch0.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "intro.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s2", "shared.xhtml", "application/xhtml+xml"),
+            SpineItem(3, "s3", "shared.xhtml", "application/xhtml+xml"),
+        )
+        val bookB = SyncBookRef("book-ed2", "2".repeat(64), "Repeated Href Novel", "C12 Author", 0, 0)
+        storeB.addBook(bookB, spineB, mapOf(0 to listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Ch0")), 1 to listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Intro")), 2 to sharedBlocks, 3 to sharedBlocks))
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB) { server.transport() }
+
+        // A captures locator on spine=2 (shared.xhtml, hrefOccurrence=1), block=1.
+        val locA = PublicationLocatorResolver.capture(
+            publicationId = bookA.bookId,
+            contentSha256 = bookA.contentSha256,
+            spine = spineA,
+            spineIndex = 2,
+            blocks = sharedBlocks,
+            blockIndex = 1,
+            startOffset = 0,
+            endOffset = 23,
+        )
+        assertEquals(1, locA.hrefOccurrence)
+
+        val ann = BookAnnotation(
+            id = 42L,
+            bookId = bookA.bookId,
+            kind = AnnotationKind.NOTE,
+            noteText = "Second occurrence note",
+            quote = locA.quote,
+            spineIndex = 2,
+            blockIndex = 1,
+            startOffset = 0,
+            endOffset = 23,
+            locatorJson = locA.toJson(),
+        )
+        coordA.queueAnnotationUpsert(bookA, ann, locA)
+        coordA.syncNow()
+
+        // B pulls -> must relocate from spine 2 to spine 3 (NOT spine 2 which is occ=0!)
+        coordB.syncNow()
+        val syncedOnB = storeB.annotations["ann-42"]
+        assertNotNull(syncedOnB)
+        assertEquals("Second occurrence note", syncedOnB!!.noteText)
+        assertEquals(3, syncedOnB.spineIndex)
+        assertEquals(1, syncedOnB.blockIndex)
+        assertEquals(1, syncedOnB.locator()?.hrefOccurrence)
+    }
+}

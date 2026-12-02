@@ -15,6 +15,8 @@ internal class ReaderServerSettings(context: Context) {
         val emotionPrimary: String?, val contextualStress: ReaderContextualStressProfile?,
         val mixedVoices: ReaderVerifiedVoiceCatalog?, val mixedFlashVoices: ReaderVerifiedVoiceCatalog?,
         val voiceEnrollment: ReaderVoiceEnrollment?,
+        val sync: ReaderSyncCapability? = null,
+        val isSyncActive: Boolean = false,
         val narrationControls: ReaderNarrationControlsCapability? = null,
         val narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap())
 
@@ -47,6 +49,9 @@ internal class ReaderServerSettings(context: Context) {
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_adaptive"] as? String),
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String),
             ReaderVoiceEnrollment.decode(snapshot["verified_voice_enrollment"] as? String),
+            ReaderSyncCapability.decode(snapshot["verified_sync"] as? String),
+            snapshot["sync_origin"] == endpoint.origin.address &&
+                ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) != null,
             ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
             decodeNarrationControlsMap(snapshot["verified_narration_controls_by_voice"] as? String))
     }
@@ -117,6 +122,7 @@ internal class ReaderServerSettings(context: Context) {
         }, combined, emotion, emotionPrimary, capabilities.contextualStress,
             capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
             capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null },
+            capabilities.sync.takeIf { endpoint.token != null },
             defaultControls, perVoiceControls)
         return true
     }
@@ -127,6 +133,7 @@ internal class ReaderServerSettings(context: Context) {
         contextualStress: ReaderContextualStressProfile?,
         mixedVoices: ReaderVerifiedVoiceCatalog? = null, mixedFlashVoices: ReaderVerifiedVoiceCatalog? = null,
         voiceEnrollment: ReaderVoiceEnrollment? = null,
+        sync: ReaderSyncCapability? = null,
         narrationControls: ReaderNarrationControlsCapability? = null,
         narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
     ) {
@@ -146,6 +153,7 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_mixed_adaptive", mixedVoices?.encode())
             .putString("verified_mixed_flash", mixedFlashVoices?.encode())
             .putString("verified_voice_enrollment", voiceEnrollment?.encode())
+            .putString("verified_sync", sync?.encode())
             .putString("verified_narration_controls", narrationControls?.encode())
             .putString("verified_narration_controls_by_voice", encodeNarrationControlsMap(narrationControlsByVoice))
             .apply {
@@ -158,10 +166,47 @@ internal class ReaderServerSettings(context: Context) {
                     remove("flashsr_remote_approved")
                     remove("emotion_remote_approved")
                     remove("contextual_stress_remote_approved")
+                    remove("sync_origin")
                     remove("narration_controls_remote_approved")
+                } else if (sync == null) {
+                    remove("sync_origin")
                 }
             }
             .apply()
+    }
+
+    fun enableSync(expected: Endpoint): Boolean {
+        val current = configured() ?: return false
+        if (!sameEndpoint(current, expected)) return false
+        if (current.token.isNullOrBlank()) return false
+        if (ReaderSyncCapability.decode(prefs.getString("verified_sync", null)) == null) return false
+        return prefs.edit().putString("sync_origin", current.origin.address).commit()
+    }
+
+    fun disableSync() {
+        prefs.edit().remove("sync_origin").commit()
+    }
+
+    fun forSync(): Endpoint? {
+        val snapshot = prefs.all
+        val endpoint = endpoint(snapshot) ?: return null
+        if (endpoint.token.isNullOrBlank()) return null
+        if (snapshot["sync_origin"] != endpoint.origin.address) return null
+        if (ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) == null) return null
+        return endpoint
+    }
+
+    fun isSyncAllowed(expected: Endpoint): Boolean {
+        val active = forSync() ?: return false
+        return sameEndpoint(active, expected)
+    }
+
+    fun syncDeviceId(): String {
+        val existing = prefs.getString("sync_device_id", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "dev-" + java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("sync_device_id", created).commit()
+        return created
     }
 
     fun enableNarration(expected: Endpoint): Boolean {

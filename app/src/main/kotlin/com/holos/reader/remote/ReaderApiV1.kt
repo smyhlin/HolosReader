@@ -96,6 +96,7 @@ internal data class ReaderCapabilities(
     val voiceEnrollment: ReaderVoiceEnrollment? = null,
     val flashSrLiveVoice: ReaderVoice? = null,
     val flashSrOfflineVoice: ReaderVoice? = null,
+    val sync: ReaderSyncCapability? = null,
 )
 
 internal enum class ReaderApiProblem {
@@ -740,6 +741,51 @@ internal class ReaderApiV1(
         }
     }
 
+    fun syncStatus(
+        cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
+        maySync: () -> Boolean,
+    ): SyncStatusResponse {
+        check(maySync()) { "Sync opt-in consent is required" }
+        return request("/v1/sync/status", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+            if (connection.contentLengthLong > 64 * 1024 || !connection.hasMime("application/json")) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            SyncWireCodec.parseStatusResponse(input.readLimited(64 * 1024).toString(Charsets.UTF_8))
+        }
+    }
+
+    fun pushSyncEvents(
+        bodyJson: String,
+        cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
+        maySync: () -> Boolean,
+    ): SyncPushResponse {
+        check(maySync()) { "Sync opt-in consent is required" }
+        val payload = bodyJson.toByteArray(Charsets.UTF_8)
+        return request("/v1/sync/events", "application/json", payload, cancel, maySync, method = "POST") { connection, input ->
+            if (connection.contentLengthLong > 256 * 1024 || !connection.hasMime("application/json")) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            SyncWireCodec.parsePushResponse(input.readLimited(256 * 1024).toString(Charsets.UTF_8))
+        }
+    }
+
+    fun pullSyncEvents(
+        sinceSeq: Long,
+        limit: Int = 100,
+        cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
+        maySync: () -> Boolean,
+    ): SyncPullResponse {
+        check(maySync()) { "Sync opt-in consent is required" }
+        val safeSince = sinceSeq.coerceAtLeast(0L)
+        val safeLimit = limit.coerceIn(1, 256)
+        return request("/v1/sync/events?since=$safeSince&limit=$safeLimit", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+            if (connection.contentLengthLong > 512 * 1024 || !connection.hasMime("application/json")) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            SyncWireCodec.parsePullResponse(input.readLimited(512 * 1024).toString(Charsets.UTF_8))
+        }
+    }
+
     internal fun <T> request(
         path: String,
         accept: String,
@@ -951,9 +997,18 @@ internal class ReaderApiV1(
                     fields.int("minSeconds", 1..60), fields.int("maxSeconds", 1..60),
                     fields.int("minSampleRate", 8000..192000), fields.int("maxSampleRate", 8000..192000))
             }.getOrNull() else null
+            val syncCap = runCatching {
+                val fields = data.obj("sync")
+                val version = fields.int("version", 1..1)
+                val endpoint = fields.text("endpoint")
+                val ownerScope = fields.text("ownerScope")
+                val maxEvents = fields.int("maxEventsPerBatch", 1..256)
+                val maxBytes = fields.int("maxRequestBytes", 1024..(4 * 1024 * 1024))
+                ReaderSyncCapability(version, endpoint, ownerScope, maxEvents, maxBytes)
+            }.getOrNull()
             return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash?.first,
                 combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment,
-                flashSrLiveVoice = flash?.second, flashSrOfflineVoice = flash?.third)
+                flashSrLiveVoice = flash?.second, flashSrOfflineVoice = flash?.third, sync = syncCap)
         } catch (_: IllegalArgumentException) {
             throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
         } catch (_: ArithmeticException) {

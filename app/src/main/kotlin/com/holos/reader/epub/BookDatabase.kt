@@ -130,6 +130,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         LibraryOrganizationStore.createTables(db)
         com.holos.reader.dictionary.VocabularyStore.createTables(db)
         com.holos.reader.glossary.GlossaryStore.createTables(db)
+        SyncLocalStore.createTables(db)
     }
 
     private fun existingColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -235,6 +236,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // Purely additive tables (vocabulary_entries, glossary_entries, glossary_facts) (#194, #198)
             com.holos.reader.dictionary.VocabularyStore.createTables(db)
             com.holos.reader.glossary.GlossaryStore.createTables(db)
+        }
+        if (oldVersion < 15) {
+            // Purely additive opt-in cross-device sync tables (#195)
+            SyncLocalStore.createTables(db)
         }
     }
 
@@ -1745,7 +1750,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 14
+        private const val DB_VERSION = 15
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

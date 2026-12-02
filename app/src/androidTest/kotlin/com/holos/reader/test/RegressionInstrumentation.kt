@@ -18,6 +18,7 @@ import com.holos.reader.remote.ReaderNarrationControlsInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
+import com.holos.reader.remote.ReaderSyncInstrumentedTests
 import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
@@ -80,6 +81,9 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyHtmlE2e: Boolean = false
     private var stageRtfE2e: Boolean = false
     private var verifyRtfE2e: Boolean = false
+    private var c12SyncPhase: String? = null
+    private var c12SyncOrigin: String? = null
+    private var c12SyncToken: String? = null
     private var stageBookmarkReopen: Boolean = false
     private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
@@ -125,6 +129,9 @@ class RegressionInstrumentation : Instrumentation() {
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
         stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
         verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
+        c12SyncPhase = arguments?.getString("c12SyncPhase")?.takeIf { it.isNotBlank() }
+        c12SyncOrigin = arguments?.getString("c12SyncOrigin")?.takeIf { it.isNotBlank() }
+        c12SyncToken = arguments?.getString("c12SyncToken")?.takeIf { it.isNotBlank() }
         stageBookmarkReopen = arguments?.getString("stageBookmarkReopen") == "yes"
         verifyBookmarkReopen = arguments?.getString("verifyBookmarkReopen") == "yes"
         stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
@@ -477,6 +484,10 @@ class RegressionInstrumentation : Instrumentation() {
                     checkNotNull(externalOpdsPass),
                     checkNotNull(externalOpdsExpiredPass),
                 )
+            }
+        }) else if (c12SyncPhase != null) listOf(Case(ReaderSyncInstrumentedTests::class.java.name, "c12SyncPhase_${c12SyncPhase}") {
+            withTemporaryFixtureTrust {
+                ReaderSyncInstrumentedTests.runPhase(this, c12SyncPhase!!, c12SyncOrigin.orEmpty(), c12SyncToken.orEmpty())
             }
         }) else if (externalNarrationControlsOrigin != null) listOf(Case(ReaderNarrationControlsInstrumentedTest::class.java.name, "verifiesLiveAndSaveWithRealServer") {
             withTemporaryFixtureTrust {
