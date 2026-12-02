@@ -83,8 +83,10 @@ object XhtmlTypographyRtlInstrumentedTests {
             val epub2ParaIdx = blocks.indexOfFirst { it.text.contains("EPUB 2 виноскою") }
             val epub3ParaIdx = blocks.indexOfFirst { it.text.contains("EPUB 3 виноскою") }
             val poemIdx = blocks.indexOfFirst { it.text.contains("Реве та стогне") }
-            val bidiIdx = blocks.indexOfFirst { it.text.contains("Київ 42") && it.text.contains("API v3.5") }
-            val jpIdx = blocks.indexOfFirst { it.text.contains("東京から京都へ") }
+            val authorStyledIdx = blocks.indexOfFirst { it.text.contains("Авторський стиль абзацу") }
+            val bidiIdx = blocks.indexOfFirst { it.text.contains("Київ 42") && it.text.contains("API v3.5") && it.lang == "ar" }
+            val hebrewIdx = blocks.indexOfFirst { it.text.contains("שלום 2026") && it.lang == "he" }
+            val jpIdx = blocks.indexOfFirst { it.text.contains("「東京」から『京都』へ") }
             val fnE2Idx = blocks.indexOfFirst { it.type == BlockType.FOOTNOTE && it.text.contains("Примітка EPUB 2") }
             val fnE3Idx = blocks.indexOfFirst { it.type == BlockType.FOOTNOTE && it.text.contains("Примітка EPUB 3") }
 
@@ -92,9 +94,10 @@ object XhtmlTypographyRtlInstrumentedTests {
             assertTrue(tableHeaderIdx > headingIdx, "Table header must follow heading")
             assertTrue(tableRow1Idx > tableHeaderIdx, "Table row 1 must follow table header")
             assertTrue(cellImgIdx > tableRow1Idx && cellImgIdx < tableRow2Idx, "Cell illustration must remain between row 1 and row 2")
-            assertTrue(poemIdx > epub3ParaIdx, "Poem must follow note-ref paragraphs")
-            assertTrue(bidiIdx > poemIdx, "Mixed BiDi paragraph must follow poem")
-            assertTrue(jpIdx > bidiIdx, "Japanese ruby paragraph must follow BiDi paragraph")
+            assertTrue(authorStyledIdx > poemIdx, "Author-styled paragraph must follow poem")
+            assertTrue(bidiIdx > authorStyledIdx, "Mixed Arabic BiDi paragraph must follow author-styled paragraph")
+            assertTrue(hebrewIdx > bidiIdx, "Mixed Hebrew BiDi paragraph must follow Arabic paragraph")
+            assertTrue(jpIdx > hebrewIdx, "Japanese ruby paragraph must follow Hebrew BiDi paragraph")
             assertTrue(fnE2Idx >= 0 && fnE3Idx >= 0, "EPUB 2 and EPUB 3 footnote blocks must be parsed")
 
             val spokenIds = NarrationPlan.spokenBlockIds(blocks)
@@ -183,10 +186,24 @@ object XhtmlTypographyRtlInstrumentedTests {
             // Reflow at narrower width=420px + larger 28sp (simulating orientation/reflow + large font)
             verifySelectionMatchesHighlights(instrumentation, bidiView, widthPx = 420, textSizeSp = 28f, ranges = listOf(ukStart to ukEnd, enStart to enEnd, crossStart to crossEnd), label = "after-reflow")
 
-            // 5. Verify Japanese ruby spans & UTF-16 base offsets before/after reflow
+            // 4b. Verify Hebrew mixed-direction UTF-16 ranges & paragraph-level textLocale switching
+            val heBlock = blocks[hebrewIdx]
+            val heView = renderAdapterView(instrumentation, listView, hebrewIdx) as HighlightTextView
+            assertEq(View.TEXT_DIRECTION_RTL, heView.textDirection, "Hebrew RTL block must use TEXT_DIRECTION_RTL")
+            assertEq("he", heView.textLocale.language.let { if (it == "iw") "he" else it }, "Hebrew block must set textLocale=he")
+            assertEq("ar", bidiView.textLocale.language, "Arabic block must set textLocale=ar")
+            val heUkStart = heBlock.text.indexOf("Київ 42")
+            val heUkEnd = heUkStart + "Київ 42".length
+            val heNumStart = heBlock.text.indexOf("2026")
+            val heNumEnd = heNumStart + "2026".length
+            verifySelectionMatchesHighlights(instrumentation, heView, widthPx = 720, textSizeSp = 18f, ranges = listOf(heUkStart to heUkEnd, heNumStart to heNumEnd), label = "he-before-reflow")
+            verifySelectionMatchesHighlights(instrumentation, heView, widthPx = 420, textSizeSp = 28f, ranges = listOf(heUkStart to heUkEnd, heNumStart to heNumEnd), label = "he-after-reflow")
+
+            // 5. Verify Japanese ruby spans, CJK punctuation, textLocale=ja & UTF-16 base offsets before/after reflow
             val jpBlock = blocks[jpIdx]
-            assertEq("東京から京都へ。", jpBlock.text, "Japanese ruby base text must stay clean UTF-16")
+            assertEq("「東京」から『京都』へ、静かに。", jpBlock.text, "Japanese ruby + CJK punctuation base text must stay clean UTF-16")
             val jpView = renderAdapterView(instrumentation, listView, jpIdx) as HighlightTextView
+            assertEq("ja", jpView.textLocale.language, "Japanese block must set textLocale=ja")
             val spanned = jpView.text as android.text.Spanned
             val rubySpans = spanned.getSpans(0, spanned.length, RubyAnnotationSpan::class.java)
             assertEq(2, rubySpans.size, "Expected 2 RubyAnnotationSpan instances on Japanese block")
@@ -194,6 +211,41 @@ object XhtmlTypographyRtlInstrumentedTests {
             val kyotoStart = jpBlock.text.indexOf("京都")
             verifySelectionMatchesHighlights(instrumentation, jpView, widthPx = 720, textSizeSp = 18f, ranges = listOf(tokyoStart to (tokyoStart + 2), kyotoStart to (kyotoStart + 2)), label = "jp-before-reflow")
             verifySelectionMatchesHighlights(instrumentation, jpView, widthPx = 360, textSizeSp = 28f, ranges = listOf(tokyoStart to (tokyoStart + 2), kyotoStart to (kyotoStart + 2)), label = "jp-after-reflow")
+
+            // 6. Verify OPF RTL page progression, vertical-rl writing mode diagnostics & typography notice
+            var isRtl = false
+            var writingMode = WritingModeHint.HORIZONTAL_TB
+            var notice: ReaderTypographyNotice.Notice? = null
+            instrumentation.runOnMainSync {
+                isRtl = activity.isRtlForTest()
+                writingMode = activity.currentWritingModeForTest()
+                notice = activity.currentTypographyNoticeForTest()
+            }
+            assertTrue(isRtl, "OPF page-progression-direction='rtl' + vertical-rl must drive isRtlForTest() == true")
+            assertEq(WritingModeHint.VERTICAL_RL, writingMode, "Chapter writing mode must surface VERTICAL_RL")
+            assertTrue(notice != null && notice!!.hasVerticalFallback, "Vertical writing fallback notice must be surfaced truthfully")
+
+            // 7. Verify author-vs-user precedence (respectPublisherStyles=true vs false)
+            val styledAuthorView = renderAdapterView(instrumentation, listView, authorStyledIdx) as HighlightTextView
+            val authorPadStart = styledAuthorView.paddingStart
+            val authorLineMult = styledAuthorView.lineSpacingMultiplier
+            val authorTextSizePx = styledAuthorView.textSize
+            assertTrue(authorLineMult >= 1.75f, "Author line-height 1.8 must apply when respectPublisherStyles=true (got $authorLineMult)")
+
+            prefs.respectPublisherStyles = false
+            val overriddenView = renderAdapterView(instrumentation, listView, authorStyledIdx) as HighlightTextView
+            assertTrue(
+                overriddenView.paddingStart < authorPadStart,
+                "Disabling respectPublisherStyles must remove author CSS start margin (before=$authorPadStart, after=${overriddenView.paddingStart})",
+            )
+            assertTrue(
+                overriddenView.lineSpacingMultiplier < authorLineMult,
+                "Disabling respectPublisherStyles must restore user lineSpacingMult (before=$authorLineMult, after=${overriddenView.lineSpacingMultiplier})",
+            )
+            assertTrue(
+                overriddenView.textSize < authorTextSizePx,
+                "Disabling respectPublisherStyles must restore user fontSizeSp over author 1.25em (before=$authorTextSizePx, after=${overriddenView.textSize})",
+            )
         } finally {
             activity?.let { act ->
                 instrumentation.runOnMainSync { if (!act.isFinishing) act.finish() }
@@ -355,6 +407,7 @@ object XhtmlTypographyRtlInstrumentedTests {
 
         val css = """
             .poem { white-space: pre-wrap; margin-left: 1.5em; }
+            section.callout div.inner p { margin-left: 2.5em; line-height: 1.8; font-size: 1.25em; }
             .jp-vert { writing-mode: vertical-rl; }
         """.trimIndent()
 
@@ -386,8 +439,10 @@ object XhtmlTypographyRtlInstrumentedTests {
               <p>Абзац із EPUB 3 виноскою<a id="ref-e3" epub:type="noteref" href="#fn-e3">[2]</a>.</p>
               <div class="poem">  Реве та стогне Дніпр широкий,
                 Сердитий вітер завива.</div>
+              <section class="callout"><div class="inner"><p>Авторський стиль абзацу з відступом та інтервалом.</p></div></section>
               <p lang="ar" dir="rtl">العدد 2026: <span lang="uk" dir="ltr">Київ 42</span> و <span lang="en" dir="ltr">API v3.5</span> في النص.</p>
-              <p class="jp-vert" lang="ja" dir="ltr"><ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>から<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>へ。</p>
+              <p lang="he" dir="rtl">שלום 2026: <span lang="uk" dir="ltr">Київ 42</span> בעברית.</p>
+              <p class="jp-vert" lang="ja" dir="ltr">「<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>」から『<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>』へ、静かに。</p>
               <div id="fn-e2" class="footnote"><p>Примітка EPUB 2. <a href="#ref-e2">↩</a></p></div>
               <aside id="fn-e3" epub:type="footnote"><p>Примітка EPUB 3. <a epub:type="backlink" href="#ref-e3">↩</a></p></aside>
             </body></html>

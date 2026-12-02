@@ -329,6 +329,161 @@ class XhtmlTypographyAndRtlTest {
     }
 
     @Test
+    fun issue185_idpfAndAdobeFontObfuscationRoundTripAndCorruptFallback() {
+        val encXml = """
+            <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+                        xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+              <!-- comment ignored -->
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+                <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/BookRegular.ttf"/></enc:CipherData>
+              </enc:EncryptedData>
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>
+                <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/BookDisplay.otf"/></enc:CipherData>
+              </enc:EncryptedData>
+            </encryption>
+        """.trimIndent()
+
+        val map = EpubFontObfuscation.parseObfuscatedFontMap(encXml)
+        assertEquals(EpubFontObfuscation.Algorithm.IDPF, map["oebps/fonts/bookregular.ttf"])
+        assertEquals(EpubFontObfuscation.Algorithm.ADOBE, map["oebps/fonts/bookdisplay.otf"])
+
+        // Synthetic TrueType (0x00010000) payload > 1040 bytes
+        val ttfPayload = ByteArray(1200) { i -> ((i * 31) and 0xFF).toByte() }
+        ttfPayload[0] = 0x00; ttfPayload[1] = 0x01; ttfPayload[2] = 0x00; ttfPayload[3] = 0x00
+        assertTrue(EpubFontObfuscation.isValidSfntHeader(ttfPayload))
+
+        val idpfUid = "  urn:uuid: 550e8400-e29b-41d4-a716-446655440000 \n"
+        val idpfObf = EpubFontObfuscation.transformFontBytes(ttfPayload, EpubFontObfuscation.Algorithm.IDPF, idpfUid)!!
+        assertFalse("IDPF obfuscated header must differ from raw SFNT", EpubFontObfuscation.isValidSfntHeader(idpfObf))
+        // Bytes past 1040 must remain untouched
+        assertEquals(ttfPayload[1040], idpfObf[1040])
+        assertEquals(ttfPayload[1199], idpfObf[1199])
+        val idpfRestored = EpubFontObfuscation.transformFontBytes(
+            idpfObf,
+            EpubFontObfuscation.Algorithm.IDPF,
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        )!!
+        assertTrue("IDPF deobfuscated bytes must match original verbatim", ttfPayload.contentEquals(idpfRestored))
+
+        // Synthetic OpenType ('OTTO') payload > 1024 bytes for Adobe algorithm
+        val otfPayload = ByteArray(1100) { i -> ((i * 17) and 0xFF).toByte() }
+        otfPayload[0] = 'O'.code.toByte(); otfPayload[1] = 'T'.code.toByte()
+        otfPayload[2] = 'T'.code.toByte(); otfPayload[3] = 'O'.code.toByte()
+        assertTrue(EpubFontObfuscation.isValidSfntHeader(otfPayload))
+
+        val adobeUid = "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
+        val adobeObf = EpubFontObfuscation.transformFontBytes(otfPayload, EpubFontObfuscation.Algorithm.ADOBE, adobeUid)!!
+        assertFalse(EpubFontObfuscation.isValidSfntHeader(adobeObf))
+        assertEquals(otfPayload[1024], adobeObf[1024])
+        val adobeRestored = EpubFontObfuscation.transformFontBytes(adobeObf, EpubFontObfuscation.Algorithm.ADOBE, adobeUid)!!
+        assertTrue("Adobe deobfuscated bytes must match original verbatim", otfPayload.contentEquals(adobeRestored))
+
+        // Corrupt / wrong key must fail SFNT header check so reader falls back safely
+        val wrongKey = EpubFontObfuscation.transformFontBytes(idpfObf, EpubFontObfuscation.Algorithm.IDPF, "urn:uuid:wrong")!!
+        assertFalse(EpubFontObfuscation.isValidSfntHeader(wrongKey))
+    }
+
+    @Test
+    fun issue185_nestedThreeLevelCssSelectorsRelativeFontSizeAndTypographyNotice() {
+        val css = """
+            section.poetry div.stanza p { font-size: 0.9em; margin-left: 2em; font-style: italic; }
+            .oversized { font-size: 3.5em; }
+            .grid-box { display: grid; }
+        """.trimIndent()
+        val xhtml = """
+            <html xml:lang="uk">
+            <head><link rel="stylesheet" href="styles.css"/></head>
+            <body>
+              <section class="poetry">
+                <div class="stanza">
+                  <p>Вкладений віршовий рядок.</p>
+                </div>
+              </section>
+              <p class="oversized">Завеликий текст має обмежуватись.</p>
+            </body></html>
+        """.trimIndent()
+
+        val ch = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml, externalCss = listOf(css))
+        val verse = ch.blocks.first { it.text.contains("Вкладений віршовий") }
+        assertEquals(0.9f, verse.typography.fontSizeEm!!, 0.01f)
+        assertEquals(2.0f, verse.typography.marginStartEm!!, 0.01f)
+        assertTrue(verse.typography.isItalic)
+
+        val clamped = ch.blocks.first { it.text.contains("Завеликий текст") }
+        assertEquals(1.4f, clamped.typography.fontSizeEm!!, 0.01f)
+
+        // Typography notice surfaces vertical fallback, complex CSS, and font fallback truthfully
+        val noticeFull = ReaderTypographyNotice.build(
+            writingMode = WritingModeHint.VERTICAL_RL,
+            diagnostics = ch.cssDiagnostics.copy(hasVerticalWritingMode = true),
+            embeddedFontFallbackUsed = true,
+            respectPublisherStyles = true,
+            en = true,
+        )
+        assertNotNull(noticeFull)
+        assertTrue(noticeFull!!.hasVerticalFallback)
+        assertTrue(noticeFull.hasComplexCssFallback)
+        assertTrue(noticeFull.hasFontFallback)
+        assertTrue(noticeFull.summary.contains("vertical-rl"))
+        assertTrue(noticeFull.summary.contains("display: grid"))
+        assertTrue(noticeFull.summary.contains("Embedded font unavailable"))
+
+        // When user overrides publisher styles, complex CSS/font notices clear while vertical fallback still explains layout
+        val noticeOverride = ReaderTypographyNotice.build(
+            writingMode = WritingModeHint.HORIZONTAL_TB,
+            diagnostics = ch.cssDiagnostics,
+            embeddedFontFallbackUsed = true,
+            respectPublisherStyles = false,
+            en = true,
+        )
+        assertEquals(null, noticeOverride)
+    }
+
+    @Test
+    fun issue200_hebrewArabicUkrainianMixedBidiParagraphLangSwitchAndCjkPunctuation() {
+        val xhtml = """
+            <html xml:lang="uk" dir="ltr"><body>
+              <p id="p-uk" lang="uk" dir="ltr">Український абзац із переходом мови.</p>
+              <p id="p-he" lang="he" dir="rtl">שלום 2026: <span lang="uk" dir="ltr">Київ 42</span> וגם <span lang="en" dir="ltr">API v3.5</span> בעברית.</p>
+              <p id="p-ar" lang="ar" dir="rtl">العدد 2026 مع <span lang="he" dir="rtl">עברית</span> و <span lang="en" dir="ltr">LTR</span>.</p>
+              <p id="p-ja" lang="ja" dir="ltr">「<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>」から『<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>』へ、静かに。</p>
+            </body></html>
+        """.trimIndent()
+
+        val ch = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml)
+        val pUk = ch.blocks[ch.anchorToBlock["p-uk"]!!]
+        val pHe = ch.blocks[ch.anchorToBlock["p-he"]!!]
+        val pAr = ch.blocks[ch.anchorToBlock["p-ar"]!!]
+        val pJa = ch.blocks[ch.anchorToBlock["p-ja"]!!]
+
+        assertEquals("uk", pUk.lang)
+        assertEquals(TextDirectionHint.LTR, pUk.dir)
+
+        assertEquals("he", pHe.lang)
+        assertEquals(TextDirectionHint.RTL, pHe.dir)
+        val heUkSpan = pHe.langSpans.first { it.lang == "uk" }
+        val heEnSpan = pHe.langSpans.first { it.lang == "en" }
+        assertEquals("Київ 42", pHe.text.substring(heUkSpan.start, heUkSpan.end))
+        assertEquals("API v3.5", pHe.text.substring(heEnSpan.start, heEnSpan.end))
+
+        assertEquals("ar", pAr.lang)
+        assertEquals(TextDirectionHint.RTL, pAr.dir)
+        assertTrue(pAr.langSpans.any { it.lang == "he" && pAr.text.substring(it.start, it.end) == "עברית" })
+
+        // CJK corner brackets, ideographic comma/full stop preserved verbatim around ruby spans
+        assertEquals("ja", pJa.lang)
+        assertEquals("「東京」から『京都』へ、静かに。", pJa.text)
+        assertEquals(2, pJa.rubySpans.size)
+        assertEquals("東京", pJa.text.substring(pJa.rubySpans[0].start, pJa.rubySpans[0].end))
+        assertEquals("京都", pJa.text.substring(pJa.rubySpans[1].start, pJa.rubySpans[1].end))
+
+        // Narration order matches visual paragraph order strictly
+        assertEquals(listOf(pUk.index, pHe.index, pAr.index, pJa.index), NarrationPlan.spokenBlockIds(ch.blocks))
+    }
+
+    @Test
     fun issue181_tableGridSlotsColumnWidthsCellImagesAndTtsPauseClarity() {
         val xhtml = """
             <html xml:lang="uk"><body>

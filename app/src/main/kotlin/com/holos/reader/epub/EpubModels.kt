@@ -157,6 +157,7 @@ data class BlockTypographyStyle(
     val marginStartEm: Float? = null,
     val marginEndEm: Float? = null,
     val lineHeightMult: Float? = null,
+    val fontSizeEm: Float? = null,
     val whiteSpace: WhiteSpaceHint = WhiteSpaceHint.NORMAL,
     val writingMode: WritingModeHint = WritingModeHint.HORIZONTAL_TB,
     val hyphensNone: Boolean = false,
