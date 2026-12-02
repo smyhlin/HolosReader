@@ -31,6 +31,7 @@ import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
+import com.holos.reader.web.SerialUpdatesInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -164,10 +165,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
-        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext) } + Case(
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "oldServer404SidecarFallsBackCleanlyOnDevice",
-        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) }
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) } + Case(
+            SerialUpdatesInstrumentedTests::class.java.name,
+            "syntheticThousandChapterFeedAndRecoverableOfflineQueue",
+        ) { SerialUpdatesInstrumentedTests.syntheticThousandChapterFeedAndRecoverableOfflineQueue(this) } + Case(
+            SerialUpdatesInstrumentedTests::class.java.name,
+            "realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen",
+        ) { SerialUpdatesInstrumentedTests.realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen(this) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",

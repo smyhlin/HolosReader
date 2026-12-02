@@ -279,14 +279,32 @@ internal fun requireHttps(uri: URI): URI {
     return uri
 }
 
-internal fun resolveHttps(base: URI?, href: String): URI? = try {
+internal fun isLoopbackHost(host: String?): Boolean =
+    host.equals("127.0.0.1", ignoreCase = true) ||
+        host.equals("localhost", ignoreCase = true) ||
+        host.equals("::1", ignoreCase = true) ||
+        host.equals("[::1]", ignoreCase = true)
+
+internal fun requireWebUri(uri: URI, allowLoopbackHttp: Boolean = false): URI {
+    if (!allowLoopbackHttp) return requireHttps(uri)
+    val schemeOk = uri.scheme.equals("https", ignoreCase = true) ||
+        (uri.scheme.equals("http", ignoreCase = true) && isLoopbackHost(uri.host))
+    require(schemeOk && uri.host != null && uri.rawUserInfo == null &&
+        uri.rawFragment == null && (uri.port == -1 || uri.port in 1..65535)
+    ) { "Expected an HTTPS (or loopback HTTP) URL without embedded credentials or fragment" }
+    return uri
+}
+
+internal fun resolveHttps(base: URI?, href: String): URI? = resolveWebUri(base, href, allowLoopbackHttp = false)
+
+internal fun resolveWebUri(base: URI?, href: String, allowLoopbackHttp: Boolean = false): URI? = try {
     val path = URI(href.trim())
     val resolved = if (path.rawPath == "" && path.rawQuery != null && path.rawAuthority == null && !path.isAbsolute) {
         base?.let { URI(it.toASCIIString().substringBefore('?') + "?" + path.rawQuery) }
     } else {
         base?.resolve(path) ?: path
     }
-    resolved?.let(::requireHttps)
+    resolved?.let { requireWebUri(it, allowLoopbackHttp) }
 } catch (_: IllegalArgumentException) {
     null
 } catch (_: java.net.URISyntaxException) {
