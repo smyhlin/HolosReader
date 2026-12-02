@@ -129,6 +129,72 @@ enum class TextDirectionHint {
     AUTO,
 }
 
+enum class TextAlignmentHint {
+    START,
+    END,
+    CENTER,
+    JUSTIFY,
+}
+
+enum class WritingModeHint {
+    HORIZONTAL_TB,
+    VERTICAL_RL,
+    VERTICAL_LR,
+}
+
+enum class WhiteSpaceHint {
+    NORMAL,
+    PRE,
+    PRE_WRAP,
+    PRE_LINE,
+}
+
+data class BlockTypographyStyle(
+    val textAlign: TextAlignmentHint? = null,
+    val textIndentEm: Float? = null,
+    val marginStartEm: Float? = null,
+    val marginEndEm: Float? = null,
+    val lineHeightMult: Float? = null,
+    val whiteSpace: WhiteSpaceHint = WhiteSpaceHint.NORMAL,
+    val writingMode: WritingModeHint = WritingModeHint.HORIZONTAL_TB,
+    val hyphensNone: Boolean = false,
+    val isMonospace: Boolean = false,
+    val isItalic: Boolean = false,
+    val isBold: Boolean = false,
+) {
+    val preservesLineBreaks: Boolean
+        get() = whiteSpace == WhiteSpaceHint.PRE ||
+            whiteSpace == WhiteSpaceHint.PRE_WRAP ||
+            whiteSpace == WhiteSpaceHint.PRE_LINE
+
+    val preservesSpaces: Boolean
+        get() = whiteSpace == WhiteSpaceHint.PRE || whiteSpace == WhiteSpaceHint.PRE_WRAP
+}
+
+data class InlineRubySpan(
+    val start: Int,
+    val end: Int,
+    val rubyText: String,
+)
+
+data class TableCellMetadata(
+    val text: String,
+    val isHeader: Boolean = false,
+    val rowIndex: Int = 0,
+    val colIndex: Int = 0,
+    val rowSpan: Int = 1,
+    val colSpan: Int = 1,
+    val scope: String? = null,
+    val hasImage: Boolean = false,
+)
+
+data class CssStyleDiagnostics(
+    val parsedRulesCount: Int = 0,
+    val unsupportedProperties: List<String> = emptyList(),
+    val hasVerticalWritingMode: Boolean = false,
+    val hasFontObfuscation: Boolean = false,
+)
+
 data class InlineLanguageSpan(
     val start: Int,
     val end: Int,
@@ -173,6 +239,12 @@ data class ReaderBlock(
     val listDepth: Int = 0,
     val isTableHeader: Boolean = false,
     val imageMapAreas: List<ImageMapArea> = emptyList(),
+    val rubySpans: List<InlineRubySpan> = emptyList(),
+    val tableCells: List<TableCellMetadata> = emptyList(),
+    val tableRowIndex: Int = -1,
+    val tableRowCount: Int = 0,
+    val tableColumnCount: Int = 0,
+    val typography: BlockTypographyStyle = BlockTypographyStyle(),
 ) {
     val isSpeakable: Boolean
         get() = type != BlockType.HR && type != BlockType.IMAGE && text.isNotBlank()
@@ -233,6 +305,7 @@ data class ParsedEpubMeta(
     val diagnostics: PackageDiagnostics = PackageDiagnostics(),
     val accessibility: PublicationAccessibilityMetadata = PublicationAccessibilityMetadata(),
     val rendition: RenditionMetadata = RenditionMetadata(),
+    val pageProgressionDirection: TextDirectionHint = TextDirectionHint.AUTO,
 )
 
 data class ParsedChapter(
@@ -241,4 +314,6 @@ data class ParsedChapter(
     val missingResource: Boolean = false,
     val documentLang: String? = null,
     val documentDir: TextDirectionHint? = null,
+    val writingMode: WritingModeHint = WritingModeHint.HORIZONTAL_TB,
+    val cssDiagnostics: CssStyleDiagnostics = CssStyleDiagnostics(),
 )

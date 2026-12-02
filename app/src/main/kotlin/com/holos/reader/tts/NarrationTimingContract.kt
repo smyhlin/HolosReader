@@ -31,6 +31,29 @@ enum class TimingGranularity(val wireName: String) {
     }
 }
 
+/**
+ * Runtime provenance of the active narration highlight so callers and diagnostics can distinguish
+ * validated sidecar tracks from estimated word timelines and block-only output.
+ */
+enum class TimingSource(val wireName: String) {
+    VALIDATED_WORD("validated_word"),
+    VALIDATED_SENTENCE("validated_sentence"),
+    BLOCK_ONLY("block_only"),
+    ESTIMATED_FALLBACK("estimated_fallback");
+
+    companion object {
+        fun forTrack(track: BlockTimingTrack?, hasEstimatedTimeline: Boolean): TimingSource = when {
+            track != null && track.granularity == TimingGranularity.WORD && track.spans.isNotEmpty() ->
+                VALIDATED_WORD
+            track != null && track.granularity == TimingGranularity.SENTENCE && track.spans.isNotEmpty() ->
+                VALIDATED_SENTENCE
+            track != null -> BLOCK_ONLY
+            hasEstimatedTimeline -> ESTIMATED_FALLBACK
+            else -> BLOCK_ONLY
+        }
+    }
+}
+
 data class TimingCapability(
     val version: Int,
     val granularity: TimingGranularity,

@@ -1,0 +1,383 @@
+package com.holos.reader.epub
+
+import com.holos.reader.tts.HolosSafeSynthesizer
+import com.holos.reader.tts.NarrationPlan
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+/**
+ * Atomic IV C07 verification tests covering:
+ * - #181: Table th / rowspan / colspan / illustrations in cells / EPUB 2 & EPUB 3 footnotes / TalkBack / TTS order
+ * - #185: Reflow typography, linked/embedded CSS subset, poetry whitespace, ruby, unsupported CSS diagnostics
+ * - #200: OPF RTL progression, Ukrainian/Arabic/numeral/Latin BiDi UTF-16 ranges, Japanese ruby & vertical writing fallback
+ */
+class XhtmlTypographyAndRtlTest {
+
+    @Test
+    fun issue181_tableHeadersRowspanColspanAndIllustrationsInCells() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <table>
+                <caption>Таблиця показників</caption>
+                <thead>
+                  <tr><th colspan="2">Зведення</th><th>Ілюстрація</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" rowspan="2">Київ</th>
+                    <td>2026</td>
+                    <td><img src="img/chart.png" alt="Графік температури"/></td>
+                  </tr>
+                  <tr>
+                    <td>2027</td>
+                    <td>Примітка без зображення</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml, chapterDir = "OEBPS")
+        val caption = chapter.blocks.firstOrNull { it.type == BlockType.CAPTION }
+        assertNotNull(caption)
+        assertEquals("Таблиця показників", caption!!.text)
+
+        val tableRows = chapter.blocks.filter { it.type == BlockType.TABLE_ROW }
+        assertEquals(3, tableRows.size)
+
+        // Row 0: header with colspan=2 + 3rd column header
+        val r0 = tableRows[0]
+        assertTrue(r0.isTableHeader)
+        assertEquals(0, r0.tableRowIndex)
+        assertEquals(3, r0.tableRowCount)
+        assertEquals(3, r0.tableColumnCount)
+        assertEquals(2, r0.tableCells.size)
+        assertEquals(0, r0.tableCells[0].colIndex)
+        assertEquals(2, r0.tableCells[0].colSpan)
+        assertTrue(r0.tableCells[0].isHeader)
+        assertEquals(2, r0.tableCells[1].colIndex)
+        assertEquals(1, r0.tableCells[1].colSpan)
+
+        // TalkBack semantics on header row with colspan
+        val r0A11y = ReaderAccessibilitySemantics.textBlockSemantics(r0, en = true)
+        assertNotNull(r0A11y.tableRowInfo)
+        assertTrue(r0A11y.tableRowInfo!!.isHeader)
+        assertEquals(2, r0A11y.tableRowInfo!!.maxColSpan)
+        assertTrue(r0A11y.stateDescription!!.contains("Table header, row 1 of 3"))
+        assertTrue(r0A11y.stateDescription!!.contains("spans 2 columns"))
+
+        // Row 1: row header with rowspan=2, data cell, and cell illustration emitted in document order
+        val r1 = tableRows[1]
+        assertFalse(r1.isTableHeader) // mixed th + td
+        assertEquals(1, r1.tableRowIndex)
+        assertTrue(r1.tableCells[0].isHeader)
+        assertEquals("row", r1.tableCells[0].scope)
+        assertEquals(2, r1.tableCells[0].rowSpan)
+        assertEquals(0, r1.tableCells[0].colIndex)
+        assertEquals(1, r1.tableCells[1].colIndex)
+
+        val r1A11y = ReaderAccessibilitySemantics.textBlockSemantics(r1, en = true)
+        assertTrue(r1A11y.tableRowInfo!!.isHeader) // row contains a <th scope="row">
+        assertEquals(2, r1A11y.tableRowInfo!!.maxRowSpan)
+        assertTrue(r1A11y.stateDescription!!.contains("spans 2 rows"))
+
+        // Illustration inside cell is emitted as BlockType.IMAGE in exact document order between row 1 and row 2
+        val imgIdx = chapter.blocks.indexOfFirst { it.type == BlockType.IMAGE }
+        assertTrue(imgIdx > r1.index)
+        assertTrue(imgIdx < tableRows[2].index)
+        assertEquals("OEBPS/img/chart.png", chapter.blocks[imgIdx].imageEntryPath)
+        assertEquals("Графік температури", chapter.blocks[imgIdx].text)
+        val gallery = ReaderAccessibilitySemantics.extractGalleryItems(chapter.blocks)
+        assertEquals(1, gallery.size)
+        assertEquals("OEBPS/img/chart.png", gallery[0].entryPath)
+
+        // Row 2: col 0 is occupied by rowspan=2 from Row 1, so "2027" lands at colIndex=1, "Примітка..." at colIndex=2!
+        val r2 = tableRows[2]
+        assertEquals(2, r2.tableRowIndex)
+        assertEquals(2, r2.tableCells.size)
+        assertEquals(1, r2.tableCells[0].colIndex)
+        assertEquals("2027", r2.tableCells[0].text)
+        assertEquals(2, r2.tableCells[1].colIndex)
+        assertEquals("Примітка без зображення", r2.tableCells[1].text)
+    }
+
+    @Test
+    fun issue181_epub2LinksAndEpub3NoterefsWithoutDoubleSpeakingNotes() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <h1>Розділ про примітки</h1>
+              <p>Перший абзац із EPUB 2 виноскою<sup><a id="ref-e2" href="#fn-e2">1</a></sup> у тексті.</p>
+              <p>Другий абзац із EPUB 3 виноскою<a id="ref-e3" epub:type="noteref" href="#fn-e3">[2]</a> у тексті.</p>
+              <div id="fn-e2" class="footnote">
+                <p>Текст примітки EPUB 2. <a href="#ref-e2">↩</a></p>
+              </div>
+              <aside id="fn-e3" epub:type="footnote">
+                <p>Текст примітки EPUB 3. <a epub:type="backlink" href="#ref-e3">↩</a></p>
+              </aside>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml)
+        val p1 = chapter.blocks.first { it.text.contains("EPUB 2 виноскою") }
+        val p2 = chapter.blocks.first { it.text.contains("EPUB 3 виноскою") }
+        val fnE2 = chapter.blocks[chapter.anchorToBlock["fn-e2"]!!]
+        val fnE3 = chapter.blocks[chapter.anchorToBlock["fn-e3"]!!]
+
+        // Both EPUB 2 and EPUB 3 targets become BlockType.FOOTNOTE
+        assertEquals(BlockType.FOOTNOTE, fnE2.type)
+        assertEquals(BlockType.FOOTNOTE, fnE3.type)
+
+        // EPUB 2 link promoted to isNoteRef = true; EPUB 3 noteref already isNoteRef = true
+        val e2Link = p1.links.firstOrNull { it.href == "#fn-e2" }
+        assertNotNull(e2Link)
+        assertTrue("EPUB 2 footnote link must be promoted to isNoteRef", e2Link!!.isNoteRef)
+        assertEquals("1", p1.text.substring(e2Link.start, e2Link.end))
+
+        val e3Link = p2.links.firstOrNull { it.href == "#fn-e3" }
+        assertNotNull(e3Link)
+        assertTrue(e3Link!!.isNoteRef)
+        assertEquals("[2]", p2.text.substring(e3Link.start, e3Link.end))
+
+        // Backlinks preserved on both footnote blocks
+        assertTrue(fnE2.links.any { it.isBacklink && it.href == "#ref-e2" })
+        assertTrue(fnE3.links.any { it.isBacklink && it.href == "#ref-e3" })
+
+        // PublisherNoteExtractor also resolves both EPUB 2 and EPUB 3 refs/targets
+        val extractedRefs = PublisherNoteExtractor.extractNoteRefs(xhtml)
+        val extractedTargets = PublisherNoteExtractor.extractNoteTargets(xhtml)
+        assertEquals(2, extractedRefs.size)
+        assertNotNull(extractedTargets["fn-e2"])
+        assertNotNull(extractedTargets["fn-e3"])
+
+        // TTS narration order: heading, p1, p2 — neither footnote is spoken in normal reading order
+        val spokenIds = NarrationPlan.spokenBlockIds(chapter.blocks)
+        assertEquals(listOf(0, p1.index, p2.index), spokenIds)
+        assertFalse(fnE2.index in spokenIds)
+        assertFalse(fnE3.index in spokenIds)
+    }
+
+    @Test
+    fun issue185_cssTypographyPoetryWhitespaceAndUnsupportedCssDiagnostics() {
+        val css = """
+            .epigraph { text-align: right; font-style: italic; margin-left: 2em; line-height: 1.6; hyphens: none; }
+            p.first { text-indent: 0; }
+            .poem { white-space: pre-wrap; margin-left: 1.5em; }
+            .unsupported-grid { display: grid; position: absolute; float: left; }
+            @font-face { font-family: "CustomBook"; src: url("fonts/book.woff2"); }
+        """.trimIndent()
+
+        val epub = buildCustomEpub(
+            opfSpineAttrs = """page-progression-direction="ltr"""",
+            cssContent = css,
+            encryptionXml = """
+                <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+                            xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+                  <enc:EncryptedData>
+                    <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+                  </enc:EncryptedData>
+                </encryption>
+            """.trimIndent(),
+            chapterXhtml = """
+                <html xml:lang="uk">
+                <head><link rel="stylesheet" href="styles.css"/></head>
+                <body>
+                  <p class="epigraph">Вогонь запеклих не пече.</p>
+                  <p class="first">Перший абзац без відступу.</p>
+                  <div class="poem">  Реве та стогне Дніпр широкий,
+    Сердитий вітер завива.</div>
+                  <pre>fun hello() {
+    println("Київ")
+}</pre>
+                </body></html>
+            """.trimIndent(),
+        )
+
+        try {
+            val meta = EpubStreamingParser.parsePackage(epub)
+            assertEquals(TextDirectionHint.LTR, meta.pageProgressionDirection)
+            ZipFile(epub).use { zip ->
+                val ch = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
+
+                val epigraph = ch.blocks.first { it.text.contains("Вогонь") }
+                assertEquals(TextAlignmentHint.END, epigraph.typography.textAlign)
+                assertTrue(epigraph.typography.isItalic)
+                assertEquals(2f, epigraph.typography.marginStartEm!!, 0.01f)
+                assertEquals(1.6f, epigraph.typography.lineHeightMult!!, 0.01f)
+                assertTrue(epigraph.typography.hyphensNone)
+
+                val firstP = ch.blocks.first { it.text.contains("Перший абзац") }
+                assertEquals(0f, firstP.typography.textIndentEm!!, 0.01f)
+
+                // Poetry whitespace & indentation preserved verbatim!
+                val poem = ch.blocks.first { it.text.contains("Реве та стогне") }
+                assertEquals(WhiteSpaceHint.PRE_WRAP, poem.typography.whiteSpace)
+                assertEquals(1.5f, poem.typography.marginStartEm!!, 0.01f)
+                assertTrue("Poem must preserve leading spaces", poem.text.startsWith("  Реве"))
+                assertTrue("Poem must preserve indented second line", poem.text.contains("\n    Сердитий"))
+
+                // <pre> code preserves monospace + indentation + newlines
+                val code = ch.blocks.first { it.text.contains("fun hello()") }
+                assertEquals(WhiteSpaceHint.PRE, code.typography.whiteSpace)
+                assertTrue(code.typography.isMonospace)
+                assertTrue(code.text.contains("\n    println(\"Київ\")\n}"))
+
+                // Unsupported CSS constructs accurately reported in diagnostics
+                assertTrue(ch.cssDiagnostics.parsedRulesCount >= 4)
+                assertTrue(ch.cssDiagnostics.hasFontObfuscation)
+                assertTrue(ch.cssDiagnostics.unsupportedProperties.any { it.contains("display: grid") })
+                assertTrue(ch.cssDiagnostics.unsupportedProperties.any { it.contains("position: absolute") })
+                assertTrue(ch.cssDiagnostics.unsupportedProperties.any { it.contains("float: left") })
+                assertTrue(ch.cssDiagnostics.unsupportedProperties.contains("@font-face"))
+            }
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun issue200_rtlSpineMixedUkrainianArabicNumeralsAndJapaneseRubyVerticalFallback() {
+        val verticalCss = """
+            .jp-vertical { writing-mode: vertical-rl; }
+        """.trimIndent()
+        val epub = buildCustomEpub(
+            opfSpineAttrs = """page-progression-direction="rtl"""",
+            cssContent = verticalCss,
+            chapterXhtml = """
+                <html xml:lang="ar" dir="rtl">
+                <head><link rel="stylesheet" href="styles.css"/></head>
+                <body>
+                  <p id="bidi-mix" dir="rtl">العدد 2026: <span lang="uk" dir="ltr">Київ 42</span> و <span lang="en" dir="ltr">API v3.5</span> في النص.</p>
+                  <p id="jp-ruby" class="jp-vertical" lang="ja" dir="ltr"><ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>から<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>へ。</p>
+                </body></html>
+            """.trimIndent(),
+        )
+        try {
+            val meta = EpubStreamingParser.parsePackage(epub)
+            assertEquals(TextDirectionHint.RTL, meta.pageProgressionDirection)
+
+            ZipFile(epub).use { zip ->
+                val ch = EpubStreamingParser.parseChapterWithAnchors(zip, meta.spine[0])
+                assertEquals("ar", ch.documentLang)
+                assertEquals(TextDirectionHint.RTL, ch.documentDir)
+
+                // Unsupported vertical-rl writing mode accurately surfaced while preserving horizontal reflow blocks
+                assertEquals(WritingModeHint.VERTICAL_RL, ch.writingMode)
+                assertTrue(ch.cssDiagnostics.hasVerticalWritingMode)
+                assertTrue(ch.cssDiagnostics.unsupportedProperties.any { it.contains("writing-mode: vertical-rl") })
+
+                // Mixed Ukrainian / Arabic / numerals / Latin spans preserve exact UTF-16 ranges
+                val bidi = ch.blocks[ch.anchorToBlock["bidi-mix"]!!]
+                assertEquals(TextDirectionHint.RTL, bidi.dir)
+                val ukSpan = bidi.langSpans.first { it.lang == "uk" }
+                val enSpan = bidi.langSpans.first { it.lang == "en" }
+                assertEquals("Київ 42", bidi.text.substring(ukSpan.start, ukSpan.end))
+                assertEquals("API v3.5", bidi.text.substring(enSpan.start, enSpan.end))
+
+                // Locator round-trip on mixed-direction numerals/Latin span stays Exact
+                val loc = PublicationLocatorResolver.capture(
+                    publicationId = "c07-rtl",
+                    contentSha256 = "sha-c07",
+                    spine = meta.spine,
+                    spineIndex = 0,
+                    blocks = ch.blocks,
+                    blockIndex = bidi.index,
+                    startOffset = enSpan.start,
+                    endOffset = enSpan.end,
+                )
+                val resolved = PublicationLocatorResolver.resolve(loc, "c07-rtl", "sha-c07", meta.spine) { ch.blocks }
+                assertTrue(resolved is LocatorResolution.Exact)
+                val ex = resolved as LocatorResolution.Exact
+                assertEquals("API v3.5", bidi.text.substring(ex.startOffset, ex.endOffset))
+
+                // TTS narration order preserves Arabic -> Ukrainian -> English segments cleanly
+                val ttsSpans = HolosSafeSynthesizer.prepareSupertonicSpansForBlock(
+                    rawText = bidi.text,
+                    blockLang = bidi.lang,
+                    inlineLangSpans = bidi.langSpans,
+                    bookLang = "ar",
+                    englishPronunciation = false,
+                )
+                assertTrue(ttsSpans.any { it.lang == "ar" && it.text.contains("2026") })
+                assertTrue(ttsSpans.any { it.lang == "uk" && it.text.contains("Київ") })
+                assertTrue(ttsSpans.any { it.lang == "en" && it.text.contains("API v3.5") })
+
+                // Japanese ruby: base text stays clean (no `<rp>` parens, no duplicated `<rt>` in text)
+                val jp = ch.blocks[ch.anchorToBlock["jp-ruby"]!!]
+                assertEquals("東京から京都へ。", jp.text)
+                assertEquals(WritingModeHint.VERTICAL_RL, jp.typography.writingMode)
+                assertEquals(2, jp.rubySpans.size)
+                assertEquals("東京", jp.text.substring(jp.rubySpans[0].start, jp.rubySpans[0].end))
+                assertEquals("とうきょう", jp.rubySpans[0].rubyText)
+                assertEquals("京都", jp.text.substring(jp.rubySpans[1].start, jp.rubySpans[1].end))
+                assertEquals("きょうと", jp.rubySpans[1].rubyText)
+            }
+        } finally {
+            epub.delete()
+        }
+    }
+
+    private fun buildCustomEpub(
+        opfSpineAttrs: String = "",
+        cssContent: String? = null,
+        encryptionXml: String? = null,
+        chapterXhtml: String,
+    ): File {
+        val file = File.createTempFile("c07-fixture-", ".epub")
+        val containerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+        """.trimIndent()
+        val cssManifest = if (cssContent != null) """<item id="css" href="styles.css" media-type="text/css"/>""" else ""
+        val opfXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:identifier id="uid">urn:uuid:c07-fixture</dc:identifier>
+                <dc:title>C07 Fixture</dc:title>
+                <dc:creator>HolosReader QA</dc:creator>
+                <dc:language>uk</dc:language>
+              </metadata>
+              <manifest>
+                <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                $cssManifest
+              </manifest>
+              <spine $opfSpineAttrs>
+                <itemref idref="ch1"/>
+              </spine>
+            </package>
+        """.trimIndent()
+
+        ZipOutputStream(FileOutputStream(file)).use { zos ->
+            val mime = "application/epub+zip".toByteArray()
+            val me = ZipEntry("mimetype").apply {
+                method = ZipEntry.STORED
+                size = mime.size.toLong()
+                compressedSize = mime.size.toLong()
+                crc = CRC32().apply { update(mime) }.value
+            }
+            zos.putNextEntry(me); zos.write(mime); zos.closeEntry()
+            fun put(name: String, content: String) {
+                zos.putNextEntry(ZipEntry(name)); zos.write(content.toByteArray()); zos.closeEntry()
+            }
+            put("META-INF/container.xml", containerXml)
+            if (encryptionXml != null) put("META-INF/encryption.xml", encryptionXml)
+            put("OEBPS/content.opf", opfXml)
+            put("OEBPS/ch1.xhtml", chapterXhtml)
+            if (cssContent != null) put("OEBPS/styles.css", cssContent)
+        }
+        return file
+    }
+}

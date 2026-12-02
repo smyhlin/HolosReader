@@ -209,6 +209,9 @@ object UiTheme {
     }
 
     fun readerPalette(prefs: ReaderPreferences): UiPalette {
+        if (prefs.eInkModeEnabled) {
+            return EInkProfilePolicy.buildEInkPalette()
+        }
         return if (prefs.effectiveReaderCustomPaletteActive) {
             ReaderCustomPalettePolicy.buildCustomUiPalette(
                 bgArgb = prefs.readerCustomBgColor,
