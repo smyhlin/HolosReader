@@ -94,6 +94,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var realTimingOrigin: String? = null
     private var realTimingToken: String? = null
     private var realTimingExpectFlashSr: Boolean = false
+    private var realTimingUseOpus: Boolean = false
     private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
@@ -144,6 +145,7 @@ class RegressionInstrumentation : Instrumentation() {
         realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
         realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
         realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
+        realTimingUseOpus = arguments?.getString("realTimingUseOpus") == "yes"
         realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
@@ -369,6 +371,18 @@ class RegressionInstrumentation : Instrumentation() {
                 })
                 "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
                     RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
+                })
+                "live_play" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runLivePlayPhase") {
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runLivePlayPhase(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_play phase" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for live_play phase" },
+                            realTimingExpectFlashSr,
+                            realTimingUseOpus,
+                            realTimingTag,
+                        )
+                    }
                 })
                 else -> error("Unknown realTimingPhase: $realTimingPhase")
             }
