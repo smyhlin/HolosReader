@@ -68,6 +68,8 @@ data class SpineItem(
     val href: String,
     val mediaType: String,
     val linear: Boolean = true,
+    val mediaOverlayId: String? = null,
+    val mediaOverlayHref: String? = null,
     val renditionOverride: SpineRenditionOverride = SpineRenditionOverride(),
 )
 
@@ -308,9 +310,16 @@ data class ParsedEpubMeta(
     val pageProgressionDirection: TextDirectionHint = TextDirectionHint.AUTO,
 )
 
+data class AnchorTextRange(
+    val blockIndex: Int,
+    val start: Int,
+    val end: Int,
+)
+
 data class ParsedChapter(
     val blocks: List<ReaderBlock>,
     val anchorToBlock: Map<String, Int> = emptyMap(),
+    val anchorRanges: Map<String, AnchorTextRange> = emptyMap(),
     val missingResource: Boolean = false,
     val documentLang: String? = null,
     val documentDir: TextDirectionHint? = null,

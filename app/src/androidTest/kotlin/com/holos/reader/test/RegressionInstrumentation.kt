@@ -9,6 +9,7 @@ import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.PreferenceUpgradeInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
+import com.holos.reader.epub.MediaOverlayAndDaisyInstrumentedTests
 import com.holos.reader.epub.XhtmlTypographyRtlInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
@@ -300,7 +301,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
             FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
             "evaluatesNativePdfRendererOnDevice",
-        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.evaluatesNativePdfRendererOnDevice(this) }
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.evaluatesNativePdfRendererOnDevice(this) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume(this) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation(this) }
         val cases = if (realTimingPhase != null) {
             when (realTimingPhase) {
                 "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {

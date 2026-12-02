@@ -211,7 +211,8 @@ object EpubStreamingParser {
                 val mt = fastAttr(attrs, "media-type") ?: ""
                 val props = fastAttr(attrs, "properties") ?: ""
                 val fallback = fastAttr(attrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
-                manifest[id] = ManifestEntry(id, href, mt, fallback)
+                val mediaOverlay = fastAttr(attrs, "media-overlay")?.trim()?.takeIf { it.isNotEmpty() }
+                manifest[id] = ManifestEntry(id, href, mt, fallback, mediaOverlay)
                 if (props.isNotEmpty()) {
                     if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
                     if (navHref == null && hasToken(props, "nav")) navHref = href
@@ -281,6 +282,8 @@ object EpubStreamingParser {
                     missingFallbacks = missingFallbacks,
                 )
                 val resolved = resolvePath(opfDir, effectiveItem.href)
+                val moId = effectiveItem.mediaOverlay ?: item.mediaOverlay
+                val moHref = moId?.let { manifest[it]?.href }?.let { resolvePath(opfDir, it) }
                 val idx = spine.size
                 spine.add(
                     SpineItem(
@@ -289,6 +292,8 @@ object EpubStreamingParser {
                         href = resolved,
                         mediaType = effectiveItem.mediaType,
                         linear = isLinear,
+                        mediaOverlayId = moId,
+                        mediaOverlayHref = moHref,
                         renditionOverride = itemrefOverride,
                     ),
                 )
@@ -536,7 +541,12 @@ object EpubStreamingParser {
 
         val blocks = ArrayList<ReaderBlock>(64)
         val anchorToBlock = LinkedHashMap<String, Int>()
+        val anchorRanges = LinkedHashMap<String, AnchorTextRange>()
         val pendingAnchors = ArrayList<String>(4)
+
+        data class OpenAnchorSpan(val tag: String, val anchorId: String, val start: Int)
+        val inlineAnchorSpans = ArrayList<Triple<String, Int, Int>>(4)
+        val inlineAnchorStack = ArrayDeque<OpenAnchorSpan>()
 
         val blockStack = ArrayList<Pair<String, BlockType>>()
         val inlineBuf = StringBuilder(256)
@@ -622,12 +632,15 @@ object EpubStreamingParser {
             return BlockType.PARAGRAPH
         }
 
-        fun bindAnchorsTo(blockIdx: Int): String? {
+        fun bindAnchorsTo(blockIdx: Int, textLen: Int = 0): String? {
             if (pendingAnchors.isEmpty()) return null
             val first = pendingAnchors[0]
             for (a in pendingAnchors) {
                 if (!anchorToBlock.containsKey(a)) {
                     anchorToBlock[a] = blockIdx
+                }
+                if (!anchorRanges.containsKey(a)) {
+                    anchorRanges[a] = AnchorTextRange(blockIdx, 0, textLen.coerceAtLeast(0))
                 }
             }
             pendingAnchors.clear()
@@ -645,6 +658,7 @@ object EpubStreamingParser {
             listDepth: Int = 0,
             isTableHeader: Boolean = false,
             imageMapAreas: List<ImageMapArea> = emptyList(),
+            blockAnchorRanges: List<Triple<String, Int, Int>> = emptyList(),
             rubySpans: List<InlineRubySpan> = emptyList(),
             tableCells: List<TableCellMetadata> = emptyList(),
             tableRowIndex: Int = -1,
@@ -652,7 +666,15 @@ object EpubStreamingParser {
             tableColumnCount: Int = 0,
         ): Int {
             val idx = blocks.size
-            val primaryAnchor = bindAnchorsTo(idx)
+            for ((aid, s, e) in blockAnchorRanges) {
+                if (!anchorToBlock.containsKey(aid)) {
+                    anchorToBlock[aid] = idx
+                }
+                if (e > s && !anchorRanges.containsKey(aid)) {
+                    anchorRanges[aid] = AnchorTextRange(idx, s, e)
+                }
+            }
+            val primaryAnchor = bindAnchorsTo(idx, text.length)
             val typo = currentTypography()
             if (typo.writingMode != WritingModeHint.HORIZONTAL_TB) {
                 chapterHasVerticalWritingMode = true
@@ -709,6 +731,14 @@ object EpubStreamingParser {
                 }
                 reopenedLinks.add(open)
             }
+            val reopenedAnchors = ArrayList<OpenAnchorSpan>(inlineAnchorStack.size)
+            while (inlineAnchorStack.isNotEmpty()) {
+                val open = inlineAnchorStack.removeLast()
+                if (inlineBuf.length > open.start) {
+                    inlineAnchorSpans.add(Triple(open.anchorId, open.start, inlineBuf.length))
+                }
+                reopenedAnchors.add(open)
+            }
 
             val rawText = inlineBuf.toString()
             val preserveWs = currentTypography().preservesSpaces
@@ -744,6 +774,11 @@ object EpubStreamingParser {
                     val s = (lk.start - leadTrim).coerceIn(0, trimmed.length)
                     val e = (lk.end - leadTrim).coerceIn(0, trimmed.length)
                     if (e > s) InlineLink(s, e, lk.href, lk.isNoteRef, lk.isBacklink) else null
+                }
+                val adjustedAnchors = inlineAnchorSpans.mapNotNull { (aid, rawS, rawE) ->
+                    val s = (rawS - leadTrim).coerceIn(0, trimmed.length)
+                    val e = (rawE - leadTrim).coerceIn(0, trimmed.length)
+                    if (e > s) Triple(aid, s, e) else null
                 }
                 val adjustedRubySpans = inlineRubySpans.mapNotNull { rb ->
                     val s = (rb.start - leadTrim).coerceIn(0, trimmed.length)
@@ -790,6 +825,9 @@ object EpubStreamingParser {
                     val finalLinks = if (shift > 0) {
                         adjustedLinks.map { it.copy(start = it.start + shift, end = it.end + shift) }
                     } else adjustedLinks
+                    val finalAnchors = if (shift > 0) {
+                        adjustedAnchors.map { (aid, s, e) -> Triple(aid, s + shift, e + shift) }
+                    } else adjustedAnchors
                     val finalRubySpans = if (shift > 0) {
                         adjustedRubySpans.map { it.copy(start = it.start + shift, end = it.end + shift) }
                     } else adjustedRubySpans
@@ -800,6 +838,7 @@ object EpubStreamingParser {
                         langSpans = finalLangSpans,
                         links = finalLinks,
                         listDepth = depth,
+                        blockAnchorRanges = finalAnchors,
                         rubySpans = finalRubySpans,
                     )
                 }
@@ -808,6 +847,7 @@ object EpubStreamingParser {
             inlineSpans.clear()
             inlineLangSpans.clear()
             inlineLinks.clear()
+            inlineAnchorSpans.clear()
             inlineRubySpans.clear()
             rubyBaseStart = 0
             for (k in reopenedStyles.lastIndex downTo 0) {
@@ -818,6 +858,9 @@ object EpubStreamingParser {
             }
             for (k in reopenedLinks.lastIndex downTo 0) {
                 linkStack.addLast(reopenedLinks[k].copy(start = 0))
+            }
+            for (k in reopenedAnchors.lastIndex downTo 0) {
+                inlineAnchorStack.addLast(reopenedAnchors[k].copy(start = 0))
             }
         }
 
@@ -1393,7 +1436,22 @@ object EpubStreamingParser {
                 continue
             }
 
-            if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+            if (elementAnchors.isNotEmpty()) {
+                pendingAnchors.addAll(elementAnchors)
+                if (!isClose && !selfClose) {
+                    for (aid in elementAnchors) {
+                        inlineAnchorStack.addLast(OpenAnchorSpan(tagName, aid, inlineBuf.length))
+                    }
+                }
+            } else if (isClose && inlineAnchorStack.isNotEmpty()) {
+                val aIdx = inlineAnchorStack.indexOfLast { it.tag == tagName }
+                if (aIdx >= 0) {
+                    val open = inlineAnchorStack.removeAt(aIdx)
+                    if (inlineBuf.length > open.start) {
+                        inlineAnchorSpans.add(Triple(open.anchorId, open.start, inlineBuf.length))
+                    }
+                }
+            }
 
             if (tagName == "a" && !selfClose) {
                 if (!isClose) {
@@ -1451,7 +1509,7 @@ object EpubStreamingParser {
         flushInlineText()
 
         if (pendingAnchors.isNotEmpty() && blocks.isNotEmpty()) {
-            bindAnchorsTo(blocks.lastIndex)
+            bindAnchorsTo(blocks.lastIndex, blocks.last().text.length)
         }
         // Promote EPUB 2 same-chapter footnote links (e.g. `<sup><a href="#fn1">1</a></sup>` pointing to
         // a BlockType.FOOTNOTE container) to `isNoteRef = true` without altering UTF-16 offsets (#181).
@@ -1493,6 +1551,7 @@ object EpubStreamingParser {
         return ParsedChapter(
             blocks = blocks,
             anchorToBlock = anchorToBlock,
+            anchorRanges = anchorRanges,
             documentLang = docLang,
             documentDir = docDir,
             writingMode = finalWritingMode,
@@ -1908,6 +1967,7 @@ object EpubStreamingParser {
         val href: String,
         val mediaType: String,
         val fallback: String? = null,
+        val mediaOverlay: String? = null,
     )
 
     private val FONT_OBFUSCATION_ALGORITHMS = setOf(

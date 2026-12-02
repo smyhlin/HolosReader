@@ -62,7 +62,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - Supports real pre-rendered offline chapter WAV playback (zero ONNX CPU usage) with `.idx` sync.
  * - Supports true A–B block loop ([setAbLoop] / [clearAbLoop]).
  */
-class TtsPlaybackController(context: Context) : AutoCloseable, MediaPlaybackController {
+class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackController {
 
     interface Listener {
         fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String)
@@ -190,7 +190,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, MediaPlaybackCont
     @Volatile
     internal var lastEffectiveTransport: EffectiveLiveTransport? = null
     internal val focusGate = PlaybackFocusGate()
-    val currentSessionGeneration: Long get() = sessionGen.get()
+    override val currentSessionGeneration: Long get() = sessionGen.get()
 
     override fun onAudioFocusGranted(generation: Long) {
         focusGate.onFocusGranted(generation)

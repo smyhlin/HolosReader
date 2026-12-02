@@ -115,6 +115,15 @@ class ReaderPreferences internal constructor(
         get() = readFloatSafely("speed", 1.1f).coerceIn(0.5f, 2.5f)
         set(v) = prefs.edit().putFloat("speed", v.coerceIn(0.5f, 2.5f)).apply()
 
+    // Explicit audio narration mode: SYNTHESIZED_TTS (local/Android/remote) vs MEDIA_OVERLAY (publisher SMIL) (#207)
+    var audioPlaybackMode: AudioPlaybackMode
+        get() = AudioPlaybackMode.fromCode(prefs.getString("audio_playback_mode", AudioPlaybackMode.SYNTHESIZED_TTS.code))
+        set(v) = prefs.edit().putString("audio_playback_mode", v.code).apply()
+
+    var mediaOverlaySkipNotes: Boolean
+        get() = prefs.getBoolean("media_overlay_skip_notes", true)
+        set(v) = prefs.edit().putBoolean("media_overlay_skip_notes", v).apply()
+
     var cpuThreads: Int
         get() = readIntSafely("threads", 4).coerceIn(1, 8)
         set(v) = prefs.edit().putInt("threads", v.coerceIn(1, 8)).apply()
