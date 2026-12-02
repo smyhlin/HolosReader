@@ -433,6 +433,46 @@ class ReaderApiV1Test {
         assertTrue(sample.contentEquals(fixture.sent.toByteArray()))
     }
 
+    @Test
+    fun voiceEnrollmentAcceptsSingleAndMultiOwnerScopesAndRejectsInvalidScope() {
+        val offline = """{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"],"cacheVersion":2,"pauseMs":260,"maxRequestBytes":1048576,"maxChapters":32,"maxBlocksPerChapter":256,"maxSegmentsPerBlock":8}"""
+        val adaptive = """"adaptiveVoices":{"version":1,"live":[{"model":"holos-tts","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}],"offline":[{"model":"holos-tts","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}],"offlineRecipe":"holos-adaptive-r4"}"""
+        fun capWithEnrollment(extraScope: String): String =
+            capabilities(offline = offline).dropLast(1) + """,""" + adaptive + ""","voiceEnrollment":{"version":1,$extraScope,"mediaType":"audio/wav","encoding":"pcm_s16le","channels":1,"maxBytes":16777216,"minSeconds":2,"maxSeconds":20,"minSampleRate":16000,"maxSampleRate":48000,"operations":["enroll","list","delete"]}}"""
+
+        val single = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"deployment-owner-v1""""))
+        }.discover()
+        assertEquals(ReaderVoiceEnrollment(16_777_216, 2, 20, 16_000, 48_000), single.voiceEnrollment)
+
+        val multi = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"multi-owner-v1","ownerId":"alice""""))
+        }.discover()
+        assertEquals(ReaderVoiceEnrollment(16_777_216, 2, 20, 16_000, 48_000), multi.voiceEnrollment)
+
+        val missingOwnerId = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"multi-owner-v1""""))
+        }.discover()
+        assertNull(missingOwnerId.voiceEnrollment)
+
+        val unknownScope = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"unknown-scope-v2""""))
+        }.discover()
+        assertNull(unknownScope.voiceEnrollment)
+    }
+
+    @Test
+    fun newClientAcceptsMinimalLegacyV1CapabilitiesAndIgnoresUnknownFutureFields() {
+        val legacyBody = """{"apiVersion":1,"maxTextCodePoints":1200,"live":{"voice":"holos-uk","recipe":"holos-v1","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]},"offline":null,"opds":{"version":1},"search":{"version":1},"futureCapability":{"enabled":true}}"""
+        val caps = ReaderApiV1(origin, "fixture-token") { Reply(200, legacyBody) }.discover()
+        assertEquals(1200, caps.maxTextCodePoints)
+        assertEquals("holos-uk", caps.live.voice)
+        assertFalse(caps.live.supportsOggOpus)
+        assertNull(caps.live.narrationControls)
+        assertNull(caps.offline)
+        assertNull(caps.sync)
+        assertNull(caps.voiceEnrollment)
+    }
     private fun capabilities(version: Int = 1, offline: String = "null") =
         """{"apiVersion":$version,"maxTextCodePoints":2000,"live":$live,"offline":$offline}"""
 
