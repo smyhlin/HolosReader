@@ -506,7 +506,7 @@ class ReaderAudioService : Service() {
         const val EXTRA_SPEED = "speed"
 
         @Volatile
-        var activeController: TtsPlaybackController? = null
+        var activeController: ReaderPlaybackController? = null
         @Volatile
         var onSkipNextAction: (() -> Unit)? = null
         @Volatile

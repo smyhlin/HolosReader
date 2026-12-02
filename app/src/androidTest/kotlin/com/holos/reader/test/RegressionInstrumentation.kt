@@ -8,6 +8,7 @@ import com.holos.reader.epub.LibraryCollectionsSeriesInstrumentedTests
 import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
+import com.holos.reader.epub.MediaOverlayAndDaisyInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
@@ -246,7 +247,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(
             MixedLanguageRoutingInstrumentedTests::class.java.name,
             "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
-        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume(this) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

@@ -343,6 +343,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var chapterTitle: String = ""
     private var currentBlocks: List<ReaderBlock> = emptyList()
     private var currentAnchorToBlock: Map<String, Int> = emptyMap()
+    private var currentAnchorRanges: Map<String, com.holos.reader.epub.AnchorTextRange> = emptyMap()
+    private lateinit var mediaOverlayController: com.holos.reader.tts.MediaOverlayPlaybackController
+    @Volatile private var mediaOverlayPackageInfo: com.holos.reader.epub.MediaOverlayPackageInfo? = null
+    private var currentChapterOverlay: com.holos.reader.epub.MediaOverlayDocument? = null
+    private var lastOverlayFallback: com.holos.reader.tts.MediaOverlayFallbackEvent? = null
     private var footnoteReturnBlockIndex: Int? = null
     @Volatile internal var activeInlineNoteDialog: AlertDialog? = null
     @Volatile internal var activeMeteredPcmConsentDialog: AlertDialog? = null
@@ -443,14 +448,35 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         prefs = ReaderPreferences(this)
         applicationContext.getSharedPreferences("holos_reader_prefs", Context.MODE_PRIVATE)
             .registerOnSharedPreferenceChangeListener(livePrefsListener)
+        mediaOverlayController = com.holos.reader.tts.MediaOverlayPlaybackController(this).also { mo ->
+            mo.setListener(mediaOverlayListener)
+        }
         controller = TtsPlaybackController(this).also {
             it.listener = this
             ReaderAudioService.activeController = it
-            ReaderAudioService.onSkipNextAction = { runOnUiThread { jumpBlock(+1) } }
-            ReaderAudioService.onSkipPrevAction = { runOnUiThread { jumpBlock(-1) } }
+            ReaderAudioService.onSkipNextAction = {
+                runOnUiThread {
+                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                        mediaOverlayController.jumpClip(+1)
+                    } else {
+                        jumpBlock(+1)
+                    }
+                }
+            }
+            ReaderAudioService.onSkipPrevAction = {
+                runOnUiThread {
+                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                        mediaOverlayController.jumpClip(-1)
+                    } else {
+                        jumpBlock(-1)
+                    }
+                }
+            }
             ReaderAudioService.onSeekFractionAction = { frac ->
                 runOnUiThread {
-                    if (currentBlocks.isNotEmpty()) {
+                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                        mediaOverlayController.seekToFraction(frac)
+                    } else if (currentBlocks.isNotEmpty()) {
                         val target = chapterTimeline.blockIndexForFraction(frac)
                         startPlaybackAt(target)
                     }
@@ -678,6 +704,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         autoScrollHandler.removeCallbacksAndMessages(null)
         pageMapHandler.removeCallbacks(rebuildPageMap)
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        if (::mediaOverlayController.isInitialized) {
+            mediaOverlayController.close()
+            if (ReaderAudioService.activeController === mediaOverlayController) {
+                ReaderAudioService.activeController = null
+                ReaderAudioService.onSkipNextAction = null
+                ReaderAudioService.onSkipPrevAction = null
+                ReaderAudioService.onSeekFractionAction = null
+            }
+        }
         if (::controller.isInitialized) {
             controller.close()
             if (ReaderAudioService.activeController === controller) {
@@ -1054,7 +1089,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun onSpeedCycle() = showSpeedDialog()
             override fun onSpeedChanged(speed: Float) {
                 prefs.speechSpeed = speed
-                if (controller.isPlaying && !controller.isPaused) {
+                if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                    mediaOverlayController.setPlaybackSpeed(speed)
+                } else if (controller.isPlaying && !controller.isPaused) {
                     startPlaybackAt(activeBlockIndex.coerceAtLeast(0))
                 } else if (controller.isPlaying && controller.isPaused) {
                     controller.stop()
@@ -1083,6 +1120,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 controller.setAbLoop(startBlock, endBlock)
             }
             override fun onExportNarration() = openNarrationExportDialog()
+            override fun hasMediaOverlay(): Boolean = currentChapterOverlay != null
+            override fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {
+                setAudioPlaybackMode(mode)
+            }
         })
         frameRoot.addView(audioSheet.overlayRoot, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -1435,14 +1476,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
         controller.stop()
+        if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
         chapterLoadPending = true
         refreshBookScrubberUi()
         val loadGen = chapterLoadGen.incrementAndGet()
         bgExecutor.execute {
             // A malformed or missing legacy package label should not prevent reading its chapter.
             runCatching { db.reconcileTocTitles(b) }
+            var loadedOverlay: com.holos.reader.epub.MediaOverlayDocument? = null
             val (parsedChapter, nextLinear, previousLinear) = try {
                 val parsed = session.borrowZip { z ->
+                    val pkgOverlays = mediaOverlayPackageInfo
+                        ?: com.holos.reader.epub.EpubMediaOverlayParser.parsePackageOverlays(z).also {
+                            mediaOverlayPackageInfo = it
+                        }
+                    loadedOverlay = com.holos.reader.epub.EpubMediaOverlayParser.loadOverlayForSpine(
+                        zip = z,
+                        packageInfo = pkgOverlays,
+                        spineIndex = targetChapter,
+                        spineHref = spineItem.href,
+                    )
                     EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
                 }
                 val next = parsed?.let { db.findNextLinearChapter(b.id, targetChapter, +1) }
@@ -1511,6 +1564,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
                 currentAnchorToBlock = anchorMap
+                currentAnchorRanges = parsedChapter.anchorRanges
+                currentChapterOverlay = loadedOverlay
                 currentChapterAnchors = anchorMap
                 footnoteReturnBlockIndex = null
                 remainingChapterChars = suffixChars
@@ -1638,6 +1693,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIF)
         }
+        val overlay = currentChapterOverlay
+        if (prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && overlay != null) {
+            controller.stop()
+            val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
+            val matchingClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForBlock(
+                doc = overlay,
+                chapter = chapterSnapshot,
+                blockIndex = blockIdx.coerceIn(0, currentBlocks.lastIndex),
+                includeSkippable = !prefs.mediaOverlaySkipNotes,
+            )
+            startMediaOverlayPlayback(
+                clipIndex = matchingClip?.index ?: 0,
+                audioPositionMs = null,
+                skipNotes = prefs.mediaOverlaySkipNotes,
+                requireFocusGrant = true,
+            )
+            return
+        }
+        if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
+        ReaderAudioService.activeController = controller
         val idx = blockIdx.coerceIn(0, currentBlocks.lastIndex)
         activeBlockIndex = idx
         miniPlayerPill.visibility = View.VISIBLE
@@ -1669,6 +1744,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun togglePlayPause() {
+        if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+            if (mediaOverlayController.isPaused) {
+                ReaderAudioService.requestResume(this)
+            } else {
+                mediaOverlayController.pauseIfPlaying()
+            }
+            return
+        }
         if (controller.isPlaying) {
             if (controller.isPaused) {
                 ReaderAudioService.requestResume(this)
@@ -1684,6 +1767,301 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             )
             startPlaybackAt(target)
         }
+    }
+
+    data class MediaOverlayUiSnapshot(
+        val audioMode: com.holos.reader.tts.AudioPlaybackMode,
+        val hasChapterOverlay: Boolean,
+        val chapterIndex: Int,
+        val clipIndex: Int,
+        val clipFragment: String?,
+        val audioPositionMs: Long,
+        val activeBlockIndex: Int,
+        val activeWordStart: Int,
+        val activeWordEnd: Int,
+        val renderedHighlightStart: Int,
+        val renderedHighlightEnd: Int,
+        val renderedHighlightedText: String?,
+        val isPlaying: Boolean,
+        val isPaused: Boolean,
+        val speed: Float,
+        val skipNotes: Boolean,
+        val canReturnFromNote: Boolean,
+        val fallbackCount: Int,
+        val lastFallbackReason: String?,
+    )
+
+    private val mediaOverlayListener = object : com.holos.reader.tts.MediaOverlayPlaybackController.Listener {
+        override fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String) {
+            sessionTracker.setAudioPlaying(isPlaying && !isPaused)
+            val callbackGen = mediaOverlayController.currentSessionGeneration
+            runOnUiThread {
+                if (isFinishing || isDestroyed || mediaOverlayController.currentSessionGeneration != callbackGen) return@runOnUiThread
+                if (!isPlaying) followAudio = true
+                updateFollowAudioChip()
+                miniPlayBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
+                miniPlayBtn.contentDescription = if (isPlaying && !isPaused) tr("Пауза", "Pause") else tr("Відтворити", "Play")
+                if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                    audioSheet.updateState(activeBlockIndex.coerceAtLeast(0), isPlaying, isPaused)
+                }
+                val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
+                val snippet = currentBlocks.getOrNull(activeBlockIndex)?.text?.trim()?.take(90)
+                    ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
+                if (isPlaying) {
+                    ReaderAudioService.refresh(
+                        context = this@ReaderActivity,
+                        title = snippet,
+                        subtitle = "$chapterTitle · Media Overlay",
+                        album = book?.title,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        speed = mediaOverlayController.playbackSpeed,
+                    )
+                } else if (!controller.isPlaying) {
+                    ReaderAudioService.stop(this@ReaderActivity)
+                }
+            }
+        }
+
+        override fun onActiveClipChanged(
+            clip: com.holos.reader.epub.MediaOverlayClip,
+            target: com.holos.reader.epub.ResolvedClipTarget?,
+            chapterPositionMs: Long,
+            totalDurationMs: Long,
+        ) {
+            val callbackGen = mediaOverlayController.currentSessionGeneration
+            runOnUiThread {
+                if (isFinishing || isDestroyed || mediaOverlayController.currentSessionGeneration != callbackGen) return@runOnUiThread
+                wordAnimator?.cancel()
+                wordAnimator = null
+                val prevActive = activeBlockIndex
+                if (target != null && target.blockIndex in currentBlocks.indices) {
+                    activeBlockIndex = target.blockIndex
+                    activeWordStart = target.startOffset
+                    activeWordEnd = target.endOffset
+                    activeWordAlpha = 1.0f
+                    saveProgress(target.blockIndex, com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+                    if (isUiVisible) {
+                        val first = blocksListView.firstVisiblePosition
+                        val last = blocksListView.lastVisiblePosition
+                        val p = UiTheme.readerPalette(prefs)
+                        fun refreshVisibleBlock(idx: Int) {
+                            if (idx !in currentBlocks.indices) return
+                            val child = blocksListView.getChildAt(idx - first) as? HighlightTextView ?: return
+                            val blk = currentBlocks[idx]
+                            if (blk.type == BlockType.IMAGE || blk.type == BlockType.HR) return
+                            applyBlockHighlightToView(child, idx, p)
+                            if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
+                                child.text = buildBlockSpannable(blk, idx, p)
+                            }
+                        }
+                        if (blocksListView.childCount > 0) {
+                            refreshVisibleBlock(prevActive)
+                            refreshVisibleBlock(target.blockIndex)
+                        } else {
+                            blocksAdapter.notifyDataSetChanged()
+                        }
+                        if (scrubberPreview.active == null && followAudio &&
+                            (target.blockIndex < first || target.blockIndex > last)
+                        ) {
+                            blocksListView.setSelectionFromTop(target.blockIndex, blocksListView.height / 3)
+                        }
+                        if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                            audioSheet.updateState(target.blockIndex, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
+                            audioSheet.updateActiveWord(target.startOffset, target.endOffset)
+                        }
+                        updateBookmarkIcon()
+                    }
+                }
+                val snippet = currentBlocks.getOrNull(activeBlockIndex)?.text?.trim()?.take(90)
+                    ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
+                if (mediaOverlayController.isPlaying) {
+                    ReaderAudioService.refresh(
+                        context = this@ReaderActivity,
+                        title = snippet,
+                        subtitle = "$chapterTitle · Media Overlay",
+                        album = book?.title,
+                        positionMs = chapterPositionMs,
+                        durationMs = totalDurationMs,
+                        speed = mediaOverlayController.playbackSpeed,
+                    )
+                }
+            }
+        }
+
+        override fun onMissingAudioFallback(event: com.holos.reader.tts.MediaOverlayFallbackEvent) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                lastOverlayFallback = event
+                if (!event.recoveredBySkipping) {
+                    Toast.makeText(
+                        this@ReaderActivity,
+                        tr(
+                            "Аудіо Media Overlay недоступне; доступний синтез мовлення (TTS).",
+                            "Media Overlay audio unavailable; synthesized TTS remains available.",
+                        ),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+
+        override fun onChapterFinished() {
+            sessionTracker.setAudioPlaying(false)
+            val callbackGen = mediaOverlayController.currentSessionGeneration
+            runOnUiThread {
+                if (isFinishing || isDestroyed || mediaOverlayController.currentSessionGeneration != callbackGen) return@runOnUiThread
+                saveProgress(activeBlockIndex.coerceAtLeast(0), com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE)
+                val nextLinear = nextLinearChapterIndex.takeIf { prefs.autoAdvanceChapter }
+                if (nextLinear != null) {
+                    loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true)
+                } else {
+                    ReaderAudioService.stop(this@ReaderActivity)
+                    miniPlayBtn.setImageResource(R.drawable.ic_play)
+                }
+            }
+        }
+
+        override fun onError(message: String) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(this@ReaderActivity, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun setAudioPlaybackMode(mode: com.holos.reader.tts.AudioPlaybackMode) {
+        prefs.audioPlaybackMode = mode
+        if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY) {
+            controller.stop()
+        } else if (::mediaOverlayController.isInitialized) {
+            mediaOverlayController.stop()
+        }
+    }
+
+    fun currentAudioPlaybackMode(): com.holos.reader.tts.AudioPlaybackMode = prefs.audioPlaybackMode
+
+    fun hasCurrentChapterMediaOverlay(): Boolean = currentChapterOverlay != null
+
+    fun startMediaOverlayPlayback(
+        clipIndex: Int? = null,
+        audioPositionMs: Long? = null,
+        skipNotes: Boolean = prefs.mediaOverlaySkipNotes,
+        requireFocusGrant: Boolean = false,
+        allowSkippableStart: Boolean = false,
+    ): Long {
+        val b = book ?: return 0L
+        val overlay = currentChapterOverlay ?: return 0L
+        controller.stop()
+        prefs.audioPlaybackMode = com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+        prefs.mediaOverlaySkipNotes = skipNotes
+        ReaderAudioService.activeController = mediaOverlayController
+        miniPlayerPill.visibility = View.VISIBLE
+        val resumeState = if (clipIndex == null && audioPositionMs == null) {
+            com.holos.reader.tts.MediaOverlayResumeStore(this).load(b.id)
+                ?.takeIf { it.chapterIndex == chapterIndex }
+        } else null
+        val resolvedClip = clipIndex ?: resumeState?.clipIndex ?: 0
+        val resolvedPosMs = audioPositionMs ?: resumeState?.audioPositionMs
+        val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
+        val gen = mediaOverlayController.startOverlay(
+            bookId = b.id,
+            epubFile = db.getBookFile(b),
+            doc = overlay,
+            chapter = chapterSnapshot,
+            startClipIndex = resolvedClip,
+            initialAudioPositionMs = resolvedPosMs,
+            speed = prefs.speechSpeed,
+            skipNotes = skipNotes,
+            requireFocusGrant = requireFocusGrant,
+            allowSkippableStart = allowSkippableStart,
+        )
+        if (gen > 0L) {
+            val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
+            val snippet = currentBlocks.getOrNull(activeBlockIndex.coerceAtLeast(0))?.text?.trim()?.take(90)
+                ?.ifBlank { b.title } ?: b.title
+            ReaderAudioService.start(
+                context = this,
+                title = snippet,
+                subtitle = "$chapterTitle · Media Overlay",
+                bookId = b.id,
+                album = b.title,
+                positionMs = posMs,
+                durationMs = durMs,
+                speed = prefs.speechSpeed,
+                sessionGen = if (requireFocusGrant) gen else 0L,
+            )
+        }
+        return gen
+    }
+
+    fun seekMediaOverlayToPositionMs(chapterPositionMs: Long): Boolean =
+        ::mediaOverlayController.isInitialized && mediaOverlayController.seekToChapterPositionMs(chapterPositionMs)
+
+    fun seekMediaOverlayToClip(clipIndex: Int, audioPositionMs: Long? = null): Boolean =
+        ::mediaOverlayController.isInitialized && mediaOverlayController.seekToClip(clipIndex, audioPositionMs)
+
+    fun jumpToMediaOverlayNote(fragmentId: String): Boolean {
+        val overlay = currentChapterOverlay ?: return false
+        val noteClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForFragment(overlay, fragmentId) ?: return false
+        return ::mediaOverlayController.isInitialized && mediaOverlayController.jumpToNoteClip(noteClip.index)
+    }
+
+    fun returnFromMediaOverlayNote(): Boolean =
+        ::mediaOverlayController.isInitialized && mediaOverlayController.returnFromNoteClip()
+
+    fun escapeMediaOverlayStructure(): Boolean =
+        ::mediaOverlayController.isInitialized && mediaOverlayController.escapeCurrentStructure()
+
+    fun setMediaOverlaySpeed(speed: Float) {
+        prefs.speechSpeed = speed
+        if (::mediaOverlayController.isInitialized) {
+            mediaOverlayController.setPlaybackSpeed(speed)
+        }
+    }
+
+    fun pauseMediaOverlay() {
+        if (::mediaOverlayController.isInitialized) mediaOverlayController.pauseIfPlaying()
+    }
+
+    fun resumeMediaOverlay(): Boolean =
+        ::mediaOverlayController.isInitialized && mediaOverlayController.resumeIfPaused()
+
+    fun mediaOverlayDiagnosticsSnapshot(): MediaOverlayUiSnapshot {
+        val first = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition else 0
+        val child = if (::blocksListView.isInitialized && activeBlockIndex >= 0) {
+            blocksListView.getChildAt(activeBlockIndex - first) as? HighlightTextView
+        } else null
+        val renderedRange = child?.currentWordHighlightRange()
+        val renderedText = if (renderedRange != null) {
+            val txt = child.text?.toString().orEmpty()
+            if (renderedRange.first in txt.indices && renderedRange.last in txt.indices) {
+                txt.substring(renderedRange.first, renderedRange.last + 1)
+            } else null
+        } else null
+        val mo = if (::mediaOverlayController.isInitialized) mediaOverlayController else null
+        val fallbacks = mo?.recordedFallbacks.orEmpty()
+        return MediaOverlayUiSnapshot(
+            audioMode = prefs.audioPlaybackMode,
+            hasChapterOverlay = currentChapterOverlay != null,
+            chapterIndex = chapterIndex,
+            clipIndex = mo?.currentClipIndex ?: -1,
+            clipFragment = mo?.currentClip?.textFragment,
+            audioPositionMs = mo?.currentAudioPositionMs() ?: 0L,
+            activeBlockIndex = activeBlockIndex,
+            activeWordStart = activeWordStart,
+            activeWordEnd = activeWordEnd,
+            renderedHighlightStart = renderedRange?.first ?: -1,
+            renderedHighlightEnd = renderedRange?.let { it.last + 1 } ?: -1,
+            renderedHighlightedText = renderedText,
+            isPlaying = mo?.isPlaying == true,
+            isPaused = mo?.isPaused == true,
+            speed = mo?.playbackSpeed ?: prefs.speechSpeed,
+            skipNotes = mo?.isSkipNotesEnabled ?: prefs.mediaOverlaySkipNotes,
+            canReturnFromNote = mo?.canReturnFromNote == true,
+            fallbackCount = fallbacks.size,
+            lastFallbackReason = lastOverlayFallback?.reason ?: fallbacks.lastOrNull()?.reason,
+        )
     }
 
     private fun jumpBlock(delta: Int) {
