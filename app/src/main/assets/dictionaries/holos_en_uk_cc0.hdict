@@ -1,0 +1,16 @@
+# id: holos-en-uk-cc0-starter
+# name: Holos Offline English-Ukrainian Dictionary (CC0 Starter)
+# source_lang: en
+# target_lang: uk
+# license: CC0 1.0 Universal (Public Domain Dedication)
+# attribution: HolosReader Built-in Offline Bilingual Fixture
+# version: 1.0.0
+# format: lemma\tstressed\tpos\tdefinition_src\ttranslation_target\texample
+shadow	shadow	noun	A dark area or shape produced by a body coming between rays of light and a surface.	тінь; силует	A shadow moved across the courtyard.
+castle	castle	noun	A large fortified building or group of buildings from the medieval period.	за́мок; фортеця	The stone castle overlooked the valley.
+chronicle	chronicle	noun	A factual written account of important or historical events in the order of their occurrence.	літо́пис; хроніка	The old chronicle named the first commander.
+journey	journey	noun	An act of travelling from one place to another.	по́дорож; мандрівка	Their winter journey lasted three months.
+oath	oath	noun	A solemn promise, often invoking a divine witness, regarding one's future action or behaviour.	кля́тва; присяга	She swore an oath to guard the archive.
+book	book	noun	A written or printed work consisting of pages glued or sewn together along one side.	кни́га; кни́жка	He opened the worn book to chapter three.
+read	read	verb	To look at and comprehend the meaning of written or printed matter.	чита́ти	They read aloud by lantern light.
+watchman	watchman	noun	A person employed to look after an empty building or guard a gate, especially at night.	вартови́й; сторож	The watchman raised his lantern at the gate.

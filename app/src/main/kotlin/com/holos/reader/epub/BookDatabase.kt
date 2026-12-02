@@ -128,6 +128,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         BookSearchIndex.createTables(db)
         AnnotationStore.createTables(db)
         LibraryOrganizationStore.createTables(db)
+        com.holos.reader.dictionary.VocabularyStore.createTables(db)
+        com.holos.reader.glossary.GlossaryStore.createTables(db)
     }
 
     private fun existingColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -228,6 +230,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 13) {
             // Purely additive tables (collections, book_collections, book_user_metadata, saved_views)
             LibraryOrganizationStore.createTables(db)
+        }
+        if (oldVersion < 14) {
+            // Purely additive tables (vocabulary_entries, glossary_entries, glossary_facts) (#194, #198)
+            com.holos.reader.dictionary.VocabularyStore.createTables(db)
+            com.holos.reader.glossary.GlossaryStore.createTables(db)
         }
     }
 
@@ -1589,6 +1596,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     BookSearchIndex.clearBookRows(db, id)
                     AnnotationStore.clearForBook(db, id)
                     LibraryOrganizationStore.clearForBook(db, id)
+                    com.holos.reader.dictionary.VocabularyStore.clearForBook(db, id)
+                    com.holos.reader.glossary.GlossaryStore.clearForBook(db, id)
                     db.delete("toc", "book_id=?", arrayOf(id))
                     db.delete("spine", "book_id=?", arrayOf(id))
                     db.delete("books", "id=?", arrayOf(id))
@@ -1616,6 +1625,43 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun deleteAnnotation(id: Long) = AnnotationStore.delete(writableDatabase, id)
     fun listAnnotations(bookId: String): List<BookAnnotation> = AnnotationStore.listForBook(readableDatabase, bookId)
     fun listChapterAnnotations(bookId: String, spineIndex: Int): List<BookAnnotation> = AnnotationStore.listForChapter(readableDatabase, bookId, spineIndex)
+
+    // --- Offline Vocabulary (#194) ---
+
+    fun saveVocabularyEntry(entry: com.holos.reader.dictionary.VocabularyEntry): Long =
+        com.holos.reader.dictionary.VocabularyStore.saveOrUpdate(writableDatabase, entry)
+
+    fun listVocabularyForBook(bookId: String): List<com.holos.reader.dictionary.VocabularyEntry> =
+        com.holos.reader.dictionary.VocabularyStore.listForBook(readableDatabase, bookId)
+
+    fun listAllVocabulary(): List<com.holos.reader.dictionary.VocabularyEntry> =
+        com.holos.reader.dictionary.VocabularyStore.listAll(readableDatabase)
+
+    fun markVocabularyReviewed(id: Long, mastered: Boolean? = null) =
+        com.holos.reader.dictionary.VocabularyStore.markReviewed(writableDatabase, id, mastered)
+
+    fun deleteVocabularyEntry(id: Long) =
+        com.holos.reader.dictionary.VocabularyStore.delete(writableDatabase, id)
+
+    // --- Spoiler-Aware Per-Edition Glossary (#198) ---
+
+    fun addGlossaryEntry(entry: com.holos.reader.glossary.GlossaryEntry): Long =
+        com.holos.reader.glossary.GlossaryStore.insertEntry(writableDatabase, entry)
+
+    fun updateGlossaryAliases(entryId: Long, aliases: List<String>) =
+        com.holos.reader.glossary.GlossaryStore.updateAliases(writableDatabase, entryId, aliases)
+
+    fun addGlossaryFact(fact: com.holos.reader.glossary.GlossaryFact): Long =
+        com.holos.reader.glossary.GlossaryStore.insertFact(writableDatabase, fact)
+
+    fun deleteGlossaryEntry(entryId: Long) =
+        com.holos.reader.glossary.GlossaryStore.deleteEntry(writableDatabase, entryId)
+
+    fun listGlossaryEntries(bookId: String, editionKey: String): List<com.holos.reader.glossary.GlossaryEntry> =
+        com.holos.reader.glossary.GlossaryStore.listEntriesForEdition(readableDatabase, bookId, editionKey)
+
+    fun listGlossaryFacts(bookId: String, editionKey: String): Map<Long, List<com.holos.reader.glossary.GlossaryFact>> =
+        com.holos.reader.glossary.GlossaryStore.listFactsForEdition(readableDatabase, bookId, editionKey)
 
     // --- Collections, Series, User Metadata & Saved Views (#191) ---
 
@@ -1699,7 +1745,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 13
+        private const val DB_VERSION = 14
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
