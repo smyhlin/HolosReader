@@ -430,4 +430,146 @@ object ReaderAccessibilitySemantics {
         }
         return out
     }
+
+    sealed class TableGridSlot {
+        data class Cell(val cell: TableCellMetadata) : TableGridSlot()
+        data class RowSpanSpacer(val colIndex: Int, val colSpan: Int) : TableGridSlot()
+    }
+
+    /**
+     * Converts a [BlockType.TABLE_ROW]'s sparse [TableCellMetadata] list into an ordered list of
+     * visual grid slots, inserting [TableGridSlot.RowSpanSpacer] placeholders for columns occupied
+     * by a preceding row's `rowspan > 1` so subsequent rows stay vertically aligned in the 2D grid.
+     */
+    fun buildTableGridSlots(block: ReaderBlock): List<TableGridSlot> {
+        if (block.type != BlockType.TABLE_ROW || block.tableCells.isEmpty()) return emptyList()
+        val sorted = block.tableCells.sortedBy { it.colIndex }
+        val totalCols = block.tableColumnCount.coerceAtLeast(
+            sorted.maxOfOrNull { it.colIndex + it.colSpan.coerceAtLeast(1) } ?: 0,
+        )
+        val out = ArrayList<TableGridSlot>(sorted.size + 2)
+        var cursor = 0
+        for (cell in sorted) {
+            val col = cell.colIndex.coerceAtLeast(cursor)
+            if (col > cursor) {
+                out.add(TableGridSlot.RowSpanSpacer(colIndex = cursor, colSpan = col - cursor))
+            }
+            val span = cell.colSpan.coerceAtLeast(1)
+            out.add(TableGridSlot.Cell(cell))
+            cursor = col + span
+        }
+        if (cursor < totalCols) {
+            out.add(TableGridSlot.RowSpanSpacer(colIndex = cursor, colSpan = totalCols - cursor))
+        }
+        return out
+    }
+
+    /**
+     * Computes consistent per-column widths (in dp) across all contiguous rows of the table
+     * containing [tableRowPosition], scaling with [fontSizeSp] and [fontScale] so wide tables
+     * and 200% font scale scroll horizontally in 2D without clipping cell text or illustrations.
+     */
+    fun computeTableColumnWidthsDp(
+        blocks: List<ReaderBlock>,
+        tableRowPosition: Int,
+        fontSizeSp: Float,
+        fontScale: Float = 1f,
+    ): IntArray {
+        val anchor = blocks.getOrNull(tableRowPosition) ?: return IntArray(0)
+        if (anchor.type != BlockType.TABLE_ROW) return IntArray(0)
+
+        var start = tableRowPosition
+        while (start > 0) {
+            val prev = blocks[start - 1]
+            if (prev.type == BlockType.TABLE_ROW) {
+                if (blocks[start].tableRowIndex == 0 && prev.tableRowIndex >= 0) break
+                start--
+            } else if (prev.type == BlockType.IMAGE && start >= 2 && blocks[start - 2].type == BlockType.TABLE_ROW) {
+                start--
+            } else {
+                break
+            }
+        }
+        var end = tableRowPosition
+        while (end < blocks.lastIndex) {
+            val next = blocks[end + 1]
+            if (next.type == BlockType.TABLE_ROW) {
+                if (next.tableRowIndex == 0) break
+                end++
+            } else if (next.type == BlockType.IMAGE && end + 2 < blocks.size && blocks[end + 2].type == BlockType.TABLE_ROW && blocks[end + 2].tableRowIndex != 0) {
+                end++
+            } else {
+                break
+            }
+        }
+
+        val rows = (start..end).mapNotNull { idx -> blocks[idx].takeIf { it.type == BlockType.TABLE_ROW } }
+        val colCount = rows.maxOfOrNull { row ->
+            maxOf(row.tableColumnCount, row.tableCells.maxOfOrNull { it.colIndex + it.colSpan.coerceAtLeast(1) } ?: 0)
+        }?.coerceAtLeast(1) ?: 1
+
+        val scale = ((fontSizeSp / 16f) * fontScale.coerceIn(0.85f, 2.5f)).coerceIn(0.85f, 3.0f)
+        val minColDp = (84f * scale).toInt().coerceIn(76, 180)
+        val maxColDp = (220f * scale).toInt().coerceIn(180, 320)
+        val imgMinColDp = (108f * scale).toInt().coerceIn(96, 200)
+        val widths = IntArray(colCount) { minColDp }
+
+        for (row in rows) {
+            for (cell in row.tableCells) {
+                val span = cell.colSpan.coerceAtLeast(1)
+                val colStart = cell.colIndex.coerceIn(0, colCount - 1)
+                val longestLine = cell.text.split('\n').maxOfOrNull { it.length } ?: 0
+                val textNeedDp = ((longestLine * 7.8f + 24f) * scale).toInt()
+                val cellNeedDp = maxOf(
+                    if (cell.hasImage) imgMinColDp else minColDp,
+                    textNeedDp,
+                ).coerceAtMost(maxColDp * span)
+                val perColNeed = (cellNeedDp + span - 1) / span
+                for (c in colStart until (colStart + span).coerceAtMost(colCount)) {
+                    if (perColNeed > widths[c]) {
+                        widths[c] = perColNeed.coerceAtMost(maxColDp)
+                    }
+                }
+            }
+        }
+        return widths
+    }
+
+    /** TalkBack-friendly description for an individual cell inside a 2D table grid. */
+    fun tableCellContentDescription(
+        cell: TableCellMetadata,
+        rowCount: Int,
+        columnCount: Int,
+        en: Boolean = false,
+    ): String {
+        val parts = ArrayList<String>(4)
+        val rowPos = cell.rowIndex + 1
+        val colPos = cell.colIndex + 1
+        if (cell.isHeader) {
+            parts.add(if (en) "Header" else "Заголовок")
+        }
+        parts.add(
+            if (en) "Row $rowPos of $rowCount, column $colPos of $columnCount"
+            else "Рядок $rowPos із $rowCount, стовпець $colPos із $columnCount",
+        )
+        if (cell.colSpan > 1) {
+            parts.add(if (en) "spans ${cell.colSpan} columns" else "об'єднує ${cell.colSpan} стовпці")
+        }
+        if (cell.rowSpan > 1) {
+            parts.add(if (en) "spans ${cell.rowSpan} rows" else "об'єднує ${cell.rowSpan} рядки")
+        }
+        if (cell.text.isNotBlank()) {
+            parts.add(cell.text.trim())
+        }
+        if (cell.hasImage && !cell.isDecorativeImage) {
+            val alt = cell.imageAlt?.trim().orEmpty()
+            parts.add(
+                when {
+                    alt.isNotEmpty() -> if (en) "Illustration: $alt" else "Ілюстрація: $alt"
+                    else -> if (en) "Illustration" else "Ілюстрація"
+                },
+            )
+        }
+        return parts.joinToString(". ")
+    }
 }

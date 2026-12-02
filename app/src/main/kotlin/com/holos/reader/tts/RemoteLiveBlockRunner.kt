@@ -28,10 +28,15 @@ internal object RemoteLiveBlockRunner {
         onBlockComplete: (blockIndex: Int, speechFrames: Long, pause: FloatArray) -> Unit,
         onChapterEnd: () -> Unit,
     ) {
+        val allowedSpokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet().apply {
+            if (blocks.getOrNull(startIdx)?.type == com.holos.reader.epub.BlockType.FOOTNOTE) {
+                add(startIdx)
+            }
+        }
         var i = startIdx
         while (i < blocks.size && isCurrent(generation)) {
             val block = blocks[i]
-            if (block.isSpeakable) {
+            if (i in allowedSpokenIds) {
                 var speechFrames = 0L
                 var pauseMs = 260
                 fun feed(pcm: FloatArray) {

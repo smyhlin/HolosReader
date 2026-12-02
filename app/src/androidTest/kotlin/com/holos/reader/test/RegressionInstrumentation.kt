@@ -325,6 +325,9 @@ class RegressionInstrumentation : Instrumentation() {
             XhtmlTypographyRtlInstrumentedTests::class.java.name,
             "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
         ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability(this) } + Case(
             FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
             "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
         ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
