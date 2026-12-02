@@ -68,6 +68,8 @@ object HolosEngineHolder {
 
     @Volatile
     private var engine: HolosTtsEngine? = null
+
+    internal fun hasLoadedEngineForTest(): Boolean = engine != null
     @Volatile
     private var loadedRequestedModel: TtsModelId? = null
     @Volatile

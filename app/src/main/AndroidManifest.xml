@@ -86,6 +86,11 @@
             android:launchMode="singleTop" />
 
         <activity
+            android:name=".ui.LocalAudiobookActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:launchMode="singleTop" />
+
+        <activity
             android:name=".ui.StressEditorActivity"
             android:exported="false"
             android:label="@string/title_stress_editor" />

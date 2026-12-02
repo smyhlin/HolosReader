@@ -62,7 +62,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - Supports real pre-rendered offline chapter WAV playback (zero ONNX CPU usage) with `.idx` sync.
  * - Supports true A–B block loop ([setAbLoop] / [clearAbLoop]).
  */
-class TtsPlaybackController(context: Context) : AutoCloseable {
+class TtsPlaybackController(context: Context) : AutoCloseable, MediaPlaybackController {
 
     interface Listener {
         fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String)
@@ -157,8 +157,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     @Volatile
     private var currentTrack: AudioTrack? = null
 
-    val isPlaying: Boolean get() = playingFlag.get()
-    val isPaused: Boolean get() = pausedFlag.get()
+    override val isPlaying: Boolean get() = playingFlag.get()
+    override val isPaused: Boolean get() = pausedFlag.get()
     val currentBlockIndex: Int get() = activeBlock.get()
     internal val consumedFrames: Long get() = playedSamplesAtomic.get()
     internal val producedFrames: Long get() = producedSamplesAtomic.get()
@@ -192,11 +192,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     internal val focusGate = PlaybackFocusGate()
     val currentSessionGeneration: Long get() = sessionGen.get()
 
-    fun onAudioFocusGranted(generation: Long) {
+    override fun onAudioFocusGranted(generation: Long) {
         focusGate.onFocusGranted(generation)
     }
 
-    fun onAudioFocusDenied(generation: Long) {
+    override fun onAudioFocusDenied(generation: Long) {
         if (focusGate.onFocusDenied(generation) && sessionGen.get() == generation) {
             activeCancel?.set(true)
             activeRemote?.disconnect()
@@ -1714,12 +1714,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         return isCurrent(gen, sessionCancel)
     }
 
-    fun resumeIfPaused(): Boolean {
+    override fun resumeIfPaused(): Boolean {
         if (!playingFlag.get() || !pausedFlag.get()) return false
         return !togglePause()
     }
 
-    fun togglePause(immediate: Boolean = false): Boolean {
+    override fun togglePause(immediate: Boolean): Boolean {
         if (!playingFlag.get()) return false
         val nowPaused = !pausedFlag.get()
         if (!nowPaused) internalPreviewAudio.bookPlaybackRequested()
@@ -1762,7 +1762,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
         return nowPaused
     }
 
-    fun pauseIfPlaying(immediate: Boolean = false) {
+    override fun pauseIfPlaying(immediate: Boolean) {
         if (!playingFlag.get()) return
         if (!pausedFlag.get()) {
             togglePause(immediate)
@@ -1781,7 +1781,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable {
     }
 
     /** Non-blocking stop: signals cancellation and interrupts worker threads without stalling the UI thread. */
-    fun stop() {
+    override fun stop() {
         val prevGen = sessionGen.get()
         sessionGen.incrementAndGet()
         focusGate.cancel(prevGen)
