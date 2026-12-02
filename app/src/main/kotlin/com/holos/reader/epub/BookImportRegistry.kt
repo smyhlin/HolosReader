@@ -22,6 +22,9 @@ object BookImportRegistry {
         MARKDOWN,
         HTML,
         RTF,
+        M4B,
+        MP3,
+        AUDIOBOOK_ZIP,
     }
 
     data class PreparedImport(
@@ -53,6 +56,13 @@ object BookImportRegistry {
         "application/x-cbz",
         "application/zip",
         "application/x-zip-compressed",
+        "audio/mp4",
+        "audio/x-m4b",
+        "audio/m4b",
+        "audio/mpeg",
+        "audio/mp3",
+        "application/audiobook+zip",
+        "application/lpf+zip",
         "application/octet-stream",
     )
 
@@ -74,7 +84,12 @@ object BookImportRegistry {
             lower.endsWith(".html") ||
             lower.endsWith(".htm") ||
             lower.endsWith(".xhtml") ||
-            lower.endsWith(".rtf")
+            lower.endsWith(".rtf") ||
+            lower.endsWith(".m4b") ||
+            lower.endsWith(".m4a") ||
+            lower.endsWith(".mp3") ||
+            lower.endsWith(".audiobook") ||
+            lower.endsWith(".lpf")
         ) {
             return true
         }
@@ -92,7 +107,14 @@ object BookImportRegistry {
             mime == "application/xhtml+xml" ||
             mime == "application/rtf" ||
             mime == "text/rtf" ||
-            mime == "text/richtext"
+            mime == "text/richtext" ||
+            mime == "audio/mp4" ||
+            mime == "audio/x-m4b" ||
+            mime == "audio/m4b" ||
+            mime == "audio/mpeg" ||
+            mime == "audio/mp3" ||
+            mime == "application/audiobook+zip" ||
+            mime == "application/lpf+zip"
     }
 
     fun stripKnownExtension(displayName: String?): String? {
@@ -111,6 +133,11 @@ object BookImportRegistry {
             lower.endsWith(".html") -> displayName.dropLast(5)
             lower.endsWith(".htm") -> displayName.dropLast(4)
             lower.endsWith(".rtf") -> displayName.dropLast(4)
+            lower.endsWith(".m4b") -> displayName.dropLast(4)
+            lower.endsWith(".m4a") -> displayName.dropLast(4)
+            lower.endsWith(".mp3") -> displayName.dropLast(4)
+            lower.endsWith(".audiobook") -> displayName.dropLast(10)
+            lower.endsWith(".lpf") -> displayName.dropLast(4)
             lower.endsWith(".zip") -> displayName.dropLast(4)
             else -> displayName
         }
@@ -246,6 +273,54 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
+            Format.M4B -> {
+                val packaged = com.holos.reader.audiobook.LocalAudiobookImporter.packageM4bToEpub(
+                    sourceFile = stagedRawFile,
+                    sourceSha256 = rawSha256,
+                    displayName = displayName,
+                    outputEpubFile = packagedEpubTarget,
+                )
+                PreparedImport(
+                    format = Format.M4B,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = packaged.manifest.title,
+                    ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
+                )
+            }
+            Format.MP3 -> {
+                val packaged = com.holos.reader.audiobook.LocalAudiobookImporter.packageMp3ToEpub(
+                    sourceFile = stagedRawFile,
+                    sourceSha256 = rawSha256,
+                    displayName = displayName,
+                    outputEpubFile = packagedEpubTarget,
+                )
+                PreparedImport(
+                    format = Format.MP3,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = packaged.manifest.title,
+                    ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
+                )
+            }
+            Format.AUDIOBOOK_ZIP -> {
+                val packaged = com.holos.reader.audiobook.LocalAudiobookImporter.packageZipAudiobookToEpub(
+                    sourceZipFile = stagedRawFile,
+                    sourceSha256 = rawSha256,
+                    displayName = displayName,
+                    outputEpubFile = packagedEpubTarget,
+                )
+                PreparedImport(
+                    format = Format.AUDIOBOOK_ZIP,
+                    epubFile = packagedEpubTarget,
+                    contentSha256 = packaged.sourceSha256,
+                    displayTitleFallback = packaged.manifest.title,
+                    ownsEpubFile = true,
+                    sourceSha256 = packaged.sourceSha256,
+                )
+            }
         }
     }
 
@@ -267,10 +342,20 @@ object BookImportRegistry {
             if (lowerName.endsWith(".cbz") || CbzComicImporter.looksLikeCbzZip(file)) {
                 return Format.CBZ
             }
+            if (lowerName.endsWith(".audiobook") || lowerName.endsWith(".lpf") ||
+                com.holos.reader.audiobook.LocalAudiobookImporter.looksLikeAudiobookZip(file)
+            ) {
+                return Format.AUDIOBOOK_ZIP
+            }
             // Non-EPUB ZIP archive -> route to bounded FB2.ZIP inspector
             return Format.FB2_ZIP
         }
 
+        if (com.holos.reader.audiobook.LocalAudiobookImporter.looksLikeMp4Audio(header)) return Format.M4B
+        if (com.holos.reader.audiobook.Mp3Id3Metadata.looksLikeMp3(header)) return Format.MP3
+        val audioExtLower = displayName?.lowercase(Locale.ROOT).orEmpty()
+        if (audioExtLower.endsWith(".m4b") || audioExtLower.endsWith(".m4a")) return Format.M4B
+        if (audioExtLower.endsWith(".mp3")) return Format.MP3
         if (looksLikeFb2Xml(header)) return Format.FB2
         val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
         if (lowerName.endsWith(".rtf")) return Format.RTF

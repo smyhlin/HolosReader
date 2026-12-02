@@ -50,6 +50,9 @@ object Mp4M4bMetadata {
         val encoder: String?,
         val chapters: List<ChapterMark>,
         val freeformTags: Map<String, String>,
+        val durationMs: Long? = null,
+        val coverArtBytes: ByteArray? = null,
+        val coverArtMimeType: String? = null,
     )
 
     private data class TopBox(
@@ -161,10 +164,15 @@ object Mp4M4bMetadata {
         var album: String? = null
         var comment: String? = null
         var encoder: String? = null
+        var durationMs: Long? = null
+        var coverArtBytes: ByteArray? = null
+        var coverArtMimeType: String? = null
         val freeform = LinkedHashMap<String, String>()
 
         forEachChildBox(moovBytes, moov.headerSize, moovBytes.size) { type, payloadStart, payloadEnd ->
-            if (type == "udta") {
+            if (type == "mvhd") {
+                durationMs = parseMvhdDurationMs(moovBytes, payloadStart, payloadEnd)
+            } else if (type == "udta") {
                 forEachChildBox(moovBytes, payloadStart, payloadEnd) { uType, uStart, uEnd ->
                     if (uType == "chpl") {
                         parseChpl(moovBytes, uStart, uEnd, chapters)
@@ -172,7 +180,7 @@ object Mp4M4bMetadata {
                         // meta is a FullBox: 4 bytes version+flags, then children (hdlr, ilst)
                         forEachChildBox(moovBytes, uStart + 4, uEnd) { mType, mStart, mEnd ->
                             if (mType == "ilst") {
-                                parseIlst(moovBytes, mStart, mEnd, freeform) { atomType, value ->
+                                parseIlst(moovBytes, mStart, mEnd, freeform, { mime, bytes -> if (coverArtBytes == null) { coverArtMimeType = mime; coverArtBytes = bytes } }) { atomType, value ->
                                     when (atomType) {
                                         "\u00A9nam" -> title = value
                                         "\u00A9ART" -> artist = value
@@ -197,6 +205,9 @@ object Mp4M4bMetadata {
             encoder = encoder,
             chapters = chapters,
             freeformTags = freeform,
+            durationMs = durationMs,
+            coverArtBytes = coverArtBytes,
+            coverArtMimeType = coverArtMimeType,
         )
     }
 
@@ -434,11 +445,27 @@ object Mp4M4bMetadata {
         }
     }
 
+    private fun parseMvhdDurationMs(data: ByteArray, start: Int, end: Int): Long? {
+        if (end - start < 20) return null
+        val version = data[start].toInt() and 0xFF
+        return if (version == 1) {
+            if (end - start < 32) return null
+            val timescale = readUInt32(data, start + 20)
+            val duration = ByteBuffer.wrap(data, start + 24, 8).order(ByteOrder.BIG_ENDIAN).long
+            if (timescale > 0L && duration >= 0L) (duration * 1000L) / timescale else null
+        } else {
+            val timescale = readUInt32(data, start + 12)
+            val duration = readUInt32(data, start + 16)
+            if (timescale > 0L) (duration * 1000L) / timescale else null
+        }
+    }
+
     private fun parseIlst(
         data: ByteArray,
         start: Int,
         end: Int,
         freeform: MutableMap<String, String>,
+        onCover: (mimeType: String, bytes: ByteArray) -> Unit = { _, _ -> },
         onStandard: (atomType: String, value: String) -> Unit,
     ) {
         forEachChildBox(data, start, end) { atomType, aStart, aEnd ->
@@ -454,6 +481,15 @@ object Mp4M4bMetadata {
                 val k = name
                 val v = value
                 if (k != null && v != null) freeform[k] = v
+            } else if (atomType == "covr") {
+                forEachChildBox(data, aStart, aEnd) { subType, sStart, sEnd ->
+                    if (subType == "data" && sEnd - sStart > 8) {
+                        val typeIndicator = readUInt32(data, sStart).toInt()
+                        val mime = if (typeIndicator == 14) "image/png" else "image/jpeg"
+                        val len = sEnd - (sStart + 8)
+                        if (len in 1..(8 * 1024 * 1024)) onCover(mime, data.copyOfRange(sStart + 8, sEnd))
+                    }
+                }
             } else {
                 forEachChildBox(data, aStart, aEnd) { subType, sStart, sEnd ->
                     if (subType == "data" && sEnd - sStart >= 8) {

@@ -17,6 +17,7 @@ import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
+import com.holos.reader.audiobook.LocalAudiobookInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
 import com.holos.reader.ui.CbzComicInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
@@ -167,7 +168,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "oldServer404SidecarFallsBackCleanlyOnDevice",
-        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) }
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
+            "exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume",
+        ) { LocalAudiobookInstrumentedTests.exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume(this) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
+            "syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap",
+        ) { LocalAudiobookInstrumentedTests.syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap(this) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
