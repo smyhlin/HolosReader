@@ -44,7 +44,11 @@ internal object TtsDiagnostics {
         Log.i(TAG, "v=1 event=reader_save stage=$stage outcome=$outcome problem=$problem api=$api http_status=$status blocks=$blocks limit=$limit job_failure=$jobFailure")
     }
 
-    fun now(): Long = SystemClock.elapsedRealtimeNanos()
+    fun now(): Long = try {
+        SystemClock.elapsedRealtimeNanos()
+    } catch (_: RuntimeException) {
+        System.nanoTime()
+    }
 
     fun newTraceId(): String {
         val bytes = ByteArray(8)
