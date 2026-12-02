@@ -380,6 +380,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var readingRulerOverlay: ReadingRulerOverlayView
     private lateinit var readingRulerHandle: ReadingRulerHandleView
     private lateinit var chapterPullAreaView: FrameLayout
+    internal lateinit var fixedLayoutController: FixedLayoutReaderController
     private lateinit var scrubberPreviewList: ListView
     private lateinit var scrubberPreviewStatus: TextView
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
@@ -506,6 +507,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 epubSpine = navMeta.spine
                 if (::tocSheet.isInitialized) {
                     tocSheet.updatePublicationNavigation(epubPageList, epubLandmarks, epubSpine)
+                }
+                if (::fixedLayoutController.isInitialized) {
+                    fixedLayoutController.onMetadataLoaded(navMeta)
                 }
                 if (contentCommitted) {
                     updatePageFooter(viewportBlockIndex, blocksListView.childCount.coerceAtLeast(1))
@@ -659,6 +663,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             outState.putIntArray(STATE_NAV_BACK_BLOCKS, backSnap.map { it.second }.toIntArray())
         }
         outState.putBoolean(STATE_SHOW_RETURN_CHIP, showReturnNavChip)
+    }
+
+    internal fun jumpToChapterForTesting(index: Int) {
+        loadChapter(index, scrollToBlock = 0, autoPlay = false)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::fixedLayoutController.isInitialized) {
+            fixedLayoutController.onConfigurationChanged(newConfig)
+        }
     }
 
     override fun onDestroy() {
@@ -961,10 +976,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 stepReadingRulerByLines(delta)
             }
         }
+        fixedLayoutController = FixedLayoutReaderController(
+            context = this,
+            reflowHostView = chapterPullLayout,
+            bgExecutor = bgExecutor,
+            runOnUi = { r -> runOnUiThread { if (!isFinishing && !isDestroyed) r.run() } },
+            onNavigateToChapter = { target -> loadChapter(target, scrollToBlock = 0, autoPlay = false) },
+            onToggleChrome = { toggleChromeVisibility() },
+        ).apply { bindSession(epubSession) }
         val chapterPullArea = FrameLayout(this).apply {
             addView(readerBgImageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(fixedLayoutController.pageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -1586,6 +1610,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     blocksListView.setSelectionFromTop(resolvedBlock, -blocksListView.paddingTop)
                 }
                 blocksListView.post { suppressViewportScroll = false }
+                if (::fixedLayoutController.isInitialized) {
+                    fixedLayoutController.onChapterCommitted(chapterIndex, epubMeta)
+                }
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 updateBookmarkIcon()

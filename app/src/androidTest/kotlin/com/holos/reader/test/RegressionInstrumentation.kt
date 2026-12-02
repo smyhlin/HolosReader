@@ -19,6 +19,7 @@ import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
 import com.holos.reader.ui.CbzComicInstrumentedTests
+import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
@@ -246,7 +247,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(
             MixedLanguageRoutingInstrumentedTests::class.java.name,
             "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
-        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "evaluatesNativePdfRendererOnDevice",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.evaluatesNativePdfRendererOnDevice(this) }
         val cases = if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)

@@ -68,6 +68,7 @@ data class SpineItem(
     val href: String,
     val mediaType: String,
     val linear: Boolean = true,
+    val renditionOverride: SpineRenditionOverride = SpineRenditionOverride(),
 )
 
 data class PrintPageEntry(
@@ -231,6 +232,7 @@ data class ParsedEpubMeta(
     val seriesIndex: Double? = null,
     val diagnostics: PackageDiagnostics = PackageDiagnostics(),
     val accessibility: PublicationAccessibilityMetadata = PublicationAccessibilityMetadata(),
+    val rendition: RenditionMetadata = RenditionMetadata(),
 )
 
 data class ParsedChapter(
