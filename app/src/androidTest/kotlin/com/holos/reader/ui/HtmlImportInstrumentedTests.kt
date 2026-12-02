@@ -5,8 +5,10 @@ import android.app.Instrumentation
 import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ListView
@@ -34,8 +36,10 @@ import java.util.zip.ZipFile
  */
 object HtmlImportInstrumentedTests {
 
+    private const val TAG = "HtmlImportTest"
     private const val STAGED_BOOK_ID_FILE = "b06_html_e2e_book_id.txt"
     private const val UNIQUE_SEARCH_MARKER = "карпатський кришталевий перевал"
+    private const val HIDDEN_AD_TEXT = "HIDDEN AD BANNER"
 
     private val tinyPngBytes: ByteArray = Base64.decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -67,16 +71,88 @@ object HtmlImportInstrumentedTests {
         error("Timed out after ${timeoutMs}ms waiting for HTML Reader condition$extra")
     }
 
+    private fun blocksListView(activity: ReaderActivity): ListView? =
+        activity.window.decorView.findViewWithTag("reader_blocks_list")
+
+    private fun childText(child: View): String =
+        descendants(child).filterIsInstance<TextView>().joinToString("\n") { it.text.toString() }
+
     private fun visibleBlocksText(activity: ReaderActivity): String {
-        val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list") ?: return ""
+        val list = blocksListView(activity) ?: return ""
+        val viewportTop = list.paddingTop
+        val viewportBottom = list.height - list.paddingBottom
         val sb = StringBuilder()
         for (i in 0 until list.childCount) {
             val child = list.getChildAt(i) ?: continue
-            descendants(child).filterIsInstance<TextView>().forEach { tv ->
-                sb.append(tv.text).append('\n')
+            if (child.height > 0 && child.bottom > viewportTop && child.top < viewportBottom) {
+                val txt = childText(child)
+                if (txt.isNotEmpty()) sb.append(txt).append('\n')
             }
         }
         return sb.toString()
+    }
+
+    private fun visibleChildRectForText(activity: ReaderActivity, needle: String): String? {
+        val list = blocksListView(activity) ?: return null
+        val viewportTop = list.paddingTop
+        val viewportBottom = list.height - list.paddingBottom
+        val firstPos = list.firstVisiblePosition
+        for (i in 0 until list.childCount) {
+            val child = list.getChildAt(i) ?: continue
+            if (child.height > 0 && child.bottom > viewportTop && child.top < viewportBottom) {
+                if (childText(child).contains(needle)) {
+                    return "adapterPos=${firstPos + i} rect=[${child.left},${child.top},${child.right},${child.bottom}]"
+                }
+            }
+        }
+        return null
+    }
+
+    private fun viewportDiagnostics(activity: ReaderActivity): String {
+        val list = blocksListView(activity) ?: return "list=null"
+        val firstPos = list.firstVisiblePosition
+        val children = (0 until list.childCount).mapNotNull { i ->
+            val c = list.getChildAt(i) ?: return@mapNotNull null
+            val preview = childText(c).replace('\n', ' ').take(36)
+            "pos=${firstPos + i}[${c.left},${c.top},${c.right},${c.bottom}]='$preview'"
+        }.joinToString("; ")
+        return "sdk=${Build.VERSION.SDK_INT} fontScale=${activity.resources.configuration.fontScale} " +
+            "ch=${currentChapterIndex(activity)} list=${list.width}x${list.height} " +
+            "pad=(${list.paddingTop},${list.paddingBottom}) range=${firstPos}..${list.lastVisiblePosition} " +
+            "children={$children}"
+    }
+
+    private fun scrollListUntilTextVisible(
+        instrumentation: Instrumentation,
+        activity: ReaderActivity,
+        needle: String,
+        maxSteps: Int = 24,
+    ): String {
+        var foundRect: String? = null
+        for (step in 0..maxSteps) {
+            var shouldStop = false
+            onMain(instrumentation) {
+                foundRect = visibleChildRectForText(activity, needle)
+                if (foundRect != null) {
+                    shouldStop = true
+                    return@onMain
+                }
+                val list = blocksListView(activity) ?: return@onMain
+                val canDown = list.canScrollList(1)
+                if (!canDown && step > 0) {
+                    shouldStop = true
+                    return@onMain
+                }
+                val stepPx = (list.height / 3).coerceAtLeast(160)
+                list.scrollListBy(stepPx)
+            }
+            if (shouldStop) break
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(100L)
+        }
+        return checkNotNull(foundRect) {
+            "Expected '$needle' to become reachable via normal scrolling | ${viewportDiagnostics(activity)}"
+        }
     }
 
     private fun sampleHtmlFixture(): String = """
@@ -187,6 +263,12 @@ object HtmlImportInstrumentedTests {
 
         val parsedMeta = EpubStreamingParser.parsePackage(epubFile)
         ZipFile(epubFile).use { zip ->
+            for (chIdx in parsedMeta.spine.indices) {
+                val parsedBlocks = EpubStreamingParser.parseChapterBlocks(zip, parsedMeta.spine[chIdx])
+                check(parsedBlocks.none { it.text.contains(HIDDEN_AD_TEXT, ignoreCase = true) }) {
+                    "Display-none ad text leaked into parsed blocks for chapter $chIdx"
+                }
+            }
             BookSearchIndex.indexBookIncremental(
                 db = db.writableDatabase,
                 bookId = book.id,
@@ -209,6 +291,16 @@ object HtmlImportInstrumentedTests {
         check(hits.any { it.spineIndex == 1 && it.snippet.contains("кришталевий", ignoreCase = true) }) {
             "Expected FTS4 search hit in chapter 2, got $hits"
         }
+        val adHits = BookSearchIndex.search(
+            db = db.readableDatabase,
+            book = book,
+            spine = parsedMeta.spine,
+            chapterTitles = parsedMeta.toc.associate { it.spineIndex to it.title },
+            query = HIDDEN_AD_TEXT,
+        )
+        check(adHits.isEmpty()) {
+            "Display-none ad text leaked into FTS4 search index: $adHits"
+        }
 
         val intent = Intent(ctx, ReaderActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -216,19 +308,51 @@ object HtmlImportInstrumentedTests {
         }
         val activity = instrumentation.startActivitySync(intent) as ReaderActivity
         try {
-            waitUntil(diag = { "ch=${currentChapterIndex(activity)} text=${visibleBlocksText(activity).take(120)}" }) {
+            waitUntil(diag = { viewportDiagnostics(activity) }) {
                 var ok = false
                 onMain(instrumentation) {
                     val txt = visibleBlocksText(activity)
                     ok = currentChapterIndex(activity) == 0 &&
                         txt.contains("Розділ 1") &&
-                        txt.contains("Чорногора") &&
-                        !txt.contains("HIDDEN AD BANNER")
+                        !txt.contains(HIDDEN_AD_TEXT)
                 }
                 ok
             }
 
+            var chornogoraBlockIdx = -1
             onMain(instrumentation) {
+                val blocks = currentBlocks(activity)
+                check(blocks.none { it.text.contains(HIDDEN_AD_TEXT, ignoreCase = true) }) {
+                    "Display-none ad text leaked into rendered ReaderActivity chapter blocks"
+                }
+                chornogoraBlockIdx = blocks.indexOfFirst { it.text.contains("Чорногора") }
+                check(chornogoraBlockIdx >= 0) {
+                    "Expected figcaption block containing 'Чорногора' in chapter 0 blocks"
+                }
+                Log.i(
+                    TAG,
+                    "ch0_open blockCount=${blocks.size} chornogoraBlockIdx=$chornogoraBlockIdx " +
+                        "initialVisibleRect=${visibleChildRectForText(activity, "Чорногора")} " +
+                        viewportDiagnostics(activity),
+                )
+            }
+
+            val chornogoraVisibleRect = scrollListUntilTextVisible(instrumentation, activity, "Чорногора")
+            onMain(instrumentation) {
+                val txt = visibleBlocksText(activity)
+                check(txt.contains("Чорногора")) { "Expected 'Чорногора' visible after scrolling" }
+                check(!txt.contains(HIDDEN_AD_TEXT)) { "Display-none ad text became visible after scrolling" }
+                Log.i(
+                    TAG,
+                    "ch0_scrolled chornogoraBlockIdx=$chornogoraBlockIdx " +
+                        "visibleRect=$chornogoraVisibleRect " +
+                        viewportDiagnostics(activity),
+                )
+            }
+
+            var posBeforeExternalTap = -1
+            onMain(instrumentation) {
+                posBeforeExternalTap = blocksListView(activity)?.firstVisiblePosition ?: -1
                 val blocks = currentBlocks(activity)
                 val extIdx = blocks.indexOfFirst { b -> b.links.any { it.href.startsWith("https://") } }
                 check(extIdx >= 0) { "External link block not found" }
@@ -238,6 +362,10 @@ object HtmlImportInstrumentedTests {
             SystemClock.sleep(250L)
             onMain(instrumentation) {
                 check(currentChapterIndex(activity) == 0) { "External link tap must preserve current chapter position" }
+                val posAfterExternalTap = blocksListView(activity)?.firstVisiblePosition ?: -1
+                check(posAfterExternalTap == posBeforeExternalTap) {
+                    "External link tap changed scroll position from $posBeforeExternalTap to $posAfterExternalTap"
+                }
             }
 
             onMain(instrumentation) {
@@ -259,7 +387,7 @@ object HtmlImportInstrumentedTests {
                 val dlg = checkNotNull(activeInlineNoteDialog(activity))
                 dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             }
-            waitUntil(diag = { "ch=${currentChapterIndex(activity)} text=${visibleBlocksText(activity).take(120)}" }) {
+            waitUntil(diag = { viewportDiagnostics(activity) }) {
                 var jumped = false
                 onMain(instrumentation) {
                     jumped = currentChapterIndex(activity) == 1 &&
@@ -275,21 +403,27 @@ object HtmlImportInstrumentedTests {
                 val backLink = blocks[fnIdx].links.first { it.isBacklink }
                 invokeHandleInlineLinkTap(activity, backLink, fnIdx)
             }
-            waitUntil(diag = { "waiting for backlink return to ch0, ch=${currentChapterIndex(activity)}" }) {
+            waitUntil(diag = { "waiting for backlink return to ch0 | ${viewportDiagnostics(activity)}" }) {
                 var returned = false
                 onMain(instrumentation) {
+                    val txt = visibleBlocksText(activity)
                     returned = currentChapterIndex(activity) == 0 &&
-                        visibleBlocksText(activity).contains("Розділ 1")
+                        (txt.contains("Перший абзац") || txt.contains("Розділ 1"))
                 }
                 returned
             }
 
         } finally {
             onMain(instrumentation) { activity.finish() }
+            waitUntil(timeoutMs = 5_000L, diag = { "waiting for activity destroy" }) {
+                var destroyed = false
+                onMain(instrumentation) { destroyed = activity.isDestroyed }
+                destroyed
+            }
             instrumentation.waitForIdleSync()
         }
 
-        // Persist chapter-2 bookmark + reading position after Activity pause, then verify portable backup restore
+        // Persist chapter-2 bookmark + reading position after Activity stop/destroy, then verify portable backup restore
         db.addBookmark(book.id, chapterIndex = 1, blockIndex = 1, excerpt = UNIQUE_SEARCH_MARKER)
         db.updateProgress(book.id, chapterIndex = 1, blockIndex = 1, addSeconds = 15L)
 
@@ -340,7 +474,9 @@ object HtmlImportInstrumentedTests {
         val ctx = instrumentation.targetContext
         val db = BookDatabase(ctx)
         val record = checkNotNull(db.getBook(bookId)) { "HTML book $bookId missing on cold reopen" }
-        check(record.lastChapterIndex == 1) { "Expected saved chapterIndex=1, got ${record.lastChapterIndex}" }
+        check(record.lastChapterIndex == 1 && record.lastBlockIndex == 1) {
+            "Expected saved position (1, 1), got (${record.lastChapterIndex}, ${record.lastBlockIndex})"
+        }
 
         val intent = Intent(ctx, ReaderActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -348,16 +484,25 @@ object HtmlImportInstrumentedTests {
         }
         val activity = instrumentation.startActivitySync(intent) as ReaderActivity
         try {
-            waitUntil(diag = { "reopen ch=${currentChapterIndex(activity)} text=${visibleBlocksText(activity).take(120)}" }) {
+            waitUntil(diag = { "reopen | ${viewportDiagnostics(activity)}" }) {
                 var ok = false
                 onMain(instrumentation) {
+                    val txt = visibleBlocksText(activity)
+                    val blocks = currentBlocks(activity)
                     ok = currentChapterIndex(activity) == 1 &&
-                        visibleBlocksText(activity).contains("Розділ 2")
+                        txt.contains(UNIQUE_SEARCH_MARKER) &&
+                        blocks.any { it.text.contains("Розділ 2") } &&
+                        !txt.contains(HIDDEN_AD_TEXT)
                 }
                 ok
             }
         } finally {
             onMain(instrumentation) { activity.finish() }
+            waitUntil(timeoutMs = 5_000L, diag = { "waiting for reopen activity destroy" }) {
+                var destroyed = false
+                onMain(instrumentation) { destroyed = activity.isDestroyed }
+                destroyed
+            }
             instrumentation.waitForIdleSync()
         }
     }
