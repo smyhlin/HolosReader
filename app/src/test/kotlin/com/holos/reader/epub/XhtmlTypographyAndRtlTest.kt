@@ -1,7 +1,10 @@
 package com.holos.reader.epub
 
+import com.holos.reader.g2p.UkrainianTextNormalizer
+import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.NarrationPlan
+import com.holos.reader.tts.RemoteLiveBlockRunner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -478,6 +481,167 @@ class XhtmlTypographyAndRtlTest {
 
         // Narration order matches visual paragraph order strictly
         assertEquals(listOf(pUk.index, pHe.index, pAr.index, pJa.index), NarrationPlan.spokenBlockIds(ch.blocks))
+    }
+
+    @Test
+    fun issue181_tableGridSlotsColumnWidthsCellImagesAndTtsPauseClarity() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <table>
+                <caption>Порівняльна таблиця</caption>
+                <thead>
+                  <tr><th>Місто</th><th>Схема</th><th colspan="2">Показники 2026–2027</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" rowspan="2">Київ</th>
+                    <td><img src="img/mid.png" alt="Схема у середній клітинці"/></td>
+                    <td>120</td>
+                    <td>145</td>
+                  </tr>
+                  <tr>
+                    <td>Опис без фото</td>
+                    <td>130</td>
+                    <td>155</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml, chapterDir = "OEBPS")
+        val tableRows = chapter.blocks.filter { it.type == BlockType.TABLE_ROW }
+        assertEquals("Middle-cell image preserves #55 document order (before/img/after) + header + row 2", 4, tableRows.size)
+
+        val r0 = tableRows[0]
+        val r1 = tableRows[1]
+        val r1After = tableRows[2]
+        val r2 = tableRows[3]
+
+        // Row 1 fragment retains the middle cell illustration metadata; continuation holds cols 2..3 after IMAGE (#55)
+        assertEquals(2, r1.tableCells.size)
+        assertEquals(2, r1After.tableCells.size)
+        assertEquals(2, r1After.tableCells[0].colIndex)
+        val imgCell = r1.tableCells[1]
+        assertEquals(1, imgCell.colIndex)
+        assertTrue(imgCell.hasImage)
+        assertEquals("OEBPS/img/mid.png", imgCell.imageEntryPath)
+        assertEquals("Схема у середній клітинці", imgCell.imageAlt)
+        assertFalse(imgCell.isDecorativeImage)
+
+        val r1Semantics = ReaderAccessibilitySemantics.textBlockSemantics(r1, en = true)
+        assertTrue(r1Semantics.tableRowInfo!!.hasImageInRow)
+
+        // Cell image is also emitted as BlockType.IMAGE right after row 1 and before row 2
+        val imgIdx = chapter.blocks.indexOfFirst { it.type == BlockType.IMAGE }
+        assertTrue(imgIdx > r1.index && imgIdx < r2.index)
+
+        // Row 2 slots insert a RowSpanSpacer at col 0 for Kyiv's rowspan=2
+        val r2Slots = ReaderAccessibilitySemantics.buildTableGridSlots(r2)
+        assertEquals(4, r2Slots.size)
+        assertTrue(r2Slots[0] is ReaderAccessibilitySemantics.TableGridSlot.RowSpanSpacer)
+        val spacer = r2Slots[0] as ReaderAccessibilitySemantics.TableGridSlot.RowSpanSpacer
+        assertEquals(0, spacer.colIndex)
+        assertEquals(1, spacer.colSpan)
+        assertEquals("Опис без фото", (r2Slots[1] as ReaderAccessibilitySemantics.TableGridSlot.Cell).cell.text)
+
+        // Column widths scale cleanly for 200% font scale (2D scroll prevents clipping)
+        val w1x = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(chapter.blocks, r0.index, fontSizeSp = 18f, fontScale = 1.0f)
+        val w2x = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(chapter.blocks, r0.index, fontSizeSp = 18f, fontScale = 2.0f)
+        assertEquals(4, w1x.size)
+        assertEquals(4, w2x.size)
+        assertTrue("200% font scale total grid width must exceed 1.0x width", w2x.sum() > w1x.sum())
+        assertTrue("Image column must reserve >= 96dp", w1x[1] >= 96)
+
+        // Per-cell TalkBack description exposes header/row/col/span and image alt
+        val cellDescEn = ReaderAccessibilitySemantics.tableCellContentDescription(imgCell, rowCount = 3, columnCount = 4, en = true)
+        assertTrue(cellDescEn.contains("Row 2 of 3, column 2 of 4"))
+        assertTrue(cellDescEn.contains("Illustration: Схема у середній клітинці"))
+        val headerCellDescUk = ReaderAccessibilitySemantics.tableCellContentDescription(r0.tableCells[2], rowCount = 3, columnCount = 4, en = false)
+        assertTrue(headerCellDescUk.contains("Заголовок"))
+        assertTrue(headerCellDescUk.contains("об'єднує 2 стовпці"))
+
+        // TTS normalization replaces table pipe delimiters with prosodic pauses
+        val spokenHeader = UkrainianTextNormalizer.normalize(r0.text)
+        assertFalse("Raw pipe delimiter must not leak into TTS text: '$spokenHeader'", spokenHeader.contains('|'))
+        assertTrue("TTS text should pause cleanly between cells: '$spokenHeader'", spokenHeader.contains(";"))
+    }
+
+    @Test
+    fun issue181_calloutsAndSidebarAsidesStayInReadingOrderWhileFootnotesStayExcluded() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <h1>Структурований розділ</h1>
+              <p>Основний абзац із приміткою<a epub:type="noteref" href="#fn1">[1]</a>.</p>
+              <aside epub:type="sidebar"><p>Врізка для уважного читача.</p></aside>
+              <div class="callout warning"><p>Увага: перевірте налаштування.</p></div>
+              <pre><code>val x = 42</code></pre>
+              <aside id="fn1" epub:type="footnote"><p>Примітка, що не має дублюватися.</p></aside>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml)
+        val sidebar = chapter.blocks.first { it.text.contains("Врізка для уважного") }
+        val callout = chapter.blocks.first { it.text.contains("Увага: перевірте") }
+        val code = chapter.blocks.first { it.text.contains("val x = 42") }
+        val footnote = chapter.blocks.first { it.text.contains("Примітка, що не має") }
+
+        assertEquals(BlockType.BLOCKQUOTE, sidebar.type)
+        assertEquals(BlockType.BLOCKQUOTE, callout.type)
+        assertTrue(code.typography.isMonospace)
+        assertEquals(WhiteSpaceHint.PRE, code.typography.whiteSpace)
+        assertEquals(BlockType.FOOTNOTE, footnote.type)
+
+        val spokenIds = NarrationPlan.spokenBlockIds(chapter.blocks)
+        assertTrue(sidebar.index in spokenIds)
+        assertTrue(callout.index in spokenIds)
+        assertTrue(code.index in spokenIds)
+        assertFalse(footnote.index in spokenIds)
+
+        // Live runner also skips inline footnotes during continuous reading in mixed chapters
+        val liveSpoken = ArrayList<Int>()
+        RemoteLiveBlockRunner.run(
+            generation = 1L,
+            isCurrent = { true },
+            consentStillCurrent = { true },
+            cancel = ReaderRequestCancellation(),
+            blocks = chapter.blocks,
+            startIdx = 0,
+            sampleRate = 24000,
+            abLoopBounds = { -1 to -1 },
+            streamBlock = { idx, _, feed, _ ->
+                liveSpoken.add(idx)
+                feed(FloatArray(16))
+                true
+            },
+            onAudio = { _, _ -> },
+            onBlockComplete = { _, _, _ -> },
+            onChapterEnd = {},
+        )
+        assertEquals(spokenIds, liveSpoken)
+        assertFalse(footnote.index in liveSpoken)
+
+        // Starting directly on the footnote block explicitly speaks that footnote
+        val explicitFnSpoken = ArrayList<Int>()
+        RemoteLiveBlockRunner.run(
+            generation = 1L,
+            isCurrent = { true },
+            consentStillCurrent = { true },
+            cancel = ReaderRequestCancellation(),
+            blocks = chapter.blocks,
+            startIdx = footnote.index,
+            sampleRate = 24000,
+            abLoopBounds = { -1 to -1 },
+            streamBlock = { idx, _, feed, _ ->
+                explicitFnSpoken.add(idx)
+                feed(FloatArray(16))
+                true
+            },
+            onAudio = { _, _ -> },
+            onBlockComplete = { _, _, _ -> },
+            onChapterEnd = {},
+        )
+        assertEquals(listOf(footnote.index), explicitFnSpoken)
     }
 
     private fun buildCustomEpub(

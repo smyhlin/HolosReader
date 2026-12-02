@@ -327,12 +327,25 @@ object EpubFixedLayout {
             )
         }
 
-        return parseFixedXhtml(
+        val parsed = parseFixedXhtml(
             html = text,
             spineIndex = spineItem.index,
             href = href,
             packageRendition = packageRendition,
         )
+        if (parsed.kind == FixedPageKind.IMAGE_OR_SVG &&
+            parsed.primaryImageEntryPath != null &&
+            parsed.viewport == DEFAULT_VIEWPORT &&
+            packageRendition.viewport == null &&
+            extractHtmlViewport(text) == null
+        ) {
+            val imgBytes = EpubStreamingParser.extractEntryBytes(zip, parsed.primaryImageEntryPath)
+            val naturalDims = imgBytes?.let(::probeRasterDimensions)
+            if (naturalDims != null) {
+                return parsed.copy(viewport = naturalDims)
+            }
+        }
+        return parsed
     }
 
     fun parseFixedXhtml(

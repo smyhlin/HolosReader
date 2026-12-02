@@ -189,6 +189,9 @@ data class TableCellMetadata(
     val colSpan: Int = 1,
     val scope: String? = null,
     val hasImage: Boolean = false,
+    val imageEntryPath: String? = null,
+    val imageAlt: String? = null,
+    val isDecorativeImage: Boolean = false,
 )
 
 data class CssStyleDiagnostics(

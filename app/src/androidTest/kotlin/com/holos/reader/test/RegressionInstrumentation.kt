@@ -197,10 +197,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
-        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false)         } + Case(
             RtfImportInstrumentedTests::class.java.name,
             "rtfImportPreviewCancelSearchRotateAndReopen",
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfCancellationIntegrityControlMatrix",
+        ) { RtfImportInstrumentedTests.rtfCancellationIntegrityControlMatrix(this) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
         ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
@@ -325,6 +328,9 @@ class RegressionInstrumentation : Instrumentation() {
             XhtmlTypographyRtlInstrumentedTests::class.java.name,
             "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
         ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability(this) } + Case(
             FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
             "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
         ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
