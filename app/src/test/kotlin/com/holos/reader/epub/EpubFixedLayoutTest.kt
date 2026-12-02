@@ -276,4 +276,38 @@ class EpubFixedLayoutTest {
         val decodedPx = (8000L / sample) * (10000L / sample)
         assertTrue("Decoded pixels $decodedPx exceeded 4MP limit", decodedPx <= BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
     }
+
+    @Test
+    fun cbzWrappedXhtmlPageProbesNaturalRasterDimensionsWhenNoViewportMeta() {
+        val cbzDir = java.io.File.createTempFile("d01_cbz_vp_", "_dir").apply {
+            delete()
+            mkdirs()
+        }
+        val outEpub = java.io.File.createTempFile("d01_cbz_vp_", ".epub")
+        try {
+            // Minimal valid 400x600 PNG header (signature + IHDR with width=400, height=600)
+            val pngHeader = byteArrayOf(
+                0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+                0x00, 0x00, 0x01, 0x90.toByte(), // width = 400
+                0x00, 0x00, 0x02, 0x58,          // height = 600
+                0x08, 0x06, 0x00, 0x00, 0x00,
+            )
+            java.io.File(cbzDir, "1.png").writeBytes(pngHeader)
+            CbzComicImporter.packageImageFolderToEpub(cbzDir, "Aspect Comic", outEpub)
+
+            val meta = EpubStreamingParser.parsePackage(outEpub)
+            assertEquals(RenditionLayout.PRE_PAGINATED, meta.rendition.layout)
+            assertTrue(EpubFixedLayout.isSpinePrePaginated(meta.rendition, meta.spine[0]))
+            java.util.zip.ZipFile(outEpub).use { zip ->
+                val doc = EpubFixedLayout.parseFixedPage(zip, meta.spine[0], meta.rendition)
+                assertEquals(FixedPageKind.IMAGE_OR_SVG, doc.kind)
+                assertEquals(FixedViewport(400, 600), doc.viewport)
+                assertEquals("Page 1", doc.accessibilityText)
+            }
+        } finally {
+            cbzDir.deleteRecursively()
+            outEpub.delete()
+        }
+    }
 }

@@ -157,6 +157,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun syncLayoutModeVisibility() {
         if (!::paginatedController.isInitialized || !::chapterPullLayout.isInitialized) return
+        if (::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive) {
+            chapterPullLayout.visibility = View.GONE
+            paginatedController.rootView.visibility = View.GONE
+            return
+        }
         val paginated = isPaginatedModeActive()
         val wasPaginated = paginatedController.rootView.visibility == View.VISIBLE
         val anchor = currentAnchorBlock()
@@ -738,6 +743,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun performHardwarePageStep(delta: Int) {
+        if (::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive) {
+            fixedLayoutController.stepSpread(delta)
+            return
+        }
         if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
             paginatedController.turnPage(delta, fromUserGesture = true, announceForA11y = false)
             return
@@ -1125,6 +1134,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             runOnUi = { r -> runOnUiThread { if (!isFinishing && !isDestroyed) r.run() } },
             onNavigateToChapter = { target -> loadChapter(target, scrollToBlock = 0, autoPlay = false) },
             onToggleChrome = { toggleChromeVisibility() },
+            onVisibilityChanged = { active ->
+                if (active) {
+                    if (::paginatedController.isInitialized) {
+                        paginatedController.rootView.visibility = View.GONE
+                    }
+                    chapterPullLayout.visibility = View.GONE
+                } else {
+                    syncLayoutModeVisibility()
+                }
+            },
         ).apply { bindSession(epubSession) }
         paginatedController = PaginatedReaderController(
             context = this,
@@ -1178,7 +1197,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(paginatedController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(fixedLayoutController.pageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(fixedLayoutController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -2372,6 +2391,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     internal fun toggleBookmarkForTest() = toggleCurrentBookmark()
 
     private fun isReaderContentRtl(): Boolean {
+        if (epubMeta?.rendition?.pageProgressionDirection?.isRtl() == true) {
+            return true
+        }
         if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
             return true
         }
@@ -4875,6 +4897,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             closeAllBottomPanels()
         } else if (controller.isPlaying || controller.isPaused) {
             miniPlayerPill.visibility = View.VISIBLE
+        }
+        if (::fixedLayoutController.isInitialized) {
+            fixedLayoutController.setChromeVisible(chromeVisible)
         }
         updateFullscreenStatusOverlay()
         refreshQuickPanelsUi()
