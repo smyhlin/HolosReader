@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.epub.LibraryCollectionsSeriesInstrumentedTests
 import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
+import com.holos.reader.epub.PreferenceUpgradeInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
@@ -69,6 +70,10 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyHtmlE2e: Boolean = false
     private var stageRtfE2e: Boolean = false
     private var verifyRtfE2e: Boolean = false
+    private var stageBookmarkReopen: Boolean = false
+    private var verifyBookmarkReopen: Boolean = false
+    private var stageC02Upgrade: Boolean = false
+    private var verifyC02Upgrade: Boolean = false
     private var realTimingPhase: String? = null
     private var realTimingOrigin: String? = null
     private var realTimingToken: String? = null
@@ -108,6 +113,10 @@ class RegressionInstrumentation : Instrumentation() {
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
         stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
         verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
+        stageBookmarkReopen = arguments?.getString("stageBookmarkReopen") == "yes"
+        verifyBookmarkReopen = arguments?.getString("verifyBookmarkReopen") == "yes"
+        stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
+        verifyC02Upgrade = arguments?.getString("verifyC02Upgrade") == "yes"
         realTimingPhase = arguments?.getString("realTimingPhase")?.takeIf { it.isNotBlank() }
         realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
         realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
@@ -257,7 +266,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(
             MixedLanguageRoutingInstrumentedTests::class.java.name,
             "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
-        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) }
         val cases = if (realTimingPhase != null) {
             when (realTimingPhase) {
                 "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {
@@ -317,10 +335,37 @@ class RegressionInstrumentation : Instrumentation() {
                     RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
                 },
             )
+        } else if (stageC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "stagePre58565088Upgrade") {
+                    PreferenceUpgradeInstrumentedTests.stagePre58565088Upgrade(this)
+                },
+            )
+        } else if (verifyC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "verifyPostUpgradeReadAndUi") {
+                    PreferenceUpgradeInstrumentedTests.verifyPostUpgradeReadAndUi(this)
+                },
+            )
         } else if (verifyRtfE2e) {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "stageBookmarkReopenForForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(
+                        this,
+                        leaveForColdReopen = true,
+                    )
+                },
+            )
+        } else if (verifyBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "verifyBookmarkColdReopenAfterForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {
