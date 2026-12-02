@@ -435,8 +435,38 @@ class ReaderPreferences(context: Context) {
         get() = prefs.getBoolean("fullscreen_status_overlay_enabled", false)
         set(v) = prefs.edit().putBoolean("fullscreen_status_overlay_enabled", v).apply()
 
+    // --- Paginated Reflow & Adaptive Spreads (#204) ---
+    // SCROLL (default), PAGINATED, PAGINATED_ADAPTIVE
+    var readerLayoutMode: String
+        get() = com.holos.reader.ui.ReaderLayoutMode.fromKey(
+            prefs.getString("reader_layout_mode", com.holos.reader.ui.ReaderLayoutMode.SCROLL.key),
+        ).key
+        set(v) = prefs.edit().putString(
+            "reader_layout_mode",
+            com.holos.reader.ui.ReaderLayoutMode.fromKey(v).key,
+        ).apply()
+
+    var readerLayoutModeEnum: com.holos.reader.ui.ReaderLayoutMode
+        get() = com.holos.reader.ui.ReaderLayoutMode.fromKey(readerLayoutMode)
+        set(v) {
+            readerLayoutMode = v.key
+        }
+
+    // --- Low-Motion E-Ink Reading Profile & Hardware Page Controls (#225) ---
+    var eInkModeEnabled: Boolean
+        get() = prefs.getBoolean("eink_mode_enabled", false)
+        set(v) = prefs.edit().putBoolean("eink_mode_enabled", v).apply()
+
+    var eInkVolumeKeysInverted: Boolean
+        get() = prefs.getBoolean("eink_volume_keys_inverted", false)
+        set(v) = prefs.edit().putBoolean("eink_volume_keys_inverted", v).apply()
+
+    var eInkStaticControlsEnabled: Boolean
+        get() = prefs.getBoolean("eink_static_controls_enabled", true)
+        set(v) = prefs.edit().putBoolean("eink_static_controls_enabled", v).apply()
+
     fun shouldReduceMotion(context: Context): Boolean {
-        if (reduceMotionEnabled) return true
+        if (eInkModeEnabled || reduceMotionEnabled) return true
         val scale = try {
             android.provider.Settings.Global.getFloat(
                 context.contentResolver,

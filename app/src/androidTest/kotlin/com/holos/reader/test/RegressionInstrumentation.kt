@@ -23,6 +23,7 @@ import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
+import com.holos.reader.ui.PaginatedAndEInkInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
@@ -237,10 +238,16 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this)         } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyLandscapeNarrationAndGestureMatrix",
         ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesEInkLowMotionProfileHardwareKeysRepeatThrottleAndTalkBackControls",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesEInkLowMotionProfileHardwareKeysRepeatThrottleAndTalkBackControls(this) } + Case(
             NarrationExportInstrumentedTests::class.java.name,
             "verifiesM4bBookAndChapterExportPlaybackAndFailureResilience",
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(

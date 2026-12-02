@@ -1477,6 +1477,54 @@ class ReaderSettingsActivity : Activity() {
                 },
             ),
             idleTimeoutRow,
+            pickerRow(
+                label = tr("Режим верстки", "Reading layout"),
+                subtitle = tr(
+                    "Прокрутка або сторінкова верстка з адаптивним розворотом на широких екранах",
+                    "Scroll or paginated reflow with adaptive two-page spreads on wide screens",
+                ),
+                currentLabel = {
+                    when (prefs.readerLayoutModeEnum) {
+                        ReaderLayoutMode.SCROLL -> tr("Прокрутка", "Scroll")
+                        ReaderLayoutMode.PAGINATED -> tr("Сторінки (1 стор.)", "Paginated (1 page)")
+                        ReaderLayoutMode.PAGINATED_ADAPTIVE -> tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)")
+                    }
+                },
+                options = listOf(
+                    ReaderLayoutMode.SCROLL.key to tr("Прокрутка", "Scroll"),
+                    ReaderLayoutMode.PAGINATED.key to tr("Сторінки (1 стор.)", "Paginated (1 page)"),
+                    ReaderLayoutMode.PAGINATED_ADAPTIVE.key to tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)"),
+                ),
+                selectedKey = { prefs.readerLayoutMode },
+                onPicked = { prefs.readerLayoutMode = it },
+            ).apply { tag = "settings_picker_layout_mode" },
+            toggleRow(
+                label = tr("Профіль E-Ink (мінімум анімацій)", "E-Ink low-motion profile"),
+                subtitle = tr(
+                    "Високий монохромний контраст, без анімацій і зайвих перемалювань, статичні кнопки сторінок",
+                    "High-contrast monochrome palette, no animations or redundant redraws, static page controls",
+                ),
+                initial = prefs.eInkModeEnabled,
+                onChanged = { prefs.eInkModeEnabled = it },
+            ).apply { tag = "settings_toggle_eink_mode" },
+            toggleRow(
+                label = tr("Статичні кнопки сторінок", "Static page buttons"),
+                subtitle = tr(
+                    "Показувати кнопки «Назад / Далі» для E-Ink та TalkBack без свайпів",
+                    "Show Previous / Next page buttons for E-Ink and TalkBack without gestures",
+                ),
+                initial = prefs.eInkStaticControlsEnabled,
+                onChanged = { prefs.eInkStaticControlsEnabled = it },
+            ).apply { tag = "settings_toggle_eink_static_controls" },
+            toggleRow(
+                label = tr("Інвертувати клавіші гучності", "Invert volume page keys"),
+                subtitle = tr(
+                    "Гучність + гортає вперед, Гучність − назад (коли озвучення не грає)",
+                    "Volume Up turns forward, Volume Down turns back (when audio is not playing)",
+                ),
+                initial = prefs.eInkVolumeKeysInverted,
+                onChanged = { prefs.eInkVolumeKeysInverted = it },
+            ).apply { tag = "settings_toggle_eink_invert_volume" },
             toggleRow(
                 label = tr("Зменшити анімації", "Reduce motion"),
                 subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
