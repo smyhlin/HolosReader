@@ -26,7 +26,6 @@ import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.audiobook.LocalAudiobookInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
-import com.holos.reader.ui.CbzComicInstrumentedTests
 import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
@@ -284,9 +283,6 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps(this) } + Case(
-            CbzComicInstrumentedTests::class.java.name,
-            "verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume",
-        ) { CbzComicInstrumentedTests.verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(

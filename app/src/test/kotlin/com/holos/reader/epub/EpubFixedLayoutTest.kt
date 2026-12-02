@@ -278,35 +278,56 @@ class EpubFixedLayoutTest {
     }
 
     @Test
-    fun cbzWrappedXhtmlPageProbesNaturalRasterDimensionsWhenNoViewportMeta() {
-        val cbzDir = java.io.File.createTempFile("d01_cbz_vp_", "_dir").apply {
-            delete()
-            mkdirs()
-        }
-        val outEpub = java.io.File.createTempFile("d01_cbz_vp_", ".epub")
-        try {
-            // Minimal valid 400x600 PNG header (signature + IHDR with width=400, height=600)
-            val pngHeader = byteArrayOf(
-                0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-                0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-                0x00, 0x00, 0x01, 0x90.toByte(), // width = 400
-                0x00, 0x00, 0x02, 0x58,          // height = 600
-                0x08, 0x06, 0x00, 0x00, 0x00,
-            )
-            java.io.File(cbzDir, "1.png").writeBytes(pngHeader)
-            CbzComicImporter.packageImageFolderToEpub(cbzDir, "Aspect Comic", outEpub)
+    fun prePaginatedXhtmlImagePageProbesNaturalRasterDimensionsWhenNoViewportMeta() {
+        val opf = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:identifier id="uid">urn:uuid:fxl-raster-probe-1</dc:identifier>
+                <dc:title>Aspect Fixed Layout</dc:title>
+                <dc:creator>Test Author</dc:creator>
+                <dc:language>en</dc:language>
+                <meta property="rendition:layout">pre-paginated</meta>
+              </metadata>
+              <manifest>
+                <item id="p1" href="page_001.xhtml" media-type="application/xhtml+xml"/>
+                <item id="img1" href="images/page_001.png" media-type="image/png"/>
+              </manifest>
+              <spine>
+                <itemref idref="p1"/>
+              </spine>
+            </package>
+        """.trimIndent().toByteArray()
 
+        val pageXhtml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE html>
+            <html xmlns="http://www.w3.org/1999/xhtml">
+              <head><title>Page 1</title></head>
+              <body><img src="images/page_001.png" alt="Page 1"/></body>
+            </html>
+        """.trimIndent().toByteArray()
+
+        val outEpub = buildEpub(
+            mapOf(
+                "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                "META-INF/container.xml" to containerXml,
+                "OEBPS/content.opf" to opf,
+                "OEBPS/page_001.xhtml" to pageXhtml,
+                "OEBPS/images/page_001.png" to minimalPng(400, 600),
+            ),
+        )
+        try {
             val meta = EpubStreamingParser.parsePackage(outEpub)
             assertEquals(RenditionLayout.PRE_PAGINATED, meta.rendition.layout)
             assertTrue(EpubFixedLayout.isSpinePrePaginated(meta.rendition, meta.spine[0]))
-            java.util.zip.ZipFile(outEpub).use { zip ->
+            ZipFile(outEpub).use { zip ->
                 val doc = EpubFixedLayout.parseFixedPage(zip, meta.spine[0], meta.rendition)
                 assertEquals(FixedPageKind.IMAGE_OR_SVG, doc.kind)
                 assertEquals(FixedViewport(400, 600), doc.viewport)
                 assertEquals("Page 1", doc.accessibilityText)
             }
         } finally {
-            cbzDir.deleteRecursively()
             outEpub.delete()
         }
     }
