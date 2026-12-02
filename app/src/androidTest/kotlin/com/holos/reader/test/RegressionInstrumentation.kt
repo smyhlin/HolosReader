@@ -20,6 +20,7 @@ import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.remote.ReaderSyncInstrumentedTests
 import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
+import com.holos.reader.remote.RemoteLatencyTraceInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
@@ -359,6 +360,16 @@ class RegressionInstrumentation : Instrumentation() {
                 })
                 "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
                     RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
+                })
+                "live_latency_trace" -> listOf(Case(RemoteLatencyTraceInstrumentedTest::class.java.name, "runLiveLatencyTrace") {
+                    withTemporaryFixtureTrust {
+                        RemoteLatencyTraceInstrumentedTest.runLiveLatencyTrace(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_latency_trace" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for live_latency_trace" },
+                            realTimingTag,
+                        )
+                    }
                 })
                 else -> error("Unknown realTimingPhase: $realTimingPhase")
             }

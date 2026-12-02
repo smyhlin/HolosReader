@@ -23,6 +23,31 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 
+internal const val HEADER_HOLOS_TRACE_ID = "X-Holos-Trace-Id"
+
+internal data class RemoteStreamTraceEvent(
+    val stage: Stage,
+    val traceId: String,
+    val useOpus: Boolean,
+    val sampleRate: Int,
+    val reqElapsedUs: Long = 0L,
+    val httpStatus: Int = 0,
+    val firstPcmFrames: Int = 0,
+    val serverEchoedTraceId: String? = null,
+) {
+    enum class Stage { REQUEST_START, HEADERS_RECEIVED, FIRST_PCM_FRAME }
+}
+
+internal fun sanitizeTraceId(raw: String?): String? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty() || trimmed.length > 64) return null
+    for (ch in trimmed) {
+        val ok = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '-' || ch == '_'
+        if (!ok) return null
+    }
+    return trimmed
+}
+
 internal class ReaderOrigin private constructor(val uri: URI) {
     val address: String get() = uri.toASCIIString()
     val isPrivateLanHttp: Boolean get() = uri.scheme == "http"
@@ -172,6 +197,8 @@ internal class ReaderApiV1(
         onRoleSwitchPause: (() -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
         segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
+        traceId: String? = null,
+        onStreamTrace: ((RemoteStreamTraceEvent) -> Unit)? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
@@ -250,7 +277,9 @@ internal class ReaderApiV1(
                 allowMeteredPcmFallback = allowMeteredPcmFallback,
                 onEffectiveTransport = onEffectiveTransport,
                 onTransportStats = onTransportStats,
-                narrationControl = ctrl)
+                narrationControl = ctrl,
+                traceId = traceId,
+                onStreamTrace = onStreamTrace)
             if (usedOpus) emittedOpusInBlock = true
         }
         return true
@@ -317,6 +346,8 @@ internal class ReaderApiV1(
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
+        traceId: String? = null,
+        onStreamTrace: ((RemoteStreamTraceEvent) -> Unit)? = null,
     ): Boolean {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
@@ -376,6 +407,8 @@ internal class ReaderApiV1(
                         voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
                         onTransportStats = onTransportStats,
                         narrationControl = narrationControl,
+                        traceId = traceId,
+                        onStreamTrace = onStreamTrace,
                     )
                     if (skipFrames > 0L && skippedInAttempt < skipFrames) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
@@ -444,6 +477,8 @@ internal class ReaderApiV1(
             voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
             onTransportStats = onTransportStats,
             narrationControl = narrationControl,
+            traceId = traceId,
+            onStreamTrace = onStreamTrace,
         )
         return false
     }
@@ -461,6 +496,8 @@ internal class ReaderApiV1(
         useOpus: Boolean,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)?,
         narrationControl: ReaderNarrationControl? = null,
+        traceId: String? = null,
+        onStreamTrace: ((RemoteStreamTraceEvent) -> Unit)? = null,
     ) {
         val activeControl = narrationControl?.takeIf { it.isActive }
         val extension = buildString {
@@ -475,7 +512,19 @@ internal class ReaderApiV1(
         val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
         val accept = if (useOpus) "audio/ogg; codecs=opus" else "audio/pcm"
-        request("/v1/synthesize", accept, body, cancel, maySendText) { connection, input ->
+        val cleanTrace = sanitizeTraceId(traceId)
+        val reqStartNs = System.nanoTime()
+        if (cleanTrace != null) {
+            onStreamTrace?.invoke(
+                RemoteStreamTraceEvent(
+                    stage = RemoteStreamTraceEvent.Stage.REQUEST_START,
+                    traceId = cleanTrace,
+                    useOpus = useOpus,
+                    sampleRate = voice.sampleRate,
+                ),
+            )
+        }
+        request("/v1/synthesize", accept, body, cancel, maySendText, traceId = cleanTrace) { connection, input ->
             verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
             val expectedMime = if (useOpus) "audio/ogg" else "audio/pcm"
             val expectedFormat = if (useOpus) "ogg_opus" else "pcm_s16le"
@@ -490,6 +539,37 @@ internal class ReaderApiV1(
                 (activeControl != null && controlRecipeHeader != activeControl.expectedLiveRecipe()) ||
                 (activeControl == null && controlRecipeHeader != null)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            if (cleanTrace != null) {
+                val headersUs = ((System.nanoTime() - reqStartNs) / 1_000L).coerceAtLeast(0L)
+                onStreamTrace?.invoke(
+                    RemoteStreamTraceEvent(
+                        stage = RemoteStreamTraceEvent.Stage.HEADERS_RECEIVED,
+                        traceId = cleanTrace,
+                        useOpus = useOpus,
+                        sampleRate = voice.sampleRate,
+                        reqElapsedUs = headersUs,
+                        httpStatus = connection.responseCode,
+                        serverEchoedTraceId = sanitizeTraceId(connection.getHeaderField(HEADER_HOLOS_TRACE_ID)),
+                    ),
+                )
+            }
+            var firstPcmReported = false
+            fun reportFirstPcmIfNeeded(frameCount: Int) {
+                if (!firstPcmReported && frameCount > 0 && cleanTrace != null) {
+                    firstPcmReported = true
+                    val firstPcmUs = ((System.nanoTime() - reqStartNs) / 1_000L).coerceAtLeast(0L)
+                    onStreamTrace?.invoke(
+                        RemoteStreamTraceEvent(
+                            stage = RemoteStreamTraceEvent.Stage.FIRST_PCM_FRAME,
+                            traceId = cleanTrace,
+                            useOpus = useOpus,
+                            sampleRate = voice.sampleRate,
+                            reqElapsedUs = firstPcmUs,
+                            firstPcmFrames = frameCount,
+                        ),
+                    )
+                }
+            }
             if (useOpus) {
                 var decodedInAttempt = 0L
                 val summary = try {
@@ -500,6 +580,7 @@ internal class ReaderApiV1(
                         createPacketDecoder = createOpusPacketDecoder
                             ?: { OggOpusLiveDecoder.createMediaCodecPacketDecoder(createOpusDecoder) },
                         onPcm = { chunk ->
+                            reportFirstPcmIfNeeded(chunk.size)
                             decodedInAttempt += chunk.size
                             onPcm(chunk)
                         },
@@ -525,6 +606,7 @@ internal class ReaderApiV1(
                 val end = count + trailing
                 val complete = end / 2
                 if (complete > 0) {
+                    reportFirstPcmIfNeeded(complete)
                     frames += complete
                     val pcm = FloatArray(complete) { i ->
                         val lo = buffer[i * 2].toInt() and 0xff
@@ -798,6 +880,7 @@ internal class ReaderApiV1(
         readTimeoutMillis: Int? = null,
         contentType: String = "application/json; charset=utf-8",
         uploadProgress: ((Int, Int) -> Unit)? = null,
+        traceId: String? = null,
         read: (HttpURLConnection, InputStream) -> T,
     ): T {
         try {
@@ -825,6 +908,7 @@ internal class ReaderApiV1(
                     connection.setRequestProperty("X-Holos-Voice-Catalog", "mixed-pcm-v1")
                     if (!origin.isPrivateLanHttp && token != null) connection.setRequestProperty("X-Holos-Voice-Enrollment", "1")
                 }
+                sanitizeTraceId(traceId)?.let { connection.setRequestProperty(HEADER_HOLOS_TRACE_ID, it) }
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
                 cancel.check()
                 if (body != null) {

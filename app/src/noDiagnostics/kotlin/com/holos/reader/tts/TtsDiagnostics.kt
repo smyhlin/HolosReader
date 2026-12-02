@@ -12,7 +12,8 @@ import com.holos.reader.remote.ReaderSaveStage
 internal object TtsDiagnostics {
     const val ENABLED = false
     fun now(): Long = 0L
-    fun enter(session: Long, job: Long = 0L) = Unit
+    fun newTraceId(): String = ""
+    fun enter(session: Long, job: Long = 0L, traceId: String = "") = Unit
     fun leave() = Unit
     fun startSystemSampler(context: Context, session: Long, active: () -> Boolean) = Unit
     fun stopSystemSampler(session: Long) = Unit
