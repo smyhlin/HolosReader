@@ -3,7 +3,14 @@ package com.holos.reader.ui
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.TextView
 import com.holos.reader.epub.EpubFixedLayout
 import com.holos.reader.epub.EpubSession
 import com.holos.reader.epub.FixedPageDocument
@@ -29,7 +36,11 @@ class FixedLayoutReaderController(
     private val runOnUi: (Runnable) -> Unit,
     private val onNavigateToChapter: (Int) -> Unit,
     private val onToggleChrome: () -> Unit,
+    private val onVisibilityChanged: ((Boolean) -> Unit)? = null,
 ) {
+    private val density: Float = context.resources.displayMetrics.density
+    private fun dp(v: Int): Int = (v * density).toInt().coerceAtLeast(1)
+
     val pageView: FixedLayoutPageView = FixedLayoutPageView(context).apply {
         tag = "fxl_page_view"
         visibility = View.GONE
@@ -38,19 +49,99 @@ class FixedLayoutReaderController(
         onToggleChrome = { this@FixedLayoutReaderController.onToggleChrome() }
     }
 
+    private val buttonA11yDelegate = object : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(host, info)
+            info.className = Button::class.java.name
+        }
+    }
+
+    private fun makeNavPill(tagName: String, a11yLabel: String, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            tag = tagName
+            contentDescription = a11yLabel
+            gravity = Gravity.CENTER
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            minWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            isFocusable = true
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityDelegate = buttonA11yDelegate
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.argb(176, 20, 22, 28))
+                setStroke(dp(1), Color.argb(96, 255, 255, 255))
+            }
+            setOnClickListener { onClick() }
+        }
+
+    val previousPageButton: TextView = makeNavPill("fxl_prev_button", "Previous page") {
+        stepSpread(-1)
+    }
+
+    val nextPageButton: TextView = makeNavPill("fxl_next_button", "Next page") {
+        stepSpread(+1)
+    }
+
+    val rootView: FrameLayout = FrameLayout(context).apply {
+        tag = "fxl_root_view"
+        visibility = View.GONE
+        addView(
+            pageView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        addView(
+            previousPageButton,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.LEFT,
+            ).apply {
+                leftMargin = dp(8)
+                topMargin = dp(8)
+            },
+        )
+        addView(
+            nextPageButton,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.RIGHT,
+            ).apply {
+                rightMargin = dp(8)
+                topMargin = dp(8)
+            },
+        )
+    }
+
     private var meta: ParsedEpubMeta? = null
     private var session: EpubSession? = null
     private var activeSpineIndex: Int = -1
     private var currentSpread: FixedSpreadSlot? = null
+    private var chromeVisible: Boolean = true
     private var isLandscape: Boolean =
         context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     private val renderGen = AtomicInteger(0)
+
+    internal var beforePageDecodeForTesting: ((spineIndex: Int) -> Unit)? = null
 
     val isFixedLayoutActive: Boolean
         get() = pageView.visibility == View.VISIBLE
 
     val currentSpreadSlot: FixedSpreadSlot?
         get() = currentSpread
+
+    fun setChromeVisible(visible: Boolean) {
+        chromeVisible = visible
+        updateNavControls()
+    }
 
     fun bindSession(epubSession: EpubSession?) {
         session = epubSession
@@ -97,13 +188,69 @@ class FixedLayoutReaderController(
         }
     }
 
+    private fun updateNavControls() {
+        val m = meta
+        val slot = currentSpread
+        if (!isFixedLayoutActive || m == null || slot == null) {
+            previousPageButton.visibility = View.GONE
+            nextPageButton.visibility = View.GONE
+            pageView.canNavigatePrevious = false
+            pageView.canNavigateNext = false
+            return
+        }
+        val slots = EpubFixedLayout.planSpreads(m, isLandscape)
+        val canPrev = slot.spreadIndex > 0
+        val canNext = slot.spreadIndex < slots.lastIndex
+        val isRtl = m.rendition.pageProgressionDirection.isRtl()
+
+        pageView.canNavigatePrevious = canPrev
+        pageView.canNavigateNext = canNext
+
+        val prevLp = previousPageButton.layoutParams as FrameLayout.LayoutParams
+        val nextLp = nextPageButton.layoutParams as FrameLayout.LayoutParams
+        if (isRtl) {
+            // RTL reading direction: Next is on the left, Previous is on the right.
+            nextLp.gravity = Gravity.TOP or Gravity.LEFT
+            nextLp.leftMargin = dp(8)
+            nextLp.rightMargin = 0
+            prevLp.gravity = Gravity.TOP or Gravity.RIGHT
+            prevLp.rightMargin = dp(8)
+            prevLp.leftMargin = 0
+            nextPageButton.text = "← Next"
+            previousPageButton.text = "Prev →"
+        } else {
+            prevLp.gravity = Gravity.TOP or Gravity.LEFT
+            prevLp.leftMargin = dp(8)
+            prevLp.rightMargin = 0
+            nextLp.gravity = Gravity.TOP or Gravity.RIGHT
+            nextLp.rightMargin = dp(8)
+            nextLp.leftMargin = 0
+            previousPageButton.text = "← Prev"
+            nextPageButton.text = "Next →"
+        }
+        previousPageButton.layoutParams = prevLp
+        nextPageButton.layoutParams = nextLp
+
+        previousPageButton.isEnabled = canPrev
+        nextPageButton.isEnabled = canNext
+        previousPageButton.visibility = if (chromeVisible && canPrev) View.VISIBLE else View.GONE
+        nextPageButton.visibility = if (chromeVisible && canNext) View.VISIBLE else View.GONE
+    }
+
     private fun syncChapter(spineIndex: Int, resetTransform: Boolean) {
         val m = meta
         val spineItem = m?.spine?.getOrNull(spineIndex)
         if (m == null || spineItem == null || !EpubFixedLayout.isSpinePrePaginated(m.rendition, spineItem)) {
+            renderGen.incrementAndGet()
             currentSpread = null
+            rootView.visibility = View.GONE
             pageView.visibility = View.GONE
-            reflowHostView.visibility = View.VISIBLE
+            updateNavControls()
+            if (onVisibilityChanged != null) {
+                onVisibilityChanged.invoke(false)
+            } else {
+                reflowHostView.visibility = View.VISIBLE
+            }
             return
         }
 
@@ -116,7 +263,10 @@ class FixedLayoutReaderController(
         )
         currentSpread = slot
         reflowHostView.visibility = View.GONE
+        rootView.visibility = View.VISIBLE
         pageView.visibility = View.VISIBLE
+        onVisibilityChanged?.invoke(true)
+        updateNavControls()
 
         val epub = session ?: return
         val gen = renderGen.incrementAndGet()
@@ -126,10 +276,16 @@ class FixedLayoutReaderController(
         val (maxW, maxH) = EpubFixedLayout.computeDecodeBounds(vw, vh, slot.isTwoPage)
 
         bgExecutor.execute {
+            if (renderGen.get() != gen) return@execute
+            beforePageDecodeForTesting?.invoke(spineIndex)
+            if (renderGen.get() != gen) return@execute
             val leftRendered = slot.leftSpineIndex?.let { idx -> loadRenderedPage(epub, m, idx, maxW, maxH) }
+            if (renderGen.get() != gen) return@execute
             val rightRendered = slot.rightSpineIndex?.let { idx -> loadRenderedPage(epub, m, idx, maxW, maxH) }
             runOnUi(Runnable {
-                if (renderGen.get() != gen) return@Runnable
+                if (renderGen.get() != gen || !isFixedLayoutActive || activeSpineIndex !in slot.readingOrderSpineIndices) {
+                    return@Runnable
+                }
                 pageView.setSpread(
                     slot = slot,
                     left = leftRendered,
@@ -137,6 +293,7 @@ class FixedLayoutReaderController(
                     isRtl = m.rendition.pageProgressionDirection.isRtl(),
                     resetTransform = resetTransform,
                 )
+                updateNavControls()
             })
         }
     }

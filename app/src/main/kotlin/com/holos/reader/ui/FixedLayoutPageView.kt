@@ -10,10 +10,14 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.os.Build
+import android.os.Bundle
 import android.view.GestureDetector
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import com.holos.reader.epub.FixedPageDocument
 import com.holos.reader.epub.FixedPageElement
 import com.holos.reader.epub.FixedPageKind
@@ -28,6 +32,8 @@ class FixedLayoutPageView(context: Context) : View(context) {
         const val MIN_SCALE = 1.0f
         const val MAX_SCALE = 4.0f
         const val DOUBLE_TAP_SCALE = 2.2f
+        const val ACTION_NEXT_PAGE_ID = 0x0F010001
+        const val ACTION_PREVIOUS_PAGE_ID = 0x0F010002
         private const val ZOOM_STEP = 1.5f
         private const val PAGE_GAP_PX = 8f
     }
@@ -71,6 +77,13 @@ class FixedLayoutPageView(context: Context) : View(context) {
     val displayedSpread: FixedSpreadSlot? get() = currentSlot
     val displayedLeftPage: FixedPageDocument? get() = leftPage?.document
     val displayedRightPage: FixedPageDocument? get() = rightPage?.document
+    val displayedLeftBitmap: Bitmap? get() = leftPage?.primaryBitmap
+    val displayedRightBitmap: Bitmap? get() = rightPage?.primaryBitmap
+    val displayedIsRtl: Boolean get() = isRtlProgression
+    var canNavigatePrevious: Boolean = false
+    var canNavigateNext: Boolean = false
+    var renderEpoch: Long = 0L
+        private set
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -144,6 +157,7 @@ class FixedLayoutPageView(context: Context) : View(context) {
         } else {
             clampPan()
         }
+        renderEpoch++
         updateAccessibilityDescription()
         invalidate()
     }
@@ -213,6 +227,86 @@ class FixedLayoutPageView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         clampPan()
         invalidate()
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (canNavigateNext) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(ACTION_NEXT_PAGE_ID, "Next page"))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.addAction(
+                    if (isRtlProgression) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_LEFT
+                    else AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_RIGHT,
+                )
+            }
+        }
+        if (canNavigatePrevious) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(ACTION_PREVIOUS_PAGE_ID, "Previous page"))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.addAction(
+                    if (isRtlProgression) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_RIGHT
+                    else AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_LEFT,
+                )
+            }
+        }
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        when (action) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+            ACTION_NEXT_PAGE_ID -> {
+                if (!canNavigateNext) return false
+                onRequestNextSpread?.invoke()
+                return true
+            }
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+            ACTION_PREVIOUS_PAGE_ID -> {
+                if (!canNavigatePrevious) return false
+                onRequestPreviousSpread?.invoke()
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            when (action) {
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_RIGHT.id -> {
+                    val allowed = if (isRtlProgression) canNavigatePrevious else canNavigateNext
+                    if (!allowed) return false
+                    if (isRtlProgression) onRequestPreviousSpread?.invoke() else onRequestNextSpread?.invoke()
+                    return true
+                }
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_LEFT.id -> {
+                    val allowed = if (isRtlProgression) canNavigateNext else canNavigatePrevious
+                    if (!allowed) return false
+                    if (isRtlProgression) onRequestNextSpread?.invoke() else onRequestPreviousSpread?.invoke()
+                    return true
+                }
+            }
+        }
+        return super.performAccessibilityAction(action, arguments)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (isRtlProgression) onRequestPreviousSpread?.invoke() else onRequestNextSpread?.invoke()
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                if (isRtlProgression) onRequestNextSpread?.invoke() else onRequestPreviousSpread?.invoke()
+                return true
+            }
+            KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_SPACE -> {
+                onRequestNextSpread?.invoke()
+                return true
+            }
+            KeyEvent.KEYCODE_PAGE_UP -> {
+                onRequestPreviousSpread?.invoke()
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
