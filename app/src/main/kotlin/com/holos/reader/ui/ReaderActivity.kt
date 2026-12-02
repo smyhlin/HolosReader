@@ -2448,10 +2448,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun scrollStationaryRedrawSkippedForTest(): Int = scrollStationaryRedrawSkippedCount
     internal fun toggleBookmarkForTest() = toggleCurrentBookmark()
-    internal fun setFontSizeForTest(sizeSp: Float) {
+    private fun applyCommittedFontSize(sizeSp: Float) {
         writeQuickTypography { prefs.fontSizeSp = sizeSp }
+        if (::quickFontSlider.isInitialized) {
+            quickFontSlider.setCurrentValue(prefs.fontSizeSp)
+        }
         commitBlocksRelayout()
     }
+
+    internal fun setFontSizeForTest(sizeSp: Float) = applyCommittedFontSize(sizeSp)
 
     private fun isReaderContentRtl(): Boolean {
         if (epubMeta?.rendition?.pageProgressionDirection?.isRtl() == true) {
@@ -4425,10 +4430,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 writeQuickTypography { prefs.fontSizeSp = v }
                 scheduleBlocksRelayout()
             }
-            onValueCommitted = { v ->
-                writeQuickTypography { prefs.fontSizeSp = v }
-                commitBlocksRelayout()
-            }
+            onValueCommitted = { v -> applyCommittedFontSize(v) }
         }
 
         quickMarginSlider = PillSliderView(this).apply {
