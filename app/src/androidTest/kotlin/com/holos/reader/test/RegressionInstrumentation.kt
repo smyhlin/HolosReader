@@ -22,6 +22,7 @@ import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
 import com.holos.reader.ui.CbzComicInstrumentedTests
+import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
@@ -286,7 +287,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) } + Case(
             XhtmlTypographyRtlInstrumentedTests::class.java.name,
             "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
-        ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) }
+        ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "evaluatesNativePdfRendererOnDevice",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.evaluatesNativePdfRendererOnDevice(this) }
         val cases = if (realTimingPhase != null) {
             when (realTimingPhase) {
                 "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {

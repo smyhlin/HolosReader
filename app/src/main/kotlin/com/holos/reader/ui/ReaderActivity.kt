@@ -461,6 +461,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var readingRulerOverlay: ReadingRulerOverlayView
     private lateinit var readingRulerHandle: ReadingRulerHandleView
     private lateinit var chapterPullAreaView: FrameLayout
+    internal lateinit var fixedLayoutController: FixedLayoutReaderController
     private lateinit var scrubberPreviewList: ListView
     private lateinit var scrubberPreviewStatus: TextView
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
@@ -588,6 +589,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (::tocSheet.isInitialized) {
                     tocSheet.updatePublicationNavigation(epubPageList, epubLandmarks, epubSpine)
                 }
+                if (::fixedLayoutController.isInitialized) {
+                    fixedLayoutController.onMetadataLoaded(navMeta)
+                }
                 if (contentCommitted) {
                     updatePageFooter(viewportBlockIndex, blocksListView.childCount.coerceAtLeast(1))
                 }
@@ -665,6 +669,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     paginatedController.invalidateLayout(anchor)
                 }
             }
+        }
+        if (::fixedLayoutController.isInitialized) {
+            fixedLayoutController.onConfigurationChanged(newConfig)
         }
     }
 
@@ -751,6 +758,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         outState.putBoolean(STATE_SHOW_RETURN_CHIP, showReturnNavChip)
     }
+
+    internal fun jumpToChapterForTesting(index: Int) {
+        loadChapter(index, scrollToBlock = 0, autoPlay = false)
+    }
+
 
     override fun onDestroy() {
         if (::audioSheet.isInitialized) audioSheet.cancelPrivateVoiceTransfer()
@@ -1068,6 +1080,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 stepReadingRulerByLines(delta)
             }
         }
+        fixedLayoutController = FixedLayoutReaderController(
+            context = this,
+            reflowHostView = chapterPullLayout,
+            bgExecutor = bgExecutor,
+            runOnUi = { r -> runOnUiThread { if (!isFinishing && !isDestroyed) r.run() } },
+            onNavigateToChapter = { target -> loadChapter(target, scrollToBlock = 0, autoPlay = false) },
+            onToggleChrome = { toggleChromeVisibility() },
+        ).apply { bindSession(epubSession) }
         paginatedController = PaginatedReaderController(
             context = this,
             prefs = prefs,
@@ -1120,6 +1140,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(paginatedController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(fixedLayoutController.pageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -1763,6 +1784,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
                 if (::paginatedController.isInitialized && isPaginatedModeActive()) {
                     paginatedController.setChapterBlocks(blocks, resolvedBlock)
+                }
+                if (::fixedLayoutController.isInitialized) {
+                    fixedLayoutController.onChapterCommitted(chapterIndex, epubMeta)
                 }
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)

@@ -61,6 +61,18 @@ object EpubStreamingParser {
             val accessibilitySummaries = ArrayList<String>()
             val conformsTo = ArrayList<String>()
             val certifiedBy = ArrayList<String>()
+            var renditionLayout = RenditionLayout.REFLOWABLE
+            var renditionOrientation = RenditionOrientation.AUTO
+            var renditionSpread = RenditionSpread.AUTO
+            var renditionViewport: FixedViewport? = null
+            fun recordRenditionProperty(propLower: String, rawValue: String) {
+                when (propLower) {
+                    "rendition:layout" -> RenditionLayout.parse(rawValue)?.let { renditionLayout = it }
+                    "rendition:orientation" -> RenditionOrientation.parse(rawValue)?.let { renditionOrientation = it }
+                    "rendition:spread" -> RenditionSpread.parse(rawValue)?.let { renditionSpread = it }
+                    "rendition:viewport" -> EpubFixedLayout.parseViewportContent(rawValue)?.let { renditionViewport = it }
+                }
+            }
             fun addUnique(target: MutableList<String>, raw: String) {
                 val clean = decodeEntities(raw).trim()
                 if (clean.isNotEmpty() && target.none { it.equals(clean, ignoreCase = true) }) {
@@ -92,6 +104,7 @@ object EpubStreamingParser {
                         collectionEntries.add(idAttr to value)
                     } else {
                         recordA11yProperty(prop, value)
+                        recordRenditionProperty(prop, value)
                     }
                 }
             }
@@ -105,6 +118,7 @@ object EpubStreamingParser {
                     calibreSeriesIndex = content
                 } else {
                     recordA11yProperty(name, content)
+                    recordRenditionProperty(name, content)
                 }
             }
             scanTags(metaChunk, 0, metaChunk.length, "link") { attrs ->
@@ -221,9 +235,11 @@ object EpubStreamingParser {
             // Fast linear scan for <itemref ...> inside <spine> with manifest fallback chain + cycle detection (#184)
             val spineStart = opfXml.indexOf("<spine", manifestEnd.coerceAtMost(opfXml.length), ignoreCase = true)
                 .let { if (it >= 0) it else 0 }
+            val spineTagEnd = opfXml.indexOf('>', spineStart).let { if (it > spineStart) it else spineStart }
+            val spineAttrs = if (spineTagEnd > spineStart) opfXml.substring(spineStart, spineTagEnd) else ""
+            val renditionPageProgression = PageProgressionDirection.parse(fastAttr(spineAttrs, "page-progression-direction"))
             val spineEnd = opfXml.indexOf("</spine>", spineStart, ignoreCase = true)
                 .let { if (it > spineStart) it else opfXml.length }
-            val spineTagEnd = opfXml.indexOf('>', spineStart).let { if (it > spineStart) it else spineStart }
             val spineOpenAttrs = if (spineTagEnd > spineStart + 6) opfXml.substring(spineStart + 6, spineTagEnd) else ""
             val pageProgressionDirection = when (fastAttr(spineOpenAttrs, "page-progression-direction")?.trim()?.lowercase()) {
                 "rtl" -> TextDirectionHint.RTL
@@ -255,6 +271,7 @@ object EpubStreamingParser {
             scanTags(opfXml, spineStart, spineEnd, "itemref") { attrs ->
                 val idref = fastAttr(attrs, "idref") ?: return@scanTags
                 val isLinear = !fastAttr(attrs, "linear").equals("no", ignoreCase = true)
+                val itemrefOverride = EpubFixedLayout.parseSpineProperties(fastAttr(attrs, "properties"))
                 val item = manifest[idref] ?: return@scanTags
                 val effectiveItem = resolveManifestFallback(
                     start = item,
@@ -265,7 +282,16 @@ object EpubStreamingParser {
                 )
                 val resolved = resolvePath(opfDir, effectiveItem.href)
                 val idx = spine.size
-                spine.add(SpineItem(idx, item.id, resolved, effectiveItem.mediaType, linear = isLinear))
+                spine.add(
+                    SpineItem(
+                        index = idx,
+                        id = item.id,
+                        href = resolved,
+                        mediaType = effectiveItem.mediaType,
+                        linear = isLinear,
+                        renditionOverride = itemrefOverride,
+                    ),
+                )
                 registerSpineHref(resolved, idx, isLinear)
                 if (effectiveItem.href != item.href) {
                     registerSpineHref(resolvePath(opfDir, item.href), idx, isLinear)
@@ -334,6 +360,13 @@ object EpubStreamingParser {
                     drmProtectedEntries = drmEntries,
                 ),
                 accessibility = publicationAccessibility,
+                rendition = RenditionMetadata(
+                    layout = renditionLayout,
+                    orientation = renditionOrientation,
+                    spread = renditionSpread,
+                    pageProgressionDirection = renditionPageProgression,
+                    viewport = renditionViewport,
+                ),
                 pageProgressionDirection = pageProgressionDirection,
             )
         }
@@ -345,9 +378,22 @@ object EpubStreamingParser {
         parseChapterWithAnchors(zip, spineItem).blocks
 
     fun parseChapterWithAnchors(zip: ZipFile, spineItem: SpineItem): ParsedChapter {
-        val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
         val isSvgSpine = spineItem.mediaType.equals("image/svg+xml", ignoreCase = true) ||
             spineItem.href.endsWith(".svg", ignoreCase = true)
+        val isRasterImageSpine = !isSvgSpine && spineItem.mediaType.startsWith("image/", ignoreCase = true)
+        if (isRasterImageSpine) {
+            val hasEntry = extractEntryBytes(zip, spineItem.href) != null
+            if (!hasEntry) return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
+            val block = ReaderBlock(
+                index = 0,
+                type = BlockType.IMAGE,
+                text = "",
+                imageEntryPath = spineItem.href,
+                isDecorativeImage = false,
+            )
+            return ParsedChapter(blocks = listOf(block), anchorToBlock = emptyMap())
+        }
+        val html = readEntryText(zip, spineItem.href) ?: return ParsedChapter(emptyList(), emptyMap(), missingResource = true)
         if (isSvgSpine) {
             val desc = EpubSvgAndImageHelper.extractSvgAccessibleDescription(html)
             val block = ReaderBlock(
