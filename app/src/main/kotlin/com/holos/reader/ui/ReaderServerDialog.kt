@@ -85,6 +85,8 @@ internal class ReaderServerDialog(
         val credentialSummary = label(muted = true)
         val overviewNotice = label(muted = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val narration = action("")
+        val syncSummary = label(muted = true)
+        val syncToggle = action("")
         val overview = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(modeSummary)
@@ -93,6 +95,8 @@ internal class ReaderServerDialog(
             addView(credentialSummary)
             addView(overviewNotice)
             addView(narration, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(syncSummary, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(syncToggle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         }
 
         val address = EditText(activity).apply {
@@ -225,6 +229,27 @@ internal class ReaderServerDialog(
                 credentialSummary.visibility = if (credentialSummary.text.isBlank()) View.GONE else View.VISIBLE
                 narration.text = if (saved.isActive) tr("Озвучувати на пристрої", "Use on-device narration")
                     else tr("Увімкнути віддалене озвучення", "Enable remote narration")
+                val syncAvailable = saved.sync != null && !saved.endpoint.token.isNullOrBlank()
+                syncSummary.visibility = if (syncAvailable) View.VISIBLE else View.GONE
+                syncToggle.visibility = if (syncAvailable) View.VISIBLE else View.GONE
+                if (syncAvailable) {
+                    syncSummary.text = if (saved.isSyncActive) {
+                        tr(
+                            "Синхронізація активна · лише позиція, закладки й нотатки (без EPUB, аудіо та статистики).",
+                            "Reading sync active · position, bookmarks & notes only (excludes EPUBs, audio & stats).",
+                        )
+                    } else {
+                        tr(
+                            "Синхронізація вимкнена (0 запитів) · надсилає лише позицію, закладки й нотатки після увімкнення.",
+                            "Reading sync off (0 requests) · sends only position, bookmarks & notes if enabled.",
+                        )
+                    }
+                    syncToggle.text = if (saved.isSyncActive) {
+                        tr("Вимкнути синхронізацію", "Disable reading sync")
+                    } else {
+                        tr("Увімкнути синхронізацію", "Enable reading sync")
+                    }
+                }
                 overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
             } else if (editing != null) {
                 address.isEnabled = !testing
@@ -316,6 +341,16 @@ internal class ReaderServerDialog(
         }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             if (state is State.Editor) leaveEditor() else dialog.dismiss()
+        }
+
+        syncToggle.setOnClickListener {
+            val saved = settings.overview() ?: return@setOnClickListener
+            if (saved.isSyncActive) {
+                settings.disableSync()
+            } else {
+                settings.enableSync(saved.endpoint)
+            }
+            render()
         }
 
         narration.setOnClickListener {

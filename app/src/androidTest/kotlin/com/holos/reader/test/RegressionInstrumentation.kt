@@ -14,6 +14,7 @@ import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
+import com.holos.reader.remote.ReaderSyncInstrumentedTests
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
@@ -68,6 +69,9 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyHtmlE2e: Boolean = false
     private var stageRtfE2e: Boolean = false
     private var verifyRtfE2e: Boolean = false
+    private var c12SyncPhase: String? = null
+    private var c12SyncOrigin: String? = null
+    private var c12SyncToken: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -102,6 +106,9 @@ class RegressionInstrumentation : Instrumentation() {
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
         stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
         verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
+        c12SyncPhase = arguments?.getString("c12SyncPhase")?.takeIf { it.isNotBlank() }
+        c12SyncOrigin = arguments?.getString("c12SyncOrigin")?.takeIf { it.isNotBlank() }
+        c12SyncToken = arguments?.getString("c12SyncToken")?.takeIf { it.isNotBlank() }
         start()
     }
 
@@ -342,6 +349,10 @@ class RegressionInstrumentation : Instrumentation() {
                     checkNotNull(externalOpdsPass),
                     checkNotNull(externalOpdsExpiredPass),
                 )
+            }
+        }) else if (c12SyncPhase != null) listOf(Case(ReaderSyncInstrumentedTests::class.java.name, "c12SyncPhase_${c12SyncPhase}") {
+            withTemporaryFixtureTrust {
+                ReaderSyncInstrumentedTests.runPhase(this, c12SyncPhase!!, c12SyncOrigin.orEmpty(), c12SyncToken.orEmpty())
             }
         }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {
