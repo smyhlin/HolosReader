@@ -148,9 +148,47 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private lateinit var paginatedController: PaginatedReaderController
+    private var lastHardwareKeyAcceptedMs: Long = 0L
+    private var scrollStationaryRedrawSkippedCount: Int = 0
+
+    private fun isPaginatedModeActive(): Boolean =
+        ::prefs.isInitialized && prefs.readerLayoutModeEnum.isPaginated
+
+    private fun syncLayoutModeVisibility() {
+        if (!::paginatedController.isInitialized || !::chapterPullLayout.isInitialized) return
+        val paginated = isPaginatedModeActive()
+        val wasPaginated = paginatedController.rootView.visibility == View.VISIBLE
+        val anchor = currentAnchorBlock()
+        if (paginated) {
+            chapterPullLayout.visibility = View.GONE
+            paginatedController.rootView.visibility = View.VISIBLE
+            paginatedController.syncStaticControlsVisibility()
+            if (!wasPaginated || paginatedController.currentResult() == null) {
+                paginatedController.recomputePagination(currentBlocks, anchor, force = true)
+            } else {
+                paginatedController.recomputePagination(currentBlocks, anchor, force = false)
+            }
+        } else {
+            paginatedController.rootView.visibility = View.GONE
+            chapterPullLayout.visibility = View.VISIBLE
+            if (wasPaginated && currentBlocks.isNotEmpty()) {
+                val target = anchor.coerceIn(0, currentBlocks.lastIndex)
+                viewportBlockIndex = target
+                suppressViewportScroll = true
+                blocksListView.setSelectionFromTop(target, -blocksListView.paddingTop)
+                blocksListView.post { suppressViewportScroll = false }
+                updatePageFooter(target, blocksListView.childCount.coerceAtLeast(1))
+            }
+        }
+    }
+
     private fun commitBlocksRelayout() {
         readerUiHandler.removeCallbacks(blocksRelayoutRunnable)
         if (::blocksAdapter.isInitialized) blocksAdapter.notifyDataSetChanged()
+        if (::paginatedController.isInitialized && isPaginatedModeActive()) {
+            paginatedController.invalidateLayout(currentAnchorBlock())
+        }
         if (::prefs.isInitialized && prefs.hapticFeedback && ::blocksListView.isInitialized) {
             blocksListView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
         }
@@ -618,49 +656,59 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         super.onStop()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (::blocksListView.isInitialized && !isOverlaySheetVisible()) {
-            if (prefs.volumeKeyScroll) {
-                when (keyCode) {
-                    KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                        blocksListView.smoothScrollBy((blocksListView.height * 0.80f).toInt(), 220)
-                        return true
-                    }
-                    KeyEvent.KEYCODE_VOLUME_UP -> {
-                        blocksListView.smoothScrollBy(-(blocksListView.height * 0.80f).toInt(), 220)
-                        return true
-                    }
-                }
-            }
-            val modPrevNext = event != null && (event.isAltPressed || event.isCtrlPressed)
-            when (keyCode) {
-                KeyEvent.KEYCODE_PAGE_DOWN -> {
-                    blocksListView.smoothScrollBy((blocksListView.height * 0.85f).toInt(), 200)
-                    return true
-                }
-                KeyEvent.KEYCODE_PAGE_UP -> {
-                    blocksListView.smoothScrollBy(-(blocksListView.height * 0.85f).toInt(), 200)
-                    return true
-                }
-                KeyEvent.KEYCODE_LEFT_BRACKET -> {
-                    navigateAdjacentChapter(-1)
-                    return true
-                }
-                KeyEvent.KEYCODE_RIGHT_BRACKET -> {
-                    navigateAdjacentChapter(+1)
-                    return true
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT -> if (modPrevNext) {
-                    navigateAdjacentChapter(-1)
-                    return true
-                }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> if (modPrevNext) {
-                    navigateAdjacentChapter(+1)
-                    return true
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::paginatedController.isInitialized && isPaginatedModeActive()) {
+            val anchor = currentAnchorBlock()
+            paginatedController.rootView.post {
+                if (!isFinishing && !isDestroyed && isPaginatedModeActive()) {
+                    paginatedController.invalidateLayout(anchor)
                 }
             }
         }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (::blocksListView.isInitialized && !isOverlaySheetVisible()) {
+            val isAudioActivelyPlaying = ::controller.isInitialized && controller.isPlaying && !controller.isPaused
+            val decision = EInkProfilePolicy.resolveHardwareKeyAction(
+                keyCode = keyCode,
+                repeatCount = event?.repeatCount ?: 0,
+                nowMs = event?.eventTime ?: SystemClock.uptimeMillis(),
+                lastAcceptedMs = lastHardwareKeyAcceptedMs,
+                eInkModeEnabled = prefs.eInkModeEnabled,
+                volumeKeyScroll = prefs.volumeKeyScroll,
+                volumeKeysInverted = prefs.eInkVolumeKeysInverted,
+                isAudioActivelyPlaying = isAudioActivelyPlaying,
+                isPaginated = isPaginatedModeActive(),
+                isRtl = isReaderContentRtl(),
+                hasModifier = event != null && (event.isAltPressed || event.isCtrlPressed),
+                isShiftPressed = event?.isShiftPressed == true,
+            )
+            lastHardwareKeyAcceptedMs = decision.nextAcceptedMs
+            if (decision.consumed) {
+                sessionTracker.recordUserActivity()
+                when (decision.action) {
+                    HardwarePageKeyAction.NEXT_PAGE -> performHardwarePageStep(+1)
+                    HardwarePageKeyAction.PREVIOUS_PAGE -> performHardwarePageStep(-1)
+                    HardwarePageKeyAction.NEXT_CHAPTER -> navigateAdjacentChapter(+1)
+                    HardwarePageKeyAction.PREVIOUS_CHAPTER -> navigateAdjacentChapter(-1)
+                    HardwarePageKeyAction.NONE -> Unit
+                }
+                return true
+            }
+        }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun performHardwarePageStep(delta: Int) {
+        if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+            paginatedController.turnPage(delta, fromUserGesture = true, announceForA11y = false)
+            return
+        }
+        val step = (blocksListView.height * 0.85f).toInt().coerceAtLeast(1) * delta
+        val dur = if (prefs.shouldReduceMotion(this)) 0 else 200
+        blocksListView.smoothScrollBy(step, dur)
     }
 
     private fun navigateAdjacentChapter(delta: Int) {
@@ -1020,10 +1068,58 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 stepReadingRulerByLines(delta)
             }
         }
+        paginatedController = PaginatedReaderController(
+            context = this,
+            prefs = prefs,
+            callbacks = object : PaginatedReaderController.Callbacks {
+                override fun isRtl(): Boolean = isReaderContentRtl()
+                override fun isEnglish(): Boolean = AppStrings.isEnglish(this@ReaderActivity)
+                override fun isAudioPlaying(): Boolean = ::controller.isInitialized && controller.isPlaying
+                override fun currentActiveBlockIndex(): Int = activeBlockIndex
+                override fun bindBlockView(blockIndex: Int, block: ReaderBlock, palette: UiPalette): View =
+                    blocksAdapter.getView(blockIndex, null, null)
+
+                override fun updateBlockHighlightInPlace(view: View, blockIndex: Int, palette: UiPalette) {
+                    val tv = view as? HighlightTextView ?: return
+                    val blk = currentBlocks.getOrNull(blockIndex) ?: return
+                    if (blk.type == BlockType.IMAGE || blk.type == BlockType.HR) return
+                    applyBlockHighlightToView(tv, blockIndex, palette)
+                    if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
+                        tv.text = buildBlockSpannable(blk, blockIndex, palette)
+                    }
+                }
+
+                override fun onSpreadChanged(spread: LayoutSpread, anchorBlockIndex: Int, fromUserGesture: Boolean) {
+                    viewportBlockIndex = anchorBlockIndex.coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
+                    if (fromUserGesture && ::controller.isInitialized && controller.isPlaying) {
+                        followAudio = false
+                        updateFollowAudioChip()
+                    }
+                    updatePageFooter(viewportBlockIndex, spread.allBlockIndices.size.coerceAtLeast(1))
+                    updateBookmarkIcon()
+                    if (fromUserGesture && contentCommitted && scrubberPreview.active == null && !controller.isPlaying) {
+                        saveProgress(viewportBlockIndex, com.holos.reader.tts.ProgressEvent.CONSUMED_READING)
+                    }
+                }
+
+                override fun onBoundaryChapterTurn(delta: Int) {
+                    navigateAdjacentChapter(delta)
+                }
+
+                override fun onToggleChrome() {
+                    toggleChromeVisibility()
+                }
+
+                override fun onUserInteraction() {
+                    sessionTracker.recordUserActivity()
+                }
+            },
+        )
         val chapterPullArea = FrameLayout(this).apply {
             addView(readerBgImageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(paginatedController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -1342,7 +1438,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             )
         }
         if (::warmTintView.isInitialized) {
-            warmTintView.visibility = if (prefs.warmNightTint) View.VISIBLE else View.GONE
+            warmTintView.visibility = if (prefs.warmNightTint && !prefs.eInkModeEnabled) View.VISIBLE else View.GONE
         }
         subtleHeaderTv.visibility = if (prefs.showHeader) View.VISIBLE else View.GONE
         footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
@@ -1394,10 +1490,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshQuickPanelsUi()
         audioSheet.applyPalette()
         blocksAdapter.notifyDataSetChanged()
+        if (::paginatedController.isInitialized) {
+            paginatedController.applyTheme(p)
+            syncLayoutModeVisibility()
+        }
     }
 
     private fun applyReaderBackgroundSurface(p: UiPalette) {
         if (!::readerBgImageView.isInitialized || !::readerBgDimView.isInitialized) return
+        if (prefs.eInkModeEnabled) {
+            readerBgImageView.setImageDrawable(null)
+            readerBgImageView.background = null
+            readerBgImageView.visibility = View.GONE
+            readerBgDimView.visibility = View.GONE
+            return
+        }
         val loaded = ReaderBackgroundStore.loadActiveBackground(this, prefs)
         if (loaded == null) {
             readerBgImageView.setImageDrawable(null)
@@ -1654,6 +1761,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 } else {
                     blocksListView.post { suppressViewportScroll = false }
                 }
+                if (::paginatedController.isInitialized && isPaginatedModeActive()) {
+                    paginatedController.setChapterBlocks(blocks, resolvedBlock)
+                }
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 updateBookmarkIcon()
@@ -1785,8 +1895,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun hasActiveReaderTextSelection(): Boolean {
-        if (!::blocksListView.isInitialized) return false
-        return hasActiveTextSelectionInTree(blocksListView)
+        val listHasSel = ::blocksListView.isInitialized && hasActiveTextSelectionInTree(blocksListView)
+        val paginatedHasSel = ::paginatedController.isInitialized &&
+            paginatedController.rootView.visibility == View.VISIBLE &&
+            paginatedController.hasActiveTextSelection()
+        return listHasSel || paginatedHasSel
     }
 
     internal data class GestureDiagnosticSnapshot(
@@ -1833,6 +1946,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun currentBlocksForTest(): List<ReaderBlock> = currentBlocks
     internal fun isRtlForTest(): Boolean = isReaderContentRtl()
+    internal fun capturePaginationDiagnosticSnapshot(): PaginatedDiagnosticSnapshot =
+        paginatedController.diagnosticSnapshot()
+    internal fun setLayoutModeForTest(mode: ReaderLayoutMode) {
+        prefs.readerLayoutModeEnum = mode
+        applyTheme()
+    }
+    internal fun setPaginatedViewportForTest(widthPx: Int?, heightPx: Int?) {
+        paginatedController.setViewportOverrideForTest(widthPx, heightPx)
+    }
+    internal fun turnPageForTest(delta: Int): PaginatedTurnOutcome =
+        paginatedController.turnPage(delta, fromUserGesture = true, announceForA11y = false)
+    internal fun simulateWordTickForTest(blockIdx: Int, start: Int, end: Int) {
+        activeBlockIndex = blockIdx
+        onActiveWordChanged(blockIdx, start, end)
+    }
+    internal fun scrollStationaryRedrawSkippedForTest(): Int = scrollStationaryRedrawSkippedCount
+    internal fun toggleBookmarkForTest() = toggleCurrentBookmark()
 
     private fun isReaderContentRtl(): Boolean {
         if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
@@ -1964,15 +2094,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     child.text = buildBlockSpannable(blk, idx, p)
                 }
             }
-            if (blocksListView.childCount > 0) {
-                refreshVisibleBlock(prevActive)
-                refreshVisibleBlock(blockIndex)
+            if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                paginatedController.refreshActiveBlockHighlight(prevActive, blockIndex, isWordTick = false)
+                if (scrubberPreview.active == null && followAudio) {
+                    paginatedController.goToBlock(blockIndex, focusAccessibility = false)
+                }
             } else {
-                blocksAdapter.notifyDataSetChanged()
-            }
-            // Smoothly keep active block in the middle third of the screen only when user enabled followAudio
-            if (scrubberPreview.active == null && followAudio && (blockIndex < first + 1 || blockIndex > last - 1)) {
-                blocksListView.smoothScrollToPositionFromTop(blockIndex, blocksListView.height / 3, 250)
+                if (blocksListView.childCount > 0) {
+                    refreshVisibleBlock(prevActive)
+                    refreshVisibleBlock(blockIndex)
+                } else {
+                    blocksAdapter.notifyDataSetChanged()
+                }
+                // Smoothly keep active block in the middle third of the screen only when user enabled followAudio
+                if (scrubberPreview.active == null && followAudio && (blockIndex < first + 1 || blockIndex > last - 1)) {
+                    val dur = if (prefs.shouldReduceMotion(this)) 0 else 250
+                    blocksListView.smoothScrollToPositionFromTop(blockIndex, blocksListView.height / 3, dur)
+                }
             }
             updateBookmarkIcon()
         }
@@ -1982,7 +2120,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         followAudio = enabled
         updateFollowAudioChip()
         if (enabled && controller.isPlaying && activeBlockIndex in currentBlocks.indices) {
-            blocksListView.smoothScrollToPositionFromTop(activeBlockIndex, blocksListView.height / 3, 200)
+            if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                paginatedController.goToBlock(activeBlockIndex, focusAccessibility = false)
+            } else {
+                val dur = if (prefs.shouldReduceMotion(this)) 0 else 200
+                blocksListView.smoothScrollToPositionFromTop(activeBlockIndex, blocksListView.height / 3, dur)
+            }
         }
         if (announce) {
             val label = ReaderAccessibilitySemantics.audioFollowActionLabel(enabled, AppStrings.isEnglish(this))
@@ -2056,9 +2199,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
             wordAnimator?.cancel()
             wordAnimator = null
+            if (EInkProfilePolicy.shouldSuppressStationaryWordRedraw(prefs.eInkModeEnabled, sameActiveBlock = true)) {
+                if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                    paginatedController.refreshActiveBlockHighlight(blockIndex, blockIndex, isWordTick = true)
+                } else {
+                    scrollStationaryRedrawSkippedCount++
+                }
+                return@runOnUiThread
+            }
             if (prefs.shouldReduceMotion(this@ReaderActivity)) {
                 activeWordAlpha = 1.0f
-                updateActiveBlockTextInPlace()
+                if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                    paginatedController.refreshActiveBlockHighlight(blockIndex, blockIndex, isWordTick = true)
+                } else {
+                    updateActiveBlockTextInPlace()
+                }
             } else {
                 val anim = ValueAnimator.ofFloat(0.20f, 1.0f).apply {
                     duration = 130L
@@ -2131,6 +2286,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         blocksAdapter.notifyDataSetChanged()
         blocksListView.post {
             blocksListView.setSelectionFromTop(targetIdx, d(24))
+        }
+        if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+            paginatedController.goToBlock(targetIdx, focusAccessibility = true)
         }
         readerUiHandler.postDelayed({
             if (pulseBlockIndex == targetIdx) {
@@ -4246,8 +4404,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             tv.clearWordHighlight()
             return
         }
-        val softCard = if (p.isDark) 0x16FFFFFF else 0x0E161618
-        val softBar = (0xCC shl 24) or (prefs.ttsHighlightColor and 0x00FFFFFF)
+        val softCard = when {
+            prefs.eInkModeEnabled -> 0x16000000
+            p.isDark -> 0x16FFFFFF
+            else -> 0x0E161618
+        }
+        val softBar = if (prefs.eInkModeEnabled) {
+            0xFF000000.toInt()
+        } else {
+            (0xCC shl 24) or (prefs.ttsHighlightColor and 0x00FFFFFF)
+        }
         tv.setParagraphHighlight(true, softCard, softBar)
         val len = tv.text?.length ?: 0
         if (gran == "WORD" && prefs.ttsHighlightStyle != "TEXT_COLOR" &&
@@ -4412,13 +4578,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             approxPage = globalPage,
             approxTotalPages = totalBookPages,
         )
-        val (footer, footerA11y) = EpubNavigationHelper.formatFooterLabel(
-            indicator = indicator,
-            approxPage = globalPage,
-            approxTotalPages = totalBookPages,
-            timeLeftText = timeBit,
-            en = en,
-        )
+        val paginatedResult = if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+            paginatedController.currentResult()
+        } else {
+            null
+        }
+        val (footer, footerA11y) = if (paginatedResult != null && paginatedResult.totalPages > 0) {
+            paginatedController.updateStaticStatusLabel(paginatedResult, paginatedController.currentSpreadIndex(), indicator)
+            PaginatedReflowEngine.formatPaginatedFooter(
+                result = paginatedResult,
+                spreadIndex = paginatedController.currentSpreadIndex(),
+                printIndicator = indicator,
+                timeLeftText = timeBit,
+                en = en,
+            )
+        } else {
+            EpubNavigationHelper.formatFooterLabel(
+                indicator = indicator,
+                approxPage = globalPage,
+                approxTotalPages = totalBookPages,
+                timeLeftText = timeBit,
+                en = en,
+            )
+        }
         if (footerCounterTv.text.toString() != footer) footerCounterTv.text = footer
         if (footerCounterTv.contentDescription?.toString() != footerA11y) {
             footerCounterTv.contentDescription = footerA11y
@@ -4459,6 +4641,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 suppressViewportScroll = true
                 blocksListView.setSelectionFromTop(blk, -blocksListView.paddingTop)
                 blocksListView.post { suppressViewportScroll = false }
+                if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                    paginatedController.goToBlock(blk, focusAccessibility = true)
+                }
                 saveProgress(blk, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 if (controller.isPlaying && !controller.isPaused) {
                     startPlaybackAt(blk)
@@ -4570,6 +4755,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             suppressViewportScroll = true
             blocksListView.setSelectionFromTop(resolvedBlock, -blocksListView.paddingTop)
             blocksListView.post { suppressViewportScroll = false }
+            if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                paginatedController.goToBlock(resolvedBlock, focusAccessibility = true)
+            }
             saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
             if (controller.isPlaying && !controller.isPaused) {
                 startPlaybackAt(resolvedBlock)
