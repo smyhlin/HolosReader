@@ -27,7 +27,7 @@ internal data class AdaptiveVoicePlan(
     }
 }
 
-internal class AdaptiveEngineSet private constructor(
+internal class AdaptiveEngineSet internal constructor(
     private val primary: HolosTtsEngine,
     private val plan: AdaptiveVoicePlan,
     private val alternates: Map<TtsModelId, EngineLeasePool.Lease<HolosTtsEngine>>,
