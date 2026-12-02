@@ -47,7 +47,7 @@ class UkrainianStressifier(
         const val ACUTE = '\u0301'
         const val GRAVE = '\u0300'
         private const val VOWELS = "аеєиіїоуюяАЕЄИІЇОУЮЯ"
-        private val WORD_REGEX = Regex("[А-ЩЬЮЯҐЄІЇа-щьюяґєії'’ʼ\\u0301\\u0300]+")
+        private val WORD_REGEX = Regex("[А-ЩЬЮЯҐЄІЇа-щьюяґєії'’ʼ\\u0301\\u0300]+(?:`[А-ЩЬЮЯҐЄІЇа-щьюяґєії'’ʼ\\u0301\\u0300]+)*")
         private val APOSTROPHE_REGEX = Regex("[’`ʼ]")
 
         // True monosyllabic clitics only; multi-syllable words (але́, пе́ред, че́рез, бі́ля, се́ред) carry real stress (H20)
