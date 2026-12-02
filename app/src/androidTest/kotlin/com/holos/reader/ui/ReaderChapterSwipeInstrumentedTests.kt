@@ -1075,41 +1075,98 @@ object ReaderChapterSwipeInstrumentedTests {
                     }
                 }
                 wideTablePair?.let { (tableHsv, tableY) ->
+                    fun resetTableHorizontalScroll(hsv: HorizontalScrollView) {
+                        // Abort any active OverScroller fling/springback before resetting scrollX;
+                        // HorizontalScrollView.scrollTo() alone leaves mScroller running across frames.
+                        onMain(instrumentation) {
+                            val t = SystemClock.uptimeMillis()
+                            val cx = (hsv.width * 0.5f).coerceAtLeast(1f)
+                            val cy = (hsv.height * 0.5f).coerceAtLeast(1f)
+                            val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                            val cancel = MotionEvent.obtain(t, t + 1L, MotionEvent.ACTION_CANCEL, cx, cy, 0)
+                            hsv.dispatchTouchEvent(down)
+                            hsv.dispatchTouchEvent(cancel)
+                            down.recycle()
+                            cancel.recycle()
+                            hsv.scrollTo(0, 0)
+                        }
+                        waitUntil(timeoutMs = 2_000L, diag = { "hsv.scrollX=${hsv.scrollX}" }) {
+                            var settledAtZero = false
+                            onMain(instrumentation) {
+                                if (hsv.scrollX != 0) hsv.scrollTo(0, 0)
+                                settledAtZero = hsv.scrollX == 0 && hsv.canScrollHorizontally(1)
+                            }
+                            settledAtZero
+                        }
+                        SystemClock.sleep(40L)
+                        var stillZero = false
+                        onMain(instrumentation) {
+                            stillZero = hsv.scrollX == 0 && hsv.canScrollHorizontally(1)
+                        }
+                        check(stillZero) { "HorizontalScrollView did not remain settled at scrollX=0 before drag" }
+                    }
+
+                    resetTableHorizontalScroll(tableHsv)
                     val beforeDirect = captureSnap()
-                    onMain(instrumentation) { tableHsv.scrollTo(0, 0) }
                     dispatchDrag(instrumentation, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
                     SystemClock.sleep(200L)
                     val afterDirect = captureSnap()
                     var directScrollX = 0
-                    onMain(instrumentation) {
-                        directScrollX = tableHsv.scrollX
-                        tableHsv.scrollTo(0, 0)
-                    }
+                    onMain(instrumentation) { directScrollX = tableHsv.scrollX }
                     logSnapshot("$orientationLabel/WIDE_TABLE_DIRECT_YIELD", beforeDirect, afterDirect)
                     check(directScrollX > 0) {
                         "$orientationLabel direct drag over wide table did not scroll HorizontalScrollView (scrollX=$directScrollX)"
                     }
                     check(afterDirect.chapterIndex == beforeDirect.chapterIndex &&
+                        afterDirect.savedChapterIndex == beforeDirect.savedChapterIndex &&
+                        afterDirect.savedBlockIndex == beforeDirect.savedBlockIndex &&
                         afterDirect.chapterCommitCount == beforeDirect.chapterCommitCount) {
                         "$orientationLabel direct drag over wide table accidentally flipped chapter: $beforeDirect -> $afterDirect"
                     }
 
+                    resetTableHorizontalScroll(tableHsv)
                     val beforeWindow = captureSnap()
                     dispatchWindowDrag(instrumentation, reader, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
                     SystemClock.sleep(200L)
                     val afterWindow = captureSnap()
                     var windowScrollX = 0
-                    onMain(instrumentation) {
-                        windowScrollX = tableHsv.scrollX
-                        tableHsv.scrollTo(0, 0)
-                    }
+                    onMain(instrumentation) { windowScrollX = tableHsv.scrollX }
                     logSnapshot("$orientationLabel/WIDE_TABLE_WINDOW_YIELD", beforeWindow, afterWindow)
                     check(windowScrollX > 0) {
                         "$orientationLabel window drag over wide table did not scroll HorizontalScrollView (scrollX=$windowScrollX)"
                     }
                     check(afterWindow.chapterIndex == beforeWindow.chapterIndex &&
+                        afterWindow.savedChapterIndex == beforeWindow.savedChapterIndex &&
+                        afterWindow.savedBlockIndex == beforeWindow.savedBlockIndex &&
                         afterWindow.chapterCommitCount == beforeWindow.chapterCommitCount) {
                         "$orientationLabel window drag over wide table accidentally flipped chapter: $beforeWindow -> $afterWindow"
+                    }
+
+                    // Table boundary negative control: once scrolled to the right edge (no horizontal scroll left),
+                    // dragging past the boundary commits the next chapter (1 commit), then returns to Ch 0.
+                    waitUntil(timeoutMs = 2_000L) {
+                        var atBoundary = false
+                        onMain(instrumentation) {
+                            val maxScroll = ((tableHsv.getChildAt(0)?.width ?: 0) - tableHsv.width).coerceAtLeast(0)
+                            if (tableHsv.scrollX < maxScroll) tableHsv.scrollTo(maxScroll, 0)
+                            atBoundary = !tableHsv.canScrollHorizontally(1)
+                        }
+                        atBoundary
+                    }
+                    val beforeBoundary = captureSnap()
+                    dispatchWindowDrag(instrumentation, reader, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
+                    waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                        captureSnap().chapterIndex == beforeBoundary.chapterIndex + 1
+                    }
+                    val afterBoundary = captureSnap()
+                    logSnapshot("$orientationLabel/WIDE_TABLE_BOUNDARY_COMMIT", beforeBoundary, afterBoundary)
+                    check(afterBoundary.chapterCommitCount == beforeBoundary.chapterCommitCount + 1) {
+                        "$orientationLabel table boundary swipe expected 1 chapter commit: $beforeBoundary -> $afterBoundary"
+                    }
+                    val resetY = currentProseY()
+                    dispatchDrag(instrumentation, pullLayout, w * 0.22f, resetY, w * 0.78f, resetY)
+                    waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                        captureSnap().chapterIndex == 0
                     }
                 }
 
