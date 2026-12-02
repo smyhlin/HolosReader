@@ -485,13 +485,16 @@ class AudioSheetController(
                 applyRemoteSaveStatus(remoteStatus)
                 return
             }
-            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
+            val narrationControlsBlocked = server.needsNarrationControlsChoice(remote)
+            val narrationControl = remote?.let(server::narrationControlFor)
+            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
                 offlineSubTv.text = when {
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
                     flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    narrationControlsBlocked -> tr("Параметри дикції сервера недоступні.", "Server narration controls are unavailable.")
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 }
                 offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
@@ -505,7 +508,7 @@ class AudioSheetController(
             val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
             val primary = server.overview()?.voice?.name
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -523,7 +526,8 @@ class AudioSheetController(
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
-                                legacyAdaptiveFingerprint = legacyAdaptiveFp).find() != null
+                                legacyAdaptiveFingerprint = legacyAdaptiveFp,
+                                narrationControl = narrationControl).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -2175,7 +2179,7 @@ class AudioSheetController(
                 return
             }
             if (server.needsFlashSrChoice(remote) || server.needsContextualStressChoice(remote) ||
-                server.needsEmotionChoice(remote)) {
+                server.needsEmotionChoice(remote) || server.needsNarrationControlsChoice(remote)) {
                 voiceChoiceError(tr("Перевірте модулі озвучення в налаштуваннях.", "Review narration add-ons in Settings."))
                 return
             }
@@ -2187,6 +2191,7 @@ class AudioSheetController(
             val flashSr = server.flashSrFor(remote)
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
+            val narrationControl = server.narrationControlFor(remote)
             val primary = server.overview()?.voice?.name
             if (server.isAllowed(remote)) {
                 val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
@@ -2207,6 +2212,7 @@ class AudioSheetController(
                         emotion = emotion,
                         primary = primary,
                         contextualStress = contextualStress,
+                        narrationControl = narrationControl,
                     ),
                     permissionHost = activity,
                 )

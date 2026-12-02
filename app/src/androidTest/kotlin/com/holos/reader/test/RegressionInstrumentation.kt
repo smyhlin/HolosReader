@@ -14,6 +14,7 @@ import com.holos.reader.epub.XhtmlTypographyRtlInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
+import com.holos.reader.remote.ReaderNarrationControlsInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
@@ -60,6 +61,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var expectCombined: Boolean = false
     private var fixtureCa: String? = null
     private var externalOpusOrigin: String? = null
+    private var externalNarrationControlsOrigin: String? = null
+    private var externalNarrationControlsToken: String? = null
     private var externalOpusToken: String? = null
     private var testFilter: String? = null
     private var externalOpdsOrigin: String? = null
@@ -103,6 +106,8 @@ class RegressionInstrumentation : Instrumentation() {
         expectCombined = arguments?.getString("expectAdaptiveFlashSr") == "yes"
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
+        externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
+        externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
@@ -212,7 +217,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { SerialUpdatesInstrumentedTests.syntheticThousandChapterFeedAndRecoverableOfflineQueue(this) } + Case(
             SerialUpdatesInstrumentedTests::class.java.name,
             "realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen",
-        ) { SerialUpdatesInstrumentedTests.realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen(this) }
+        ) { SerialUpdatesInstrumentedTests.realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen(this) } + Case(
+            ReaderNarrationControlsInstrumentedTest::class.java.name,
+            "verifiesSettingsPersistenceAndNoUnannouncedDowngrade",
+        ) { ReaderNarrationControlsInstrumentedTest.verifiesSettingsPersistenceAndNoUnannouncedDowngrade(targetContext) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -469,6 +477,10 @@ class RegressionInstrumentation : Instrumentation() {
                     checkNotNull(externalOpdsPass),
                     checkNotNull(externalOpdsExpiredPass),
                 )
+            }
+        }) else if (externalNarrationControlsOrigin != null) listOf(Case(ReaderNarrationControlsInstrumentedTest::class.java.name, "verifiesLiveAndSaveWithRealServer") {
+            withTemporaryFixtureTrust {
+                ReaderNarrationControlsInstrumentedTest.verifiesLiveAndSaveWithRealServer(targetContext, checkNotNull(externalNarrationControlsOrigin), externalNarrationControlsToken)
             }
         }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {

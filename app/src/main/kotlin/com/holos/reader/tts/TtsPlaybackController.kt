@@ -28,6 +28,7 @@ import com.holos.reader.remote.ReaderEmotionBlock
 import com.holos.reader.remote.ReaderEmotionCache
 import com.holos.reader.remote.ReaderEmotionClient
 import com.holos.reader.remote.ReaderEmotionProfile
+import com.holos.reader.remote.ReaderNarrationControl
 import com.holos.reader.remote.EMOTION_LAB_RATE
 import com.holos.reader.remote.emotionSpeedMilli
 import com.holos.reader.remote.ReaderRequestCancellation
@@ -291,6 +292,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 listener?.onError(adaptiveRemoteNotAvailable())
                 return 0L
             }
+            if (startingSettings.needsNarrationControlsChoice(startingEndpoint)) {
+                listener?.onError(narrationControlsRemoteNotAvailable())
+                return 0L
+            }
         }
         internalPreviewAudio.bookPlaybackRequested()
         stop()
@@ -350,8 +355,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val emotion = remote?.let(remoteSettings::emotionFor)
             val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
             val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
+            val narrationControlsBlocked = remoteSettings.needsNarrationControlsChoice(remote)
             val blocked = contextualStressBlocked || emotionBlocked || flashBlocked ||
-                remoteSettings.needsExplicitSingleVoice(remote)
+                narrationControlsBlocked || remoteSettings.needsExplicitSingleVoice(remote)
             val privateCache = remoteSettings.privateCacheSelection(remote).takeIf { blocked && remoteCacheBook != null }
             val blockedMessage = {
                 when {
@@ -361,6 +367,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     contextualStressBlocked -> contextualStressRemoteNotAvailable()
                     emotionBlocked -> emotionRemoteNotAvailable()
                     flashBlocked -> flashRemoteNotAvailable()
+                    narrationControlsBlocked -> narrationControlsRemoteNotAvailable()
                     else -> adaptiveRemoteNotAvailable()
                 }
             }
@@ -374,6 +381,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val contextualStress = remote?.let(remoteSettings::contextualStressFor)
             val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
+            val remoteNarrationControl = remote?.let(remoteSettings::narrationControlFor)
             val pronunciations = if (remote == null) null else try {
                 HolosEngineHolder.getRemotePronunciations(appContext)
             } catch (_: Exception) {
@@ -401,6 +409,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     legacyAdaptiveFingerprint = if (privateCache == null && cacheFlash == null) {
                         remoteSettings.legacyAdaptiveFingerprint(remote)
                     } else null,
+                    narrationControl = if (privateCache == null) remoteNarrationControl else null,
                 ).find()
             }.getOrNull() else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -433,6 +442,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     remote, remoteSettings, remoteCancellation, gen, sessionCancel, blocks, startIdx, speed, diagnosticSession, adaptivePlan, remoteFlashSr,
                     checkNotNull(pronunciations), emotion, remoteCacheBook?.second, primary, contextualStress,
                     allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
+                    narrationControl = remoteNarrationControl,
                 )
                 return@Thread
             }
@@ -774,6 +784,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         "Server Contextual Stress is unavailable. Test the connection or turn it off in settings.",
     )
 
+    private fun narrationControlsRemoteNotAvailable() = AppStrings.t(
+        appContext,
+        "Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.",
+        "Server narration controls are unavailable. Test the server again or reset them in Settings.",
+    )
+
     private fun startRemotePipeline(
         endpoint: ReaderServerSettings.Endpoint,
         settings: ReaderServerSettings,
@@ -792,6 +808,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         primary: String?,
         contextualStress: ReaderContextualStressProfile?,
         allowMeteredPcmFallbackOnce: Boolean = false,
+        narrationControl: ReaderNarrationControl? = null,
     ) {
         val activeStreamBlockIndex = AtomicInteger(startIdx)
         var effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull()
@@ -804,6 +821,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
                 settings.emotionFor(endpoint) == emotion && settings.emotionWasRequested(endpoint) == (emotion != null) &&
                 settings.contextualStressMatches(endpoint, contextualStress) &&
+                settings.narrationControlMatches(endpoint, narrationControl) &&
                 (emotion == null || settings.overview()?.voice?.name == primary)
 
         fun fail(error: Exception) {
@@ -865,6 +883,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         appContext,
                         "Потік Ogg Opus перервано посеред відтворення. Перевірте з’єднання й спробуйте ще раз.",
                         "The Ogg Opus stream was interrupted mid-playback. Check your connection and try again.",
+                    )
+                    ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE -> narrationControlsRemoteNotAvailable()
+                    ReaderApiProblem.NARRATION_CONTROLS_INVALID -> AppStrings.t(
+                        appContext,
+                        "Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.",
+                        "Narration controls are outside the server limits. Review narration settings.",
                     )
                     else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
                 }
@@ -967,6 +991,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                     }
                                 },
                                 onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
+                                narrationControl = narrationControl,
                                 onPcm = feed,
                             )
                         }
