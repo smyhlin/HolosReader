@@ -5,7 +5,15 @@ import android.media.MediaCodec
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.holos.reader.util.BoundedJson
+import com.holos.reader.tts.BlockTimingTrack
+import com.holos.reader.tts.LiveTimedFrameDemuxInputStream
+import com.holos.reader.tts.LiveTimingEndEvent
+import com.holos.reader.tts.LiveTimingFrameParser
+import com.holos.reader.tts.LiveTimingSpanEvent
+import com.holos.reader.tts.TimedTextSpan
 import com.holos.reader.tts.TimingCapability
+import com.holos.reader.tts.TimingGranularity
+import com.holos.reader.tts.UkrainianTextSpanMapper
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -172,6 +180,7 @@ internal class ReaderApiV1(
         onRoleSwitchPause: (() -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
         segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
+        onLiveBlockTiming: ((BlockTimingTrack) -> Unit)? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
@@ -228,19 +237,105 @@ internal class ReaderApiV1(
         // Snapshot network cost once per passage/block boundary so mid-block playback never oscillates codecs.
         val blockNetworkCost = liveNetworkCost()
         var emittedOpusInBlock = false
+        val fullPreparedText = coalesced.joinToString(" ") { it.first }
+        val segPreparedOffsets = IntArray(coalesced.size)
+        run {
+            var pos = 0
+            for (i in coalesced.indices) {
+                segPreparedOffsets[i] = pos
+                pos += coalesced[i].first.length + 1
+            }
+        }
+        var blockFramesEmitted = 0L
+        var blockLastSpeechEndFrame = 0L
+        var blockTimingNegotiated = false
+        var blockTimingInvalidated = false
+        var blockGranularity = TimingGranularity.BLOCK
+        val blockPreparedSpans = ArrayList<TimedTextSpan>()
+
+        fun emitInvalidatedBlockTrack() {
+            blockTimingInvalidated = true
+            blockPreparedSpans.clear()
+            onLiveBlockTiming?.invoke(
+                BlockTimingTrack(
+                    blockId = -1,
+                    granularity = TimingGranularity.BLOCK,
+                    startFrame = 0L,
+                    speechFrames = blockFramesEmitted.coerceAtLeast(blockLastSpeechEndFrame),
+                    spans = emptyList(),
+                )
+            )
+        }
+
+        fun publishProjectedBlockTrack(speechFramesOverride: Long? = null) {
+            if (onLiveBlockTiming == null || blockTimingInvalidated || blockPreparedSpans.isEmpty()) return
+            val projected = UkrainianTextSpanMapper.projectPreparedSpansToOriginal(
+                original = text,
+                prepared = fullPreparedText,
+                preparedSpans = blockPreparedSpans,
+            )
+            if (projected == null) {
+                emitInvalidatedBlockTrack()
+                return
+            }
+            val speech = speechFramesOverride
+                ?: maxOf(blockFramesEmitted, blockPreparedSpans.last().endFrame)
+            onLiveBlockTiming.invoke(
+                BlockTimingTrack(
+                    blockId = -1,
+                    granularity = blockGranularity,
+                    startFrame = 0L,
+                    speechFrames = speech,
+                    spans = projected,
+                )
+            )
+        }
+
+        val countingOnPcm: (FloatArray) -> Unit = { chunk ->
+            blockFramesEmitted += chunk.size
+            onPcm(chunk)
+        }
+
         for ((idx, item) in coalesced.withIndex()) {
             val (segment, voice, ctrl) = item
             if (!awaitPlayback()) return false
             if (idx > 0) {
                 val prevVoice = coalesced[idx - 1].second
                 if (prevVoice.voice != voice.voice || prevVoice.recipe != voice.recipe) {
-                    onRoleSwitchPause?.invoke()
+                    if (onRoleSwitchPause != null) {
+                        onRoleSwitchPause.invoke()
+                        blockFramesEmitted += (prevVoice.sampleRate * 135L) / 1000L
+                    }
                 }
             }
+            val segStartFrame = blockFramesEmitted
+            val segPreparedOffset = segPreparedOffsets[idx]
+            val baseSpanCount = blockPreparedSpans.size
+            val wantLiveTiming = onLiveBlockTiming != null && !blockTimingInvalidated && voice.timing.supportsLiveFramedTiming
+            if (wantLiveTiming) {
+                if (!blockTimingNegotiated) {
+                    blockTimingNegotiated = true
+                    // Pre-seed block-only track while waiting for the first wire TIMING_SPAN so
+                    // live-timed playback never flashes unverified estimated word highlights.
+                    onLiveBlockTiming.invoke(
+                        BlockTimingTrack(
+                            blockId = -1,
+                            granularity = TimingGranularity.BLOCK,
+                            startFrame = 0L,
+                            speechFrames = 0L,
+                            spans = emptyList(),
+                        )
+                    )
+                }
+            } else if (blockTimingNegotiated && onLiveBlockTiming != null && !blockTimingInvalidated) {
+                // Mixed capability within one block: downgrade honestly to block-only.
+                emitInvalidatedBlockTrack()
+            }
+
             // Explicit narration control rate takes precedence over automatic emotion pacing;
             // user speed is sent unchanged so the server applies user speed * control.rate once.
             val segmentSpeed = if (ctrl?.rateMilli != null) speed else emotionSpeed
-            val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, onPcm,
+            val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, countingOnPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
                 blockNetworkCost = blockNetworkCost,
@@ -250,7 +345,50 @@ internal class ReaderApiV1(
                 allowMeteredPcmFallback = allowMeteredPcmFallback,
                 onEffectiveTransport = onEffectiveTransport,
                 onTransportStats = onTransportStats,
-                narrationControl = ctrl)
+                narrationControl = ctrl,
+                requestLiveTiming = wantLiveTiming,
+                onLiveAttemptStart = {
+                    if (!blockTimingInvalidated) {
+                        while (blockPreparedSpans.size > baseSpanCount) {
+                            blockPreparedSpans.removeAt(blockPreparedSpans.lastIndex)
+                        }
+                    }
+                },
+                onLiveSpan = { ev ->
+                    if (!blockTimingInvalidated) {
+                        val absStart = segStartFrame + ev.startFrame
+                        val absEnd = segStartFrame + ev.endFrame
+                        val prevEnd = blockPreparedSpans.lastOrNull()?.endFrame ?: 0L
+                        val u16Start = segPreparedOffset + ev.utf16Start
+                        val u16End = segPreparedOffset + ev.utf16End
+                        if (ev.granularity == TimingGranularity.BLOCK ||
+                            u16Start < 0 || u16End <= u16Start || u16End > fullPreparedText.length ||
+                            absEnd <= absStart || absStart < prevEnd
+                        ) {
+                            emitInvalidatedBlockTrack()
+                        } else {
+                            if (blockGranularity == TimingGranularity.BLOCK) {
+                                blockGranularity = ev.granularity
+                            }
+                            blockPreparedSpans.add(TimedTextSpan(u16Start, u16End, absStart, absEnd))
+                            blockLastSpeechEndFrame = absEnd
+                            publishProjectedBlockTrack()
+                        }
+                    }
+                },
+                onLiveTimingEnd = { endEv ->
+                    if (!blockTimingInvalidated) {
+                        blockLastSpeechEndFrame = segStartFrame + endEv.speechFrames
+                        if (blockPreparedSpans.isNotEmpty()) {
+                            publishProjectedBlockTrack(speechFramesOverride = blockLastSpeechEndFrame)
+                        } else {
+                            emitInvalidatedBlockTrack()
+                        }
+                    }
+                },
+                onLiveTimingInvalid = {
+                    if (!blockTimingInvalidated) emitInvalidatedBlockTrack()
+                })
             if (usedOpus) emittedOpusInBlock = true
         }
         return true
@@ -317,6 +455,11 @@ internal class ReaderApiV1(
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
+        requestLiveTiming: Boolean = false,
+        onLiveAttemptStart: (() -> Unit)? = null,
+        onLiveSpan: ((LiveTimingSpanEvent) -> Unit)? = null,
+        onLiveTimingEnd: ((LiveTimingEndEvent) -> Unit)? = null,
+        onLiveTimingInvalid: (() -> Unit)? = null,
     ): Boolean {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
@@ -370,12 +513,17 @@ internal class ReaderApiV1(
                     }
                 }
                 try {
+                    if (requestLiveTiming) onLiveAttemptStart?.invoke()
                     streamWithFormat(
                         capabilities, text, speed, cancel, maySendText,
                         onPcm = filteringOnPcm,
                         voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
                         onTransportStats = onTransportStats,
                         narrationControl = narrationControl,
+                        requestLiveTiming = requestLiveTiming,
+                        onLiveSpan = onLiveSpan,
+                        onLiveTimingEnd = onLiveTimingEnd,
+                        onLiveTimingInvalid = onLiveTimingInvalid,
                     )
                     if (skipFrames > 0L && skippedInAttempt < skipFrames) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
@@ -432,6 +580,7 @@ internal class ReaderApiV1(
             userApprovedMeteredFallback = pcmApprovedMeteredFallback,
         )
         var reportedPcmTransport = false
+        if (requestLiveTiming) onLiveAttemptStart?.invoke()
         streamWithFormat(
             capabilities, text, speed, cancel, maySendText,
             onPcm = { chunk ->
@@ -444,6 +593,10 @@ internal class ReaderApiV1(
             voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
             onTransportStats = onTransportStats,
             narrationControl = narrationControl,
+            requestLiveTiming = requestLiveTiming,
+            onLiveSpan = onLiveSpan,
+            onLiveTimingEnd = onLiveTimingEnd,
+            onLiveTimingInvalid = onLiveTimingInvalid,
         )
         return false
     }
@@ -461,6 +614,10 @@ internal class ReaderApiV1(
         useOpus: Boolean,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)?,
         narrationControl: ReaderNarrationControl? = null,
+        requestLiveTiming: Boolean = false,
+        onLiveSpan: ((LiveTimingSpanEvent) -> Unit)? = null,
+        onLiveTimingEnd: ((LiveTimingEndEvent) -> Unit)? = null,
+        onLiveTimingInvalid: (() -> Unit)? = null,
     ) {
         val activeControl = narrationControl?.takeIf { it.isActive }
         val extension = buildString {
@@ -471,15 +628,26 @@ internal class ReaderApiV1(
             if (activeControl != null) {
                 append(""","narrationControlsVersion":$READER_NARRATION_CONTROLS_VERSION,"narrationControl":${activeControl.toJsonObject()}""")
             }
+            if (requestLiveTiming) append(""","liveTimingVersion":${TimingCapability.CURRENT_VERSION}""")
         }
         val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
-        val accept = if (useOpus) "audio/ogg; codecs=opus" else "audio/pcm"
+        val accept = when {
+            requestLiveTiming -> TimingCapability.LIVE_TIMED_MEDIA_TYPE
+            useOpus -> "audio/ogg; codecs=opus"
+            else -> "audio/pcm"
+        }
         request("/v1/synthesize", accept, body, cancel, maySendText) { connection, input ->
             verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
-            val expectedMime = if (useOpus) "audio/ogg" else "audio/pcm"
+            val expectedMime = when {
+                requestLiveTiming -> TimingCapability.LIVE_TIMED_MEDIA_TYPE
+                useOpus -> "audio/ogg"
+                else -> "audio/pcm"
+            }
             val expectedFormat = if (useOpus) "ogg_opus" else "pcm_s16le"
             val controlRecipeHeader = connection.getHeaderField("X-Holos-Narration-Controls-Recipe")
+            val timingVersionHeader = connection.getHeaderField("X-Holos-Timing-Version")?.toIntOrNull()
+            val timingGranHeader = TimingGranularity.fromWire(connection.getHeaderField("X-Holos-Timing-Granularity"))
             if (!connection.hasMime(expectedMime) ||
                 connection.getHeaderField("X-Holos-Audio-Format") != expectedFormat ||
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
@@ -488,13 +656,66 @@ internal class ReaderApiV1(
                 ((adaptive || flash) && connection.getHeaderField("X-Holos-Voice") != voice.voice) ||
                 (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR) ||
                 (activeControl != null && controlRecipeHeader != activeControl.expectedLiveRecipe()) ||
-                (activeControl == null && controlRecipeHeader != null)
+                (activeControl == null && controlRecipeHeader != null) ||
+                (requestLiveTiming && (timingVersionHeader != TimingCapability.CURRENT_VERSION || timingGranHeader == null))
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+
+            var segTimingInvalid = false
+            var segSpanCount = 0
+            var segLastSpanEnd = 0L
+            var segEndEvent: LiveTimingEndEvent? = null
+            fun markTimingInvalid() {
+                if (!segTimingInvalid) {
+                    segTimingInvalid = true
+                    onLiveTimingInvalid?.invoke()
+                }
+            }
+            val demuxStream: LiveTimedFrameDemuxInputStream? = if (requestLiveTiming) {
+                LiveTimedFrameDemuxInputStream(
+                    raw = input,
+                    checkCancelled = cancel::check,
+                    onSpanFrame = { rawJson ->
+                        if (!segTimingInvalid) {
+                            val ev = LiveTimingFrameParser.parseSpan(rawJson)
+                            if (ev == null ||
+                                ev.sampleRate != voice.sampleRate ||
+                                ev.utf16End > text.length ||
+                                ev.startFrame < segLastSpanEnd
+                            ) {
+                                markTimingInvalid()
+                            } else {
+                                segLastSpanEnd = ev.endFrame
+                                segSpanCount++
+                                onLiveSpan?.invoke(ev)
+                            }
+                        }
+                    },
+                    onEndFrame = { rawJson ->
+                        if (!segTimingInvalid) {
+                            val ev = LiveTimingFrameParser.parseEnd(rawJson)
+                            if (ev == null ||
+                                segEndEvent != null ||
+                                ev.sampleRate != voice.sampleRate ||
+                                ev.spanCount != segSpanCount ||
+                                ev.speechFrames < segLastSpanEnd
+                            ) {
+                                markTimingInvalid()
+                            } else {
+                                segEndEvent = ev
+                            }
+                        }
+                    },
+                )
+            } else {
+                null
+            }
+            val streamInput: InputStream = demuxStream ?: input
+
             if (useOpus) {
                 var decodedInAttempt = 0L
                 val summary = try {
                     OggOpusLiveDecoder.decodeStream(
-                        input = input,
+                        input = streamInput,
                         targetSampleRate = voice.sampleRate,
                         cancel = cancel,
                         createPacketDecoder = createOpusPacketDecoder
@@ -511,6 +732,20 @@ internal class ReaderApiV1(
                     }
                     throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
                 }
+                if (demuxStream != null) {
+                    runCatching { demuxStream.drainTrailingMetadata() }.onFailure { markTimingInvalid() }
+                    val endEv = segEndEvent
+                    if (!segTimingInvalid) {
+                        if (endEv == null ||
+                            endEv.totalFrames != summary.emittedTargetFrames ||
+                            (endEv.preSkip48k != null && endEv.preSkip48k != summary.preSkip48k)
+                        ) {
+                            markTimingInvalid()
+                        } else {
+                            onLiveTimingEnd?.invoke(endEv)
+                        }
+                    }
+                }
                 onTransportStats?.invoke(LiveAudioFormat.OGG_OPUS, summary.wireBytes)
                 return@request
             }
@@ -519,7 +754,7 @@ internal class ReaderApiV1(
             val buffer = ByteArray(8192)
             while (true) {
                 cancel.check()
-                val count = input.read(buffer, trailing, buffer.size - trailing)
+                val count = streamInput.read(buffer, trailing, buffer.size - trailing)
                 cancel.check()
                 if (count < 0) break
                 val end = count + trailing
@@ -536,9 +771,17 @@ internal class ReaderApiV1(
                 trailing = end % 2
                 if (trailing != 0) buffer[0] = buffer[end - 1]
             }
-            val bytes = connection.contentLengthLong
+            val bytes = if (demuxStream == null) connection.contentLengthLong else -1L
             if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            if (demuxStream != null && !segTimingInvalid) {
+                val endEv = segEndEvent
+                if (endEv == null || endEv.totalFrames != frames) {
+                    markTimingInvalid()
+                } else {
+                    onLiveTimingEnd?.invoke(endEv)
+                }
             }
             onTransportStats?.invoke(LiveAudioFormat.PCM_S16LE, frames * 2)
         }

@@ -923,6 +923,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
 
         val queue = LinkedBlockingQueue<Packet>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+        val liveBlockTimings = ConcurrentHashMap<Int, BlockTimingTrack>()
         val rate = if (paced != null) EMOTION_LAB_RATE else
             if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
         effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull() ?: capabilities.live.voice
@@ -992,6 +993,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 },
                                 onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
                                 narrationControl = narrationControl,
+                                onLiveBlockTiming = { track ->
+                                    if (isCurrent(gen, sessionCancel)) {
+                                        liveBlockTimings[blockIdx] = track.copy(blockId = blockIdx)
+                                    }
+                                },
                                 onPcm = feed,
                             )
                         }
@@ -1014,6 +1020,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             prebufferMs = 1200,
             recoverFromStarvation = true,
             playingLabel = AppStrings.t(appContext, "Віддалене озвучення…", "Remote narration…"),
+            liveBlockTimings = liveBlockTimings,
             onConsumerStopped = request::disconnect,
         )
     }
@@ -1168,6 +1175,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         recoverFromStarvation: Boolean = false,
         playingLabel: String,
         chapterTiming: ValidatedChapterTiming? = null,
+        liveBlockTimings: ConcurrentHashMap<Int, BlockTimingTrack>? = null,
         onProducerNotStarted: (() -> Unit)? = null,
         onConsumerStopped: (() -> Unit)? = null,
     ) {
@@ -1305,6 +1313,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         if (cm != null) {
                             val elapsed = (playedFrames - cm.startFrame).coerceAtLeast(0L)
                             val timedTrack = chapterTiming?.blocksById?.get(cm.blockIndex)
+                                ?: liveBlockTimings?.get(cm.blockIndex)
                             activeTimingSourceValue = TimingSource.forTrack(timedTrack, currentTimeline.isNotEmpty())
                             if (timedTrack != null) {
                                 val resolved = PlaybackTimingResolver.resolveAtBlockElapsed(timedTrack, cm.blockIndex, elapsed)
