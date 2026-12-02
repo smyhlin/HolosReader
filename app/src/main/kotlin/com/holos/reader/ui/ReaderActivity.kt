@@ -2448,6 +2448,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun scrollStationaryRedrawSkippedForTest(): Int = scrollStationaryRedrawSkippedCount
     internal fun toggleBookmarkForTest() = toggleCurrentBookmark()
+    internal fun setFontSizeForTest(sizeSp: Float) {
+        writeQuickTypography { prefs.fontSizeSp = sizeSp }
+        commitBlocksRelayout()
+    }
 
     private fun isReaderContentRtl(): Boolean {
         if (epubMeta?.rendition?.pageProgressionDirection?.isRtl() == true) {
