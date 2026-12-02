@@ -163,6 +163,49 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var pulseUntilMs: Long = 0L
     private var viewportBlockIndex: Int = 0
     private var suppressViewportScroll = false
+    private val pendingBlockAnchor = PendingBlockAnchorState()
+    private var pendingAnchorCheckPosted = false
+
+    private fun schedulePendingBlockAnchorCheck(expectedGen: Long) {
+        if (pendingAnchorCheckPosted || !::blocksListView.isInitialized) return
+        pendingAnchorCheckPosted = true
+        blocksListView.post {
+            pendingAnchorCheckPosted = false
+            if (isFinishing || isDestroyed) {
+                pendingBlockAnchor.cancelForUserGesture()
+                suppressViewportScroll = false
+                return@post
+            }
+            val activeGen = chapterLoadGen.get()
+            if (expectedGen != activeGen) {
+                pendingBlockAnchor.cancelForNewChapter(activeGen)
+                if (pendingBlockAnchor.current == null) suppressViewportScroll = false
+                return@post
+            }
+            when (val res = pendingBlockAnchor.evaluate(
+                activeChapterGen = activeGen,
+                firstVisiblePosition = blocksListView.firstVisiblePosition,
+                lastVisiblePosition = blocksListView.lastVisiblePosition,
+                childCount = blocksListView.childCount,
+                adapterCount = blocksAdapter.count,
+                viewportHeight = blocksListView.height,
+                canScrollDown = blocksListView.canScrollList(1),
+            )) {
+                is PendingBlockAnchorState.Resolution.Reapply -> {
+                    suppressViewportScroll = true
+                    blocksListView.setSelectionFromTop(res.blockIndex, res.topOffsetPx)
+                    schedulePendingBlockAnchorCheck(activeGen)
+                }
+                PendingBlockAnchorState.Resolution.Realized,
+                PendingBlockAnchorState.Resolution.Exhausted,
+                PendingBlockAnchorState.Resolution.None -> {
+                    if (pendingBlockAnchor.current == null) {
+                        suppressViewportScroll = false
+                    }
+                }
+            }
+        }
+    }
     private lateinit var lightThemeBar: LinearLayout
     private lateinit var brightnessSlider: PillSliderView
     private lateinit var themeCardsRow: LinearLayout
@@ -753,8 +796,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 }
             }
+            setOnTouchListener { _, ev ->
+                if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                    pendingBlockAnchor.cancelForUserGesture()
+                    suppressViewportScroll = false
+                }
+                false
+            }
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {
+                    if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL ||
+                        scrollState == AbsListView.OnScrollListener.SCROLL_STATE_FLING
+                    ) {
+                        pendingBlockAnchor.cancelForUserGesture()
+                        suppressViewportScroll = false
+                    }
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
                         sessionTracker.recordUserActivity()
                     }
@@ -782,6 +838,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
             })
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (pendingBlockAnchor.current != null) {
+                    schedulePendingBlockAnchorCheck(chapterLoadGen.get())
+                }
                 if (::readingRulerOverlay.isInitialized && prefs.readingRulerEnabled) {
                     updateReadingRulerLayout()
                 }
@@ -1438,6 +1497,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         chapterLoadPending = true
         refreshBookScrubberUi()
         val loadGen = chapterLoadGen.incrementAndGet()
+        pendingBlockAnchor.cancelForNewChapter(loadGen)
         bgExecutor.execute {
             // A malformed or missing legacy package label should not prevent reading its chapter.
             runCatching { db.reconcileTocTitles(b) }
@@ -1581,11 +1641,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 activeBlockIndex = resolvedBlock
                 chapterCommitCount.incrementAndGet()
                 suppressViewportScroll = true
+                val targetTopOffset = -blocksListView.paddingTop
+                if (resolvedBlock in blocks.indices) {
+                    pendingBlockAnchor.arm(loadGen, resolvedBlock, targetTopOffset)
+                } else {
+                    pendingBlockAnchor.cancelForNewChapter(loadGen)
+                }
                 blocksAdapter.notifyDataSetChanged()
                 if (resolvedBlock in blocks.indices) {
-                    blocksListView.setSelectionFromTop(resolvedBlock, -blocksListView.paddingTop)
+                    blocksListView.setSelectionFromTop(resolvedBlock, targetTopOffset)
+                    schedulePendingBlockAnchorCheck(loadGen)
+                } else {
+                    blocksListView.post { suppressViewportScroll = false }
                 }
-                blocksListView.post { suppressViewportScroll = false }
                 updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
                 saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                 updateBookmarkIcon()
