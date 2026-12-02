@@ -2466,7 +2466,9 @@ class LibraryActivity : Activity() {
             return
         }
         prefs.lastBookId = book.id
-        startActivity(Intent(this, ReaderActivity::class.java).apply {
+        val isAudiobook = com.holos.reader.audiobook.LocalAudiobookImporter.isAudiobookPackage(db.getBookFile(book))
+        val targetCls = if (isAudiobook) LocalAudiobookActivity::class.java else ReaderActivity::class.java
+        startActivity(Intent(this, targetCls).apply {
             putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
         })
     }
