@@ -66,6 +66,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalNarrationControlsToken: String? = null
     private var externalOpusToken: String? = null
     private var testFilter: String? = null
+    private var unsupportedClassArg: String? = null
     private var externalOpdsOrigin: String? = null
     private var externalOpdsUser: String? = null
     private var externalOpdsPass: String? = null
@@ -119,6 +120,7 @@ class RegressionInstrumentation : Instrumentation() {
         externalDictionaryOrigin = arguments?.getString("externalDictionaryOrigin")?.takeIf { it.isNotBlank() }
         externalDictionaryToken = arguments?.getString("externalDictionaryToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
+        unsupportedClassArg = arguments?.getString("class")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
         externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
@@ -155,6 +157,14 @@ class RegressionInstrumentation : Instrumentation() {
         if (!targetContext.packageName.endsWith(".diagnostic")) {
             finish(Activity.RESULT_CANCELED, Bundle().apply {
                 putString("shortMsg", "Regression tests require the Diagnostic application")
+            })
+            return
+        }
+        unsupportedClassArg?.let { classArg ->
+            val msg = "RegressionInstrumentation does not support '-e class $classArg'; use '-e testFilter <classOrMethod>' instead"
+            finish(Activity.RESULT_CANCELED, Bundle().apply {
+                putString("shortMsg", msg)
+                putString("stream", "\nERROR: $msg\n")
             })
             return
         }
@@ -555,8 +565,34 @@ class RegressionInstrumentation : Instrumentation() {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
         } ?: testFilter?.let { filter ->
-            ordinaryCases.filter { it.suiteName.contains(filter, ignoreCase = true) || it.name.contains(filter, ignoreCase = true) }
+            val hashIndex = filter.indexOf('#')
+            if (hashIndex >= 0) {
+                val classFilter = filter.substring(0, hashIndex).trim()
+                val methodFilter = filter.substring(hashIndex + 1).trim()
+                if (classFilter.isEmpty() || methodFilter.isEmpty()) {
+                    emptyList()
+                } else {
+                    ordinaryCases.filter {
+                        (it.suiteName.equals(classFilter, ignoreCase = true) ||
+                            it.suiteName.endsWith(".$classFilter", ignoreCase = true)) &&
+                            it.name.equals(methodFilter, ignoreCase = true)
+                    }
+                }
+            } else {
+                ordinaryCases.filter {
+                    it.suiteName.contains(filter, ignoreCase = true) ||
+                        it.name.contains(filter, ignoreCase = true)
+                }
+            }
         } ?: ordinaryCases
+        if (cases.isEmpty()) {
+            val msg = "No regression test cases matched testFilter='${testFilter.orEmpty()}'"
+            finish(Activity.RESULT_CANCELED, Bundle().apply {
+                putString("shortMsg", msg)
+                putString("stream", "\nERROR: $msg\n")
+            })
+            return
+        }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {
