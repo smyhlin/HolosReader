@@ -173,19 +173,34 @@ internal class LibraryImportSession(context: Context) {
         if (articleDraft === draft) articleDraft = null
     }
 
-    fun reviewRtf(draft: RtfDraft): RtfDraft = draft.also { rtfDraft = it }
+    fun reviewRtf(draft: RtfDraft): RtfDraft = synchronized(lock) {
+        draft.also { rtfDraft = it }
+    }
 
     fun discardRtf(draft: RtfDraft) {
-        if (rtfDraft === draft) rtfDraft = null
+        synchronized(lock) {
+            if (rtfDraft === draft) rtfDraft = null
+        }
     }
 
     fun confirmRtfImport(draft: RtfDraft): Boolean {
-        if (rtfDraft !== draft) return false
+        val owned = synchronized(lock) {
+            if (rtfDraft !== draft) return false
+            rtfDraft = null
+            true
+        }
+        if (!owned) return false
         val started = start {
             progress(Progress(0, 1, draft.displayName ?: draft.preview.title))
-            Outcome(book = db.importFromUri(draft.uri, draft.displayName))
+            val imported = db.importFromUriWithStatus(draft.uri, draft.displayName)
+            Outcome(
+                book = imported.book,
+                duplicate = imported.status == BookDatabase.ImportStatus.DUPLICATE,
+            )
         }
-        if (started) discardRtf(draft)
+        if (!started) {
+            synchronized(lock) { rtfDraft = draft }
+        }
         return started
     }
 
@@ -372,6 +387,8 @@ internal class LibraryImportSession(context: Context) {
         val staleTxt = synchronized(lock) {
             if (closed) return
             closed = true
+            rtfDraft = null
+            articleDraft = null
             txtDraft.also { txtDraft = null }
         }
         staleTxt?.cleanup()

@@ -1375,14 +1375,16 @@ class LibraryActivity : Activity() {
             .setTitle(tr("Попередній перегляд RTF", "RTF Import Preview"))
             .setView(scroll)
             .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
+                rtfPreviewDialog = null
                 importSession.discardRtf(draft)
                 Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
             }
             .setOnCancelListener {
+                rtfPreviewDialog = null
                 importSession.discardRtf(draft)
             }
             .setPositiveButton(tr("Імпортувати", "Import")) { _, _ ->
-                if (!importSession.confirmRtfImport(draft)) showImportBusy()
+                if (importSession.confirmRtfImport(draft)) rtfPreviewDialog = null else showImportBusy()
             }
             .showThemed()
     }
