@@ -1,0 +1,262 @@
+package com.holos.reader.audiobook
+
+import com.holos.reader.epub.BookImportRegistry
+import com.holos.reader.tts.Mp4M4bMetadata
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class LocalAudiobookUnitTests {
+
+    @get:Rule
+    val tempDir = TemporaryFolder()
+
+    @Test
+    fun m4bExportedByReaderPreservesChaptersAndExportedTtsProvenance() {
+        val rawMp4 = buildMinimalMp4(tempDir.newFile("raw.mp4"), durationMs = 45_000L)
+        val m4b = tempDir.newFile("reader_export.m4b")
+        Mp4M4bMetadata.writeMetadata(
+            inputMp4 = rawMp4,
+            outputM4b = m4b,
+            spec = Mp4M4bMetadata.MetadataSpec(
+                title = "Chronicle Two-Chapter",
+                artist = "Holos QA",
+                album = "Chronicle Two-Chapter",
+                comment = "Exported by HolosReader",
+                chapters = listOf(
+                    Mp4M4bMetadata.ChapterMark(0L, "Prologue"),
+                    Mp4M4bMetadata.ChapterMark(200_000_000L, "Chapter Two"),
+                ),
+                freeformTags = mapOf(
+                    "holos_audio_kind" to "generated_tts",
+                    "holos_export_scope" to "book",
+                ),
+            ),
+        )
+        val shaBefore = LocalAudiobookImporter.computeSha256(m4b)
+        assertEquals(BookImportRegistry.Format.M4B, BookImportRegistry.detectFormat(m4b, "reader_export.m4b", "audio/mp4"))
+
+        val outEpub = tempDir.newFile("packaged_export.epub")
+        val packaged = LocalAudiobookImporter.packageM4bToEpub(m4b, shaBefore, "reader_export.m4b", outEpub)
+
+        assertEquals(shaBefore, LocalAudiobookImporter.computeSha256(m4b))
+        assertTrue(LocalAudiobookImporter.isAudiobookPackage(outEpub))
+        val manifest = LocalAudiobookImporter.readManifest(outEpub)!!
+        assertEquals(AudiobookOriginKind.EXPORTED_GENERATED_TTS, manifest.originAudioKind)
+        assertEquals(AudiobookSourceFormat.M4B, manifest.sourceFormat)
+        assertEquals(45_000L, manifest.totalDurationMs)
+        assertTrue(manifest.hasEmbeddedChapters)
+        assertEquals(2, manifest.chapters.size)
+        assertEquals("Prologue", manifest.chapters[0].title)
+        assertEquals(0L, manifest.chapters[0].globalStartMs)
+        assertEquals("Chapter Two", manifest.chapters[1].title)
+        assertEquals(20_000L, manifest.chapters[1].globalStartMs)
+        assertEquals(AudiobookChapterSource.M4B_CHPL, manifest.chapters[1].source)
+
+        // Verify zero-copy STORED span matches original M4B byte-for-byte
+        val span = LocalAudiobookImporter.findStoredZipEntrySpan(outEpub, manifest.tracks[0].zipEntryPath)
+        assertNotNull(span)
+        assertEquals(m4b.length(), span!!.length)
+        val extracted = ByteArray(span.length.toInt())
+        RandomAccessFile(outEpub, "r").use { raf ->
+            raf.seek(span.offset)
+            raf.readFully(extracted)
+        }
+        assertArrayEquals(m4b.readBytes(), extracted)
+    }
+
+    @Test
+    fun m4bMissingChaptersImportsCleanlyWithFallbackAndWarning() {
+        val rawM4b = buildMinimalMp4(tempDir.newFile("no_chapters.m4b"), durationMs = 120_000L)
+        val sha = LocalAudiobookImporter.computeSha256(rawM4b)
+        val outEpub = tempDir.newFile("no_chapters.epub")
+        val res = LocalAudiobookImporter.packageM4bToEpub(rawM4b, sha, "Solo Track.m4b", outEpub)
+
+        assertEquals(AudiobookOriginKind.AUTHORED_AUDIOBOOK, res.manifest.originAudioKind)
+        assertFalse(res.manifest.hasEmbeddedChapters)
+        assertTrue(res.manifest.metadataWarnings.contains("missing_chapter_metadata"))
+        assertEquals(1, res.manifest.chapters.size)
+        assertEquals("Solo Track", res.manifest.chapters[0].title)
+        assertEquals(AudiobookChapterSource.SINGLE_FILE_FALLBACK, res.manifest.chapters[0].source)
+        assertEquals(120_000L, res.manifest.chapters[0].globalEndMs)
+    }
+
+    @Test
+    fun mp3WithId3ChapMarkersAndCoverParsesAndPackages() {
+        val mp3 = buildSyntheticMp3WithChapters(tempDir.newFile("synth_chapters.mp3"))
+        assertEquals(BookImportRegistry.Format.MP3, BookImportRegistry.detectFormat(mp3, "synth_chapters.mp3", "audio/mpeg"))
+
+        val parsed = Mp3Id3Metadata.readMetadata(mp3)
+        assertEquals("Synthetic MP3 Book", parsed.title)
+        assertEquals("Authored Narrator", parsed.artist)
+        assertEquals(2, parsed.chapters.size)
+        assertEquals("Part One", parsed.chapters[0].title)
+        assertEquals(0L, parsed.chapters[0].startMs)
+        assertEquals("Part Two", parsed.chapters[1].title)
+        assertEquals(15_000L, parsed.chapters[1].startMs)
+        assertNotNull(parsed.coverArtBytes)
+
+        val outEpub = tempDir.newFile("mp3_pkg.epub")
+        val packaged = LocalAudiobookImporter.packageMp3ToEpub(
+            mp3,
+            LocalAudiobookImporter.computeSha256(mp3),
+            "synth_chapters.mp3",
+            outEpub,
+        )
+        assertEquals(AudiobookOriginKind.AUTHORED_AUDIOBOOK, packaged.manifest.originAudioKind)
+        assertEquals(AudiobookSourceFormat.MP3, packaged.manifest.sourceFormat)
+        assertTrue(packaged.manifest.hasEmbeddedChapters)
+        assertEquals(AudiobookChapterSource.ID3_CHAP, packaged.manifest.chapters[1].source)
+        assertEquals(15_000L, packaged.manifest.chapters[1].globalStartMs)
+    }
+
+    @Test
+    fun w3cManifestWithMissingTrackGapPreservesPlayableTracksAndSkipsGap() {
+        val zipFile = tempDir.newFile("w3c_gap.audiobook")
+        val manifestJson = """
+            {
+              "name": "W3C Gap Chronicle",
+              "author": "Jane Author",
+              "readingOrder": [
+                {"url": "audio/ch01.mp3", "name": "Opening", "encodingFormat": "audio/mpeg", "duration": "PT10S"},
+                {"url": "audio/ch02_missing.mp3", "name": "Lost Track", "encodingFormat": "audio/mpeg", "duration": "PT15S"},
+                {"url": "audio/ch03.mp3", "name": "Finale", "encodingFormat": "audio/mpeg", "duration": "PT20S"}
+              ],
+              "toc": [
+                {"title": "Opening", "href": "audio/ch01.mp3#t=0"},
+                {"title": "Lost Track", "href": "audio/ch02_missing.mp3#t=0"},
+                {"title": "Finale Intro", "href": "audio/ch03.mp3#t=5"}
+              ]
+            }
+        """.trimIndent()
+
+        ZipOutputStream(zipFile.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(manifestJson.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("audio/ch01.mp3"))
+            zos.write(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00, 0x00, 0x00))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("audio/ch03.mp3"))
+            zos.write(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00, 0x11, 0x22))
+            zos.closeEntry()
+        }
+
+        assertEquals(BookImportRegistry.Format.AUDIOBOOK_ZIP, BookImportRegistry.detectFormat(zipFile, "w3c_gap.audiobook", "application/audiobook+zip"))
+        val outEpub = tempDir.newFile("w3c_gap.epub")
+        val res = LocalAudiobookImporter.packageZipAudiobookToEpub(
+            zipFile,
+            LocalAudiobookImporter.computeSha256(zipFile),
+            "w3c_gap.audiobook",
+            outEpub,
+        )
+
+        val m = res.manifest
+        assertEquals(AudiobookSourceFormat.W3C_AUDIOBOOK_ZIP, m.sourceFormat)
+        assertEquals(3, m.tracks.size)
+        assertFalse(m.tracks[0].missing)
+        assertTrue(m.tracks[1].missing)
+        assertFalse(m.tracks[2].missing)
+        assertTrue(m.metadataWarnings.any { it.contains("missing_manifest_track:audio/ch02_missing.mp3") })
+        assertEquals(30_000L, m.chapters[2].globalStartMs) // 10s + 15s + 5s fragment
+
+        // Seeking into the missing track (12s) cleanly skips to track 2 (25s)
+        val resolved = AudiobookTimeline.resolveTarget(m, 12_000L)!!
+        assertTrue(resolved.skippedMissingTrack)
+        assertEquals(2, resolved.trackIndex)
+        assertEquals(25_000L, resolved.globalPositionMs)
+    }
+
+    @Test
+    fun bookmarkLocatorRoundTripsAccurately() {
+        val loc = AudiobookBookmarkLocator(trackIndex = 1, chapterIndex = 3, positionMs = 123_456L, chapterTitle = "Interlude \"B\"")
+        val json = AudiobookManifestJson.serializeBookmarkLocator(loc)
+        val parsed = AudiobookManifestJson.parseBookmarkLocator(json)
+        assertEquals(loc, parsed)
+    }
+
+    private fun buildMinimalMp4(target: File, durationMs: Long): File {
+        fun box(type: String, payload: ByteArray): ByteArray {
+            val out = ByteArray(8 + payload.size)
+            ByteBuffer.wrap(out, 0, 4).order(ByteOrder.BIG_ENDIAN).putInt(out.size)
+            System.arraycopy(type.toByteArray(Charsets.ISO_8859_1), 0, out, 4, 4)
+            System.arraycopy(payload, 0, out, 8, payload.size)
+            return out
+        }
+        val ftyp = box("ftyp", "M4B \u0000\u0000\u0000\u0000M4B isom".toByteArray(Charsets.ISO_8859_1))
+        val mvhdPayload = ByteArray(100)
+        val bb = ByteBuffer.wrap(mvhdPayload).order(ByteOrder.BIG_ENDIAN)
+        bb.putInt(12, 1000) // timescale = 1000
+        bb.putInt(16, durationMs.toInt())
+        val moov = box("moov", box("mvhd", mvhdPayload))
+        val mdat = box("mdat", ByteArray(64))
+        target.writeBytes(ftyp + mdat + moov)
+        return target
+    }
+
+    private fun buildSyntheticMp3WithChapters(target: File): File {
+        fun frame(id: String, payload: ByteArray): ByteArray {
+            val out = ByteArray(10 + payload.size)
+            System.arraycopy(id.toByteArray(Charsets.ISO_8859_1), 0, out, 0, 4)
+            ByteBuffer.wrap(out, 4, 4).order(ByteOrder.BIG_ENDIAN).putInt(payload.size)
+            System.arraycopy(payload, 0, out, 10, payload.size)
+            return out
+        }
+        fun textFrame(id: String, text: String): ByteArray =
+            frame(id, byteArrayOf(3) + text.toByteArray(Charsets.UTF_8))
+
+        fun chapFrame(elemId: String, startMs: Int, endMs: Int, title: String): ByteArray {
+            val baos = ByteArrayOutputStream()
+            val dos = DataOutputStream(baos)
+            dos.write(elemId.toByteArray(Charsets.ISO_8859_1))
+            dos.writeByte(0)
+            dos.writeInt(startMs)
+            dos.writeInt(endMs)
+            dos.writeInt(-1)
+            dos.writeInt(-1)
+            dos.write(textFrame("TIT2", title))
+            dos.flush()
+            return frame("CHAP", baos.toByteArray())
+        }
+
+        val apicPayload = byteArrayOf(3) + "image/jpeg".toByteArray(Charsets.ISO_8859_1) + byteArrayOf(0, 3, 0, 0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+        val frames = textFrame("TIT2", "Synthetic MP3 Book") +
+            textFrame("TPE1", "Authored Narrator") +
+            frame("APIC", apicPayload) +
+            chapFrame("ch1", 0, 15_000, "Part One") +
+            chapFrame("ch2", 15_000, 32_000, "Part Two")
+
+        val sz = frames.size
+        val id3Hdr = byteArrayOf(
+            'I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 3, 0, 0,
+            ((sz shr 21) and 0x7F).toByte(),
+            ((sz shr 14) and 0x7F).toByte(),
+            ((sz shr 7) and 0x7F).toByte(),
+            (sz and 0x7F).toByte(),
+        )
+        // Add a valid MPEG1 Layer3 128kbps 44.1kHz frame sync header + dummy audio bytes
+        val mpegAudio = ByteArray(1024).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xFB.toByte()
+            this[2] = 0x90.toByte()
+            this[3] = 0x00
+        }
+        target.writeBytes(id3Hdr + frames + mpegAudio)
+        return target
+    }
+}

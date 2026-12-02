@@ -153,6 +153,7 @@ class ReaderAudioService : Service() {
             })
             session.isActive = true
             mediaSession = session
+            activeSessionToken = session.sessionToken
         } catch (e: Exception) {
             Log.w(TAG, "MediaSession init failed", e)
         }
@@ -282,6 +283,7 @@ class ReaderAudioService : Service() {
             Log.w(TAG, "MediaSession release failed", e)
         }
         mediaSession = null
+        activeSessionToken = null
         super.onDestroy()
     }
 
@@ -412,7 +414,7 @@ class ReaderAudioService : Service() {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, ReaderActivity::class.java).apply {
+            Intent(this, activeNotificationTargetActivity ?: ReaderActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 currentBookId?.let { putExtra(ReaderActivity.EXTRA_BOOK_ID, it) }
             },
@@ -506,7 +508,11 @@ class ReaderAudioService : Service() {
         const val EXTRA_SPEED = "speed"
 
         @Volatile
-        var activeController: ReaderPlaybackController? = null
+        var activeController: MediaPlaybackController? = null
+        @Volatile
+        var activeNotificationTargetActivity: Class<out android.app.Activity>? = null
+        @Volatile
+        internal var activeSessionToken: MediaSession.Token? = null
         @Volatile
         var onSkipNextAction: (() -> Unit)? = null
         @Volatile
