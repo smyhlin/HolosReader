@@ -279,6 +279,10 @@ object PortableLibraryBackup {
         "tap_zone_scroll_enabled",
         "chapter_swipe_enabled",
         "fullscreen_status_overlay_enabled",
+        "reader_layout_mode",
+        "eink_mode_enabled",
+        "eink_volume_keys_inverted",
+        "eink_static_controls_enabled",
         "vol_key_scroll",
         "reading_time_tracking_enabled",
         "reading_inactivity_timeout_sec",
@@ -286,6 +290,9 @@ object PortableLibraryBackup {
         "reading_goal_weekly_min",
         "reading_stats_hide_streaks",
         "reading_stats_hide_goal_notifications",
+        "dictionary_source_lang",
+        "dictionary_target_lang",
+        "dictionary_prefer_bilingual",
         "open_last",
     )
 

@@ -58,6 +58,8 @@ class TocSheetController(
     private val onSelectBookmark: (BookmarkRecord) -> Unit,
     private val onOpenBookSearch: (() -> Unit)? = null,
     private val onOpenAnnotations: (() -> Unit)? = null,
+    private val onOpenVocabulary: (() -> Unit)? = null,
+    private val onOpenGlossary: (() -> Unit)? = null,
     private val onSelectPrintPage: ((PrintPageEntry) -> Unit)? = null,
     private val onSelectLandmark: ((LandmarkEntry) -> Unit)? = null,
     private val onJumpStartOfMainContent: (() -> Unit)? = null,
@@ -88,6 +90,8 @@ class TocSheetController(
     private val landmarksTabBtn: TextView
     private val bookSearchBtn: TextView
     private val notesTabBtn: TextView?
+    private val vocabTabBtn: TextView?
+    private val glossaryTabBtn: TextView?
 
     private val searchHandler = Handler(Looper.getMainLooper())
     private val searchWorker = Executors.newSingleThreadExecutor()
@@ -465,6 +469,18 @@ class TocSheetController(
                 onOpenAnnotations.invoke()
             }
         } else null
+        vocabTabBtn = if (onOpenVocabulary != null) {
+            makeTabButton(tr("Словник", "Vocabulary"), "toc_tab_vocabulary") {
+                hide()
+                onOpenVocabulary.invoke()
+            }
+        } else null
+        glossaryTabBtn = if (onOpenGlossary != null) {
+            makeTabButton(tr("Глосарій", "Glossary"), "toc_tab_glossary") {
+                hide()
+                onOpenGlossary.invoke()
+            }
+        } else null
 
         val tabsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -476,6 +492,12 @@ class TocSheetController(
             addView(landmarksTabBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { leftMargin = d(6) })
             addView(bookSearchBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { leftMargin = d(6) })
             notesTabBtn?.let {
+                addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { leftMargin = d(6) })
+            }
+            vocabTabBtn?.let {
+                addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { leftMargin = d(6) })
+            }
+            glossaryTabBtn?.let {
                 addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { leftMargin = d(6) })
             }
         }
@@ -707,6 +729,14 @@ class TocSheetController(
         bookSearchBtn.background = null
         bookSearchBtn.setTextColor(p.secondaryText)
         notesTabBtn?.let {
+            it.background = null
+            it.setTextColor(p.secondaryText)
+        }
+        vocabTabBtn?.let {
+            it.background = null
+            it.setTextColor(p.secondaryText)
+        }
+        glossaryTabBtn?.let {
             it.background = null
             it.setTextColor(p.secondaryText)
         }

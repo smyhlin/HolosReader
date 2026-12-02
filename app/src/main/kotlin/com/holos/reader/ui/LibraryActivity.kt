@@ -1275,10 +1275,17 @@ class LibraryActivity : Activity() {
                 },
                 IconMenuItem(R.drawable.ic_bookmark, tr("Підписки на стрічки", "Feed subscriptions"), "RSS · Atom · JSON Feed") {
                     feedDialog?.close()
-                    feedDialog = FeedLibraryDialog(this, prefs.theme, worker, ::webErrorText) { article, ref ->
-                        autoOpenedOnce = true
-                        showArticleReview(importSession.reviewArticle(article, ref))
-                    }.also { it.show() }
+                    feedDialog = FeedLibraryDialog(
+                        activity = this,
+                        theme = prefs.theme,
+                        worker = worker,
+                        errorText = ::webErrorText,
+                        review = { article, ref ->
+                            autoOpenedOnce = true
+                            showArticleReview(importSession.reviewArticle(article, ref))
+                        },
+                        onLibraryChanged = ::refreshBooks,
+                    ).also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
@@ -2466,7 +2473,9 @@ class LibraryActivity : Activity() {
             return
         }
         prefs.lastBookId = book.id
-        startActivity(Intent(this, ReaderActivity::class.java).apply {
+        val isAudiobook = com.holos.reader.audiobook.LocalAudiobookImporter.isAudiobookPackage(db.getBookFile(book))
+        val targetCls = if (isAudiobook) LocalAudiobookActivity::class.java else ReaderActivity::class.java
+        startActivity(Intent(this, targetCls).apply {
             putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
         })
     }

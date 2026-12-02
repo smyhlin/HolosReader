@@ -113,6 +113,8 @@ class AudioSheetController(
         fun getBookLanguage(): String? = null
         fun onAbLoopChanged(startBlock: Int, endBlock: Int) {}
         fun onExportNarration() {}
+        fun hasMediaOverlay(): Boolean = false
+        fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {}
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -183,6 +185,9 @@ class AudioSheetController(
     private lateinit var speedValTv: TextView
     private lateinit var voiceValTv: TextView
     private lateinit var voiceSubTv: TextView
+    private var mediaOverlayCard: LinearLayout? = null
+    private var mediaOverlaySubTv: TextView? = null
+    private var mediaOverlayBadgeTv: TextView? = null
     private lateinit var sleepIconIv: ImageView
     private lateinit var offlineSubTv: TextView
     private lateinit var offlineBadgeTv: TextView
@@ -305,6 +310,7 @@ class AudioSheetController(
         setExpanded(false)
         playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
+        refreshMediaOverlayCard()
         updateState(activeIdx, isPlaying, isPaused)
         overlayRoot.visibility = View.VISIBLE
     }
@@ -1111,9 +1117,71 @@ class AudioSheetController(
             addView(exportBadge)
             setOnClickListener { callbacks.onExportNarration() }
         }
+        val moTitle = TextView(activity).apply {
+            text = tr("Авторське аудіо (Media Overlay)", "Authored Audio (Media Overlay)")
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        mediaOverlaySubTv = TextView(activity).apply {
+            textSize = 11.5f
+            tag = "card_sub"
+        }
+        mediaOverlayBadgeTv = TextView(activity).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(d(10), d(5), d(10), d(5))
+            tag = "badge_pill"
+        }
+        val moCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(moTitle)
+            addView(mediaOverlaySubTv)
+        }
+        mediaOverlayCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_card"
+            visibility = View.GONE
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_headphones, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(moCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(mediaOverlayBadgeTv)
+            setOnClickListener {
+                val next = if (prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY) {
+                    com.holos.reader.tts.AudioPlaybackMode.SYNTHESIZED_TTS
+                } else {
+                    com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+                }
+                callbacks.onAudioModeToggled(next)
+                refreshMediaOverlayCard()
+            }
+        }
+        page.addView(mediaOverlayCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         page.addView(exportCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return page
+    }
+
+    private fun refreshMediaOverlayCard() {
+        val card = mediaOverlayCard ?: return
+        val hasMo = callbacks.hasMediaOverlay()
+        card.visibility = if (hasMo) View.VISIBLE else View.GONE
+        if (!hasMo) return
+        val isMo = prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+        mediaOverlaySubTv?.text = if (isMo) {
+            tr("Увімкнено SMIL-аудіо видавця · натисніть для TTS", "Publisher SMIL audio active · tap for synthesized TTS")
+        } else {
+            tr("Увімкнено синтез голосу (TTS) · натисніть для SMIL", "Synthesized TTS active · tap for Media Overlay")
+        }
+        mediaOverlayBadgeTv?.text = if (isMo) "SMIL" else "TTS"
+        card.contentDescription = if (isMo) {
+            tr("Режим авторського аудіо Media Overlay. Натисніть, щоб перемкнути на синтез голосу.", "Authored Media Overlay mode active. Double tap to switch to synthesized TTS.")
+        } else {
+            tr("Режим синтезу голосу TTS. Натисніть, щоб перемкнути на авторське аудіо Media Overlay.", "Synthesized TTS mode active. Double tap to switch to authored Media Overlay.")
+        }
     }
 
     private fun buildVoicePage(): LinearLayout {
@@ -1124,6 +1192,7 @@ class AudioSheetController(
             voicePage.visibility = View.GONE
             playerPage.visibility = View.VISIBLE
             refreshVoiceCardSummary()
+        refreshMediaOverlayCard()
         }
         voiceHeaderTv = TextView(activity).apply {
             text = tr("Голоси та озвучка", "Voices & Narration")

@@ -143,7 +143,12 @@ object BookmarkNoteRestoreRemappingInstrumentedTests {
         }
     }
 
-    fun bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(instrumentation: Instrumentation) {
+    private const val PROCESS_DEATH_STATE_FILE = "c01_bookmark_reopen_state.txt"
+
+    fun bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(
+        instrumentation: Instrumentation,
+        leaveForColdReopen: Boolean = false,
+    ) {
         val target = instrumentation.targetContext
         val db = BookDatabase(target)
         val prefs = ReaderPreferences(target)
@@ -355,6 +360,50 @@ object BookmarkNoteRestoreRemappingInstrumentedTests {
                 ok
             }
 
+            if (leaveForColdReopen) {
+                // Persist staged bookId + original prefs for genuine process-death verification
+                File(target.filesDir, PROCESS_DEATH_STATE_FILE).writeText(
+                    "${importedB.id}\n$originalLang\n$originalFontSize\n$originalFooterHidden",
+                )
+                return
+            }
+
+            // Exercise actual user navigation after reopen: jump back to chapter 0 via TOC
+            // and verify delayed startup callbacks do not yank the user back to (2, 5).
+            openStockTocSheet(instrumentation, reader2)
+            onMain(instrumentation) {
+                reader2.window.decorView.findViewWithTag<View>("toc_tab_contents").performClick()
+            }
+            waitUntil {
+                var ok = false
+                onMain(instrumentation) {
+                    val tocList = reader2.window.decorView.findViewWithTag<ListView>("toc_list_view")
+                    ok = (tocList?.adapter?.count ?: 0) >= 3
+                }
+                ok
+            }
+            onMain(instrumentation) {
+                val tocList = reader2.window.decorView.findViewWithTag<ListView>("toc_list_view")
+                tocList.performItemClick(tocList.getChildAt(0), 0, tocList.adapter.getItemId(0))
+            }
+            waitUntil(diag = {
+                "pos=${visibleFirstPosition(reader2)} ch=${db.getBook(importedB.id)?.lastChapterIndex} text='${visibleFirstBlockText(reader2).take(60)}'"
+            }) {
+                var ok = false
+                onMain(instrumentation) {
+                    ok = visibleFirstPosition(reader2) == 0 &&
+                        visibleFirstBlockText(reader2).contains("Chapter zero unrelated note quote") &&
+                        db.getBook(importedB.id)?.lastChapterIndex == 0
+                }
+                ok
+            }
+            SystemClock.sleep(300L)
+            onMain(instrumentation) {
+                check(visibleFirstPosition(reader2) == 0 && db.getBook(importedB.id)?.lastChapterIndex == 0) {
+                    "Delayed startup callback yanked user away from chapter 0 after navigation: pos=${visibleFirstPosition(reader2)} ch=${db.getBook(importedB.id)?.lastChapterIndex}"
+                }
+            }
+
             // --- Shifted & Absent-Anchor Edition checks using persisted remapped locators ---
             writeRepeatedHrefEpub(
                 epubV2Shifted,
@@ -417,14 +466,98 @@ object BookmarkNoteRestoreRemappingInstrumentedTests {
         } finally {
             activity?.let { act -> runCatching { onMain(instrumentation) { act.finish() } } }
             reopened?.let { act -> runCatching { onMain(instrumentation) { act.finish() } } }
-            prefs.appLanguage = originalLang
-            prefs.fontSizeSp = originalFontSize
-            prefs.footerTapHidden = originalFooterHidden
-            bookB?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
-            epubV1.delete()
-            epubV2Shifted.delete()
-            epubV3Absent.delete()
-            backupZip.delete()
+            if (!leaveForColdReopen) {
+                prefs.appLanguage = originalLang
+                prefs.fontSizeSp = originalFontSize
+                prefs.footerTapHidden = originalFooterHidden
+                bookB?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+                epubV1.delete()
+                epubV2Shifted.delete()
+                epubV3Absent.delete()
+                backupZip.delete()
+            }
+        }
+    }
+
+    /**
+     * Runs in a brand-new OS process after `adb shell am force-stop com.holos.reader.diagnostic`
+     * to verify genuine process-death reopen lands on occurrence-1 (spine 2, block 5) and respects
+     * subsequent user navigation.
+     */
+    fun verifyColdReopenAfterForceStop(instrumentation: Instrumentation) {
+        val target = instrumentation.targetContext
+        val db = BookDatabase(target)
+        val prefs = ReaderPreferences(target)
+        val stateFile = File(target.filesDir, PROCESS_DEATH_STATE_FILE)
+        check(stateFile.exists()) { "Missing staged process-death state file: ${stateFile.absolutePath}" }
+        val lines = stateFile.readLines()
+        val bookId = lines.getOrNull(0)?.trim().orEmpty()
+        val origLang = lines.getOrNull(1)?.trim() ?: AppStrings.LANG_EN
+        val origFont = lines.getOrNull(2)?.toFloatOrNull() ?: 18f
+        val origFooterHidden = lines.getOrNull(3)?.toBooleanStrictOrNull() ?: false
+        check(bookId.isNotEmpty()) { "Staged bookId is empty" }
+
+        var reader: ReaderActivity? = null
+        try {
+            val saved = requireNotNull(db.getBook(bookId)) { "Staged book $bookId missing from DB after force-stop" }
+            check(saved.lastChapterIndex == 2 && saved.lastBlockIndex == 5) {
+                "Expected persisted (2, 5) after force-stop, got (${saved.lastChapterIndex}, ${saved.lastBlockIndex})"
+            }
+            val intent = Intent(target, ReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(ReaderActivity.EXTRA_BOOK_ID, bookId)
+            }
+            val act = instrumentation.startActivitySync(intent) as ReaderActivity
+            reader = act
+            waitUntil(diag = {
+                "pos=${visibleFirstPosition(act)} ch=${db.getBook(bookId)?.lastChapterIndex} blk=${db.getBook(bookId)?.lastBlockIndex} text='${visibleFirstBlockText(act).take(60)}'"
+            }) {
+                var ok = false
+                onMain(instrumentation) {
+                    ok = visibleFirstPosition(act) == 5 &&
+                        visibleFirstBlockText(act).contains("Repeated interlude body with occurrence-sensitive bookmark anchor") &&
+                        db.getBook(bookId)?.lastChapterIndex == 2
+                }
+                ok
+            }
+
+            // User navigation after genuine process-death reopen must stick
+            openStockTocSheet(instrumentation, act)
+            onMain(instrumentation) {
+                act.window.decorView.findViewWithTag<View>("toc_tab_contents").performClick()
+            }
+            waitUntil {
+                var ok = false
+                onMain(instrumentation) {
+                    val tocList = act.window.decorView.findViewWithTag<ListView>("toc_list_view")
+                    ok = (tocList?.adapter?.count ?: 0) >= 3
+                }
+                ok
+            }
+            onMain(instrumentation) {
+                val tocList = act.window.decorView.findViewWithTag<ListView>("toc_list_view")
+                tocList.performItemClick(tocList.getChildAt(0), 0, tocList.adapter.getItemId(0))
+            }
+            waitUntil(diag = {
+                "pos=${visibleFirstPosition(act)} ch=${db.getBook(bookId)?.lastChapterIndex} text='${visibleFirstBlockText(act).take(60)}'"
+            }) {
+                var ok = false
+                onMain(instrumentation) {
+                    ok = visibleFirstPosition(act) == 0 &&
+                        visibleFirstBlockText(act).contains("Chapter zero unrelated note quote") &&
+                        db.getBook(bookId)?.lastChapterIndex == 0
+                }
+                ok
+            }
+        } finally {
+            reader?.let { act -> runCatching { onMain(instrumentation) { act.finish() } } }
+            prefs.appLanguage = origLang
+            prefs.fontSizeSp = origFont
+            prefs.footerTapHidden = origFooterHidden
+            runCatching { db.deleteBooks(listOf(bookId)) }
+            stateFile.delete()
+            File(target.cacheDir, "a08-avd-repeated-v1.epub").delete()
+            File(target.cacheDir, "a08-avd-lib-a-backup.zip").delete()
         }
     }
 }
