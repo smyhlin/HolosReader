@@ -989,8 +989,11 @@ internal class ReaderApiV1(
             }.getOrNull()
             val enrollment = if (!origin.isPrivateLanHttp && token != null && adaptive != null && offline != null) runCatching {
                 val fields = data.obj("voiceEnrollment")
+                val ownerScope = fields["ownerScope"]
+                val validOwnerScope = ownerScope == "deployment-owner-v1" ||
+                    (ownerScope == "multi-owner-v1" && fields.text("ownerId").isNotEmpty())
                 require(fields.int("version", 1..1) == 1 &&
-                    fields["ownerScope"] == "deployment-owner-v1" && fields["mediaType"] == "audio/wav" &&
+                    validOwnerScope && fields["mediaType"] == "audio/wav" &&
                     fields["encoding"] == "pcm_s16le" && fields.int("channels", 1..1) == 1 &&
                     (fields["operations"] as? List<*>)?.toSet() == setOf("enroll", "list", "delete"))
                 ReaderVoiceEnrollment(fields.int("maxBytes", 44..(16 * 1024 * 1024)),
