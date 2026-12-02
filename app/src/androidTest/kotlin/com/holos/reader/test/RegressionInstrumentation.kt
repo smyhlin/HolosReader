@@ -294,6 +294,9 @@ class RegressionInstrumentation : Instrumentation() {
             "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesGalleryAccessibilityCoherenceAcrossAsyncTransitions",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesGalleryAccessibilityCoherenceAcrossAsyncTransitions(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,

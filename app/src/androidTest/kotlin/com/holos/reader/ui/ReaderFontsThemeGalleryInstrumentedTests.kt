@@ -5,13 +5,19 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ImageView
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.Switch
 import android.widget.TextView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubSession
@@ -24,6 +30,45 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 object ReaderFontsThemeGalleryInstrumentedTests {
+
+    private data class A11yNodeSnapshot(
+        val contentDescription: String,
+        val stateDescription: String?,
+        val text: String?,
+    )
+
+    private fun captureA11yNode(view: View): A11yNodeSnapshot {
+        val info = AccessibilityNodeInfo.obtain()
+        try {
+            view.onInitializeAccessibilityNodeInfo(info)
+            val state = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                info.stateDescription?.toString()
+            } else {
+                null
+            }
+            return A11yNodeSnapshot(
+                contentDescription = info.contentDescription?.toString().orEmpty(),
+                stateDescription = state,
+                text = info.text?.toString(),
+            )
+        } finally {
+            info.recycle()
+        }
+    }
+
+    private fun findGalleryDialogRoot(vararg counterLabels: String): View? {
+        val targets = counterLabels.toSet()
+        val wmClass = Class.forName("android.view.WindowManagerGlobal")
+        val wm = wmClass.getMethod("getInstance").invoke(null)
+        val viewsField = wmClass.getDeclaredField("mViews").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val views = viewsField.get(wm) as List<View>
+        return views.lastOrNull { root ->
+            descendants(root).filterIsInstance<TextView>().any {
+                it.text?.toString().orEmpty() in targets
+            }
+        }
+    }
 
     private fun descendants(root: View): Sequence<View> = sequence {
         yield(root)
@@ -360,16 +405,47 @@ object ReaderFontsThemeGalleryInstrumentedTests {
             onMain(instrumentation) {
                 val dlg = checkNotNull(findDialogRoot())
                 val tvs = descendants(dlg).filterIsInstance<TextView>().toList()
-                val iv = descendants(dlg).filterIsInstance<ImageView>().first { !it.contentDescription.isNullOrBlank() }
+                val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().first()
                 val prev = tvs.first { it.text.toString().contains("←") }
                 val next = tvs.first { it.text.toString().contains("→") }
+                val a11y = captureA11yNode(iv)
                 check(prev.isEnabled) { "Expected Previous enabled on 2 / 2" }
                 check(!next.isEnabled) { "Expected Next disabled on 2 / 2" }
-                check(iv.contentDescription.toString().contains("Second diagram alt")) {
-                    "Unexpected image contentDescription on item 2: ${iv.contentDescription}"
+                check(
+                    a11y.contentDescription.contains("Second diagram alt") &&
+                        !a11y.contentDescription.contains("First diagram alt") &&
+                        !a11y.contentDescription.contains("Caption one")
+                ) {
+                    "Unexpected image contentDescription on item 2: ${a11y.contentDescription}"
                 }
                 check(tvs.any { it.text.toString() == "Caption two" }) { "Expected Caption two on item 2" }
-                prev.performClick()
+            }
+
+            waitUntil(5_000L, diag = { "waiting for item 2 bitmap decode" }) {
+                var decoded = false
+                onMain(instrumentation) {
+                    val dlg = findDialogRoot() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull() ?: return@onMain
+                    val bmp = (iv.drawable as? BitmapDrawable)?.bitmap ?: return@onMain
+                    val pixel = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                    decoded = Color.blue(pixel) > Color.red(pixel)
+                }
+                decoded
+            }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDialogRoot())
+                val tvs = descendants(dlg).filterIsInstance<TextView>().toList()
+                val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().first()
+                val a11y = captureA11yNode(iv)
+                check(
+                    a11y.contentDescription.contains("Second diagram alt") &&
+                        !a11y.contentDescription.contains("First diagram alt") &&
+                        a11y.stateDescription == null
+                ) {
+                    "Unexpected settled accessibility node on item 2: $a11y"
+                }
+                tvs.first { it.text.toString().contains("←") }.performClick()
             }
 
             waitUntil(5_000L, diag = { "waiting for gallery dialog back to 1 / 2" }) {
@@ -806,6 +882,354 @@ object ReaderFontsThemeGalleryInstrumentedTests {
                 }
             }
         } finally {
+            onMain(instrumentation) { activity?.finish() }
+            bookId?.let { runCatching { db.deleteBooks(listOf(it)) } }
+            epubFile.delete()
+        }
+    }
+
+    fun verifiesGalleryAccessibilityCoherenceAcrossAsyncTransitions(instrumentation: Instrumentation) {
+        val target = instrumentation.targetContext
+        val epubFile = File(target.cacheDir, "g03_gallery_a11y_sync_${System.currentTimeMillis()}.epub")
+        val db = BookDatabase(target)
+        var bookId: String? = null
+        var activity: ReaderActivity? = null
+
+        try {
+            val alphaBytes = pngBytes(Color.rgb(210, 45, 45))
+            val betaBytes = pngBytes(Color.rgb(40, 90, 215))
+
+            val opf = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/opf/2007/opf" version="3.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>G03 Gallery Accessibility Sync</dc:title>
+                    <dc:creator>Atomic VIII</dc:creator>
+                    <dc:language>en</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="img1" href="images/alpha.png" media-type="image/png"/>
+                    <item id="img2" href="images/beta.png" media-type="image/png"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+            """.trimIndent()
+
+            val ch1 = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <body>
+                    <h1>Gallery Sync Chapter</h1>
+                    <p>Introductory paragraph before illustrations.</p>
+                    <figure>
+                      <img src="images/alpha.png" alt="Alpha red chart alt"/>
+                      <figcaption>Alpha red caption</figcaption>
+                    </figure>
+                    <figure>
+                      <img src="images/beta.png" alt="Beta blue map alt"/>
+                      <figcaption>Beta blue caption</figcaption>
+                    </figure>
+                    <figure>
+                      <img src="images/missing_gamma.png" alt="Gamma absent sketch alt"/>
+                      <figcaption>Gamma absent caption</figcaption>
+                    </figure>
+                    <p>Closing paragraph.</p>
+                  </body>
+                </html>
+            """.trimIndent()
+
+            writeSyntheticBinaryEpub(
+                epubFile,
+                mapOf(
+                    "META-INF/container.xml" to """<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray(),
+                    "OEBPS/package.opf" to opf.toByteArray(),
+                    "OEBPS/ch1.xhtml" to ch1.toByteArray(),
+                    "OEBPS/images/alpha.png" to alphaBytes,
+                    "OEBPS/images/beta.png" to betaBytes,
+                ),
+            )
+
+            val record = checkNotNull(db.importFromUri(android.net.Uri.fromFile(epubFile), epubFile.name)) {
+                "Failed to import G03 gallery sync EPUB fixture"
+            }
+            bookId = record.id
+
+            val intent = Intent(target, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, record.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity = instrumentation.startActivitySync(intent) as ReaderActivity
+            val reader = checkNotNull(activity)
+
+            var initialFirstVisible = -1
+            var clickedAlpha = false
+            waitUntil(10_000L, diag = { "waiting for Alpha illustration ImageView" }) {
+                onMain(instrumentation) {
+                    val lv = descendants(reader.window.decorView).filterIsInstance<ListView>().firstOrNull()
+                    if (lv != null) {
+                        val imgView = descendants(lv).filterIsInstance<ImageView>().firstOrNull {
+                            it.contentDescription?.toString()?.contains("Alpha red chart alt") == true
+                        }
+                        if (imgView != null) {
+                            initialFirstVisible = lv.firstVisiblePosition
+                            imgView.performClick()
+                            clickedAlpha = true
+                        }
+                    }
+                }
+                clickedAlpha
+            }
+
+            fun findDlg(): View? = findGalleryDialogRoot("1 / 3", "2 / 3", "3 / 3")
+
+            waitUntil(8_000L, diag = { "waiting for gallery dialog 1 / 3" }) {
+                var ready = false
+                onMain(instrumentation) {
+                    val dlg = findDlg() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull()
+                    ready = descendants(dlg).filterIsInstance<TextView>().any { it.text?.toString() == "1 / 3" } &&
+                        iv?.drawable != null
+                }
+                ready
+            }
+
+            // 1. Slow second decode: gate Beta decode, click Next, inspect mid-decode coherent loading state
+            val slowBetaEntered = CountDownLatch(1)
+            val slowBetaRelease = CountDownLatch(1)
+            reader.galleryImageLoaderForTest = { path, _, defaultLoader ->
+                if (path.endsWith("beta.png")) {
+                    slowBetaEntered.countDown()
+                    slowBetaRelease.await(5, TimeUnit.SECONDS)
+                }
+                defaultLoader()
+            }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val tvs = descendants(dlg).filterIsInstance<TextView>().toList()
+                tvs.first { it.text.toString().contains("→") }.performClick()
+            }
+            check(slowBetaEntered.await(5, TimeUnit.SECONDS)) { "Timed out waiting for slow Beta decode to start" }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val tvs = descendants(dlg).filterIsInstance<TextView>().toList()
+                val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().first()
+                val pb = descendants(dlg).filterIsInstance<ProgressBar>().first()
+                val a11y = captureA11yNode(iv)
+                val counterNode = captureA11yNode(tvs.first { it.text.toString() == "2 / 3" })
+
+                check(tvs.any { it.text.toString() == "Beta blue caption" }) { "Expected Beta caption during slow decode" }
+                check(counterNode.contentDescription.contains("2")) { "Unexpected counter accessibility: $counterNode" }
+                check(iv.drawable == null) { "Stale Alpha drawable was NOT cleared during slow Beta decode!" }
+                check(pb.visibility == View.VISIBLE) { "Expected loading indicator visible during slow Beta decode" }
+                check(
+                    a11y.contentDescription.contains("Beta blue map alt") &&
+                        !a11y.contentDescription.contains("Alpha red chart alt") &&
+                        !a11y.contentDescription.contains("Alpha red caption")
+                ) {
+                    "Stale or mismatched accessibility description during slow Beta decode: $a11y"
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    check(!a11y.stateDescription.isNullOrBlank()) {
+                        "Expected loading stateDescription on API 30+ during slow decode, got: $a11y"
+                    }
+                }
+            }
+
+            // Release slow Beta decode and verify settled state + blue pixels
+            slowBetaRelease.countDown()
+            waitUntil(5_000L, diag = { "waiting for Beta decode settlement" }) {
+                var settled = false
+                onMain(instrumentation) {
+                    val dlg = findDlg() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull() ?: return@onMain
+                    val bmp = (iv.drawable as? BitmapDrawable)?.bitmap ?: return@onMain
+                    val px = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                    settled = Color.blue(px) > Color.red(px)
+                }
+                settled
+            }
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().first()
+                val pb = descendants(dlg).filterIsInstance<ProgressBar>().first()
+                val a11y = captureA11yNode(iv)
+                check(pb.visibility == View.GONE) { "Expected loading indicator hidden after Beta decode" }
+                check(
+                    a11y.contentDescription.contains("Beta blue map alt") &&
+                        !a11y.contentDescription.contains("Alpha red chart alt") &&
+                        a11y.stateDescription == null
+                ) {
+                    "Unexpected settled Beta accessibility node: $a11y"
+                }
+            }
+
+            // Return to 1 / 3 before rapid Next -> Previous test
+            reader.galleryImageLoaderForTest = null
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                descendants(dlg).filterIsInstance<TextView>().first { it.text.toString().contains("←") }.performClick()
+            }
+            waitUntil(5_000L, diag = { "waiting for return to 1 / 3" }) {
+                var ready = false
+                onMain(instrumentation) {
+                    val dlg = findDlg() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull() ?: return@onMain
+                    val bmp = (iv.drawable as? BitmapDrawable)?.bitmap ?: return@onMain
+                    val px = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                    ready = descendants(dlg).filterIsInstance<TextView>().any { it.text.toString() == "1 / 3" } &&
+                        Color.red(px) > Color.blue(px)
+                }
+                ready
+            }
+
+            // 2. Rapid Next -> Previous: gate Beta decode, click Next then immediately Previous;
+            // let Alpha complete first, then release stale Beta and confirm stale Beta cannot overwrite Alpha
+            val rapidBetaEntered = CountDownLatch(1)
+            val rapidBetaRelease = CountDownLatch(1)
+            val rapidBetaFinished = CountDownLatch(1)
+            reader.galleryImageLoaderForTest = { path, _, defaultLoader ->
+                if (path.endsWith("beta.png")) {
+                    rapidBetaEntered.countDown()
+                    rapidBetaRelease.await(5, TimeUnit.SECONDS)
+                    val bmp = defaultLoader()
+                    rapidBetaFinished.countDown()
+                    bmp
+                } else {
+                    defaultLoader()
+                }
+            }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val tvs = descendants(dlg).filterIsInstance<TextView>().toList()
+                tvs.first { it.text.toString().contains("→") }.performClick()
+                tvs.first { it.text.toString().contains("←") }.performClick()
+            }
+            check(rapidBetaEntered.await(5, TimeUnit.SECONDS)) { "Expected gated Beta decode to enter" }
+
+            waitUntil(5_000L, diag = { "waiting for Alpha settle after rapid Next->Previous" }) {
+                var settled = false
+                onMain(instrumentation) {
+                    val dlg = findDlg() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull() ?: return@onMain
+                    val bmp = (iv.drawable as? BitmapDrawable)?.bitmap ?: return@onMain
+                    val px = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                    settled = descendants(dlg).filterIsInstance<TextView>().any { it.text.toString() == "1 / 3" } &&
+                        Color.red(px) > Color.blue(px)
+                }
+                settled
+            }
+
+            // Release stale Beta decode and ensure it does NOT overwrite Alpha
+            rapidBetaRelease.countDown()
+            check(rapidBetaFinished.await(5, TimeUnit.SECONDS)) { "Timed out waiting for stale Beta decode thread" }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(120L)
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().first()
+                val bmp = checkNotNull((iv.drawable as? BitmapDrawable)?.bitmap) { "Expected Alpha bitmap intact" }
+                val px = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                val a11y = captureA11yNode(iv)
+                check(Color.red(px) > Color.blue(px)) { "Stale Beta bitmap overwrote Alpha after rapid Next->Previous!" }
+                check(
+                    a11y.contentDescription.contains("Alpha red chart alt") &&
+                        !a11y.contentDescription.contains("Beta blue map alt")
+                ) {
+                    "Stale Beta description overwrote Alpha after rapid Next->Previous: $a11y"
+                }
+            }
+
+            // 3. Missing image (3 / 3): verify stale drawable cleared immediately and unavailable state is coherent
+            reader.galleryImageLoaderForTest = null
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val nextBtn = descendants(dlg).filterIsInstance<TextView>().first { it.text.toString().contains("→") }
+                nextBtn.performClick() // 2 / 3
+                nextBtn.performClick() // 3 / 3 (missing_gamma.png)
+            }
+            waitUntil(5_000L, diag = { "waiting for missing Gamma item 3 / 3 unavailable state" }) {
+                var ready = false
+                onMain(instrumentation) {
+                    val dlg = findDlg() ?: return@onMain
+                    val iv = descendants(dlg).filterIsInstance<ZoomableImageView>().firstOrNull() ?: return@onMain
+                    val hasUnavailable = descendants(dlg).filterIsInstance<TextView>().any {
+                        it.visibility == View.VISIBLE &&
+                            (it.text.toString().contains("unavailable", ignoreCase = true) ||
+                                it.text.toString().contains("недоступн", ignoreCase = true))
+                    }
+                    val a11y = captureA11yNode(iv)
+                    ready = descendants(dlg).filterIsInstance<TextView>().any { it.text.toString() == "3 / 3" } &&
+                        iv.drawable == null &&
+                        hasUnavailable &&
+                        a11y.contentDescription.contains("Gamma absent sketch alt") &&
+                        !a11y.contentDescription.contains("Beta blue map alt") &&
+                        !a11y.contentDescription.contains("Alpha red chart alt")
+                }
+                ready
+            }
+
+            // 4. Close-during-decode: gate Beta decode, click Previous to 2 / 3, click Close while decode is blocked,
+            // release decode and verify closed dialog is NOT mutated and scroll returns cleanly
+            val closeBetaEntered = CountDownLatch(1)
+            val closeBetaRelease = CountDownLatch(1)
+            val closeBetaFinished = CountDownLatch(1)
+            reader.galleryImageLoaderForTest = { path, _, defaultLoader ->
+                if (path.endsWith("beta.png")) {
+                    closeBetaEntered.countDown()
+                    closeBetaRelease.await(5, TimeUnit.SECONDS)
+                    val bmp = defaultLoader()
+                    closeBetaFinished.countDown()
+                    bmp
+                } else {
+                    defaultLoader()
+                }
+            }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                descendants(dlg).filterIsInstance<TextView>().first { it.text.toString().contains("←") }.performClick()
+            }
+            check(closeBetaEntered.await(5, TimeUnit.SECONDS)) { "Timed out waiting for close-during-decode Beta to start" }
+
+            onMain(instrumentation) {
+                val dlg = checkNotNull(findDlg())
+                val closeBtn = descendants(dlg).filterIsInstance<TextView>().first {
+                    val t = it.text?.toString().orEmpty()
+                    t.equals("Close", ignoreCase = true) || t.equals("Закрити", ignoreCase = true)
+                }
+                closeBtn.performClick()
+            }
+
+            waitUntil(5_000L, diag = { "waiting for gallery dismiss during decode" }) {
+                var dismissed = false
+                onMain(instrumentation) { dismissed = (findDlg() == null) }
+                dismissed
+            }
+
+            val commitsAtDismiss = reader.galleryDecodeCommitCountForTest.get()
+            closeBetaRelease.countDown()
+            check(closeBetaFinished.await(5, TimeUnit.SECONDS)) { "Timed out waiting for dismissed Beta decode thread" }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(150L)
+
+            val commitsAfterRelease = reader.galleryDecodeCommitCountForTest.get()
+            check(commitsAfterRelease == commitsAtDismiss) {
+                "Late decode mutated closed gallery dialog! commitsAtDismiss=$commitsAtDismiss, after=$commitsAfterRelease"
+            }
+
+            onMain(instrumentation) {
+                check(findDlg() == null) { "Gallery dialog unexpectedly reappeared after close-during-decode" }
+                val lv = descendants(reader.window.decorView).filterIsInstance<ListView>().first()
+                check(lv.firstVisiblePosition == initialFirstVisible) {
+                    "Expected scroll position $initialFirstVisible after close-during-decode, got ${lv.firstVisiblePosition}"
+                }
+            }
+        } finally {
+            activity?.galleryImageLoaderForTest = null
             onMain(instrumentation) { activity?.finish() }
             bookId?.let { runCatching { db.deleteBooks(listOf(it)) } }
             epubFile.delete()

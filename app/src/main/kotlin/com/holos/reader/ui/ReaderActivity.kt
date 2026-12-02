@@ -440,6 +440,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var footnoteReturnBlockIndex: Int? = null
     @Volatile internal var activeInlineNoteDialog: AlertDialog? = null
     @Volatile internal var activeMeteredPcmConsentDialog: AlertDialog? = null
+    @Volatile internal var galleryImageLoaderForTest: ((entryPath: String, maxWidthPx: Int, defaultLoader: () -> Bitmap?) -> Bitmap?)? = null
+    internal val galleryDecodeCommitCountForTest = java.util.concurrent.atomic.AtomicInteger(0)
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -3406,9 +3408,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             listOf(ReaderAccessibilitySemantics.GalleryItem(returnBlockPosition, entryPath, altText.trim(), ""))
         }
 
+        fun decodeGalleryImage(path: String): Bitmap? {
+            val loader = galleryImageLoaderForTest
+            return if (loader != null) {
+                loader(path, zoomDecodeMaxW) { session.loadImage(path, zoomDecodeMaxW) }
+            } else {
+                session.loadImage(path, zoomDecodeMaxW)
+            }
+        }
+
         bgExecutor.execute {
             val initialItem = items[currentIndex]
-            val initialBmp = session.loadImage(initialItem.entryPath, zoomDecodeMaxW)
+            val initialBmp = decodeGalleryImage(initialItem.entryPath)
             runOnUiThread {
                 if (isFinishing || isDestroyed || epubSession !== session || chapterGeneration != chapterLoadGen.get()) {
                     return@runOnUiThread
@@ -3436,8 +3447,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setPadding(d(16), d(16), d(16), d(16))
                     visibility = View.GONE
                 }
+                val loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyle).apply {
+                    isIndeterminate = true
+                    visibility = View.GONE
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
                 imageFrame.addView(iv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 imageFrame.addView(unavailableTv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                imageFrame.addView(loadingBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
                 container.addView(imageFrame, LinearLayout.LayoutParams(MATCH_PARENT, viewportH))
 
                 fun makeToolBtn(label: String, desc: String): TextView = TextView(this).apply {
@@ -3524,8 +3541,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
 
                 var dialogRef: AlertDialog? = null
+                var dialogDismissed = false
                 var loadToken = 0
+                fun applyLoadingState(item: ReaderAccessibilitySemantics.GalleryItem, index: Int) {
+                    iv.setImageDrawable(null)
+                    unavailableTv.visibility = View.GONE
+                    loadingBar.visibility = View.VISIBLE
+                    zoomRow.visibility = View.GONE
+                    iv.contentDescription = ReaderAccessibilitySemantics.imageViewerContentDescription(
+                        altText = item.altText,
+                        en = en,
+                        captionText = item.captionText,
+                        galleryIndex = index,
+                        galleryTotal = items.size,
+                    )
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        iv.stateDescription = tr("Завантаження…", "Loading…")
+                    }
+                }
                 fun applyBitmapState(item: ReaderAccessibilitySemantics.GalleryItem, index: Int, bmp: Bitmap?) {
+                    loadingBar.visibility = View.GONE
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        iv.stateDescription = null
+                    }
                     if (bmp != null) {
                         iv.setImageBitmap(bmp)
                         unavailableTv.visibility = View.GONE
@@ -3548,6 +3586,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             en = en,
                         )
                     }
+                    galleryDecodeCommitCountForTest.incrementAndGet()
                 }
 
                 fun renderItem(index: Int, loadBitmap: Boolean, preloadedBmp: Bitmap? = null) {
@@ -3590,13 +3629,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
 
                     if (!loadBitmap) {
+                        ++loadToken
                         applyBitmapState(item, index, preloadedBmp)
                     } else {
                         val token = ++loadToken
+                        applyLoadingState(item, index)
+                        iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
                         bgExecutor.execute {
-                            val nextBmp = session.loadImage(item.entryPath, zoomDecodeMaxW)
+                            val nextBmp = decodeGalleryImage(item.entryPath)
                             runOnUiThread {
-                                if (token == loadToken && !isFinishing && !isDestroyed && epubSession === session && chapterGeneration == chapterLoadGen.get()) {
+                                if (!dialogDismissed &&
+                                    dialogRef?.isShowing != false &&
+                                    token == loadToken &&
+                                    !isFinishing &&
+                                    !isDestroyed &&
+                                    epubSession === session &&
+                                    chapterGeneration == chapterLoadGen.get()
+                                ) {
                                     applyBitmapState(item, index, nextBmp)
                                     iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
                                     iv.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
@@ -3626,6 +3675,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     .showThemed()
                 dialogRef = dialog
                 dialog.setOnDismissListener {
+                    dialogDismissed = true
+                    loadToken++
                     if (isFinishing || isDestroyed || chapterGeneration != chapterLoadGen.get()) return@setOnDismissListener
                     val currentTopOffset = blocksListView.getChildAt(0)?.top ?: 0
                     if (returnFirstVisible >= 0 &&
