@@ -5,7 +5,7 @@ import java.math.BigDecimal
 /** Small, bounded JSON reader usable on Android and the JVM.
  * No permissive JavaScript syntax, duplicate keys, or platform org.json stubs.
  */
-internal class BoundedJson(private val text: String) {
+internal class BoundedJson(private val text: String, private val maxValues: Int = 20_000) {
     private var offset = 0
     private var values = 0
 
@@ -18,7 +18,7 @@ internal class BoundedJson(private val text: String) {
     }
 
     private fun value(depth: Int): Any? {
-        require(depth <= 32 && ++values <= 20_000) { "JSON exceeds structural limits" }
+        require(depth <= 32 && ++values <= maxValues) { "JSON exceeds structural limits" }
         whitespace()
         return when (peek()) {
             '{' -> {

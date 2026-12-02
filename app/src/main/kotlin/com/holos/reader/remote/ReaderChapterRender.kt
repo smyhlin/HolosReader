@@ -64,6 +64,8 @@ internal class ReaderChapterJob(
     contextualBlocks: Map<Int, List<PreparedStressOutputSegment>>? = null,
     val emotionPacing: ReaderEmotionProfile? = null,
     val audioFormat: LiveAudioFormat = LiveAudioFormat.PCM_S16LE,
+    val narrationControl: ReaderNarrationControl? = null,
+    segmentControlResolver: ((blockId: Int, segmentIndex: Int, text: String, voice: ReaderVoice) -> ReaderNarrationControl?)? = null,
     stressify: (String) -> String,
 ) {
     val id = UUID.randomUUID().toString().replace("-", "")
@@ -75,6 +77,8 @@ internal class ReaderChapterJob(
     val body: ByteArray
     val requestSha256: String
     val voicePlanSha256: String?
+    val narrationControlsPlanSha256: String?
+    val narrationControlsRecipe: String?
 
     init {
         fun reject(problem: ReaderSaveProblem, limit: Int = 0): Nothing =
@@ -89,7 +93,10 @@ internal class ReaderChapterJob(
         flashSr?.verify(capabilities)
         if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
             throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-        val adaptiveBlocks = (flashSr?.combinedPlan ?: adaptivePlan)?.let { plan ->
+        val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
+        val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
+        val defaultOfflineVoice = (if (flashSr != null) capabilities.flashSrOfflineVoice else null) ?: offline.voice
+        val adaptiveBlocks = effectivePlan?.let { plan ->
             blocks.map { block ->
                 val segments = contextualBlocks?.getValue(block.index)?.map { segment ->
                     val role = segment.role.ordinal
@@ -100,7 +107,60 @@ internal class ReaderChapterJob(
                 block.index to segments
             }
         }
+        val plainBlocks = if (adaptiveBlocks == null) {
+            blocks.map { block ->
+                val segments = contextualBlocks?.getValue(block.index)?.map { it.text }
+                    ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+                if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                block.index to segments
+            }
+        } else null
+
+        val blockControls = ArrayList<Pair<Int, List<ReaderNarrationControl?>>>(blocks.size)
+        var anyActiveControl = false
+        var baseControlRecipe: String? = null
+        blocks.forEachIndexed { i, block ->
+            val controls = if (adaptiveBlocks != null) {
+                adaptiveBlocks[i].second.mapIndexed { segIdx, seg ->
+                    val voice = checkNotNull(offlineCatalogVoices).getValue(seg.voice)
+                    val ctrl = (segmentControlResolver?.invoke(block.index, segIdx, seg.text, voice) ?: narrationControl)
+                        ?.takeIf { it.isActive }
+                    verifyNarrationControlSupport(voice, ctrl)
+                    if (ctrl != null) {
+                        anyActiveControl = true
+                        if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
+                        else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    }
+                    ctrl
+                }
+            } else {
+                checkNotNull(plainBlocks)[i].second.mapIndexed { segIdx, segText ->
+                    val ctrl = (segmentControlResolver?.invoke(block.index, segIdx, segText, defaultOfflineVoice) ?: narrationControl)
+                        ?.takeIf { it.isActive }
+                    verifyNarrationControlSupport(defaultOfflineVoice, ctrl)
+                    if (ctrl != null) {
+                        anyActiveControl = true
+                        if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
+                        else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    }
+                    ctrl
+                }
+            }
+            blockControls.add(block.index to controls)
+        }
+
         voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
+        if (anyActiveControl) {
+            val planSha = readerNarrationControlsPlanSha(chapterIndex, blockControls)
+            val baseRec = checkNotNull(baseControlRecipe)
+            narrationControlsPlanSha256 = planSha
+            narrationControlsRecipe = "$baseRec-${planSha.take(16)}"
+        } else {
+            narrationControlsPlanSha256 = null
+            narrationControlsRecipe = null
+        }
+
         val preparedTexts = HashMap<Int, String>(blocks.size)
         body = buildString {
             val mode = buildString {
@@ -108,25 +168,48 @@ internal class ReaderChapterJob(
                 emotionPacing?.let { append(""","emotionPacingRecipe":${readerJsonQuote(it.recipe)}""") }
                 if (flashSr != null) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
                 if (audioFormat == LiveAudioFormat.OGG_OPUS) append(""","audioFormat":"${audioFormat.wireName}"""")
+                if (anyActiveControl) {
+                    append(""","narrationControlsVersion":$READER_NARRATION_CONTROLS_VERSION,"narrationControlsRecipe":${readerJsonQuote(checkNotNull(baseControlRecipe))}""")
+                }
             }
             append("""{"config":{"recipe":${readerJsonQuote(recipe)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$mode},"chapters":[{"id":$chapterIndex,"blocks":[""")
             blocks.forEachIndexed { i, block ->
                 if (i != 0) append(',')
                 append("""{"id":${block.index},""")
+                val controls = blockControls[i].second
                 if (adaptiveBlocks != null) {
                     val segs = adaptiveBlocks[i].second
                     preparedTexts[block.index] = segs.joinToString(" ") { it.text }
-                    segs.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",") {
-                        """{"text":${readerJsonQuote(it.text)},"voice":${readerJsonQuote(it.voice)},"recipe":${readerJsonQuote(it.recipe)}}"""
+                    append("\"segments\":[")
+                    segs.forEachIndexed { segIdx, seg ->
+                        if (segIdx != 0) append(',')
+                        val ctrl = controls[segIdx]
+                        append("""{"text":${readerJsonQuote(seg.text)},"voice":${readerJsonQuote(seg.voice)},"recipe":${readerJsonQuote(seg.recipe)}""")
+                        if (ctrl != null) append(""","narrationControl":${ctrl.toJsonObject()}""")
+                        append('}')
                     }
+                    append(']')
                 } else {
-                    val segments = contextualBlocks?.getValue(block.index)?.map { it.text }
-                        ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
-                    if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
-                    if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                    val segments = checkNotNull(plainBlocks)[i].second
                     preparedTexts[block.index] = segments.joinToString(" ")
-                    if (segments.size == 1) append("\"text\":").append(readerJsonQuote(segments.first()))
-                    else segments.joinTo(this, prefix = "\"segments\":[", postfix = "]", separator = ",", transform = ::readerJsonQuote)
+                    if (segments.size == 1) {
+                        append("\"text\":").append(readerJsonQuote(segments.first()))
+                        controls.firstOrNull()?.let { ctrl ->
+                            append(""","narrationControl":${ctrl.toJsonObject()}""")
+                        }
+                    } else {
+                        append("\"segments\":[")
+                        segments.forEachIndexed { segIdx, segText ->
+                            if (segIdx != 0) append(',')
+                            val ctrl = controls[segIdx]
+                            if (ctrl != null) {
+                                append("""{"text":${readerJsonQuote(segText)},"narrationControl":${ctrl.toJsonObject()}}""")
+                            } else {
+                                append(readerJsonQuote(segText))
+                            }
+                        }
+                        append(']')
+                    }
                 }
                 append('}')
                 // UTF-8 uses at least one byte per UTF-16 code unit for valid text.
@@ -156,6 +239,7 @@ internal class ReaderChapterCache(
     private val pronunciationRevision: String? = null,
     val emotionPacing: ReaderEmotionProfile? = null,
     private val legacyAdaptiveFingerprint: String? = null,
+    val narrationControl: ReaderNarrationControl? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -185,6 +269,7 @@ internal class ReaderChapterCache(
                 adaptiveFingerprint?.let { add("adaptive-v1"); add(it) }
                 flashSr?.let { add("flashsr-v1"); add(it.encode()) }
                 emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
+                narrationControl?.takeIf { it.isActive }?.let { add("narration-controls-v1"); add(it.cacheKey()) }
             }
             add(origin.address)
             add(speed.toString())
@@ -215,7 +300,7 @@ internal class ReaderChapterCache(
         // Previously downloaded audio remains playable on the device without a network request.
         return findWithPrefix(prefix)
             ?: legacyAdaptivePrefixes.firstNotNullOfOrNull(::findWithPrefix)
-            ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null) findWithPrefix(legacyPrefix) else null
+            ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null && narrationControl?.isActive != true) findWithPrefix(legacyPrefix) else null
     }
 
     fun publish(
@@ -226,7 +311,8 @@ internal class ReaderChapterCache(
         checkActive: () -> Unit,
     ): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
-            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr && job.emotionPacing == emotionPacing)
+            job.adaptivePlan == adaptivePlan && job.flashSr == flashSr && job.emotionPacing == emotionPacing &&
+            job.narrationControl == narrationControl)
         val validated = OfflineAudioCache.validate(stagedWav, ids) ?: error("Invalid server audio artifacts")
         require(validated.sampleRate == job.outputSampleRate)
         val pauses = if (emotionPacing != null) READER_PACING_PAUSES_MS else setOf(job.offline.pauseMs)
@@ -366,7 +452,8 @@ internal class ReaderChapterRender(
                 is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             }
             val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
-                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, audioFormat, stressify)
+                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, audioFormat,
+                narrationControl = cache.narrationControl, stressify = stressify)
             val directory = cache.stage()
             stagingDir = directory
             enter(ReaderSaveStage.SUBMIT)

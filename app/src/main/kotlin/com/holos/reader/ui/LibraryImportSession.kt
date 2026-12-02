@@ -282,7 +282,17 @@ internal class LibraryImportSession(context: Context) {
             }
             // An EPUB commit can win cancellation. Preserve that successful result even if the
             // separate feed cache cannot be written. A re-import will recover it by content identity.
-            draft.feed?.let { ref -> runCatching { FeedStore(app).use { it.saved(ref) } } }
+            draft.feed?.let { ref ->
+                runCatching {
+                    FeedStore(app).use { store ->
+                        val existing = store.entry(ref)
+                        val snapshot = selected.joinToString("\n") { it.text.trim() }.take(32_000)
+                        val digest = existing?.remoteEditionDigest
+                            ?: com.holos.reader.web.computeEditionDigest(title, existing?.summary.orEmpty(), snapshot, existing?.updatedAt)
+                        store.savedWithBook(ref, book.id, digest, title, snapshot)
+                    }
+                }
+            }
             Outcome(book = book, duplicate = duplicate)
         }
         if (started) discardArticle(draft)

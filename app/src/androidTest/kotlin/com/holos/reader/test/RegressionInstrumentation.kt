@@ -6,24 +6,32 @@ import android.os.Bundle
 import com.holos.reader.epub.BookDatabaseInstrumentedTests
 import com.holos.reader.epub.LibraryCollectionsSeriesInstrumentedTests
 import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
+import com.holos.reader.epub.PreferenceUpgradeInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
+import com.holos.reader.epub.MediaOverlayAndDaisyInstrumentedTests
+import com.holos.reader.epub.XhtmlTypographyRtlInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
+import com.holos.reader.remote.ReaderNarrationControlsInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.remote.ReaderSyncInstrumentedTests
+import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
+import com.holos.reader.audiobook.LocalAudiobookInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
 import com.holos.reader.ui.CbzComicInstrumentedTests
+import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
+import com.holos.reader.ui.PaginatedAndEInkInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
@@ -32,6 +40,8 @@ import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
+import com.holos.reader.ui.DictionaryGlossaryInstrumentedTests
+import com.holos.reader.web.SerialUpdatesInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -52,6 +62,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var expectCombined: Boolean = false
     private var fixtureCa: String? = null
     private var externalOpusOrigin: String? = null
+    private var externalNarrationControlsOrigin: String? = null
+    private var externalNarrationControlsToken: String? = null
     private var externalOpusToken: String? = null
     private var testFilter: String? = null
     private var externalOpdsOrigin: String? = null
@@ -72,6 +84,15 @@ class RegressionInstrumentation : Instrumentation() {
     private var c12SyncPhase: String? = null
     private var c12SyncOrigin: String? = null
     private var c12SyncToken: String? = null
+    private var stageBookmarkReopen: Boolean = false
+    private var verifyBookmarkReopen: Boolean = false
+    private var stageC02Upgrade: Boolean = false
+    private var verifyC02Upgrade: Boolean = false
+    private var realTimingPhase: String? = null
+    private var realTimingOrigin: String? = null
+    private var realTimingToken: String? = null
+    private var realTimingExpectFlashSr: Boolean = false
+    private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -89,6 +110,8 @@ class RegressionInstrumentation : Instrumentation() {
         expectCombined = arguments?.getString("expectAdaptiveFlashSr") == "yes"
         fixtureCa = arguments?.getString("externalAdaptiveCaDer")
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
+        externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
+        externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
@@ -109,6 +132,15 @@ class RegressionInstrumentation : Instrumentation() {
         c12SyncPhase = arguments?.getString("c12SyncPhase")?.takeIf { it.isNotBlank() }
         c12SyncOrigin = arguments?.getString("c12SyncOrigin")?.takeIf { it.isNotBlank() }
         c12SyncToken = arguments?.getString("c12SyncToken")?.takeIf { it.isNotBlank() }
+        stageBookmarkReopen = arguments?.getString("stageBookmarkReopen") == "yes"
+        verifyBookmarkReopen = arguments?.getString("verifyBookmarkReopen") == "yes"
+        stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
+        verifyC02Upgrade = arguments?.getString("verifyC02Upgrade") == "yes"
+        realTimingPhase = arguments?.getString("realTimingPhase")?.takeIf { it.isNotBlank() }
+        realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
+        realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
+        realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
+        realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
 
@@ -171,10 +203,31 @@ class RegressionInstrumentation : Instrumentation() {
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
-        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext) } + Case(
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "oldServer404SidecarFallsBackCleanlyOnDevice",
-        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) }
+        ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
+            "exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume",
+        ) { LocalAudiobookInstrumentedTests.exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume(this) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
+            "syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap",
+        ) { LocalAudiobookInstrumentedTests.syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition",
+        ) { DictionaryGlossaryInstrumentedTests.offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerAwareGlossaryDualAliasEditionsAndRollback",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) } + Case(
+            SerialUpdatesInstrumentedTests::class.java.name,
+            "syntheticThousandChapterFeedAndRecoverableOfflineQueue",
+        ) { SerialUpdatesInstrumentedTests.syntheticThousandChapterFeedAndRecoverableOfflineQueue(this) } + Case(
+            SerialUpdatesInstrumentedTests::class.java.name,
+            "realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen",
+        ) { SerialUpdatesInstrumentedTests.realUiSurvivalAcrossRefreshInterruptAndZeroNetworkOfflineReopen(this) } + Case(
+            ReaderNarrationControlsInstrumentedTest::class.java.name,
+            "verifiesSettingsPersistenceAndNoUnannouncedDowngrade",
+        ) { ReaderNarrationControlsInstrumentedTest.verifiesSettingsPersistenceAndNoUnannouncedDowngrade(targetContext) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
@@ -244,17 +297,72 @@ class RegressionInstrumentation : Instrumentation() {
         ) { ReaderChapterSwipeInstrumentedTests.stageDefaultOffMigrationAndEnableControls(this) } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyPersistedControlsAndSwipeCoexistence",
-        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this) } + Case(
+        ) { ReaderChapterSwipeInstrumentedTests.verifyPersistedControlsAndSwipeCoexistence(this)         } + Case(
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyLandscapeNarrationAndGestureMatrix",
         ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesEInkLowMotionProfileHardwareKeysRepeatThrottleAndTalkBackControls",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesEInkLowMotionProfileHardwareKeysRepeatThrottleAndTalkBackControls(this) } + Case(
             NarrationExportInstrumentedTests::class.java.name,
             "verifiesM4bBookAndChapterExportPlaybackAndFailureResilience",
         ) { NarrationExportInstrumentedTests.verifiesM4bBookAndChapterExportPlaybackAndFailureResilience(targetContext) } + Case(
             MixedLanguageRoutingInstrumentedTests::class.java.name,
             "verifiesMixedLanguageRoutingStressAndColdOfflineSeek",
-        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) }
-        val cases = if (w11BenchmarkEpub != null) {
+        ) { MixedLanguageRoutingInstrumentedTests.verifiesMixedLanguageRoutingStressAndColdOfflineSeek(targetContext) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesWrongTypedNumericPrefsSurviveReadRepairAndSettingsRender(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery(this) } + Case(
+            PreferenceUpgradeInstrumentedTests::class.java.name,
+            "verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite",
+        ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
+            FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
+            "evaluatesNativePdfRendererOnDevice",
+        ) { FixedLayoutAndPdfEvaluationInstrumentedTests.evaluatesNativePdfRendererOnDevice(this) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesMediaOverlayEndToEndHighlightSeekSpeedNoteSkipFallbackChapterTransitionAndOfflineResume(this) } + Case(
+            MediaOverlayAndDaisyInstrumentedTests::class.java.name,
+            "verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation",
+        ) { MediaOverlayAndDaisyInstrumentedTests.verifiesDaisyFixturesTalkBackSemanticsAndKeyboardNavigation(this) }
+        val cases = if (realTimingPhase != null) {
+            when (realTimingPhase) {
+                "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runSavePhase(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for save phase" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for save phase" },
+                            realTimingExpectFlashSr,
+                            realTimingTag,
+                        )
+                    }
+                })
+                "offline_reopen" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runOfflineReopenPhase") {
+                    RealServerTimingE2eInstrumentedTest.runOfflineReopenPhase(
+                        this,
+                        realTimingTag,
+                        if (realTimingExpectFlashSr) 48000 else 24000,
+                    )
+                })
+                "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
+                    RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
+                })
+                else -> error("Unknown realTimingPhase: $realTimingPhase")
+            }
+        } else if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
             })
@@ -288,10 +396,37 @@ class RegressionInstrumentation : Instrumentation() {
                     RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = true)
                 },
             )
+        } else if (stageC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "stagePre58565088Upgrade") {
+                    PreferenceUpgradeInstrumentedTests.stagePre58565088Upgrade(this)
+                },
+            )
+        } else if (verifyC02Upgrade) {
+            listOf(
+                Case(PreferenceUpgradeInstrumentedTests::class.java.name, "verifyPostUpgradeReadAndUi") {
+                    PreferenceUpgradeInstrumentedTests.verifyPostUpgradeReadAndUi(this)
+                },
+            )
         } else if (verifyRtfE2e) {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "stageBookmarkReopenForForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(
+                        this,
+                        leaveForColdReopen = true,
+                    )
+                },
+            )
+        } else if (verifyBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "verifyBookmarkColdReopenAfterForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {
@@ -353,6 +488,10 @@ class RegressionInstrumentation : Instrumentation() {
         }) else if (c12SyncPhase != null) listOf(Case(ReaderSyncInstrumentedTests::class.java.name, "c12SyncPhase_${c12SyncPhase}") {
             withTemporaryFixtureTrust {
                 ReaderSyncInstrumentedTests.runPhase(this, c12SyncPhase!!, c12SyncOrigin.orEmpty(), c12SyncToken.orEmpty())
+            }
+        }) else if (externalNarrationControlsOrigin != null) listOf(Case(ReaderNarrationControlsInstrumentedTest::class.java.name, "verifiesLiveAndSaveWithRealServer") {
+            withTemporaryFixtureTrust {
+                ReaderNarrationControlsInstrumentedTest.verifiesLiveAndSaveWithRealServer(targetContext, checkNotNull(externalNarrationControlsOrigin), externalNarrationControlsToken)
             }
         }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {

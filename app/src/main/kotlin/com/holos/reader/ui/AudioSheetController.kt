@@ -113,6 +113,8 @@ class AudioSheetController(
         fun getBookLanguage(): String? = null
         fun onAbLoopChanged(startBlock: Int, endBlock: Int) {}
         fun onExportNarration() {}
+        fun hasMediaOverlay(): Boolean = false
+        fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {}
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -183,6 +185,9 @@ class AudioSheetController(
     private lateinit var speedValTv: TextView
     private lateinit var voiceValTv: TextView
     private lateinit var voiceSubTv: TextView
+    private var mediaOverlayCard: LinearLayout? = null
+    private var mediaOverlaySubTv: TextView? = null
+    private var mediaOverlayBadgeTv: TextView? = null
     private lateinit var sleepIconIv: ImageView
     private lateinit var offlineSubTv: TextView
     private lateinit var offlineBadgeTv: TextView
@@ -305,6 +310,7 @@ class AudioSheetController(
         setExpanded(false)
         playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
+        refreshMediaOverlayCard()
         updateState(activeIdx, isPlaying, isPaused)
         overlayRoot.visibility = View.VISIBLE
     }
@@ -479,13 +485,16 @@ class AudioSheetController(
                 applyRemoteSaveStatus(remoteStatus)
                 return
             }
-            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
+            val narrationControlsBlocked = server.needsNarrationControlsChoice(remote)
+            val narrationControl = remote?.let(server::narrationControlFor)
+            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
                 offlineSubTv.text = when {
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
                     flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    narrationControlsBlocked -> tr("Параметри дикції сервера недоступні.", "Server narration controls are unavailable.")
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 }
                 offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
@@ -499,7 +508,7 @@ class AudioSheetController(
             val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
             val primary = server.overview()?.voice?.name
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -517,7 +526,8 @@ class AudioSheetController(
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
-                                legacyAdaptiveFingerprint = legacyAdaptiveFp).find() != null
+                                legacyAdaptiveFingerprint = legacyAdaptiveFp,
+                                narrationControl = narrationControl).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -1107,9 +1117,71 @@ class AudioSheetController(
             addView(exportBadge)
             setOnClickListener { callbacks.onExportNarration() }
         }
+        val moTitle = TextView(activity).apply {
+            text = tr("Авторське аудіо (Media Overlay)", "Authored Audio (Media Overlay)")
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        mediaOverlaySubTv = TextView(activity).apply {
+            textSize = 11.5f
+            tag = "card_sub"
+        }
+        mediaOverlayBadgeTv = TextView(activity).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(d(10), d(5), d(10), d(5))
+            tag = "badge_pill"
+        }
+        val moCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(moTitle)
+            addView(mediaOverlaySubTv)
+        }
+        mediaOverlayCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_card"
+            visibility = View.GONE
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_headphones, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(moCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(mediaOverlayBadgeTv)
+            setOnClickListener {
+                val next = if (prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY) {
+                    com.holos.reader.tts.AudioPlaybackMode.SYNTHESIZED_TTS
+                } else {
+                    com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+                }
+                callbacks.onAudioModeToggled(next)
+                refreshMediaOverlayCard()
+            }
+        }
+        page.addView(mediaOverlayCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         page.addView(exportCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return page
+    }
+
+    private fun refreshMediaOverlayCard() {
+        val card = mediaOverlayCard ?: return
+        val hasMo = callbacks.hasMediaOverlay()
+        card.visibility = if (hasMo) View.VISIBLE else View.GONE
+        if (!hasMo) return
+        val isMo = prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+        mediaOverlaySubTv?.text = if (isMo) {
+            tr("Увімкнено SMIL-аудіо видавця · натисніть для TTS", "Publisher SMIL audio active · tap for synthesized TTS")
+        } else {
+            tr("Увімкнено синтез голосу (TTS) · натисніть для SMIL", "Synthesized TTS active · tap for Media Overlay")
+        }
+        mediaOverlayBadgeTv?.text = if (isMo) "SMIL" else "TTS"
+        card.contentDescription = if (isMo) {
+            tr("Режим авторського аудіо Media Overlay. Натисніть, щоб перемкнути на синтез голосу.", "Authored Media Overlay mode active. Double tap to switch to synthesized TTS.")
+        } else {
+            tr("Режим синтезу голосу TTS. Натисніть, щоб перемкнути на авторське аудіо Media Overlay.", "Synthesized TTS mode active. Double tap to switch to authored Media Overlay.")
+        }
     }
 
     private fun buildVoicePage(): LinearLayout {
@@ -1120,6 +1192,7 @@ class AudioSheetController(
             voicePage.visibility = View.GONE
             playerPage.visibility = View.VISIBLE
             refreshVoiceCardSummary()
+        refreshMediaOverlayCard()
         }
         voiceHeaderTv = TextView(activity).apply {
             text = tr("Голоси та озвучка", "Voices & Narration")
@@ -2106,7 +2179,7 @@ class AudioSheetController(
                 return
             }
             if (server.needsFlashSrChoice(remote) || server.needsContextualStressChoice(remote) ||
-                server.needsEmotionChoice(remote)) {
+                server.needsEmotionChoice(remote) || server.needsNarrationControlsChoice(remote)) {
                 voiceChoiceError(tr("Перевірте модулі озвучення в налаштуваннях.", "Review narration add-ons in Settings."))
                 return
             }
@@ -2118,6 +2191,7 @@ class AudioSheetController(
             val flashSr = server.flashSrFor(remote)
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
+            val narrationControl = server.narrationControlFor(remote)
             val primary = server.overview()?.voice?.name
             if (server.isAllowed(remote)) {
                 val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
@@ -2138,6 +2212,7 @@ class AudioSheetController(
                         emotion = emotion,
                         primary = primary,
                         contextualStress = contextualStress,
+                        narrationControl = narrationControl,
                     ),
                     permissionHost = activity,
                 )

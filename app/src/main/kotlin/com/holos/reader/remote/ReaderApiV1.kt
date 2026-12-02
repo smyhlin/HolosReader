@@ -69,6 +69,7 @@ internal data class ReaderVoice(
     val supportsOggOpus: Boolean = false,
     val opusProfile: ReaderOpusProfile? = null,
     val timing: TimingCapability = TimingCapability.BLOCK_LEGACY,
+    val narrationControls: ReaderNarrationControlsCapability? = null,
 )
 
 internal data class ReaderOfflineVoice(
@@ -103,6 +104,8 @@ internal enum class ReaderApiProblem {
     PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
+    NARRATION_CONTROLS_UNAVAILABLE,
+    NARRATION_CONTROLS_INVALID,
 }
 
 internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
@@ -167,6 +170,8 @@ internal class ReaderApiV1(
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         onRoleSwitchPause: (() -> Unit)? = null,
+        narrationControl: ReaderNarrationControl? = null,
+        segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
         onPcm: (FloatArray) -> Unit,
     ): Boolean {
         cancel.check()
@@ -188,25 +193,32 @@ internal class ReaderApiV1(
             }
             else -> readerNarrationSegments(text, capabilities.maxTextCodePoints, stressify).map { it to defaultVoice }
         }
-        val effectiveSpeed = if (emotionPacing == null || segments.isEmpty()) speed else {
+        val controlledSegments = segments.mapIndexed { segIdx, (segment, voice) ->
+            val ctrl = (segmentControls?.invoke(segIdx, segment, voice) ?: narrationControl)
+                ?.takeIf { it.isActive }
+            verifyNarrationControlSupport(voice, ctrl)
+            Triple(segment, voice, ctrl)
+        }
+        val emotionSpeed = if (emotionPacing == null || controlledSegments.isEmpty()) speed else {
             if (!awaitPlayback()) return false
             if (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing)
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-            val (speedMilli, pauseMs) = resolvePacing(segments.map { it.first }, speed, emotionPacing, cancel, maySendText)
+            val (speedMilli, pauseMs) = resolvePacing(controlledSegments.map { it.first }, speed, emotionPacing, cancel, maySendText)
             onPacedPause(pauseMs)
             speedMilli / 1000f
         }
-        val coalesced = ArrayList<Pair<String, ReaderVoice>>(segments.size)
-        for ((segment, voice) in segments) {
+        val coalesced = ArrayList<Triple<String, ReaderVoice, ReaderNarrationControl?>>(controlledSegments.size)
+        for ((segment, voice, ctrl) in controlledSegments) {
             val prev = coalesced.lastOrNull()
-            if (prev != null && prev.second.voice == voice.voice && prev.second.recipe == voice.recipe) {
+            if (prev != null && prev.second.voice == voice.voice && prev.second.recipe == voice.recipe &&
+                prev.third == ctrl && (prev.third?.breakMs ?: 0) == 0) {
                 val merged = "${prev.first} $segment"
                 if (merged.codePointCount(0, merged.length) <= capabilities.maxTextCodePoints) {
-                    coalesced[coalesced.lastIndex] = merged to voice
+                    coalesced[coalesced.lastIndex] = Triple(merged, voice, ctrl)
                     continue
                 }
             }
-            coalesced.add(segment to voice)
+            coalesced.add(Triple(segment, voice, ctrl))
         }
         val liveNetworkCost: () -> NetworkCost = if (isMeteredNetwork != null) {
             { if (isMeteredNetwork()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
@@ -217,7 +229,7 @@ internal class ReaderApiV1(
         val blockNetworkCost = liveNetworkCost()
         var emittedOpusInBlock = false
         for ((idx, item) in coalesced.withIndex()) {
-            val (segment, voice) = item
+            val (segment, voice, ctrl) = item
             if (!awaitPlayback()) return false
             if (idx > 0) {
                 val prevVoice = coalesced[idx - 1].second
@@ -225,7 +237,10 @@ internal class ReaderApiV1(
                     onRoleSwitchPause?.invoke()
                 }
             }
-            val usedOpus = stream(capabilities, segment, effectiveSpeed, cancel, maySendText, onPcm,
+            // Explicit narration control rate takes precedence over automatic emotion pacing;
+            // user speed is sent unchanged so the server applies user speed * control.rate once.
+            val segmentSpeed = if (ctrl?.rateMilli != null) speed else emotionSpeed
+            val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, onPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
                 blockNetworkCost = blockNetworkCost,
@@ -234,7 +249,8 @@ internal class ReaderApiV1(
                 allowPcmFallback = !emittedOpusInBlock,
                 allowMeteredPcmFallback = allowMeteredPcmFallback,
                 onEffectiveTransport = onEffectiveTransport,
-                onTransportStats = onTransportStats)
+                onTransportStats = onTransportStats,
+                narrationControl = ctrl)
             if (usedOpus) emittedOpusInBlock = true
         }
         return true
@@ -300,6 +316,7 @@ internal class ReaderApiV1(
         allowMeteredPcmFallback: Boolean = false,
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
+        narrationControl: ReaderNarrationControl? = null,
     ): Boolean {
         require(text.isNotBlank() && text.codePointCount(0, text.length) <= capabilities.maxTextCodePoints)
         require(speed in 0.5f..2.5f)
@@ -358,6 +375,7 @@ internal class ReaderApiV1(
                         onPcm = filteringOnPcm,
                         voice = voice, adaptive = adaptive, flash = flash, useOpus = true,
                         onTransportStats = onTransportStats,
+                        narrationControl = narrationControl,
                     )
                     if (skipFrames > 0L && skippedInAttempt < skipFrames) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED)
@@ -425,6 +443,7 @@ internal class ReaderApiV1(
             },
             voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
             onTransportStats = onTransportStats,
+            narrationControl = narrationControl,
         )
         return false
     }
@@ -441,12 +460,17 @@ internal class ReaderApiV1(
         flash: Boolean,
         useOpus: Boolean,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)?,
+        narrationControl: ReaderNarrationControl? = null,
     ) {
+        val activeControl = narrationControl?.takeIf { it.isActive }
         val extension = buildString {
             if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
             if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
             if (adaptive || flash) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
             if (useOpus) append(""","audioFormat":"ogg_opus"""")
+            if (activeControl != null) {
+                append(""","narrationControlsVersion":$READER_NARRATION_CONTROLS_VERSION,"narrationControl":${activeControl.toJsonObject()}""")
+            }
         }
         val body = """{"text":${readerJsonQuote(text)},"voice":${readerJsonQuote(voice.voice)},"speed":$speed,"textMode":"$READER_PREPARED_TEXT_MODE"$extension}""".toByteArray(Charsets.UTF_8)
         require(body.size <= 16_384)
@@ -455,13 +479,16 @@ internal class ReaderApiV1(
             verifyPreparedMode(connection.getHeaderField("X-Holos-Text-Mode"))
             val expectedMime = if (useOpus) "audio/ogg" else "audio/pcm"
             val expectedFormat = if (useOpus) "ogg_opus" else "pcm_s16le"
+            val controlRecipeHeader = connection.getHeaderField("X-Holos-Narration-Controls-Recipe")
             if (!connection.hasMime(expectedMime) ||
                 connection.getHeaderField("X-Holos-Audio-Format") != expectedFormat ||
                 connection.getHeaderField("X-Holos-Sample-Rate")?.toIntOrNull() != voice.sampleRate ||
                 connection.getHeaderField("X-Holos-Channels") != "1" ||
                 connection.getHeaderField("X-Holos-Recipe") != voice.recipe ||
                 ((adaptive || flash) && connection.getHeaderField("X-Holos-Voice") != voice.voice) ||
-                (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR)
+                (flash && connection.getHeaderField("X-Holos-Audio-Addons") != READER_FLASH_SR) ||
+                (activeControl != null && controlRecipeHeader != activeControl.expectedLiveRecipe()) ||
+                (activeControl == null && controlRecipeHeader != null)
             ) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (useOpus) {
                 var decodedInAttempt = 0L
@@ -667,7 +694,17 @@ internal class ReaderApiV1(
                 (data["adaptiveVoiceVersion"] as? BigDecimal)?.compareTo(READER_ADAPTIVE_VOICE_VERSION.toBigDecimal()) == 0) &&
             (job.flashSr == null || data["audioAddons"] == listOf(READER_FLASH_SR) &&
                 (data["audioAddonVersion"] as? BigDecimal)?.compareTo(READER_AUDIO_ADDON_VERSION.toBigDecimal()) == 0 &&
-                (data["sampleRate"] as? BigDecimal)?.compareTo(READER_FLASH_SR_RATE.toBigDecimal()) == 0)
+                (data["sampleRate"] as? BigDecimal)?.compareTo(READER_FLASH_SR_RATE.toBigDecimal()) == 0) &&
+            (if (job.narrationControlsPlanSha256 != null) {
+                (data["narrationControlsVersion"] as? BigDecimal)?.compareTo(READER_NARRATION_CONTROLS_VERSION.toBigDecimal()) == 0 &&
+                    data["narrationControlsRecipe"] == job.narrationControlsRecipe &&
+                    data["narrationControlsPlanSha256"] == job.narrationControlsPlanSha256 &&
+                    data["narrationControlsSource"] == READER_NARRATION_CONTROLS_SOURCE
+            } else {
+                data["narrationControlsVersion"] == null &&
+                    data["narrationControlsRecipe"] == null &&
+                    data["narrationControlsPlanSha256"] == null
+            })
 
     private fun validJob(valid: Boolean) {
         if (!valid) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
@@ -817,6 +854,26 @@ internal class ReaderApiV1(
                         else throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT, status)
                     401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
+                    400 -> {
+                        val problem = if (connection.hasMime("application/json")) {
+                            val code = try {
+                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
+                            } catch (_: IOException) {
+                                cancel.check()
+                                null
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                            when (code) {
+                                "unsupported_narration_controls_version",
+                                "unsupported_narration_control",
+                                -> ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE
+                                "invalid_narration_control" -> ReaderApiProblem.NARRATION_CONTROLS_INVALID
+                                else -> ReaderApiProblem.SERVER
+                            }
+                        } else ReaderApiProblem.SERVER
+                        throw ReaderApiException(problem, status)
+                    }
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
                     422 -> {
@@ -874,12 +931,12 @@ internal class ReaderApiV1(
             } else {
                 val descriptor = data.obj("offline")
                 ReaderOfflineVoice(
-                    descriptor.voice(), descriptor.int("cacheVersion", 2..2), descriptor.int("pauseMs", 260..260),
+                    descriptor.voice("offline"), descriptor.int("cacheVersion", 2..2), descriptor.int("pauseMs", 260..260),
                     descriptor.int("maxRequestBytes", 1..2 * 1024 * 1024), descriptor.int("maxChapters", 1..256),
                     descriptor.int("maxBlocksPerChapter", 1..1024), descriptor.int("maxSegmentsPerBlock", 1..16),
                 )
             }
-            val live = data.obj("live").voice()
+            val live = data.obj("live").voice("live")
             val adaptive = listOf("preparedVoiceCatalog", "adaptiveVoices").firstNotNullOfOrNull { key ->
                 data[key]?.let { runCatching { readAdaptiveCatalog(data.obj(key)) }.getOrNull() }
             }
@@ -961,7 +1018,7 @@ internal class ReaderApiV1(
         }
     }
 
-    private fun Map<*, *>.voice(): ReaderVoice {
+    private fun Map<*, *>.voice(expectedOperation: String? = null): ReaderVoice {
         require(int("channels", 1..1) == 1 && text("format") == "pcm_s16le")
         val mode = (this["textModes"] as? List<*>)?.contains(READER_PREPARED_TEXT_MODE) == true
         val sampleRate = int("sampleRate", 8_000..96_000)
@@ -982,9 +1039,13 @@ internal class ReaderApiV1(
             }.getOrNull()
         }
         val timing = TimingCapability.fromMap(this["timing"] as? Map<*, *>)
+        val narrationControls = ReaderNarrationControlsCapability.fromMap(
+            this["narrationControls"] as? Map<*, *>,
+            expectedOperation = expectedOperation,
+        )
         return ReaderVoice(
             text("voice"), text("recipe"), text("backend"), sampleRate, mode,
-            this["model"]?.let { text("model") }, hasOpus, opusProfile, timing,
+            this["model"]?.let { text("model") }, hasOpus, opusProfile, timing, narrationControls,
         )
     }
 
@@ -1018,7 +1079,7 @@ internal class ReaderApiV1(
             val parsed = entries.map {
                 val descriptor = it as? Map<*, *> ?: throw IllegalArgumentException()
                 descriptor.text("model")
-                descriptor.voice().also { result -> require(result.acceptsPreparedText) }
+                descriptor.voice(key).also { result -> require(result.acceptsPreparedText) }
             }
             return parsed.associateBy(ReaderVoice::voice).also { require(it.size == parsed.size) }
         }
@@ -1039,7 +1100,7 @@ internal class ReaderApiV1(
                 val entry = item as? Map<*, *> ?: return@mapNotNull null
                 if (entry["addons"] != listOf(READER_FLASH_SR) || entry["voice"] != primary) return@mapNotNull null
                 entry.text("model")
-                entry.voice().takeIf { it.sampleRate == READER_FLASH_SR_RATE && it.acceptsPreparedText }
+                entry.voice(key).takeIf { it.sampleRate == READER_FLASH_SR_RATE && it.acceptsPreparedText }
             }.singleOrNull()
         }
         val live = find("live") ?: return null

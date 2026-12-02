@@ -16,7 +16,9 @@ internal class ReaderServerSettings(context: Context) {
         val mixedVoices: ReaderVerifiedVoiceCatalog?, val mixedFlashVoices: ReaderVerifiedVoiceCatalog?,
         val voiceEnrollment: ReaderVoiceEnrollment?,
         val sync: ReaderSyncCapability? = null,
-        val isSyncActive: Boolean = false)
+        val isSyncActive: Boolean = false,
+        val narrationControls: ReaderNarrationControlsCapability? = null,
+        val narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap())
 
     fun configured(): Endpoint? = endpoint(prefs.all)
 
@@ -49,7 +51,9 @@ internal class ReaderServerSettings(context: Context) {
             ReaderVoiceEnrollment.decode(snapshot["verified_voice_enrollment"] as? String),
             ReaderSyncCapability.decode(snapshot["verified_sync"] as? String),
             snapshot["sync_origin"] == endpoint.origin.address &&
-                ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) != null)
+                ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) != null,
+            ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
+            decodeNarrationControlsMap(snapshot["verified_narration_controls_by_voice"] as? String))
     }
 
     fun endpointForTest(
@@ -108,12 +112,18 @@ internal class ReaderServerSettings(context: Context) {
                     offline.sampleRate == EMOTION_LAB_RATE && offline.acceptsPreparedText
             }
         }
+        val defaultControls = effectiveNarrationControlsCapability(
+            capabilities,
+            includeOffline = capabilities.offline != null,
+        )
+        val perVoiceControls = collectVoiceNarrationControls(capabilities)
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
             runCatching { it.verify(capabilities) }.isSuccess
         }, combined, emotion, emotionPrimary, capabilities.contextualStress,
             capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
             capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null },
-            capabilities.sync.takeIf { endpoint.token != null })
+            capabilities.sync.takeIf { endpoint.token != null },
+            defaultControls, perVoiceControls)
         return true
     }
 
@@ -124,6 +134,8 @@ internal class ReaderServerSettings(context: Context) {
         mixedVoices: ReaderVerifiedVoiceCatalog? = null, mixedFlashVoices: ReaderVerifiedVoiceCatalog? = null,
         voiceEnrollment: ReaderVoiceEnrollment? = null,
         sync: ReaderSyncCapability? = null,
+        narrationControls: ReaderNarrationControlsCapability? = null,
+        narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
         val previous = configured()
@@ -142,6 +154,8 @@ internal class ReaderServerSettings(context: Context) {
             .putString("verified_mixed_flash", mixedFlashVoices?.encode())
             .putString("verified_voice_enrollment", voiceEnrollment?.encode())
             .putString("verified_sync", sync?.encode())
+            .putString("verified_narration_controls", narrationControls?.encode())
+            .putString("verified_narration_controls_by_voice", encodeNarrationControlsMap(narrationControlsByVoice))
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
@@ -153,6 +167,7 @@ internal class ReaderServerSettings(context: Context) {
                     remove("emotion_remote_approved")
                     remove("contextual_stress_remote_approved")
                     remove("sync_origin")
+                    remove("narration_controls_remote_approved")
                 } else if (sync == null) {
                     remove("sync_origin")
                 }
@@ -204,7 +219,8 @@ internal class ReaderServerSettings(context: Context) {
     fun disableNarration() {
         prefs.edit().remove("narration_origin").remove("single_remote_voice")
             .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved")
-            .remove("emotion_remote_approved").remove("contextual_stress_remote_approved").apply()
+            .remove("emotion_remote_approved").remove("contextual_stress_remote_approved")
+            .remove("narration_controls_remote_approved").apply()
     }
 
     fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
@@ -425,6 +441,94 @@ internal class ReaderServerSettings(context: Context) {
         if (!isAllowed(expected) || selected != null && availableContextualStressFor(expected) != selected) return false
         prefs.edit().putString("contextual_stress_remote_approved", selected?.encode()).apply()
         return true
+    }
+
+    fun availableNarrationControlsFor(expected: Endpoint): ReaderNarrationControlsCapability? {
+        if (!isAllowed(expected)) return null
+        val current = overview() ?: return null
+        val selected = remoteVoicePlan(expected)
+        if (adaptiveVoiceWasRequested(expected) && selected == null) return null
+        if (selected != null) {
+            val ids = selected.voiceIds.distinct()
+            if (ids.isEmpty()) return null
+            var acc = current.narrationControlsByVoice[ids.first()] ?: return null
+            for (i in 1 until ids.size) {
+                val next = current.narrationControlsByVoice[ids[i]] ?: return null
+                acc = acc.intersect(next) ?: return null
+            }
+            return acc
+        }
+        return current.narrationControls
+    }
+
+    fun narrationControlWasRequested(expected: Endpoint): Boolean =
+        isAllowed(expected) && requestedNarrationControl(expected) != null
+
+    fun requestedNarrationControl(expected: Endpoint): ReaderNarrationControl? {
+        if (!isAllowed(expected)) return null
+        return ReaderNarrationControl.decode(prefs.getString("narration_controls_remote_approved", null))
+    }
+
+    fun narrationControlFor(expected: Endpoint): ReaderNarrationControl? {
+        val requested = requestedNarrationControl(expected) ?: return null
+        val available = availableNarrationControlsFor(expected) ?: return null
+        if (available.recipe != requested.recipe || !available.supports(requested)) return null
+        return requested
+    }
+
+    fun needsNarrationControlsChoice(expected: Endpoint?): Boolean =
+        expected != null && narrationControlWasRequested(expected) && narrationControlFor(expected) == null
+
+    fun narrationControlMatches(expected: Endpoint, selected: ReaderNarrationControl?): Boolean =
+        narrationControlWasRequested(expected) == (selected != null) && narrationControlFor(expected) == selected
+
+    fun setNarrationControl(expected: Endpoint, control: ReaderNarrationControl?): Boolean {
+        if (!isAllowed(expected)) return false
+        val active = control?.takeIf { it.isActive }
+        if (active != null) {
+            val available = availableNarrationControlsFor(expected) ?: return false
+            if (available.recipe != active.recipe || !available.supports(active)) return false
+        }
+        prefs.edit().putString("narration_controls_remote_approved", active?.encode()).apply()
+        return true
+    }
+
+    private fun collectVoiceNarrationControls(capabilities: ReaderCapabilities): Map<String, ReaderNarrationControlsCapability> {
+        val out = LinkedHashMap<String, ReaderNarrationControlsCapability>()
+        fun mergeCatalog(catalog: ReaderAdaptiveCatalog?) {
+            catalog ?: return
+            for (voiceId in catalog.live.keys.intersect(catalog.offline.keys)) {
+                val liveCap = catalog.live[voiceId]?.narrationControls ?: continue
+                val offCap = catalog.offline[voiceId]?.narrationControls ?: continue
+                val shared = liveCap.intersect(offCap) ?: continue
+                out[voiceId] = out[voiceId]?.intersect(shared) ?: shared
+            }
+        }
+        mergeCatalog(capabilities.adaptive)
+        mergeCatalog(capabilities.mixedVoices)
+        mergeCatalog(capabilities.adaptiveFlashSr)
+        mergeCatalog(capabilities.mixedFlashVoices)
+        return out
+    }
+
+    private fun encodeNarrationControlsMap(map: Map<String, ReaderNarrationControlsCapability>): String? {
+        if (map.isEmpty()) return null
+        return map.entries.sortedBy { it.key }.joinToString("\n") { (id, cap) ->
+            "$id\t${cap.encode()}"
+        }
+    }
+
+    private fun decodeNarrationControlsMap(raw: String?): Map<String, ReaderNarrationControlsCapability> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val out = LinkedHashMap<String, ReaderNarrationControlsCapability>()
+        for (line in raw.lineSequence()) {
+            val idx = line.indexOf('\t')
+            if (idx <= 0) continue
+            val id = line.substring(0, idx)
+            val cap = ReaderNarrationControlsCapability.decode(line.substring(idx + 1)) ?: continue
+            out[id] = cap
+        }
+        return out
     }
 
     fun liveTransportPolicy(): LiveTransportPolicy {

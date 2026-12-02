@@ -4,7 +4,7 @@ import com.holos.reader.opds.OpdsClient
 import com.holos.reader.opds.OpdsHttpException
 import com.holos.reader.opds.OpdsLimitException
 import com.holos.reader.opds.OpdsRequest
-import com.holos.reader.opds.resolveHttps
+import com.holos.reader.opds.resolveWebUri
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.io.IOException
@@ -16,10 +16,14 @@ import javax.net.ssl.SSLException
 
 internal enum class WebProblem { URL, OFFLINE, TLS, TIMEOUT, HTTP, TOO_LARGE, UNSUPPORTED, NETWORK }
 
-internal class WebImportException(val problem: WebProblem, val httpStatus: Int? = null) : IOException()
+internal class WebImportException(
+    val problem: WebProblem,
+    val httpStatus: Int? = null,
+    val retryAfterMillis: Long? = null,
+) : IOException()
 
-internal fun webImportUrl(value: String): URI =
-    value.trim().takeIf { it.length <= 4096 }?.let { resolveHttps(null, it.substringBefore('#')) }
+internal fun webImportUrl(value: String, allowLoopbackHttp: Boolean = false): URI =
+    value.trim().takeIf { it.length <= 4096 }?.let { resolveWebUri(null, it.substringBefore('#'), allowLoopbackHttp) }
         ?: throw WebImportException(WebProblem.URL)
 
 internal fun <T> webRequest(action: () -> T): T = try {
@@ -35,7 +39,7 @@ internal fun <T> webRequest(action: () -> T): T = try {
 } catch (error: UnknownHostException) {
     throw WebImportException(WebProblem.OFFLINE)
 } catch (error: OpdsHttpException) {
-    throw WebImportException(WebProblem.HTTP, error.status)
+    throw WebImportException(WebProblem.HTTP, error.status, error.retryAfterMillis)
 } catch (error: OpdsLimitException) {
     throw WebImportException(WebProblem.TOO_LARGE)
 } catch (error: IOException) {
@@ -91,8 +95,10 @@ internal object WebArticles {
         return checkNotNull(first).copy(blocks = blocks, sources = sources.toList())
     }
 
-    fun fetch(source: URI, request: OpdsRequest): WebArticle = webRequest {
-        OpdsClient(source).document(source, "text/html, application/xhtml+xml", request) { input, effective, response ->
+    fun fetch(source: URI, request: OpdsRequest, allowLoopbackHttp: Boolean = false): WebArticle = webRequest {
+        OpdsClient(source, allowLoopbackHttp = allowLoopbackHttp).document(
+            source, "text/html, application/xhtml+xml", request,
+        ) { input, effective, response ->
             if (response.contentType != "text/html" && response.contentType != "application/xhtml+xml") throw WebImportException(WebProblem.UNSUPPORTED)
             parseHtml(input, effective)
         }
