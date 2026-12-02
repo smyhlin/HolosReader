@@ -4,8 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /** Credentials are separate from the displayed origin and excluded from system backup. */
-internal class ReaderServerSettings(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
+internal class ReaderServerSettings internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE))
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
     data class VerifiedVoice(val name: String, val sampleRate: Int)
@@ -342,10 +342,17 @@ internal class ReaderServerSettings(context: Context) {
     }
 
     fun canChooseVoiceWithEmotion(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
+        if (!isAllowed(expected)) return false
         if (!emotionWasRequested(expected)) return true
+        if (expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank()) return false
         val current = overview() ?: return false
-        return emotionFor(expected) != null &&
-            current.emotion?.acceptsSelection(candidate, current.voice?.name.orEmpty()) == true
+        val profile = current.emotion ?: return false
+        val approved = prefs.getString("emotion_remote_approved", null) ?: return false
+        // Evaluate against the candidate plan rather than the potentially stale saved plan so
+        // refreshing an adaptive role recipe does not deadlock re-approval while Emotion is unchanged.
+        if (profile.approvalIdentity() != approved) return false
+        if (!profile.paragraphPacing && flashSrWasRequested(expected)) return false
+        return profile.acceptsSelection(candidate, current.voice?.name.orEmpty())
     }
 
     private fun profileFor(current: Overview?, selected: ReaderAdaptivePlan?): ReaderFlashSrProfile? {

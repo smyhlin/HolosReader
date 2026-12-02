@@ -135,6 +135,39 @@ object ReaderServerInstrumentedTests {
             check(!settings.chooseRemoteVoicePlan(ReaderServerSettings.Endpoint(origin, "another-token"), roles))
             check(settings.chooseRemoteVoicePlan(endpoint, roles))
             check(open().flashSrFor(endpoint)?.offlineRecipe == refreshed.offlineRecipe)
+
+            // #142: Adaptive recipe refresh with unchanged paragraph Dynamic Emotions enabled
+            val paragraphEmotion = ReaderEmotionProfile(READER_PARAGRAPH_PACING_RECIPE, emptyMap())
+            val withEmotion = withFlash.copy(adaptiveFlashSr = refreshed, emotion = paragraphEmotion)
+            check(settings.saveTested(endpoint, withEmotion, endpoint))
+            check(settings.setEmotion(endpoint, paragraphEmotion))
+            check(open().emotionFor(endpoint) == paragraphEmotion)
+            val refreshedDry = catalog.copy(
+                live = mapOf("narrator" to narrator, "alternate" to alternate.copy(recipe = "live-a3")),
+                offline = mapOf("narrator" to offline.voice, "alternate" to alternate.copy(recipe = "offline-a3")),
+            )
+            val refreshedWet = ReaderAdaptiveCatalog(
+                refreshedDry.live.mapValues { (_, voice) -> voice.copy(recipe = "flash-" + voice.recipe, sampleRate = 48000) },
+                refreshedDry.offline.mapValues { (_, voice) -> voice.copy(recipe = "flash-" + voice.recipe, sampleRate = 48000) },
+                "flash-aggregate-refreshed-2",
+            )
+            val refreshedWithEmotion = withEmotion.copy(adaptive = refreshedDry, adaptiveFlashSr = refreshedWet)
+            check(settings.saveTested(endpoint, refreshedWithEmotion, endpoint))
+            // Fail-closed before re-approval (no upload with stale plan)
+            check(settings.remoteVoicePlan(endpoint) == null && settings.needsExplicitSingleVoice(endpoint))
+            check(settings.emotionFor(endpoint) == null && settings.needsEmotionChoice(endpoint))
+            // Candidate plan with unchanged paragraph Emotion remains selectable and re-approvable
+            check(settings.compatibleRoleGroups(endpoint).single().toSet() == setOf("narrator", "alternate"))
+            val updatedRoles = checkNotNull(settings.overview()?.voiceCatalog?.plan(listOf("narrator", "alternate", "alternate")))
+            check(settings.chooseRemoteVoicePlan(endpoint, updatedRoles))
+            check(open().remoteVoicePlan(endpoint) == updatedRoles)
+            check(open().emotionFor(endpoint) == paragraphEmotion && !open().needsEmotionChoice(endpoint))
+            check(open().flashSrFor(endpoint)?.offlineRecipe == refreshedWet.offlineRecipe)
+            // Negative control: if Emotion profile also changed, re-approval stays blocked until Emotion is reconfirmed
+            val changedEmotion = ReaderEmotionProfile("changed-emotion-v2", mapOf("narrator" to "live-n"))
+            check(settings.saveTested(endpoint, refreshedWithEmotion.copy(emotion = changedEmotion), endpoint))
+            check(settings.compatibleRoleGroups(endpoint).isEmpty())
+            check(!settings.chooseRemoteVoicePlan(endpoint, updatedRoles))
         }
     }
 
