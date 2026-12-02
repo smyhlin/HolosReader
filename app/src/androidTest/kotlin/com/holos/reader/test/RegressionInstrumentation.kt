@@ -69,6 +69,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyHtmlE2e: Boolean = false
     private var stageRtfE2e: Boolean = false
     private var verifyRtfE2e: Boolean = false
+    private var stageBookmarkReopen: Boolean = false
+    private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
     private var verifyC02Upgrade: Boolean = false
 
@@ -105,6 +107,8 @@ class RegressionInstrumentation : Instrumentation() {
         verifyHtmlE2e = arguments?.getString("verifyHtmlE2e") == "yes"
         stageRtfE2e = arguments?.getString("stageRtfE2e") == "yes"
         verifyRtfE2e = arguments?.getString("verifyRtfE2e") == "yes"
+        stageBookmarkReopen = arguments?.getString("stageBookmarkReopen") == "yes"
+        verifyBookmarkReopen = arguments?.getString("verifyBookmarkReopen") == "yes"
         stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
         verifyC02Upgrade = arguments?.getString("verifyC02Upgrade") == "yes"
         start()
@@ -311,6 +315,21 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (stageBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "stageBookmarkReopenForForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.bookmarkAndNoteSurviveRestoreIdRemappingJumpFontChangeAndColdReopen(
+                        this,
+                        leaveForColdReopen = true,
+                    )
+                },
+            )
+        } else if (verifyBookmarkReopen) {
+            listOf(
+                Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "verifyBookmarkColdReopenAfterForceStop") {
+                    BookmarkNoteRestoreRemappingInstrumentedTests.verifyColdReopenAfterForceStop(this)
                 },
             )
         } else if (w11SearchOnly) {
