@@ -316,6 +316,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     private var coverBitmap: Bitmap? = null
     private var chapterIndex: Int = 0
+    private val localDictionaryEngine: com.holos.reader.dictionary.LocalDictionaryEngine by lazy {
+        com.holos.reader.dictionary.LocalDictionaryEngine.loadDefault(this)
+    }
     private var currentChapterIsLinear = true
     private var nextLinearChapterIndex: Int? = null
     private var previousLinearChapterIndex: Int? = null
@@ -1140,6 +1143,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     },
                 )
             },
+            onOpenVocabulary = { openVocabularyReviewDialog() },
+            onOpenGlossary = { openGlossaryDialog() },
             onSelectPrintPage = { entry -> navigateToPrintPage(entry) },
             onSelectLandmark = { entry -> navigateToLandmark(entry) },
             onJumpStartOfMainContent = { jumpToStartOfMainContent() },
@@ -3235,33 +3240,38 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     } else {
                         val opts = arrayOf(
                             tr("Слухати з цього абзацу", "Play from here"),
+                            tr("Словник / Переклад", "Dictionary / Translate"),
+                            tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
                             tr("Виділити / додати нотатку", "Highlight / add note"),
                         )
                         AlertDialog.Builder(this@ReaderActivity)
                             .setItems(opts) { _, which ->
-                                if (which == 0) {
-                                    startPlaybackAt(position)
-                                } else {
-                                    val quote = block.text.take(200)
-                                    AnnotationsDialog.showEditor(
-                                        activity = this@ReaderActivity,
-                                        prefs = prefs,
-                                        quote = quote,
-                                        onSave = { hex, note ->
-                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-                                            val loc = PublicationLocatorResolver.capture(
-                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
-                                            )
-                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                            db.addAnnotation(BookAnnotation(
-                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
-                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
-                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                            ))
-                                            refreshChapterAnnotations()
-                                            blocksAdapter.notifyDataSetChanged()
-                                        },
-                                    )
+                                when (which) {
+                                    0 -> startPlaybackAt(position)
+                                    1 -> openDictionaryForBlock(block, initialWord = "")
+                                    2 -> openGlossaryDialog(initialQuery = com.holos.reader.dictionary.UkrainianMorphology.extractWords(block.text, 1).firstOrNull()?.raw.orEmpty())
+                                    else -> {
+                                        val quote = block.text.take(200)
+                                        AnnotationsDialog.showEditor(
+                                            activity = this@ReaderActivity,
+                                            prefs = prefs,
+                                            quote = quote,
+                                            onSave = { hex, note ->
+                                                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+                                                val loc = PublicationLocatorResolver.capture(
+                                                    b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
+                                                )
+                                                val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                                                db.addAnnotation(BookAnnotation(
+                                                    bookId = b.id, kind = kind, colorHex = hex, noteText = note,
+                                                    quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
+                                                    startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
+                                                ))
+                                                refreshChapterAnnotations()
+                                                blocksAdapter.notifyDataSetChanged()
+                                            },
+                                        )
+                                    }
                                 }
                             }.show()
                     }
@@ -3871,6 +3881,33 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         Toast.makeText(
                             this,
                             if (ok) AppStrings.t(this, "Нотатки експортовано", "Annotations exported")
+                            else AppStrings.t(this, "Помилка експорту", "Export failed"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            return
+        }
+        if ((requestCode == REQ_EXPORT_VOCAB_MD || requestCode == REQ_EXPORT_VOCAB_CSV) && resultCode == RESULT_OK) {
+            val uri = data?.data; val b = book
+            if (uri != null && b != null) {
+                val isMd = requestCode == REQ_EXPORT_VOCAB_MD
+                java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+                    val ok = try {
+                        val items = db.listVocabularyForBook(b.id)
+                        val outText = if (isMd) com.holos.reader.dictionary.VocabularyExporter.toMarkdown(b.title, items)
+                            else com.holos.reader.dictionary.VocabularyExporter.toCsv(items)
+                        val stream = contentResolver.openOutputStream(uri) ?: throw java.io.IOException("null_output_stream")
+                        stream.use { it.write(outText.toByteArray(Charsets.UTF_8)) }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            if (ok) AppStrings.t(this, "Словник експортовано", "Vocabulary exported")
                             else AppStrings.t(this, "Помилка експорту", "Export failed"),
                             Toast.LENGTH_SHORT,
                         ).show()
@@ -4920,6 +4957,97 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     internal fun getBlocksListViewForTest(): ListView = blocksListView
 
+    private fun openDictionaryForBlock(block: ReaderBlock, initialWord: String): AlertDialog? {
+        val b = book ?: return null
+        val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+        val loc = PublicationLocatorResolver.capture(
+            b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, block.text.length.coerceAtMost(200),
+        )
+        return DictionaryLookupDialog.show(
+            activity = this,
+            db = db,
+            prefs = prefs,
+            book = b,
+            engine = localDictionaryEngine,
+            initialWord = initialWord,
+            paragraphText = block.text,
+            spineIndex = chapterIndex,
+            blockIndex = block.index,
+            locatorJson = loc.toJson(),
+            onOpenVocabulary = { openVocabularyReviewDialog() },
+            onAddToGlossary = { selectedWord, defHint ->
+                GlossaryDialog.showCreateEntryDialog(
+                    activity = this,
+                    db = db,
+                    prefs = prefs,
+                    book = b,
+                    initialName = selectedWord,
+                    initialFact = defHint,
+                    currentLocation = com.holos.reader.glossary.BookLocation(chapterIndex, block.index),
+                    locatorJson = loc.toJson(),
+                    onSaved = {},
+                )
+            },
+            onDismissed = { restoreReaderFocusAfterModal() },
+        )
+    }
+
+    private fun openVocabularyReviewDialog(): AlertDialog? {
+        val b = book ?: return null
+        return VocabularyReviewDialog.show(
+            activity = this,
+            db = db,
+            prefs = prefs,
+            book = b,
+            onJump = { entry ->
+                navigateWithLocator(entry.locatorJson, entry.spineIndex, entry.blockIndex, entry.contextSnippet)
+            },
+            onExportMarkdown = {
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "text/markdown"
+                    putExtra(Intent.EXTRA_TITLE, "${b.title.take(40).ifBlank { "vocabulary" }}_vocab.md")
+                }, REQ_EXPORT_VOCAB_MD)
+            },
+            onExportCsv = {
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "text/csv"
+                    putExtra(Intent.EXTRA_TITLE, "${b.title.take(40).ifBlank { "vocabulary" }}_vocab.csv")
+                }, REQ_EXPORT_VOCAB_CSV)
+            },
+            onDismissed = { restoreReaderFocusAfterModal() },
+        )
+    }
+
+    private fun openGlossaryDialog(initialQuery: String = ""): AlertDialog? {
+        val b = book ?: return null
+        val curBlock = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition.coerceAtLeast(0) else 0
+        val currentLoc = com.holos.reader.glossary.BookLocation(chapterIndex, curBlock)
+        return GlossaryDialog.showList(
+            activity = this,
+            db = db,
+            prefs = prefs,
+            book = b,
+            currentLocation = currentLoc,
+            initialQuery = initialQuery,
+            onJumpToLocation = { loc, locJson ->
+                navigateWithLocator(locJson, loc.spineIndex, loc.blockIndex, "")
+            },
+            onDismissed = { restoreReaderFocusAfterModal() },
+        )
+    }
+
+    internal fun openDictionaryForTest(word: String, blockPosition: Int = 0): AlertDialog? {
+        val blk = currentBlocks.getOrNull(blockPosition) ?: return null
+        return openDictionaryForBlock(blk, initialWord = word)
+    }
+
+    internal fun openVocabularyForTest(): AlertDialog? = openVocabularyReviewDialog()
+
+    internal fun openGlossaryForTest(query: String = ""): AlertDialog? = openGlossaryDialog(query)
+
+    internal fun getCurrentReadingPositionForTest(): Pair<Int, Int> =
+        chapterIndex to if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition else 0
+
     internal fun jumpToSearchHitForTest(hit: com.holos.reader.epub.BookSearchHit) {
         activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
         loadChapter(hit.spineIndex, scrollToBlock = hit.blockIndex, autoPlay = false, targetExcerpt = hit.locator.quote)
@@ -4929,6 +5057,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val REQ_EXPORT_ANNOTATIONS_MD = 9215
         private const val REQ_EXPORT_ANNOTATIONS_JSON = 9216
         private const val REQ_EXPORT_NARRATION_M4B = 9217
+        private const val REQ_EXPORT_VOCAB_MD = 9218
+        private const val REQ_EXPORT_VOCAB_CSV = 9219
         const val EXTRA_BOOK_ID = "book_id"
         private const val STATE_CHAPTER_IDX = "state_chapter_idx"
         private const val STATE_BLOCK_IDX = "state_block_idx"

@@ -286,6 +286,9 @@ object PortableLibraryBackup {
         "reading_goal_weekly_min",
         "reading_stats_hide_streaks",
         "reading_stats_hide_goal_notifications",
+        "dictionary_source_lang",
+        "dictionary_target_lang",
+        "dictionary_prefer_bilingual",
         "open_last",
     )
 
