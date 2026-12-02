@@ -2,6 +2,7 @@ package com.holos.reader.tts
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlin.math.round
 
 enum class ReaderTheme(val id: Int, val label: String, val labelEn: String) {
     LIGHT(0, "Світла", "Light"),
@@ -21,9 +22,12 @@ enum class ReaderTheme(val id: Int, val label: String, val labelEn: String) {
     }
 }
 
-class ReaderPreferences(context: Context) {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("holos_reader_prefs", Context.MODE_PRIVATE)
+class ReaderPreferences internal constructor(
+    private val prefs: SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences("holos_reader_prefs", Context.MODE_PRIVATE),
+    )
 
     // --- App Language (SYSTEM / UK / EN) ---
     var appLanguage: String
@@ -44,7 +48,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("supertonic_en_pronunciation", v).apply()
 
     var supertonicSteps: Int
-        get() = prefs.getInt("supertonic_steps", 5).coerceIn(2, 12)
+        get() = readIntSafely("supertonic_steps", 5).coerceIn(2, 12)
         set(v) = prefs.edit().putInt("supertonic_steps", v.coerceIn(2, 12)).apply()
 
     var flashSrEnabled: Boolean
@@ -108,11 +112,11 @@ class ReaderPreferences(context: Context) {
     }
 
     var speechSpeed: Float
-        get() = prefs.getFloat("speed", 1.1f).coerceIn(0.5f, 2.5f)
+        get() = readFloatSafely("speed", 1.1f).coerceIn(0.5f, 2.5f)
         set(v) = prefs.edit().putFloat("speed", v.coerceIn(0.5f, 2.5f)).apply()
 
     var cpuThreads: Int
-        get() = prefs.getInt("threads", 4).coerceIn(1, 8)
+        get() = readIntSafely("threads", 4).coerceIn(1, 8)
         set(v) = prefs.edit().putInt("threads", v.coerceIn(1, 8)).apply()
 
     // AUTO, NNAPI, XNNPACK, CPU
@@ -130,7 +134,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putString("tts_hl_style", v).apply()
 
     var ttsHighlightColor: Int
-        get() = prefs.getInt("tts_hl_color", 0xFF4F8BFF.toInt())
+        get() = readIntSafely("tts_hl_color", 0xFF4F8BFF.toInt())
         set(v) = prefs.edit().putInt("tts_hl_color", v).apply()
 
     // --- Font ---
@@ -140,11 +144,11 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("override_book_font", v).apply()
 
     var fontSizeSp: Float
-        get() = prefs.getFloat("font_sp", 19f).coerceIn(14f, 28f)
+        get() = readFloatSafely("font_sp", 19f).coerceIn(14f, 28f)
         set(v) = prefs.edit().putFloat("font_sp", v.coerceIn(14f, 28f)).apply()
 
     var fontWeight: Int
-        get() = prefs.getInt("font_weight", 400).coerceIn(300, 700)
+        get() = readIntSafely("font_weight", 400).coerceIn(300, 700)
         set(v) = prefs.edit().putInt("font_weight", v.coerceIn(300, 700)).apply()
 
     // NOTO_SERIF, NOTO_SERIF_DISPLAY, DEJAVU_SERIF, LIBERATION_SERIF, CARLITO, NOTO_SANS, DEJAVU_SANS, NOTO_MONO
@@ -164,19 +168,19 @@ class ReaderPreferences(context: Context) {
 
     // --- Layout ---
     var paragraphMarginDp: Int
-        get() = prefs.getInt("para_margin_dp", 6).coerceIn(2, 24)
+        get() = readIntSafely("para_margin_dp", 6).coerceIn(2, 24)
         set(v) = prefs.edit().putInt("para_margin_dp", v.coerceIn(2, 24)).apply()
 
     var lineSpacingMult: Float
-        get() = prefs.getFloat("line_spacing", 1.42f).coerceIn(1.1f, 2.0f)
+        get() = readFloatSafely("line_spacing", 1.42f).coerceIn(1.1f, 2.0f)
         set(v) = prefs.edit().putFloat("line_spacing", v.coerceIn(1.1f, 2.0f)).apply()
 
     var letterSpacingEm: Float
-        get() = prefs.getFloat("letter_spacing", 0f).coerceIn(-0.02f, 0.12f)
+        get() = readFloatSafely("letter_spacing", 0f).coerceIn(-0.02f, 0.12f)
         set(v) = prefs.edit().putFloat("letter_spacing", v.coerceIn(-0.02f, 0.12f)).apply()
 
     var textIndentDp: Int
-        get() = prefs.getInt("text_indent_dp", 0).coerceIn(0, 32)
+        get() = readIntSafely("text_indent_dp", 0).coerceIn(0, 32)
         set(v) = prefs.edit().putInt("text_indent_dp", v.coerceIn(0, 32)).apply()
 
     var fullJustification: Boolean
@@ -188,7 +192,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("respect_publisher_styles", v).apply()
 
     var sideMarginDp: Int
-        get() = prefs.getInt("side_margin_dp", 18).coerceIn(8, 40)
+        get() = readIntSafely("side_margin_dp", 18).coerceIn(8, 40)
         set(v) = prefs.edit().putInt("side_margin_dp", v.coerceIn(8, 40)).apply()
 
     var showHeader: Boolean
@@ -214,7 +218,7 @@ class ReaderPreferences(context: Context) {
 
     // --- Theme ---
     var theme: ReaderTheme
-        get() = ReaderTheme.fromId(prefs.getInt("theme", ReaderTheme.DARK.id))
+        get() = ReaderTheme.fromId(readIntSafely("theme", ReaderTheme.DARK.id))
         set(v) = prefs.edit().putInt("theme", v.id).apply()
 
     var readerThemeFollowsLibrary: Boolean
@@ -223,7 +227,7 @@ class ReaderPreferences(context: Context) {
 
     var readerThemeOverride: ReaderTheme?
         get() {
-            val raw = prefs.getInt("reader_theme_override", -1)
+            val raw = readIntSafely("reader_theme_override", -1)
             return if (raw < 0) null else ReaderTheme.fromId(raw)
         }
         set(v) {
@@ -243,19 +247,19 @@ class ReaderPreferences(context: Context) {
 
     var readerCustomBgColor: Int
         get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
-            prefs.getInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_BG)
+            readIntSafely("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_BG)
         )
         set(v) = prefs.edit().putInt("reader_custom_bg_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
 
     var readerCustomTextColor: Int
         get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
-            prefs.getInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_TEXT)
+            readIntSafely("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_TEXT)
         )
         set(v) = prefs.edit().putInt("reader_custom_text_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
 
     var readerCustomAccentColor: Int
         get() = com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(
-            prefs.getInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_ACCENT)
+            readIntSafely("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_CUSTOM_ACCENT)
         )
         set(v) = prefs.edit().putInt("reader_custom_accent_color", com.holos.reader.ui.ReaderCustomPalettePolicy.opaque(v)).apply()
 
@@ -277,7 +281,7 @@ class ReaderPreferences(context: Context) {
 
     var readerBackgroundDimming: Int
         get() = com.holos.reader.ui.ReaderCustomPalettePolicy.clampDimming(
-            prefs.getInt("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
+            readIntSafely("reader_bg_dimming", com.holos.reader.ui.ReaderCustomPalettePolicy.DEFAULT_DIMMING_PERCENT)
         )
         set(v) = prefs.edit().putInt(
             "reader_bg_dimming",
@@ -307,7 +311,7 @@ class ReaderPreferences(context: Context) {
 
     // -1f = system brightness, 0.01f..1.0f = custom reader brightness
     var readerBrightness: Float
-        get() = prefs.getFloat("reader_brightness", -1f)
+        get() = readFloatSafely("reader_brightness", -1f)
         set(v) = prefs.edit().putFloat("reader_brightness", if (v < 0f) -1f else v.coerceIn(0.01f, 1.0f)).apply()
 
     var invertImagesInDark: Boolean
@@ -324,12 +328,12 @@ class ReaderPreferences(context: Context) {
 
     // 0 = theme accent tint; otherwise ARGB color (RGB channel used with translucent alpha)
     var dialogueBackgroundColor: Int
-        get() = prefs.getInt("dialogue_bg_color", 0)
+        get() = readIntSafely("dialogue_bg_color", 0)
         set(v) = prefs.edit().putInt("dialogue_bg_color", v).apply()
 
     // 0 = default theme text color; otherwise ARGB color
     var dialogueTextColor: Int
-        get() = prefs.getInt("dialogue_text_color", 0)
+        get() = readIntSafely("dialogue_text_color", 0)
         set(v) = prefs.edit().putInt("dialogue_text_color", v).apply()
 
     // NORMAL, MEDIUM, BOLD
@@ -346,19 +350,19 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("reading_ruler_enabled", v).apply()
 
     var readingRulerLineCount: Int
-        get() = prefs.getInt("reading_ruler_line_count", 1).coerceIn(1, 5)
+        get() = readIntSafely("reading_ruler_line_count", 1).coerceIn(1, 5)
         set(v) = prefs.edit().putInt("reading_ruler_line_count", v.coerceIn(1, 5)).apply()
 
     var readingRulerColor: Int
-        get() = prefs.getInt("reading_ruler_color", 0xFF4F8BFF.toInt())
+        get() = readIntSafely("reading_ruler_color", 0xFF4F8BFF.toInt())
         set(v) = prefs.edit().putInt("reading_ruler_color", v).apply()
 
     var readingRulerOpacityPct: Int
-        get() = prefs.getInt("reading_ruler_opacity_pct", 20).coerceIn(10, 50)
+        get() = readIntSafely("reading_ruler_opacity_pct", 20).coerceIn(10, 50)
         set(v) = prefs.edit().putInt("reading_ruler_opacity_pct", v.coerceIn(10, 50)).apply()
 
     var readingRulerPositionFraction: Float
-        get() = prefs.getFloat("reading_ruler_position_fraction", 0.38f).let {
+        get() = readFloatSafely("reading_ruler_position_fraction", 0.38f).let {
             if (it.isNaN() || it.isInfinite()) 0.38f else it.coerceIn(0f, 1f)
         }
         set(v) = prefs.edit().putFloat(
@@ -384,7 +388,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("fullscreen_mode", v).apply()
 
     var autoScrollSpeed: Int
-        get() = prefs.getInt("auto_scroll_speed", 2).coerceIn(1, 5)
+        get() = readIntSafely("auto_scroll_speed", 2).coerceIn(1, 5)
         set(v) = prefs.edit().putInt("auto_scroll_speed", v.coerceIn(1, 5)).apply()
 
     var autoAdvanceChapter: Boolean
@@ -420,7 +424,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("reading_time_tracking_enabled", v).apply()
 
     var readingInactivityTimeoutSec: Int
-        get() = prefs.getInt("reading_inactivity_timeout_sec", 300).coerceIn(30, 1800)
+        get() = readIntSafely("reading_inactivity_timeout_sec", 300).coerceIn(30, 1800)
         set(v) = prefs.edit().putInt("reading_inactivity_timeout_sec", v.coerceIn(30, 1800)).apply()
 
     var reduceMotionEnabled: Boolean
@@ -475,7 +479,7 @@ class ReaderPreferences(context: Context) {
         set(v) = prefs.edit().putBoolean("lib_grid", v).apply()
 
     var gridColumns: Int
-        get() = prefs.getInt("lib_cols", 3).coerceIn(2, 4)
+        get() = readIntSafely("lib_cols", 3).coerceIn(2, 4)
         set(v) = prefs.edit().putInt("lib_cols", v.coerceIn(2, 4)).apply()
 
     var sortBy: String
@@ -506,11 +510,11 @@ class ReaderPreferences(context: Context) {
 
     // --- Optional Reading Goals & Stats Visibility (#226) ---
     var dailyGoalMinutes: Int
-        get() = prefs.getInt("reading_goal_daily_min", 0).coerceIn(0, 1440)
+        get() = readIntSafely("reading_goal_daily_min", 0).coerceIn(0, 1440)
         set(v) = prefs.edit().putInt("reading_goal_daily_min", v.coerceIn(0, 1440)).apply()
 
     var weeklyGoalMinutes: Int
-        get() = prefs.getInt("reading_goal_weekly_min", 0).coerceIn(0, 10080)
+        get() = readIntSafely("reading_goal_weekly_min", 0).coerceIn(0, 10080)
         set(v) = prefs.edit().putInt("reading_goal_weekly_min", v.coerceIn(0, 10080)).apply()
 
     var hideStreaks: Boolean
@@ -535,7 +539,7 @@ class ReaderPreferences(context: Context) {
 
     var downloadConcurrency: Int
         get() = VerifiedHttpDownloader.normalizeConcurrency(
-            prefs.getInt("download_concurrency", VerifiedHttpDownloader.DEFAULT_CONCURRENCY),
+            readIntSafely("download_concurrency", VerifiedHttpDownloader.DEFAULT_CONCURRENCY),
         )
         set(v) = prefs.edit().putInt("download_concurrency", VerifiedHttpDownloader.normalizeConcurrency(v)).apply()
 
@@ -546,34 +550,183 @@ class ReaderPreferences(context: Context) {
         val safe = com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(values)
         if (safe.isEmpty()) return
         val editor = prefs.edit()
-        val floatKeys = setOf(
-            "font_sp", "line_spacing", "letter_spacing", "speed",
-            "reading_ruler_position_fraction",
-        )
-        val intKeys = setOf(
-            "theme", "reader_theme_override", "font_weight", "para_margin_dp",
-            "text_indent_dp", "side_margin_dp", "tts_hl_color", "reading_inactivity_timeout_sec",
-            "dialogue_bg_color", "dialogue_text_color",
-            "reading_ruler_line_count", "reading_ruler_color", "reading_ruler_opacity_pct",
-            "reading_goal_daily_min", "reading_goal_weekly_min",
-            "reader_custom_bg_color", "reader_custom_text_color", "reader_custom_accent_color", "reader_bg_dimming",
-        )
         for ((k, v) in safe) {
             when {
                 v is Boolean -> editor.putBoolean(k, v)
                 v is String -> editor.putString(k, v)
-                v is Number && k in floatKeys -> editor.putFloat(k, v.toFloat())
-                v is Number && k in intKeys -> editor.putInt(k, v.toInt())
+                k in FLOAT_PREF_KEYS -> coerceToFloat(v)?.let { editor.putFloat(k, it) }
+                k in INT_PREF_KEYS -> coerceToInt(v)?.let { editor.putInt(k, it) }
                 v is Int -> editor.putInt(k, v)
                 v is Long -> editor.putLong(k, v)
-                v is Float -> editor.putFloat(k, v)
-                v is Double -> editor.putFloat(k, v.toFloat())
+                v is Float -> if (v.isFinite()) editor.putFloat(k, v)
+                v is Double -> coerceToFloat(v)?.let { editor.putFloat(k, it) }
             }
         }
         if (synchronous) {
             editor.commit()
         } else {
             editor.apply()
+        }
+    }
+
+    /**
+     * Repairs any persisted numeric preferences stored under an incompatible XML type
+     * (for example, Float entries written for Int keys by pre-58565088 backup restores).
+     * Returns the number of repaired or cleared malformed entries.
+     */
+    fun repairLegacyNumericPreferences(synchronous: Boolean = false): Int {
+        val all = prefs.all
+        if (all.isEmpty()) return 0
+        var repairedCount = 0
+        val editor = prefs.edit()
+        for (key in INT_PREF_KEYS) {
+            val raw = all[key] ?: continue
+            if (raw is Int) continue
+            val coerced = coerceToInt(raw)
+            if (coerced != null) {
+                editor.putInt(key, coerced)
+            } else {
+                editor.remove(key)
+            }
+            repairedCount++
+        }
+        for (key in FLOAT_PREF_KEYS) {
+            val raw = all[key] ?: continue
+            if (raw is Float && raw.isFinite()) continue
+            val coerced = coerceToFloat(raw)
+            if (coerced != null) {
+                editor.putFloat(key, coerced)
+            } else {
+                editor.remove(key)
+            }
+            repairedCount++
+        }
+        if (repairedCount > 0) {
+            if (synchronous) editor.commit() else editor.apply()
+        }
+        return repairedCount
+    }
+
+    private fun readIntSafely(key: String, defaultValue: Int): Int {
+        return try {
+            prefs.getInt(key, defaultValue)
+        } catch (_: ClassCastException) {
+            val coerced = coerceToInt(prefs.all[key])
+            if (coerced != null) {
+                prefs.edit().putInt(key, coerced).apply()
+                coerced
+            } else {
+                prefs.edit().remove(key).apply()
+                defaultValue
+            }
+        }
+    }
+
+    private fun readFloatSafely(key: String, defaultValue: Float): Float {
+        return try {
+            val value = prefs.getFloat(key, defaultValue)
+            if (value.isFinite()) {
+                value
+            } else {
+                prefs.edit().remove(key).apply()
+                defaultValue
+            }
+        } catch (_: ClassCastException) {
+            val coerced = coerceToFloat(prefs.all[key])
+            if (coerced != null) {
+                prefs.edit().putFloat(key, coerced).apply()
+                coerced
+            } else {
+                prefs.edit().remove(key).apply()
+                defaultValue
+            }
+        }
+    }
+
+    companion object {
+        internal val FLOAT_PREF_KEYS: Set<String> = setOf(
+            "font_sp",
+            "line_spacing",
+            "letter_spacing",
+            "speed",
+            "reader_brightness",
+            "reading_ruler_position_fraction",
+        )
+
+        internal val INT_PREF_KEYS: Set<String> = setOf(
+            "supertonic_steps",
+            "threads",
+            "theme",
+            "reader_theme_override",
+            "font_weight",
+            "para_margin_dp",
+            "text_indent_dp",
+            "side_margin_dp",
+            "tts_hl_color",
+            "auto_scroll_speed",
+            "reading_inactivity_timeout_sec",
+            "lib_cols",
+            "download_concurrency",
+            "dialogue_bg_color",
+            "dialogue_text_color",
+            "reading_ruler_line_count",
+            "reading_ruler_color",
+            "reading_ruler_opacity_pct",
+            "reading_goal_daily_min",
+            "reading_goal_weekly_min",
+            "reader_custom_bg_color",
+            "reader_custom_text_color",
+            "reader_custom_accent_color",
+            "reader_bg_dimming",
+        )
+
+        internal fun coerceToInt(raw: Any?): Int? = when (raw) {
+            is Int -> raw
+            is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
+            is Float -> {
+                val d = raw.toDouble()
+                if (raw.isFinite() && d in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) {
+                    round(d).toInt()
+                } else {
+                    null
+                }
+            }
+            is Double -> {
+                if (raw.isFinite() && raw in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) {
+                    round(raw).toInt()
+                } else {
+                    null
+                }
+            }
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) {
+                    round(d).toInt()
+                } else {
+                    null
+                }
+            }
+            is String -> {
+                val trimmed = raw.trim()
+                trimmed.toIntOrNull() ?: trimmed.toDoubleOrNull()?.let { d ->
+                    if (d.isFinite() && d in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) {
+                        round(d).toInt()
+                    } else {
+                        null
+                    }
+                }
+            }
+            else -> null
+        }
+
+        internal fun coerceToFloat(raw: Any?): Float? = when (raw) {
+            is Float -> raw.takeIf { it.isFinite() }
+            is Int -> raw.toFloat()
+            is Long -> raw.toFloat().takeIf { it.isFinite() }
+            is Double -> raw.toFloat().takeIf { it.isFinite() }
+            is Number -> raw.toFloat().takeIf { it.isFinite() }
+            is String -> raw.trim().toFloatOrNull()?.takeIf { it.isFinite() }
+            else -> null
         }
     }
 }

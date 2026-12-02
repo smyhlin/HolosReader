@@ -165,6 +165,11 @@ class HighlightTextView(context: Context) : TextView(context) {
         }
     }
 
+    fun currentWordHighlightRange(): IntRange? =
+        if (wordStart >= 0 && wordEnd > wordStart) wordStart until wordEnd else null
+
+    fun isParagraphHighlighted(): Boolean = highlightParagraph
+
     override fun onDraw(canvas: Canvas) {
         // 1. Soft rounded paragraph card + slim rounded left accent bar (replaces blocky line-by-line BackgroundColorSpan)
         if (highlightParagraph && paraCardColor != 0) {
