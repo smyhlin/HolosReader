@@ -84,6 +84,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var c12SyncPhase: String? = null
     private var c12SyncOrigin: String? = null
     private var c12SyncToken: String? = null
+    private var externalDictionaryOrigin: String? = null
+    private var externalDictionaryToken: String? = null
     private var stageBookmarkReopen: Boolean = false
     private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
@@ -113,6 +115,8 @@ class RegressionInstrumentation : Instrumentation() {
         externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        externalDictionaryOrigin = arguments?.getString("externalDictionaryOrigin")?.takeIf { it.isNotBlank() }
+        externalDictionaryToken = arguments?.getString("externalDictionaryToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
@@ -412,6 +416,16 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (externalDictionaryOrigin != null) {
+            listOf(
+                Case(DictionaryGlossaryInstrumentedTests::class.java.name, "optInServerDictionaryAndTranslationLiveJoin") {
+                    DictionaryGlossaryInstrumentedTests.optInServerDictionaryAndTranslationLiveJoin(
+                        this,
+                        serverOrigin = externalDictionaryOrigin!!,
+                        bearerToken = externalDictionaryToken.orEmpty(),
+                    )
                 },
             )
         } else if (stageBookmarkReopen) {

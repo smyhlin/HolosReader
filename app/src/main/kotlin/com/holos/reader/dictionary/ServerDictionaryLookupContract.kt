@@ -6,6 +6,8 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -14,20 +16,58 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Privacy & Consent Guardrails:
  * - Disabled by default; independent of narration server consent & jobs.
+ * - Declined opt-in makes ZERO network requests (neither capabilities nor lookup).
  * - Requires explicit user disclosure showing the exact selected word/phrase, any independently
- *   approved context, provider origin, and whether external third-party transfer may occur.
+ *   approved context, mode (lookup vs translation), provider origin, and whether external
+ *   third-party transfer may occur.
  * - Zero logging of queried words, approved context, or book passages.
- * - Always falls back cleanly to [LocalDictionaryEngine] when disabled, unsupported, unavailable,
- *   timed out, or cancelled.
+ * - Caches results strictly scoped by origin, server source/version, mode, language direction,
+ *   and privacy policy/context setting; automatically invalidates when the server source changes.
+ * - Always falls back cleanly to [LocalDictionaryEngine] when disabled, unsupported (including
+ *   older servers without dictionary capability), unavailable, timed out, or cancelled.
  */
+enum class DictionaryLookupMode(val wireValue: String) {
+    LOOKUP("lookup"),
+    TRANSLATE("translate"),
+}
+
 data class OptionalServerLookupConfig(
     val enabled: Boolean = false,
     val baseOrigin: String = "",
     val bearerToken: String = "",
     val providerLabel: String = "Operator HolosReaderServer",
     val allowExternalProviderTransfer: Boolean = false,
+    val allowApprovedContext: Boolean = false,
     val timeoutMs: Int = 5_000,
 )
+
+data class ServerDictionaryLanguagePair(
+    val source: String,
+    val target: String,
+    val modes: Set<String>,
+)
+
+data class ServerDictionaryCapability(
+    val version: Int,
+    val endpoint: String,
+    val modes: Set<String>,
+    val sourceId: String,
+    val sourceVersion: String,
+    val sourceNames: List<String>,
+    val languagePairs: List<ServerDictionaryLanguagePair>,
+    val externalTransfer: Boolean,
+    val privacyPolicy: String,
+) {
+    fun supports(sourceLang: String, targetLang: String, mode: DictionaryLookupMode): Boolean {
+        val src = sourceLang.lowercase(Locale.ROOT)
+        val tgt = targetLang.lowercase(Locale.ROOT)
+        if (modes.isNotEmpty() && mode.wireValue !in modes) return false
+        if (languagePairs.isEmpty()) return true
+        return languagePairs.any { lp ->
+            lp.source == src && lp.target == tgt && (lp.modes.isEmpty() || mode.wireValue in lp.modes)
+        }
+    }
+}
 
 data class ServerLookupDisclosure(
     val providerOrigin: String,
@@ -37,9 +77,12 @@ data class ServerLookupDisclosure(
     val sourceLang: String,
     val targetLang: String,
     val externalThirdPartyTransfer: Boolean,
+    val mode: DictionaryLookupMode = DictionaryLookupMode.LOOKUP,
 ) {
     fun summaryText(): String = buildString {
-        append("Provider: ").append(providerLabel)
+        append("Mode: ")
+        append(if (mode == DictionaryLookupMode.TRANSLATE) "Server translation" else "Server dictionary lookup")
+        append("\nProvider: ").append(providerLabel)
         if (providerOrigin.isNotBlank()) append(" (").append(providerOrigin).append(')')
         append("\nText to send: \"").append(selectedTextToSend).append('"')
         if (!approvedContextToSend.isNullOrBlank()) {
@@ -53,41 +96,95 @@ data class ServerLookupDisclosure(
     }
 }
 
+data class ServerDictionaryCacheKey(
+    val origin: String,
+    val sourceId: String,
+    val sourceVersion: String,
+    val mode: DictionaryLookupMode,
+    val queryKey: String,
+    val sourceLang: String,
+    val targetLang: String,
+    val allowExternalTransfer: Boolean,
+    val contextPrivacyScope: String,
+)
+
+class ServerDictionaryCache(private val maxEntries: Int = 128) {
+    private val map = object : LinkedHashMap<ServerDictionaryCacheKey, DictionaryLookupResult>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ServerDictionaryCacheKey, DictionaryLookupResult>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun get(key: ServerDictionaryCacheKey): DictionaryLookupResult? = map[key]
+
+    @Synchronized
+    fun put(key: ServerDictionaryCacheKey, result: DictionaryLookupResult) {
+        map[key] = result
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+
+    @Synchronized
+    fun size(): Int = map.size
+}
+
 sealed class ServerLookupOutcome {
     data class Disabled(val fallback: DictionaryLookupResult) : ServerLookupOutcome()
     data class Unsupported(val reason: String, val fallback: DictionaryLookupResult) : ServerLookupOutcome()
     data class Unavailable(val reason: String, val fallback: DictionaryLookupResult) : ServerLookupOutcome()
     data class Timeout(val reason: String, val fallback: DictionaryLookupResult) : ServerLookupOutcome()
     data class Cancelled(val fallback: DictionaryLookupResult) : ServerLookupOutcome()
-    data class Success(val result: DictionaryLookupResult, val providerLabel: String) : ServerLookupOutcome()
+    data class Success(
+        val result: DictionaryLookupResult,
+        val providerLabel: String,
+        val mode: DictionaryLookupMode = DictionaryLookupMode.LOOKUP,
+        val fromCache: Boolean = false,
+        val sourceId: String = "",
+        val sourceVersion: String = "",
+        val translationText: String = "",
+    ) : ServerLookupOutcome()
 }
 
 object OptionalServerDictionaryClient {
+
+    val sharedCache = ServerDictionaryCache()
 
     fun buildDisclosure(
         config: OptionalServerLookupConfig,
         request: DictionaryLookupRequest,
         approvedContext: String? = null,
+        mode: DictionaryLookupMode = DictionaryLookupMode.LOOKUP,
     ): ServerLookupDisclosure {
         val resolvedSrc = if (request.sourceLang.equals("auto", ignoreCase = true) || request.sourceLang.isBlank()) {
             UkrainianMorphology.detectLanguage(request.selectedText)
         } else {
-            request.sourceLang
+            request.sourceLang.lowercase(Locale.ROOT)
+        }
+        val effectiveContext = if (config.allowApprovedContext || !approvedContext.isNullOrBlank()) {
+            approvedContext?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
         }
         return ServerLookupDisclosure(
             providerOrigin = config.baseOrigin.trim().trimEnd('/'),
             providerLabel = config.providerLabel,
             selectedTextToSend = request.selectedText.trim(),
-            approvedContextToSend = approvedContext?.trim()?.takeIf { it.isNotEmpty() },
+            approvedContextToSend = effectiveContext,
             sourceLang = resolvedSrc,
-            targetLang = request.targetLang,
+            targetLang = request.targetLang.lowercase(Locale.ROOT),
             externalThirdPartyTransfer = config.allowExternalProviderTransfer,
+            mode = mode,
         )
     }
 
     /**
-     * Executes an explicitly user-confirmed optional server lookup, falling back cleanly to
-     * [localEngine] on disabled, unsupported (404/422/501), unavailable, timeout, or cancellation.
+     * Executes an explicitly user-confirmed optional server lookup or translation, checking
+     * `/v1/capabilities` for server dictionary advertisement & source version, applying
+     * source/direction/privacy-scoped caching, and falling back cleanly to [localEngine] on
+     * disabled, unsupported (older server / missing pair), unavailable, timeout, or cancellation.
      */
     fun lookupWithFallback(
         config: OptionalServerLookupConfig,
@@ -96,6 +193,8 @@ object OptionalServerDictionaryClient {
         userConfirmedDisclosure: Boolean,
         approvedContext: String? = null,
         cancelled: AtomicBoolean = AtomicBoolean(false),
+        mode: DictionaryLookupMode = DictionaryLookupMode.LOOKUP,
+        cache: ServerDictionaryCache? = sharedCache,
     ): ServerLookupOutcome {
         val localFallback by lazy { localEngine.lookup(request) }
 
@@ -107,16 +206,57 @@ object OptionalServerDictionaryClient {
         }
 
         val origin = config.baseOrigin.trim().trimEnd('/')
-        val disclosure = buildDisclosure(config, request, approvedContext)
-        val payload = buildLookupPayload(disclosure)
+        val disclosure = buildDisclosure(config, request, approvedContext, mode)
 
+        // 1. Discover capability & current server source version via GET /v1/capabilities
+        val capOutcome = fetchCapabilities(origin, config, cancelled)
+        val capability = when (capOutcome) {
+            is CapabilityFetchResult.Found -> capOutcome.capability
+            is CapabilityFetchResult.Unsupported -> return ServerLookupOutcome.Unsupported(capOutcome.reason, localFallback)
+            is CapabilityFetchResult.Timeout -> return ServerLookupOutcome.Timeout(capOutcome.reason, localFallback)
+            is CapabilityFetchResult.Cancelled -> return ServerLookupOutcome.Cancelled(localFallback)
+            is CapabilityFetchResult.Unavailable -> return ServerLookupOutcome.Unavailable(capOutcome.reason, localFallback)
+        }
+
+        if (!capability.supports(disclosure.sourceLang, disclosure.targetLang, mode)) {
+            return ServerLookupOutcome.Unsupported(
+                "Server dictionary does not support ${disclosure.sourceLang.uppercase(Locale.ROOT)} → ${disclosure.targetLang.uppercase(Locale.ROOT)} (${mode.wireValue})",
+                localFallback,
+            )
+        }
+
+        // 2. Check cache scoped by origin, sourceId, sourceVersion, mode, direction, and privacy setting
+        val cacheKey = buildCacheKey(origin, capability, disclosure)
+        if (cache != null) {
+            val cached = cache.get(cacheKey)
+            if (cached != null) {
+                val trans = cached.entries.firstOrNull()?.translation.orEmpty()
+                return ServerLookupOutcome.Success(
+                    result = cached,
+                    providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
+                    mode = mode,
+                    fromCache = true,
+                    sourceId = capability.sourceId,
+                    sourceVersion = capability.sourceVersion,
+                    translationText = trans,
+                )
+            }
+        }
+
+        if (cancelled.get()) {
+            return ServerLookupOutcome.Cancelled(localFallback)
+        }
+
+        // 3. Execute POST to advertised dictionary endpoint with ONLY disclosed fields
+        val payload = buildLookupPayload(disclosure)
+        val endpoint = capability.endpoint.ifBlank { "/v1/dictionary/lookup" }
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL("$origin/v1/dictionary/lookup")
+            val url = URL("$origin$endpoint")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = config.timeoutMs.coerceIn(500, 30_000)
-                readTimeout = config.timeoutMs.coerceIn(500, 30_000)
+                connectTimeout = config.timeoutMs.coerceIn(250, 30_000)
+                readTimeout = config.timeoutMs.coerceIn(250, 30_000)
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
@@ -142,7 +282,16 @@ object OptionalServerDictionaryClient {
                     val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                     val parsed = parseServerResponse(body, disclosure, config.providerLabel)
                     if (parsed != null) {
-                        ServerLookupOutcome.Success(parsed, config.providerLabel)
+                        cache?.put(cacheKey, parsed.result)
+                        ServerLookupOutcome.Success(
+                            result = parsed.result,
+                            providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
+                            mode = mode,
+                            fromCache = false,
+                            sourceId = parsed.sourceId.ifBlank { capability.sourceId },
+                            sourceVersion = parsed.sourceVersion.ifBlank { capability.sourceVersion },
+                            translationText = parsed.translationText,
+                        )
                     } else {
                         ServerLookupOutcome.Unavailable("Invalid server dictionary payload", localFallback)
                     }
@@ -164,12 +313,153 @@ object OptionalServerDictionaryClient {
         }
     }
 
+    private sealed class CapabilityFetchResult {
+        data class Found(val capability: ServerDictionaryCapability) : CapabilityFetchResult()
+        data class Unsupported(val reason: String) : CapabilityFetchResult()
+        data class Timeout(val reason: String) : CapabilityFetchResult()
+        data class Cancelled(val reason: String) : CapabilityFetchResult()
+        data class Unavailable(val reason: String) : CapabilityFetchResult()
+    }
+
+    private fun fetchCapabilities(
+        origin: String,
+        config: OptionalServerLookupConfig,
+        cancelled: AtomicBoolean,
+    ): CapabilityFetchResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("$origin/v1/capabilities")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = config.timeoutMs.coerceIn(250, 30_000)
+                readTimeout = config.timeoutMs.coerceIn(250, 30_000)
+                setRequestProperty("Accept", "application/json")
+                if (config.bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${config.bearerToken}")
+                }
+            }
+            if (cancelled.get()) {
+                conn.disconnect()
+                return CapabilityFetchResult.Cancelled("Cancelled")
+            }
+            val code = conn.responseCode
+            when (code) {
+                200 -> {
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    val cap = parseCapabilities(body)
+                    if (cap != null) {
+                        CapabilityFetchResult.Found(cap)
+                    } else {
+                        CapabilityFetchResult.Unsupported("Server does not advertise dictionary capability")
+                    }
+                }
+                404, 422, 501 -> CapabilityFetchResult.Unsupported("Server dictionary capability unsupported (HTTP $code)")
+                408, 504 -> CapabilityFetchResult.Timeout("Server capability check timed out (HTTP $code)")
+                else -> CapabilityFetchResult.Unavailable("Server unavailable (HTTP $code)")
+            }
+        } catch (_: SocketTimeoutException) {
+            CapabilityFetchResult.Timeout("Server capability check timed out")
+        } catch (_: InterruptedIOException) {
+            if (cancelled.get()) CapabilityFetchResult.Cancelled("Cancelled")
+            else CapabilityFetchResult.Timeout("Server capability check interrupted")
+        } catch (_: Exception) {
+            if (cancelled.get()) CapabilityFetchResult.Cancelled("Cancelled")
+            else CapabilityFetchResult.Unavailable("Server unreachable; using local offline dictionary")
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun parseCapabilities(body: String): ServerDictionaryCapability? {
+        val root = runCatching { BoundedJson(body).read() }.getOrNull() ?: return null
+        val dict = root["dictionary"] as? Map<*, *> ?: return null
+        val version = (dict["version"] as? Number)?.toInt() ?: 1
+        val endpoint = (dict["endpoint"] as? String)?.trim().orEmpty().ifBlank { "/v1/dictionary/lookup" }
+        val modes = (dict["modes"] as? List<*>)
+            ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { s -> s.isNotEmpty() } }
+            ?.toSet()
+            ?: setOf("lookup", "translate")
+        val sourceId = (dict["sourceId"] as? String)?.trim().orEmpty()
+        val sourceVersion = (dict["sourceVersion"] as? String)?.trim().orEmpty()
+        val sourceNames = (dict["sources"] as? List<*>)
+            ?.mapNotNull { item ->
+                val obj = item as? Map<*, *> ?: return@mapNotNull null
+                (obj["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            ?: emptyList()
+        val pairs = (dict["languagePairs"] as? List<*>)
+            ?.mapNotNull { item ->
+                val obj = item as? Map<*, *> ?: return@mapNotNull null
+                val src = (obj["source"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val tgt = (obj["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (src.isEmpty() || tgt.isEmpty()) return@mapNotNull null
+                val pairModes = (obj["modes"] as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { s -> s.isNotEmpty() } }
+                    ?.toSet()
+                    ?: emptySet()
+                ServerDictionaryLanguagePair(src, tgt, pairModes)
+            }
+            ?: emptyList()
+        val externalTransfer = (dict["externalTransfer"] as? Boolean) ?: false
+        val privacyPolicy = (dict["privacyPolicy"] as? String)?.trim().orEmpty()
+        return ServerDictionaryCapability(
+            version = version,
+            endpoint = endpoint,
+            modes = modes,
+            sourceId = sourceId,
+            sourceVersion = sourceVersion,
+            sourceNames = sourceNames,
+            languagePairs = pairs,
+            externalTransfer = externalTransfer,
+            privacyPolicy = privacyPolicy,
+        )
+    }
+
+    private fun buildCacheKey(
+        origin: String,
+        capability: ServerDictionaryCapability,
+        disclosure: ServerLookupDisclosure,
+    ): ServerDictionaryCacheKey {
+        // Preserve combining acute stress marks in cache key so stressed vs unstressed queries stay distinct
+        val queryKey = if ('\u0301' in disclosure.selectedTextToSend) {
+            UkrainianMorphology.normalizeApostrophes(disclosure.selectedTextToSend.trim()).lowercase(Locale.ROOT)
+        } else {
+            UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend)
+        }
+        val contextScope = if (disclosure.approvedContextToSend.isNullOrBlank()) {
+            "none"
+        } else {
+            "ctx:" + sha256Hex(disclosure.approvedContextToSend)
+        }
+        return ServerDictionaryCacheKey(
+            origin = origin,
+            sourceId = capability.sourceId,
+            sourceVersion = capability.sourceVersion,
+            mode = disclosure.mode,
+            queryKey = queryKey,
+            sourceLang = disclosure.sourceLang,
+            targetLang = disclosure.targetLang,
+            allowExternalTransfer = disclosure.externalThirdPartyTransfer,
+            contextPrivacyScope = contextScope,
+        )
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) {
+            sb.append(String.format("%02x", digest[i]))
+        }
+        return sb.toString()
+    }
+
     private fun buildLookupPayload(d: ServerLookupDisclosure): String {
         val sb = StringBuilder(256)
         sb.append('{')
         sb.append("\"text\":").append(jsonQuote(d.selectedTextToSend)).append(',')
         sb.append("\"source_lang\":").append(jsonQuote(d.sourceLang)).append(',')
         sb.append("\"target_lang\":").append(jsonQuote(d.targetLang)).append(',')
+        sb.append("\"mode\":").append(jsonQuote(d.mode.wireValue)).append(',')
         sb.append("\"allow_external_transfer\":").append(d.externalThirdPartyTransfer)
         if (!d.approvedContextToSend.isNullOrBlank()) {
             sb.append(",\"approved_context\":").append(jsonQuote(d.approvedContextToSend))
@@ -178,13 +468,25 @@ object OptionalServerDictionaryClient {
         return sb.toString()
     }
 
+    private data class ParsedServerResponse(
+        val result: DictionaryLookupResult,
+        val sourceId: String,
+        val sourceVersion: String,
+        val translationText: String,
+    )
+
     private fun parseServerResponse(
         body: String,
         disclosure: ServerLookupDisclosure,
         providerLabel: String,
-    ): DictionaryLookupResult? {
+    ): ParsedServerResponse? {
         val root = runCatching { BoundedJson(body).read() }.getOrNull() ?: return null
         val rawEntries = (root["entries"] as? List<*>) ?: emptyList<Any>()
+        val sourceId = (root["source_id"] as? String)?.trim().orEmpty()
+        val sourceVersion = (root["source_version"] as? String)?.trim().orEmpty()
+        val topTranslation = (root["translation"] as? String)?.trim().orEmpty()
+        val serverStatus = (root["status"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+
         val entries = ArrayList<DictionaryEntry>(rawEntries.size)
         for (item in rawEntries) {
             val obj = item as? Map<*, *> ?: continue
@@ -209,7 +511,7 @@ object OptionalServerDictionaryClient {
                         example = ex,
                         sourceLang = disclosure.sourceLang,
                         targetLang = disclosure.targetLang,
-                        packId = "server-optional",
+                        packId = sourceId.ifBlank { "server-optional" },
                         packName = packName,
                         packLicense = license,
                     )
@@ -218,18 +520,29 @@ object OptionalServerDictionaryClient {
         }
         val status = when {
             entries.isEmpty() -> DictionaryLookupStatus.NOT_FOUND
+            serverStatus == "ambiguous" -> DictionaryLookupStatus.AMBIGUOUS
+            serverStatus == "found" -> DictionaryLookupStatus.FOUND
             entries.size > 1 -> DictionaryLookupStatus.AMBIGUOUS
             else -> DictionaryLookupStatus.FOUND
         }
-        return DictionaryLookupResult(
+        val result = DictionaryLookupResult(
             query = disclosure.selectedTextToSend,
             normalizedQuery = UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend),
             resolvedSourceLang = disclosure.sourceLang,
             targetLang = disclosure.targetLang,
             status = status,
             entries = entries,
-            alternatives = entries.map { it.stressedHeadword }.distinct(),
+            alternatives = entries.map { entry ->
+                if (entry.partOfSpeech.isNotBlank()) "${entry.stressedHeadword} (${entry.partOfSpeech})"
+                else entry.stressedHeadword
+            }.distinct(),
             isOfflineLocal = false,
+        )
+        return ParsedServerResponse(
+            result = result,
+            sourceId = sourceId,
+            sourceVersion = sourceVersion,
+            translationText = topTranslation.ifBlank { entries.firstOrNull()?.translation.orEmpty() },
         )
     }
 

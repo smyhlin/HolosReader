@@ -1,0 +1,410 @@
+package com.holos.reader.dictionary
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.File
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * JVM unit tests for D09: Opt-in Server Dictionary & Translation client integration
+ * (HolosReaderServer #28 + Reader client contract).
+ */
+class ServerDictionaryIntegrationTest {
+
+    private fun loadBundledEngine(): LocalDictionaryEngine {
+        val assetsDir = File("src/main/assets/dictionaries")
+        val ukEn = File(assetsDir, "holos_uk_en_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        val enUk = File(assetsDir, "holos_en_uk_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        return LocalDictionaryEngine(listOf(ukEn, enUk))
+    }
+
+    private data class RecordedHttpRequest(
+        val method: String,
+        val path: String,
+        val authHeader: String?,
+        val body: String,
+    )
+
+    private class MiniDictionaryServer(
+        private val capabilitiesProvider: () -> Pair<Int, String>,
+        private val lookupHandler: (RecordedHttpRequest) -> Pair<Int, String>,
+        private val delayMs: Long = 0L,
+    ) : AutoCloseable {
+        val serverSocket = ServerSocket(0)
+        val port: Int get() = serverSocket.localPort
+        val origin: String get() = "http://127.0.0.1:$port"
+        val requests = CopyOnWriteArrayList<RecordedHttpRequest>()
+        private val running = AtomicBoolean(true)
+        private val thread = Thread {
+            while (running.get()) {
+                val sock = try {
+                    serverSocket.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val input = BufferedInputStream(s.getInputStream())
+                        val headerBytes = ArrayList<Byte>()
+                        var prev3 = 0
+                        var prev2 = 0
+                        var prev1 = 0
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) return@use
+                            headerBytes.add(b.toByte())
+                            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) break
+                            prev3 = prev2
+                            prev2 = prev1
+                            prev1 = b
+                        }
+                        val headerText = String(headerBytes.toByteArray(), StandardCharsets.UTF_8)
+                        val lines = headerText.split("\r\n")
+                        val reqLine = lines.firstOrNull().orEmpty().split(" ")
+                        val method = reqLine.getOrElse(0) { "GET" }
+                        val path = reqLine.getOrElse(1) { "/" }
+                        var contentLen = 0
+                        var authHeader: String? = null
+                        for (l in lines.drop(1)) {
+                            val idx = l.indexOf(':')
+                            if (idx > 0) {
+                                val k = l.substring(0, idx).trim()
+                                val v = l.substring(idx + 1).trim()
+                                if (k.equals("Content-Length", ignoreCase = true)) contentLen = v.toIntOrNull() ?: 0
+                                if (k.equals("Authorization", ignoreCase = true)) authHeader = v
+                            }
+                        }
+                        val bodyBytes = ByteArray(contentLen)
+                        var read = 0
+                        while (read < contentLen) {
+                            val n = input.read(bodyBytes, read, contentLen - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        val body = String(bodyBytes, 0, read, StandardCharsets.UTF_8)
+                        val rec = RecordedHttpRequest(method, path, authHeader, body)
+                        requests.add(rec)
+
+                        if (delayMs > 0) {
+                            try { Thread.sleep(delayMs) } catch (_: InterruptedException) {}
+                        }
+                        val (code, respBody) = when {
+                            path == "/v1/capabilities" && method == "GET" -> capabilitiesProvider()
+                            path == "/v1/dictionary/lookup" && method == "POST" -> lookupHandler(rec)
+                            else -> 404 to """{"error":"not_found"}"""
+                        }
+                        val payload = respBody.toByteArray(StandardCharsets.UTF_8)
+                        val statusText = when (code) {
+                            200 -> "OK"
+                            401 -> "Unauthorized"
+                            404 -> "Not Found"
+                            422 -> "Unprocessable Entity"
+                            else -> "Error"
+                        }
+                        val respHeader = "HTTP/1.1 $code $statusText\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        runCatching {
+                            s.getOutputStream().write(respHeader.toByteArray(StandardCharsets.UTF_8))
+                            s.getOutputStream().write(payload)
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        override fun close() {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            thread.join(1000)
+        }
+    }
+
+    private fun standardCapsJson(sourceId: String = "holos-server-uk-en-cc0", sourceVersion: String = "sha256:v1"): String =
+        """{
+            "apiVersion": 1,
+            "dictionary": {
+                "version": 1,
+                "endpoint": "/v1/dictionary/lookup",
+                "modes": ["lookup", "translate"],
+                "sourceId": "$sourceId",
+                "sourceVersion": "$sourceVersion",
+                "sources": [{"id": "$sourceId", "name": "Server Local UK-EN", "sourceLang": "uk", "targetLang": "en", "localOnly": true}],
+                "languagePairs": [
+                    {"source": "uk", "target": "en", "modes": ["lookup", "translate"]},
+                    {"source": "uk", "target": "uk", "modes": ["lookup"]},
+                    {"source": "en", "target": "uk", "modes": ["lookup", "translate"]}
+                ],
+                "externalTransfer": false,
+                "privacyPolicy": "no_retention_local_only"
+            }
+        }"""
+
+    @Test
+    fun declinedOptInMakesZeroServerRequests() {
+        val engine = loadBundledEngine()
+        val req = DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "en")
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { 200 to """{"entries":[]}""" },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            // Case 1: Feature disabled in config even if userConfirmedDisclosure = true
+            val out1 = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = false, baseOrigin = srv.origin, bearerToken = "tok"),
+                request = req,
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                cache = cache,
+            )
+            assertTrue(out1 is ServerLookupOutcome.Disabled)
+
+            // Case 2: Feature enabled in config, but user declined disclosure
+            val out2 = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin, bearerToken = "tok"),
+                request = req,
+                localEngine = engine,
+                userConfirmedDisclosure = false,
+                cache = cache,
+            )
+            assertTrue(out2 is ServerLookupOutcome.Disabled)
+            assertEquals("Declined opt-in must issue ZERO HTTP requests", 0, srv.requests.size)
+        }
+    }
+
+    @Test
+    fun approvedRequestSendsOnlySelectedWordUnlessContextSeparatelyApproved() {
+        val engine = loadBundledEngine()
+        val req = DictionaryLookupRequest("м’ячем", sourceLang = "uk", targetLang = "en")
+        val okResp = """{
+            "mode":"lookup","status":"found","source_id":"holos-server-uk-en-cc0","source_version":"sha256:v1",
+            "translation":"ball",
+            "entries":[{"headword":"м'яч","stressed":"м'яч","lemma":"м'яч","pos":"іменник","definition":"Пружна куляста іграшка.","translation":"ball","source_name":"Server Local UK-EN","license":"CC0"}]
+        }"""
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { 200 to okResp },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin, bearerToken = "tok-123")
+
+            // Word-only approval (no context)
+            val out1 = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg,
+                request = req,
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                approvedContext = null,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            )
+            assertTrue(out1 is ServerLookupOutcome.Success)
+            val post1 = srv.requests.last { it.method == "POST" }
+            assertTrue(post1.body.contains("\"text\":\"м’ячем\""))
+            assertTrue(post1.body.contains("\"mode\":\"lookup\""))
+            assertFalse("Word-only request must NOT include approved_context", post1.body.contains("approved_context"))
+
+            // Separately approved context -> distinct cache key & sends approved_context
+            val out2 = OptionalServerDictionaryClient.lookupWithFallback(
+                config = cfg.copy(allowApprovedContext = true),
+                request = req,
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                approvedContext = "Хлопці грали м’ячем.",
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            )
+            assertTrue(out2 is ServerLookupOutcome.Success)
+            assertFalse("Changed privacy/context setting must not hit word-only cache", (out2 as ServerLookupOutcome.Success).fromCache)
+            val post2 = srv.requests.last { it.method == "POST" }
+            assertTrue(post2.body.contains("\"approved_context\":\"Хлопці грали м’ячем.\""))
+        }
+    }
+
+    @Test
+    fun distinguishesLookupVsTranslationAndScopesCacheBySourceDirectionAndPrivacy() {
+        val engine = loadBundledEngine()
+        val versionRef = AtomicReference("sha256:v1")
+        val postCount = AtomicInteger(0)
+
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson(sourceVersion = versionRef.get()) },
+            lookupHandler = { r ->
+                postCount.incrementAndGet()
+                val ver = versionRef.get()
+                val isTranslate = r.body.contains("\"mode\":\"translate\"")
+                val trans = if (ver == "sha256:v2") "family-v2" else "family"
+                200 to """{
+                    "mode":"${if (isTranslate) "translate" else "lookup"}",
+                    "status":"found",
+                    "source_id":"holos-server-uk-en-cc0",
+                    "source_version":"$ver",
+                    "translation":"$trans",
+                    "entries":[{"headword":"сім'я","stressed":"сім'я́","lemma":"сім'я","pos":"іменник","definition":"Родина ($ver).","translation":"$trans","source_name":"Server Local UK-EN","license":"CC0"}]
+                }"""
+            },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin, bearerToken = "tok-cache")
+            val req = DictionaryLookupRequest("сімʼєю", sourceLang = "uk", targetLang = "en")
+
+            // 1. Lookup miss -> POST #1
+            val r1 = OptionalServerDictionaryClient.lookupWithFallback(cfg, req, engine, true, mode = DictionaryLookupMode.LOOKUP, cache = cache) as ServerLookupOutcome.Success
+            assertFalse(r1.fromCache)
+            assertEquals(DictionaryLookupMode.LOOKUP, r1.mode)
+            assertEquals(1, postCount.get())
+
+            // 2. Identical Lookup with straight apostrophe variant -> cache HIT (still 1 POST!)
+            val r2 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg,
+                DictionaryLookupRequest("сім'єю", sourceLang = "uk", targetLang = "en"),
+                engine,
+                true,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue("Expected cache hit for same normalized query/source/direction/privacy", r2.fromCache)
+            assertEquals(1, postCount.get())
+
+            // 3. Translate mode -> distinct from Lookup -> POST #2
+            val r3 = OptionalServerDictionaryClient.lookupWithFallback(cfg, req, engine, true, mode = DictionaryLookupMode.TRANSLATE, cache = cache) as ServerLookupOutcome.Success
+            assertFalse(r3.fromCache)
+            assertEquals(DictionaryLookupMode.TRANSLATE, r3.mode)
+            assertEquals("family", r3.translationText)
+            assertEquals(2, postCount.get())
+
+            // 4. Changed direction (uk -> uk lookup) -> cache miss -> POST #3
+            val r4 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg,
+                DictionaryLookupRequest("сім'єю", sourceLang = "uk", targetLang = "uk"),
+                engine,
+                true,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(r4.fromCache)
+            assertEquals(3, postCount.get())
+
+            // 5. Changed privacy setting (allowExternalProviderTransfer = true) -> cache miss -> POST #4
+            val r5 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg.copy(allowExternalProviderTransfer = true),
+                req,
+                engine,
+                true,
+                mode = DictionaryLookupMode.LOOKUP,
+                cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(r5.fromCache)
+            assertEquals(4, postCount.get())
+
+            // 6. Changed server source version (sha256:v2) -> invalidates cache -> POST #5
+            versionRef.set("sha256:v2")
+            val r6 = OptionalServerDictionaryClient.lookupWithFallback(cfg, req, engine, true, mode = DictionaryLookupMode.TRANSLATE, cache = cache) as ServerLookupOutcome.Success
+            assertFalse("Changed server source version must miss cache", r6.fromCache)
+            assertEquals("family-v2", r6.translationText)
+            assertEquals("sha256:v2", r6.sourceVersion)
+            assertEquals(5, postCount.get())
+        }
+    }
+
+    @Test
+    fun handlesStressedVsUnstressedUnavailablePairTimeoutOfflineAndOlderServerWithoutCapability() {
+        val engine = loadBundledEngine()
+
+        // 1. Older server without "dictionary" in /v1/capabilities -> Unsupported + clean local fallback
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to """{"apiVersion":1,"live":{"voice":"holos-uk"}}""" },
+            lookupHandler = { 404 to """{"error":"not_found"}""" },
+        ).use { olderSrv ->
+            val out = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = true, baseOrigin = olderSrv.origin),
+                request = DictionaryLookupRequest("кни́жками", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                cache = ServerDictionaryCache(),
+            )
+            assertTrue("Expected Unsupported for older server, got $out", out is ServerLookupOutcome.Unsupported)
+            assertEquals("книжка", (out as ServerLookupOutcome.Unsupported).fallback.entries.first().lemma)
+        }
+
+        // 2. Unavailable language pair (uk -> de) -> Unsupported + local fallback
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { 422 to """{"error":"unsupported_language_pair"}""" },
+        ).use { srv ->
+            val out = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin),
+                request = DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "de"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                mode = DictionaryLookupMode.TRANSLATE,
+                cache = ServerDictionaryCache(),
+            )
+            assertTrue("Expected Unsupported for uk->de, got $out", out is ServerLookupOutcome.Unsupported)
+            assertEquals(DictionaryLookupStatus.MISSING_DICTIONARY, (out as ServerLookupOutcome.Unsupported).fallback.status)
+        }
+
+        // 3. Stressed vs unstressed cache separation (за́мок vs замо́к)
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { r ->
+                if (r.body.contains("замо\u0301к")) {
+                    200 to """{"mode":"lookup","status":"found","translation":"lock","entries":[{"headword":"замок","stressed":"замо́к","lemma":"замок","pos":"іменник","definition":"Пристрій для замикання.","translation":"lock"}]}"""
+                } else {
+                    200 to """{"mode":"lookup","status":"found","translation":"castle","entries":[{"headword":"замок","stressed":"за́мок","lemma":"замок","pos":"іменник","definition":"Фортеця.","translation":"castle"}]}"""
+                }
+            },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val lockRes = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("замо\u0301к", "uk", "en"), engine, true, cache = cache
+            ) as ServerLookupOutcome.Success
+            val castleRes = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("за\u0301мок", "uk", "en"), engine, true, cache = cache
+            ) as ServerLookupOutcome.Success
+            assertEquals("lock", lockRes.translationText)
+            assertEquals("castle", castleRes.translationText)
+            assertFalse(castleRes.fromCache)
+        }
+
+        // 4. Timeout -> Timeout outcome + local fallback
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { 200 to """{"entries":[]}""" },
+            delayMs = 900L,
+        ).use { slowSrv ->
+            val out = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = true, baseOrigin = slowSrv.origin, timeoutMs = 250),
+                request = DictionaryLookupRequest("столом", sourceLang = "uk", targetLang = "en"),
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+                cache = ServerDictionaryCache(),
+            )
+            assertTrue("Expected Timeout, got $out", out is ServerLookupOutcome.Timeout)
+            assertEquals("стіл", (out as ServerLookupOutcome.Timeout).fallback.entries.first().lemma)
+        }
+
+        // 5. Offline / unreachable server -> Unavailable + local fallback
+        val deadPort = ServerSocket(0).use { it.localPort }
+        val offlineOut = OptionalServerDictionaryClient.lookupWithFallback(
+            config = OptionalServerLookupConfig(enabled = true, baseOrigin = "http://127.0.0.1:$deadPort", timeoutMs = 500),
+            request = DictionaryLookupRequest("чита́ла", sourceLang = "uk", targetLang = "en"),
+            localEngine = engine,
+            userConfirmedDisclosure = true,
+            cache = ServerDictionaryCache(),
+        )
+        assertTrue("Expected Unavailable on closed port, got $offlineOut", offlineOut is ServerLookupOutcome.Unavailable)
+        assertEquals("читати", (offlineOut as ServerLookupOutcome.Unavailable).fallback.entries.first().lemma)
+    }
+}
