@@ -603,6 +603,10 @@ object EpubStreamingParser {
             var currentCellColSpan: Int = 1,
             var currentCellScope: String? = null,
             var currentCellHasImage: Boolean = false,
+            var currentCellImagePath: String? = null,
+            var currentCellImageAlt: String? = null,
+            var currentCellImageDecorative: Boolean = false,
+            var currentCellEmittedInFragment: Boolean = false,
             var nextColCursor: Int = 0,
             val cellParts: MutableList<String> = ArrayList(4),
             var hasHeaderCell: Boolean = false,
@@ -868,27 +872,49 @@ object EpubStreamingParser {
             if (!row.inCell) return
             flushInlineText()
             val cellText = row.cellParts.joinToString("\n")
-            row.cells.add(
-                TableCellMetadata(
-                    text = cellText,
-                    isHeader = row.currentCellIsHeader,
-                    rowIndex = row.rowIndex,
-                    colIndex = row.currentCellColIndex,
-                    rowSpan = row.currentCellRowSpan,
-                    colSpan = row.currentCellColSpan,
-                    scope = row.currentCellScope,
-                    hasImage = row.currentCellHasImage,
-                ),
-            )
+            if (!row.currentCellEmittedInFragment || cellText.isNotEmpty()) {
+                row.cells.add(
+                    TableCellMetadata(
+                        text = cellText,
+                        isHeader = row.currentCellIsHeader,
+                        rowIndex = row.rowIndex,
+                        colIndex = row.currentCellColIndex,
+                        rowSpan = row.currentCellRowSpan,
+                        colSpan = row.currentCellColSpan,
+                        scope = row.currentCellScope,
+                        hasImage = row.currentCellHasImage && !row.currentCellEmittedInFragment,
+                        imageEntryPath = if (row.currentCellEmittedInFragment) null else row.currentCellImagePath,
+                        imageAlt = if (row.currentCellEmittedInFragment) null else row.currentCellImageAlt,
+                        isDecorativeImage = if (row.currentCellEmittedInFragment) false else row.currentCellImageDecorative,
+                    ),
+                )
+            }
             row.cellParts.clear()
             row.inCell = false
             row.currentCellHasImage = false
+            row.currentCellImagePath = null
+            row.currentCellImageAlt = null
+            row.currentCellImageDecorative = false
+            row.currentCellEmittedInFragment = false
         }
 
         fun emitTableRowCells(row: TableRowState, cellsToEmit: List<TableCellMetadata>) {
-            if (cellsToEmit.none { it.text.isNotEmpty() }) return
-            val rowText = cellsToEmit.filter { it.text.isNotEmpty() || !it.hasImage }.joinToString("  |  ") { it.text }
-            if (rowText.isBlank()) return
+            if (cellsToEmit.none { it.text.isNotEmpty() || it.hasImage }) return
+            val textParts = cellsToEmit.mapNotNull { cell ->
+                when {
+                    cell.text.isNotEmpty() -> cell.text
+                    cell.hasImage && !cell.isDecorativeImage && !cell.imageAlt.isNullOrBlank() -> null
+                    !cell.hasImage -> ""
+                    else -> null
+                }
+            }
+            val rowText = if (textParts.any { it.isNotBlank() }) {
+                textParts.joinToString("  |  ")
+            } else {
+                cellsToEmit.mapNotNull { it.imageAlt?.takeIf { alt -> alt.isNotBlank() && !it.isDecorativeImage } }
+                    .joinToString("  |  ")
+            }
+            if (rowText.isBlank() && cellsToEmit.none { it.hasImage }) return
             val grid = tableGridStack.lastOrNull()
             val colCount = maxOf(
                 grid?.maxCols ?: 0,
@@ -910,7 +936,7 @@ object EpubStreamingParser {
 
         fun emitPendingTableRowFragment(row: TableRowState) {
             flushInlineText()
-            if (row.inCell && row.cellParts.isNotEmpty()) {
+            if (row.inCell && (row.cellParts.isNotEmpty() || row.currentCellHasImage)) {
                 row.cells.add(
                     TableCellMetadata(
                         text = row.cellParts.joinToString("\n"),
@@ -921,9 +947,13 @@ object EpubStreamingParser {
                         colSpan = row.currentCellColSpan,
                         scope = row.currentCellScope,
                         hasImage = row.currentCellHasImage,
+                        imageEntryPath = row.currentCellImagePath,
+                        imageAlt = row.currentCellImageAlt,
+                        isDecorativeImage = row.currentCellImageDecorative,
                     ),
                 )
                 row.cellParts.clear()
+                row.currentCellEmittedInFragment = true
             }
             if (row.cells.isNotEmpty()) {
                 emitTableRowCells(row, row.cells)
@@ -992,8 +1022,17 @@ object EpubStreamingParser {
             "blockquote" -> BlockType.BLOCKQUOTE
             "li" -> BlockType.LIST_ITEM
             "figcaption", "caption" -> BlockType.CAPTION
-            "aside" -> BlockType.FOOTNOTE
-            "p", "div", "section", "article", "header", "footer", "main", "nav", "pre",
+            "aside" -> when {
+                isFootnoteContainerAttrs(attrs) -> BlockType.FOOTNOTE
+                isCalloutOrSidebarAttrs(attrs) -> BlockType.BLOCKQUOTE
+                else -> BlockType.FOOTNOTE
+            }
+            "div", "section", "article" -> when {
+                isFootnoteContainerAttrs(attrs) -> BlockType.FOOTNOTE
+                isCalloutOrSidebarAttrs(attrs) -> BlockType.BLOCKQUOTE
+                else -> BlockType.PARAGRAPH
+            }
+            "p", "header", "footer", "main", "nav", "pre",
             "figure", "ul", "ol", "table", "tbody", "thead", "tfoot", "dl", "dt", "dd" ->
                 if (isFootnoteContainerAttrs(attrs)) BlockType.FOOTNOTE else BlockType.PARAGRAPH
             else -> null
@@ -1211,14 +1250,7 @@ object EpubStreamingParser {
                 }
                 "img", "image" -> {
                     if (!isClose) {
-                        if (tableRowStack.isNotEmpty()) {
-                            val activeRow = tableRowStack.last()
-                            if (activeRow.inCell) activeRow.currentCellHasImage = true
-                            emitPendingTableRowFragment(activeRow)
-                        } else {
-                            flushInlineText()
-                        }
-                        if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+                        val activeRow = tableRowStack.lastOrNull()
                         val svgFallbackDesc = if (svgDepth > 0) {
                             listOfNotNull(
                                 svgAriaLabel,
@@ -1226,14 +1258,29 @@ object EpubStreamingParser {
                                 svgDescText.takeIf { it.isNotEmpty() },
                             ).distinctBy { it.lowercase() }.joinToString(". ")
                         } else ""
-                        extractImageBlock(
+                        val extractedImg = extractImageBlock(
                             attrs = attrs,
                             chapterDir = chapterDir,
                             blockIdx = blocks.size,
                             svgFallbackDesc = svgFallbackDesc,
                             svgDecorative = svgDepth > 0 && svgDecorative,
                             imageMaps = imageMaps,
-                        )?.let { imgBlk ->
+                        )
+                        if (activeRow != null) {
+                            if (activeRow.inCell) {
+                                activeRow.currentCellHasImage = true
+                                if (extractedImg != null && activeRow.currentCellImagePath == null) {
+                                    activeRow.currentCellImagePath = extractedImg.imageEntryPath
+                                    activeRow.currentCellImageAlt = extractedImg.text
+                                    activeRow.currentCellImageDecorative = extractedImg.isDecorativeImage
+                                }
+                            }
+                            emitPendingTableRowFragment(activeRow)
+                        } else {
+                            flushInlineText()
+                        }
+                        if (elementAnchors.isNotEmpty()) pendingAnchors.addAll(elementAnchors)
+                        extractedImg?.let { imgBlk ->
                             emitBlock(
                                 BlockType.IMAGE,
                                 imgBlk.text,
@@ -1563,6 +1610,42 @@ object EpubStreamingParser {
         val raw = fastAttr(attrs, "class")?.trim().orEmpty()
         if (raw.isEmpty()) return emptySet()
         return raw.split(Regex("\\s+")).mapNotNull { it.trim().lowercase().takeIf { c -> c.isNotEmpty() } }.toSet()
+    }
+
+    private fun isCalloutOrSidebarAttrs(attrs: String): Boolean {
+        if (attrs.isEmpty()) return false
+        val epubType = fastAttr(attrs, "epub:type").orEmpty()
+        if (hasToken(epubType, "sidebar") ||
+            hasToken(epubType, "tip") ||
+            hasToken(epubType, "notice") ||
+            hasToken(epubType, "warning") ||
+            hasToken(epubType, "callout") ||
+            hasToken(epubType, "admonition")
+        ) {
+            return true
+        }
+        val role = fastAttr(attrs, "role").orEmpty()
+        if (role.equals("note", ignoreCase = true) ||
+            role.equals("complementary", ignoreCase = true) ||
+            role.equals("doc-tip", ignoreCase = true) ||
+            role.equals("doc-notice", ignoreCase = true)
+        ) {
+            return true
+        }
+        val cls = fastAttr(attrs, "class").orEmpty()
+        return cls.split(Regex("\\s+")).any { token ->
+            token.equals("callout", ignoreCase = true) ||
+                token.equals("sidebar", ignoreCase = true) ||
+                token.equals("admonition", ignoreCase = true) ||
+                token.equals("tip", ignoreCase = true) ||
+                token.equals("warning", ignoreCase = true) ||
+                token.equals("caution", ignoreCase = true) ||
+                token.equals("important", ignoreCase = true) ||
+                token.equals("info-box", ignoreCase = true) ||
+                token.equals("note-box", ignoreCase = true) ||
+                token.startsWith("callout-", ignoreCase = true) ||
+                token.startsWith("admonition-", ignoreCase = true)
+        }
     }
 
     private fun isFootnoteContainerAttrs(attrs: String): Boolean {

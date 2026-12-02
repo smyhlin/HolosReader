@@ -580,12 +580,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val prod = Thread({
                 if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
                 try {
+                    val allowedSpokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet().apply {
+                        if (blocks.getOrNull(startIdx)?.type == com.holos.reader.epub.BlockType.FOOTNOTE) {
+                            add(startIdx)
+                        }
+                    }
                     var i = startIdx
                     var totalProducedFrames = 0L
                     var loopIterationsWithoutSpeech = 0
                     while (i < blocks.size && isCurrent(gen, sessionCancel)) {
                         val block = blocks[i]
-                        if (block.isSpeakable) {
+                        if (i in allowedSpokenIds) {
                             val blockSynthStartMs = SystemClock.elapsedRealtime()
                             if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(i)
                             val pacing = liveEmotion?.readyEmotion(block.text)
