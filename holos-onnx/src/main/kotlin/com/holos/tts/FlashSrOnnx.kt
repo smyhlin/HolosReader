@@ -5,7 +5,9 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.io.File
 import java.nio.FloatBuffer
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -40,6 +42,13 @@ class FlashSrOnnx @JvmOverloads constructor(
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private var ownedOptions: OrtSession.SessionOptions? = null
     private val session: OrtSession
+    private val scratchSlot = AtomicReference<ScratchBuffers?>(null)
+
+    private class ScratchBuffers {
+        var audio16k: FloatArray? = null
+        var padded: FloatArray? = null
+        val inputShape = LongArray(2).also { it[0] = 1L }
+    }
 
     init {
         require(modelFile.exists() && modelFile.length() > 0L) {
@@ -77,60 +86,100 @@ class FlashSrOnnx @JvmOverloads constructor(
         fun fallback(): FloatArray =
             dryReference?.takeIf { it.size == expected }?.copyOf() ?: resampleLinear(samples, inputSampleRate, OUTPUT_RATE)
         if (closed) return fallback()
-        val audio16k = when {
-            inputSampleRate > INPUT_RATE -> downsampleForModel(samples, inputSampleRate)
-            inputSampleRate < INPUT_RATE -> resampleLinear(samples, inputSampleRate, INPUT_RATE)
-            else -> samples
-        }
-        if (audio16k.size < MIN_CHUNK_SAMPLES || !hasUsableSignal(audio16k)) {
-            return fallback()
-        }
 
-        val produced = audio16k.size * RATE_MULTIPLIER
-        val enhanced = FloatArray(produced)
-        val contextOutOffset = CONTEXT_SAMPLES * RATE_MULTIPLIER
-        var paddedBuffer: FloatArray? = null
-        for (start in audio16k.indices step WINDOW_SAMPLES) {
+        val scratch = scratchSlot.getAndSet(null) ?: ScratchBuffers()
+        try {
+            val audio16k: FloatArray
+            val audio16kLen: Int
+            when {
+                inputSampleRate > INPUT_RATE -> {
+                    audio16kLen = ((samples.size.toDouble() * INPUT_RATE) / inputSampleRate).toInt().coerceAtLeast(1)
+                    val cached = scratch.audio16k
+                    audio16k = if (cached != null && cached.size >= audio16kLen) {
+                        cached
+                    } else {
+                        FloatArray(audio16kLen).also {
+                            if (audio16kLen <= MAX_SCRATCH_16K) scratch.audio16k = it
+                        }
+                    }
+                    downsampleForModelInto(samples, inputSampleRate, audio16k, audio16kLen)
+                }
+                inputSampleRate < INPUT_RATE -> {
+                    audio16kLen = ((samples.size.toDouble() * INPUT_RATE) / inputSampleRate).toInt().coerceAtLeast(1)
+                    val cached = scratch.audio16k
+                    audio16k = if (cached != null && cached.size >= audio16kLen) {
+                        cached
+                    } else {
+                        FloatArray(audio16kLen).also {
+                            if (audio16kLen <= MAX_SCRATCH_16K) scratch.audio16k = it
+                        }
+                    }
+                    resampleLinearInto(samples, inputSampleRate, INPUT_RATE, audio16k, audio16kLen)
+                }
+                else -> {
+                    audio16k = samples
+                    audio16kLen = samples.size
+                }
+            }
+            if (audio16kLen < MIN_CHUNK_SAMPLES || !hasUsableSignal(audio16k, audio16kLen)) {
+                return fallback()
+            }
+
+            val produced = audio16kLen * RATE_MULTIPLIER
+            val enhanced = FloatArray(produced)
+            val contextOutOffset = CONTEXT_SAMPLES * RATE_MULTIPLIER
+            for (start in 0 until audio16kLen step WINDOW_SAMPLES) {
+                if (isCancelled()) return FloatArray(0)
+                val end = minOf(start + WINDOW_SAMPLES, audio16kLen)
+                val left = maxOf(0, start - CONTEXT_SAMPLES)
+                val right = minOf(audio16kLen, end + CONTEXT_SAMPLES)
+                val paddedLen = end - start + 2 * CONTEXT_SAMPLES
+                val cachedPadded = scratch.padded
+                val padded = if (cachedPadded != null && cachedPadded.size == paddedLen) {
+                    cachedPadded.fill(0f)
+                    cachedPadded
+                } else {
+                    FloatArray(paddedLen).also {
+                        if (paddedLen <= MAX_SCRATCH_PADDED) scratch.padded = it
+                    }
+                }
+                audio16k.copyInto(padded, CONTEXT_SAMPLES - (start - left), left, right)
+                val copied = runOnnxInto(
+                    audio16k = padded,
+                    inputShape = scratch.inputShape,
+                    dst = enhanced,
+                    dstOffset = start * RATE_MULTIPLIER,
+                    srcOffset = contextOutOffset,
+                    copyLen = (end - start) * RATE_MULTIPLIER,
+                )
+                if (!copied) return fallback()
+            }
             if (isCancelled()) return FloatArray(0)
-            val end = minOf(start + WINDOW_SAMPLES, audio16k.size)
-            val left = maxOf(0, start - CONTEXT_SAMPLES)
-            val right = minOf(audio16k.size, end + CONTEXT_SAMPLES)
-            val paddedLen = end - start + 2 * CONTEXT_SAMPLES
-            val padded = paddedBuffer?.takeIf { it.size == paddedLen }?.also { it.fill(0f) }
-                ?: FloatArray(paddedLen).also { paddedBuffer = it }
-            audio16k.copyInto(padded, CONTEXT_SAMPLES - (start - left), left, right)
-            val copied = runOnnxInto(
-                audio16k = padded,
-                dst = enhanced,
-                dstOffset = start * RATE_MULTIPLIER,
-                srcOffset = contextOutOffset,
-                copyLen = (end - start) * RATE_MULTIPLIER,
-            )
-            if (!copied) return fallback()
+            val dry = resolveDry()
+            if (dry.size != expected) {
+                return if (dry === dryReference) dry.copyOf() else dry
+            }
+            // Keep the original speech as an anchor. The network can boost quiet
+            // regions quite differently from louder regions even after RMS matching.
+            val out = when {
+                enhanced.size == dry.size -> enhanced
+                dry !== dryReference -> dry
+                else -> FloatArray(dry.size)
+            }
+            if (!matchModelLevelAndBlend(enhanced, dry, out)) {
+                return if (dry === dryReference) dry.copyOf() else dry
+            }
+            return out
+        } finally {
+            if (!closed) {
+                scratchSlot.compareAndSet(null, scratch)
+            }
         }
-        if (isCancelled()) return FloatArray(0)
-        val dry = resolveDry()
-        if (dry.size != expected || !matchModelLevel(enhanced, dry)) {
-            return if (dry === dryReference) dry.copyOf() else dry
-        }
-        // Keep the original speech as an anchor. The network can boost quiet
-        // regions quite differently from louder regions even after RMS matching.
-        val out = when {
-            enhanced.size == dry.size -> enhanced
-            dry !== dryReference -> dry
-            else -> FloatArray(dry.size)
-        }
-        val lastEnhanced = enhanced.lastIndex
-        for (i in dry.indices) {
-            val d = dry[i]
-            val wet = enhanced[if (i <= lastEnhanced) i else lastEnhanced]
-            out[i] = d + 0.25f * (wet - d)
-        }
-        return out
     }
 
     private fun runOnnxInto(
         audio16k: FloatArray,
+        inputShape: LongArray,
         dst: FloatArray,
         dstOffset: Int,
         srcOffset: Int,
@@ -138,8 +187,9 @@ class FlashSrOnnx @JvmOverloads constructor(
     ): Boolean {
         val len = audio16k.size
         val expectedOut = len * RATE_MULTIPLIER
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(audio16k), longArrayOf(1L, len.toLong())).use { input ->
-            session.run(mapOf("audio_values" to input)).use { res ->
+        inputShape[1] = len.toLong()
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(audio16k), inputShape).use { input ->
+            session.run(Collections.singletonMap("audio_values", input)).use { res ->
                 val raw = res.get("reconstruction").orElse(null) ?: return false
                 val tensor = raw as? OnnxTensor
                 val fb = tensor?.floatBuffer
@@ -166,6 +216,7 @@ class FlashSrOnnx @JvmOverloads constructor(
         rwLock.write {
             if (closed) return
             closed = true
+            scratchSlot.set(null)
             try { session.close() } catch (_: Throwable) {}
             try { ownedOptions?.close() } catch (_: Throwable) {}
             ownedOptions = null
@@ -181,6 +232,8 @@ class FlashSrOnnx @JvmOverloads constructor(
         private const val CONTEXT_SAMPLES = 512
         private const val MIN_CHUNK_SAMPLES = 320
         private const val DOWNSAMPLE_RADIUS = 32
+        private const val MAX_SCRATCH_16K = WINDOW_SAMPLES + 2 * CONTEXT_SAMPLES
+        private const val MAX_SCRATCH_PADDED = WINDOW_SAMPLES + 2 * CONTEXT_SAMPLES
 
         private val FIR_24K_TO_16K: FloatArray = buildLowPassTaps(24_000)
         private val FIR_24K_TO_16K_HALF: FloatArray = buildHalfShiftTaps(FIR_24K_TO_16K)
@@ -208,8 +261,8 @@ class FlashSrOnnx @JvmOverloads constructor(
             return half
         }
 
-        private fun hasUsableSignal(samples: FloatArray): Boolean {
-            for (i in samples.indices) {
+        private fun hasUsableSignal(samples: FloatArray, length: Int = samples.size): Boolean {
+            for (i in 0 until length) {
                 if (abs(samples[i]) >= 0.0005f) return true
             }
             return false
@@ -239,20 +292,91 @@ class FlashSrOnnx @JvmOverloads constructor(
             return acc
         }
 
+        // Exploits even symmetry of the 65-tap windowed-sinc filter (taps[j] == taps[64 - j]).
+        private fun convolveSymmetricOddLen(input: FloatArray, base: Int, taps: FloatArray): Float {
+            var acc = input[base + DOWNSAMPLE_RADIUS] * taps[DOWNSAMPLE_RADIUS]
+            val lastTap = taps.lastIndex
+            var j = 0
+            while (j < DOWNSAMPLE_RADIUS) {
+                acc += (input[base + j] + input[base + lastTap - j]) * taps[j]
+                j++
+            }
+            return acc
+        }
+
+        // Exploits even symmetry of the 66-tap half-shift filter (halfTaps[j] == halfTaps[65 - j]).
+        private fun convolveSymmetricEvenLen(input: FloatArray, base: Int, halfTaps: FloatArray): Float {
+            var acc = 0f
+            val lastTap = halfTaps.lastIndex
+            val half = halfTaps.size ushr 1
+            var j = 0
+            while (j < half) {
+                acc += (input[base + j] + input[base + lastTap - j]) * halfTaps[j]
+                j++
+            }
+            return acc
+        }
+
         /**
          * Remove the model's DC bias and match the original speech level in-place.
          * Returns false for invalid output or an utterance without usable signal.
          */
         fun matchModelLevel(enhanced: FloatArray, reference: FloatArray): Boolean {
-            if (enhanced.isEmpty() || reference.isEmpty()) return false
+            val gain = computeMatchedGain(enhanced, reference)
+            if (gain == 0f) return false
+            for (i in enhanced.indices) enhanced[i] *= gain
+            return true
+        }
+
+        /**
+         * Fuses DC-bias removal, RMS level matching, and the 25% wet / 75% dry anchor blend
+         * into two memory passes instead of four. Returns false on non-finite or silent output.
+         */
+        fun matchModelLevelAndBlend(enhanced: FloatArray, dry: FloatArray, out: FloatArray): Boolean {
+            if (enhanced.isEmpty() || dry.isEmpty() || out.size < dry.size) return false
+            val gain = computeMatchedGain(enhanced, dry)
+            if (gain == 0f) return false
+            val lastEnhanced = enhanced.lastIndex
+            val common = minOf(dry.size, enhanced.size)
+            for (i in 0 until common) {
+                val d = dry[i]
+                out[i] = d + 0.25f * (enhanced[i] * gain - d)
+            }
+            if (common < dry.size) {
+                val tailWet = enhanced[lastEnhanced] * gain
+                for (i in common until dry.size) {
+                    val d = dry[i]
+                    out[i] = d + 0.25f * (tailWet - d)
+                }
+            }
+            return true
+        }
+
+        private fun computeMatchedGain(enhanced: FloatArray, reference: FloatArray): Float {
+            if (enhanced.isEmpty() || reference.isEmpty()) return 0f
             val alpha = exp(-2.0 * PI * 25 / OUTPUT_RATE).toFloat()
             var previousInput = enhanced[0]
             var previousOutput = 0f
             var energy = 0.0
+            var refEnergy = 0.0
             var peak = 0f
-            for (i in enhanced.indices) {
+            val common = minOf(enhanced.size, reference.size)
+            for (i in 0 until common) {
                 val current = enhanced[i]
-                if (!current.isFinite() || abs(current) > 2f) return false
+                if (!current.isFinite() || abs(current) > 2f) return 0f
+                val filtered = alpha * (previousOutput + current - previousInput)
+                enhanced[i] = filtered
+                previousInput = current
+                previousOutput = filtered
+                val absFiltered = abs(filtered)
+                if (absFiltered > peak) peak = absFiltered
+                energy += filtered.toDouble() * filtered
+                val r = reference[i].toDouble()
+                refEnergy += r * r
+            }
+            for (i in common until enhanced.size) {
+                val current = enhanced[i]
+                if (!current.isFinite() || abs(current) > 2f) return 0f
                 val filtered = alpha * (previousOutput + current - previousInput)
                 enhanced[i] = filtered
                 previousInput = current
@@ -261,17 +385,14 @@ class FlashSrOnnx @JvmOverloads constructor(
                 if (absFiltered > peak) peak = absFiltered
                 energy += filtered.toDouble() * filtered
             }
-            val rms = sqrt(energy / enhanced.size)
-            var refEnergy = 0.0
-            for (i in reference.indices) {
+            for (i in common until reference.size) {
                 val r = reference[i].toDouble()
                 refEnergy += r * r
             }
+            val rms = sqrt(energy / enhanced.size)
             val desired = sqrt(refEnergy / reference.size)
-            if (rms < 1e-5 || !desired.isFinite() || desired < 1e-5) return false
-            val gain = minOf(desired / rms, 0.98 / peak, 2.0).toFloat()
-            for (i in enhanced.indices) enhanced[i] *= gain
-            return true
+            if (rms < 1e-5 || !desired.isFinite() || desired < 1e-5) return 0f
+            return minOf(desired / rms, 0.98 / peak, 2.0).toFloat()
         }
 
         // Windowed sinc low-pass before decimation; linear interpolation alone aliases
@@ -280,36 +401,74 @@ class FlashSrOnnx @JvmOverloads constructor(
             if (input.isEmpty() || fromRate <= INPUT_RATE) return resampleLinear(input, fromRate, INPUT_RATE)
             val outLen = ((input.size.toDouble() * INPUT_RATE) / fromRate).toInt().coerceAtLeast(1)
             val out = FloatArray(outLen)
+            downsampleForModelInto(input, fromRate, out, outLen)
+            return out
+        }
+
+        internal fun downsampleForModelInto(input: FloatArray, fromRate: Int, out: FloatArray, outLen: Int) {
+            if (outLen <= 0 || input.isEmpty()) return
+            if (fromRate <= INPUT_RATE) {
+                resampleLinearInto(input, fromRate, INPUT_RATE, out, outLen)
+                return
+            }
             val lastIdx = input.lastIndex
 
             if (fromRate == 24_000) {
                 val taps = FIR_24K_TO_16K
                 val halfTaps = FIR_24K_TO_16K_HALF
                 val maxInteriorIdx0 = lastIdx - DOWNSAMPLE_RADIUS - 1
+                // Split into left boundary, branch-free symmetric interior pairs, and right boundary.
+                val firstInteriorK = (DOWNSAMPLE_RADIUS + 2) / 3
+                val firstInteriorI = minOf(outLen, firstInteriorK shl 1)
                 var i = 0
+                while (i < firstInteriorI) {
+                    val k = i ushr 1
+                    val isOdd = (i and 1) != 0
+                    val idx0 = (3 * k + if (isOdd) 1 else 0).coerceIn(0, lastIdx)
+                    out[i] = if (isOdd) {
+                        val idx1 = (idx0 + 1).coerceAtMost(lastIdx)
+                        0.5f * (convolveClamped(input, idx0, taps) + convolveClamped(input, idx1, taps))
+                    } else {
+                        convolveClamped(input, idx0, taps)
+                    }
+                    i++
+                }
+                val maxPairK = if (maxInteriorIdx0 >= 1) (maxInteriorIdx0 - 1) / 3 else -1
+                val interiorPairEndI = if (maxPairK >= firstInteriorK) {
+                    minOf(outLen and 1.inv(), (maxPairK + 1) shl 1)
+                } else {
+                    firstInteriorI
+                }
+                var base = 3 * (i ushr 1) - DOWNSAMPLE_RADIUS
+                while (i < interiorPairEndI) {
+                    out[i] = convolveSymmetricOddLen(input, base, taps)
+                    out[i + 1] = convolveSymmetricEvenLen(input, base + 1, halfTaps)
+                    base += 3
+                    i += 2
+                }
                 while (i < outLen) {
                     val k = i ushr 1
                     val isOdd = (i and 1) != 0
                     val idx0 = 3 * k + if (isOdd) 1 else 0
                     if (idx0 >= DOWNSAMPLE_RADIUS && idx0 <= maxInteriorIdx0) {
-                        val base = idx0 - DOWNSAMPLE_RADIUS
+                        val b = idx0 - DOWNSAMPLE_RADIUS
                         out[i] = if (isOdd) {
-                            convolveInterior(input, base, halfTaps)
+                            convolveSymmetricEvenLen(input, b, halfTaps)
                         } else {
-                            convolveInterior(input, base, taps)
+                            convolveSymmetricOddLen(input, b, taps)
                         }
                     } else {
                         val clampedIdx0 = idx0.coerceIn(0, lastIdx)
-                        if (isOdd) {
+                        out[i] = if (isOdd) {
                             val clampedIdx1 = (clampedIdx0 + 1).coerceAtMost(lastIdx)
-                            out[i] = 0.5f * (convolveClamped(input, clampedIdx0, taps) + convolveClamped(input, clampedIdx1, taps))
+                            0.5f * (convolveClamped(input, clampedIdx0, taps) + convolveClamped(input, clampedIdx1, taps))
                         } else {
-                            out[i] = convolveClamped(input, clampedIdx0, taps)
+                            convolveClamped(input, clampedIdx0, taps)
                         }
                     }
                     i++
                 }
-                return out
+                return
             }
 
             val taps = firTapCache.computeIfAbsent(fromRate, ::buildLowPassTaps)
@@ -336,15 +495,35 @@ class FlashSrOnnx @JvmOverloads constructor(
                     out[i] = v0 * (1f - frac) + v1 * frac
                 }
             }
-            return out
         }
 
         fun resampleLinear(input: FloatArray, fromRate: Int, toRate: Int): FloatArray {
             if (input.isEmpty() || fromRate <= 0 || toRate <= 0) return FloatArray(0)
             if (fromRate == toRate) return input.copyOf()
-            if (toRate == fromRate * 2) {
+            val outLen = if (toRate == fromRate * 2) {
+                input.size * 2
+            } else {
+                ((input.size.toDouble() * toRate) / fromRate).toInt().coerceAtLeast(1)
+            }
+            val out = FloatArray(outLen)
+            resampleLinearInto(input, fromRate, toRate, out, outLen)
+            return out
+        }
+
+        fun resampleLinearInto(
+            input: FloatArray,
+            fromRate: Int,
+            toRate: Int,
+            out: FloatArray,
+            outLen: Int = out.size,
+        ) {
+            if (input.isEmpty() || fromRate <= 0 || toRate <= 0 || outLen <= 0) return
+            if (fromRate == toRate) {
+                input.copyInto(out, 0, 0, minOf(input.size, outLen))
+                return
+            }
+            if (toRate == fromRate * 2 && outLen == input.size * 2) {
                 val n = input.size
-                val out = FloatArray(n * 2)
                 val lastIdx = n - 1
                 var j = 0
                 for (k in 0 until lastIdx) {
@@ -356,11 +535,9 @@ class FlashSrOnnx @JvmOverloads constructor(
                 val last = input[lastIdx]
                 out[j] = last
                 out[j + 1] = last
-                return out
+                return
             }
             val ratio = fromRate.toDouble() / toRate.toDouble()
-            val outLen = ((input.size.toDouble() * toRate) / fromRate).toInt().coerceAtLeast(1)
-            val out = FloatArray(outLen)
             val lastIdx = input.size - 1
             for (i in 0 until outLen) {
                 val srcPos = i * ratio
@@ -369,7 +546,6 @@ class FlashSrOnnx @JvmOverloads constructor(
                 val frac = (srcPos - idx0).toFloat()
                 out[i] = input[idx0] * (1f - frac) + input[idx1] * frac
             }
-            return out
         }
     }
 }

@@ -22,7 +22,11 @@ internal class FlashSrPcmStream(
     private val contextFrames = inputRate * 32 / 1000
     private val pending = FloatArray(windowFrames + contextFrames)
     private var pendingFrames = 0
-    private var previousContext = FloatArray(0)
+    private val previousContext = FloatArray(contextFrames)
+    private var previousContextFrames = 0
+    private val fullExtendedFrames = windowFrames + 2 * contextFrames
+    private var fullExtendedScratch: FloatArray? = null
+    private var fullDryScratch: FloatArray? = null
 
     init {
         require(outputRate % inputRate == 0)
@@ -37,7 +41,8 @@ internal class FlashSrPcmStream(
             read += count
             if (pendingFrames == pending.size) {
                 emit(windowFrames, final = false)
-                previousContext = pending.copyOfRange(windowFrames - contextFrames, windowFrames)
+                pending.copyInto(previousContext, 0, windowFrames - contextFrames, windowFrames)
+                previousContextFrames = contextFrames
                 pending.copyInto(pending, 0, windowFrames, pendingFrames)
                 pendingFrames -= windowFrames
             }
@@ -47,15 +52,38 @@ internal class FlashSrPcmStream(
     fun finish() {
         if (pendingFrames > 0 && !isCancelled()) emit(pendingFrames, final = true)
         pendingFrames = 0
+        previousContextFrames = 0
     }
 
     private fun emit(windowSize: Int, final: Boolean) {
-        val contextSize = previousContext.size
-        val extended = FloatArray(contextSize + pendingFrames)
-        previousContext.copyInto(extended)
-        pending.copyInto(extended, contextSize, endIndex = pendingFrames)
+        val contextSize = previousContextFrames
+        val extendedLen = contextSize + pendingFrames
+        val reuseFullScratch = !final && extendedLen == fullExtendedFrames
+        val extended = when {
+            contextSize == 0 && pendingFrames == pending.size -> pending
+            reuseFullScratch -> {
+                val buf = fullExtendedScratch ?: FloatArray(fullExtendedFrames).also { fullExtendedScratch = it }
+                previousContext.copyInto(buf, 0, 0, contextSize)
+                pending.copyInto(buf, contextSize, endIndex = pendingFrames)
+                buf
+            }
+            else -> {
+                val buf = FloatArray(extendedLen)
+                if (contextSize > 0) {
+                    previousContext.copyInto(buf, 0, 0, contextSize)
+                }
+                pending.copyInto(buf, contextSize, endIndex = pendingFrames)
+                buf
+            }
+        }
 
-        val dry = FlashSrOnnx.resampleLinear(extended, inputRate, outputRate)
+        val dry = if (reuseFullScratch) {
+            val buf = fullDryScratch ?: FloatArray(fullExtendedFrames * rateRatio).also { fullDryScratch = it }
+            FlashSrOnnx.resampleLinearInto(extended, inputRate, outputRate, buf, buf.size)
+            buf
+        } else {
+            FlashSrOnnx.resampleLinear(extended, inputRate, outputRate)
+        }
         val offset = contextSize * rateRatio
         val outLen = windowSize * rateRatio
         val wet = try {
