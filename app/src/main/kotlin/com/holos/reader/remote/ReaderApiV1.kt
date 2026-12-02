@@ -157,6 +157,8 @@ internal class ReaderApiV1(
 ) {
     companion object {
         internal const val MAX_OPUS_POST_START_RETRIES = 1
+        internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
+        private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
     init {
         require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
@@ -176,10 +178,10 @@ internal class ReaderApiV1(
 
     fun discover(cancel: ReaderRequestCancellation = ReaderRequestCancellation()): ReaderCapabilities =
         request("/v1/capabilities", "application/json", null, cancel) { connection, input ->
-            if (connection.contentLengthLong > 128 * 1024 || !connection.hasMime("application/json")) {
+            if (connection.contentLengthLong > MAX_CAPABILITIES_BYTES || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
-            readCapabilities(input.readLimited(128 * 1024))
+            readCapabilities(input.readLimited(MAX_CAPABILITIES_BYTES))
         }
 
     fun streamBlock(
@@ -1250,7 +1252,7 @@ internal class ReaderApiV1(
     private fun readCapabilities(bytes: ByteArray): ReaderCapabilities {
         try {
             val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            val data = BoundedJson(utf8.decode(ByteBuffer.wrap(bytes)).toString()).read()
+            val data = BoundedJson(utf8.decode(ByteBuffer.wrap(bytes)).toString(), maxValues = MAX_CAPABILITIES_JSON_VALUES).read()
             require(data.int("apiVersion", 1..1) == 1)
             val offline = if (data["offline"] == null) {
                 require(data.containsKey("offline"))

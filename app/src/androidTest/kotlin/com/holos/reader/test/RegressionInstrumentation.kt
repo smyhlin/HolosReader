@@ -36,6 +36,7 @@ import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.VoiceParityServerModeInstrumentedTest
 import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
@@ -64,6 +65,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalOpusOrigin: String? = null
     private var externalNarrationControlsOrigin: String? = null
     private var externalNarrationControlsToken: String? = null
+    private var g09VoiceParityOrigin: String? = null
+    private var g09VoiceParityToken: String? = null
     private var externalOpusToken: String? = null
     private var testFilter: String? = null
     private var unsupportedClassArg: String? = null
@@ -116,6 +119,8 @@ class RegressionInstrumentation : Instrumentation() {
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
+        g09VoiceParityOrigin = arguments?.getString("g09VoiceParityOrigin")?.takeIf { it.isNotBlank() }
+        g09VoiceParityToken = arguments?.getString("g09VoiceParityToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
         externalDictionaryOrigin = arguments?.getString("externalDictionaryOrigin")?.takeIf { it.isNotBlank() }
         externalDictionaryToken = arguments?.getString("externalDictionaryToken")?.takeIf { it.isNotBlank() }
@@ -543,6 +548,10 @@ class RegressionInstrumentation : Instrumentation() {
         }) else if (externalNarrationControlsOrigin != null) listOf(Case(ReaderNarrationControlsInstrumentedTest::class.java.name, "verifiesLiveAndSaveWithRealServer") {
             withTemporaryFixtureTrust {
                 ReaderNarrationControlsInstrumentedTest.verifiesLiveAndSaveWithRealServer(targetContext, checkNotNull(externalNarrationControlsOrigin), externalNarrationControlsToken)
+            }
+        }) else if (g09VoiceParityOrigin != null) listOf(Case(VoiceParityServerModeInstrumentedTest::class.java.name, "verify") {
+            withTemporaryFixtureTrust {
+                VoiceParityServerModeInstrumentedTest.verify(this, checkNotNull(g09VoiceParityOrigin), g09VoiceParityToken)
             }
         }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {

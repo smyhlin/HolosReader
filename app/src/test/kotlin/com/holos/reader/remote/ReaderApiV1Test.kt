@@ -123,6 +123,42 @@ class ReaderApiV1Test {
     }
 
     @Test
+    fun acceptsFullCatalogMixedCapabilitiesOver128KiBAndRejectsOverLimit() {
+        val voiceIds = (listOf("holos-uk", "holos-uk-haska") +
+            (1..25).map { "holos-uk-speaker$it" } +
+            (1..5).map { "supertonic-3-f$it" } +
+            (1..5).map { "supertonic-3-m$it" })
+        fun voiceEntry(id: String, sampleRate: Int, suffix: String): String {
+            val model = if (id.startsWith("supertonic-")) "supertonic-3" else "holos-tts"
+            val gran = if (id.startsWith("supertonic-")) "block" else "sentence"
+            return """{"voice":"$id","model":"$model","recipe":"$id-$suffix","backend":"ort-cpu","sampleRate":$sampleRate,"channels":1,"format":"pcm_s16le","textModes":["reader-prepared-v1"],"audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","bitrateBps":32000,"channels":1,"frameDurationMs":20,"inputSampleRate":$sampleRate,"outputSampleRate":48000},"timing":{"version":1,"granularity":"$gran","coordinateSpace":"decoded_presentation_frames","textUnits":"utf16_original","wireFormat":"framed-v1"},"narrationControls":{"version":1,"optIn":true,"source":"explicit_authored","representation":"structured_json","precedence":"explicit_over_automatic","distinctFromAutomaticEmotion":true,"recipe":"narration-controls-v1","operation":"live","supported":["rate","breakMs"],"bounds":{"rate":{"min":0.5,"max":2.0,"effectiveSpeedMin":0.5,"effectiveSpeedMax":2.5,"mode":"relative_multiplier"},"breakMs":{"min":0,"max":2000,"position":"after"}}}}"""
+        }
+        val prepLive = voiceIds.joinToString(",") { v ->
+            voiceEntry(v, if (v.startsWith("supertonic-")) 44100 else 24000, "prep-live")
+        }
+        val prepOff = voiceIds.joinToString(",") { v ->
+            voiceEntry(v, if (v.startsWith("supertonic-")) 44100 else 24000, "prep-off")
+        }
+        val mixedLive = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "mixed-live") }
+        val mixedOff = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "mixed-off") }
+        val flashLive = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "flash-live") }
+        val flashOff = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "flash-off") }
+        val fullBody = """{"apiVersion":1,"maxTextCodePoints":1000,"live":${voiceEntry("holos-uk", 24000, "prep-live")},"offline":{"voice":"holos-uk","model":"holos-tts","recipe":"holos-uk-prep-off","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["reader-prepared-v1"],"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16},"preparedVoiceCatalog":{"version":1,"offlineRecipe":"prep-cat-r1","live":[$prepLive],"offline":[$prepOff]},"mixedVoiceCatalog":{"version":1,"offlineRecipe":"mixed-cat-r1","live":[$mixedLive],"offline":[$mixedOff]},"mixedFlashVoiceCatalog":{"version":1,"offlineRecipe":"flash-cat-r1","live":[$flashLive],"offline":[$flashOff]}}"""
+        assertTrue("Expected realistic full-catalog payload > 128 KiB, got ${fullBody.length}", fullBody.length > 128 * 1024)
+        val caps = ReaderApiV1(origin, "fixture-token") { Reply(200, fullBody) }.discover()
+        assertEquals(37, caps.adaptive?.live?.size)
+        assertEquals(37, caps.mixedVoices?.live?.size)
+        assertEquals(37, caps.mixedFlashVoices?.live?.size)
+
+        val oversized = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") {
+                Reply(200, " ".repeat(ReaderApiV1.MAX_CAPABILITIES_BYTES + 1))
+            }.discover()
+        }
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, oversized.problem)
+    }
+
+    @Test
     fun offlineCapabilitiesRetainSeparateRecipeAndExactLimits() {
         val offline = live.dropLast(1).replace("holos-fp32-speaker84-r1", "offline-recipe") +
             ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
