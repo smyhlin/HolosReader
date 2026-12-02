@@ -464,6 +464,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var topOverlayBar: LinearLayout
     private lateinit var topBookmarkBtn: ImageView
     private lateinit var subtleHeaderTv: TextView
+    private lateinit var typographyNoticeTv: TextView
+    private var currentChapterWritingMode = com.holos.reader.epub.WritingModeHint.HORIZONTAL_TB
+    private var currentCssDiagnostics = com.holos.reader.epub.CssStyleDiagnostics()
+    private var currentTypographyNotice: com.holos.reader.epub.ReaderTypographyNotice.Notice? = null
+    private var typographyNoticeDismissedForBook: Boolean = false
     private lateinit var blocksListView: ListView
     private lateinit var blocksAdapter: BlocksAdapter
     private lateinit var readingRulerOverlay: ReadingRulerOverlayView
@@ -975,8 +980,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(footerCounterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
+        typographyNoticeTv = TextView(this).apply {
+            tag = "reader_typography_notice"
+            textSize = 12f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(d(12), d(6), d(12), d(6))
+            visibility = View.GONE
+            isFocusable = true
+            setOnClickListener {
+                typographyNoticeDismissedForBook = true
+                visibility = View.GONE
+            }
+        }
         readerCanvas.addView(topOverlayBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         readerCanvas.addView(subtleHeaderTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        readerCanvas.addView(typographyNoticeTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(d(12), d(2), d(12), d(4))
+        })
         chapterProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -1453,6 +1474,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         topOverlayBar.setBackgroundColor(p.canvasBg)
         bottomIconBar.setBackgroundColor(p.canvasBg)
         subtleHeaderTv.setTextColor(p.secondaryText)
+        if (::typographyNoticeTv.isInitialized) {
+            typographyNoticeTv.setTextColor(p.secondaryText)
+            typographyNoticeTv.background = UiTheme.rounded(p.cardBg, d(10).toFloat(), p.accentBlue, d(1))
+            refreshTypographyNoticeUi()
+        }
         fullscreenStatusTv.setTextColor(p.secondaryText)
         footerCounterTv.setTextColor(p.secondaryText)
         followAudioChip.setTextColor(p.primaryText)
@@ -1756,7 +1782,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentChapterWritingMode = parsedChapter.writingMode
+                currentCssDiagnostics = parsedChapter.cssDiagnostics
                 currentAnchorToBlock = anchorMap
+                refreshTypographyNoticeUi()
                 currentAnchorRanges = parsedChapter.anchorRanges
                 currentChapterOverlay = loadedOverlay
                 currentChapterAnchors = anchorMap
@@ -2353,6 +2382,31 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun currentBlocksForTest(): List<ReaderBlock> = currentBlocks
     internal fun isRtlForTest(): Boolean = isReaderContentRtl()
+    internal fun currentWritingModeForTest(): com.holos.reader.epub.WritingModeHint = currentChapterWritingMode
+    internal fun currentCssDiagnosticsForTest(): com.holos.reader.epub.CssStyleDiagnostics = currentCssDiagnostics
+    internal fun currentTypographyNoticeForTest(): com.holos.reader.epub.ReaderTypographyNotice.Notice? = currentTypographyNotice
+
+    private fun refreshTypographyNoticeUi() {
+        val en = AppStrings.isEnglish(this)
+        val notice = com.holos.reader.epub.ReaderTypographyNotice.build(
+            writingMode = currentChapterWritingMode,
+            diagnostics = currentCssDiagnostics,
+            embeddedFontFallbackUsed = epubSession?.embeddedFontFallbackUsed == true && !prefs.overrideBookFont,
+            respectPublisherStyles = prefs.respectPublisherStyles,
+            en = en,
+        )
+        currentTypographyNotice = notice
+        if (!::typographyNoticeTv.isInitialized) return
+        if (notice == null || typographyNoticeDismissedForBook) {
+            typographyNoticeTv.visibility = View.GONE
+            typographyNoticeTv.text = ""
+        } else {
+            typographyNoticeTv.text = notice.summary
+            val dismissHint = if (en) "Tap to dismiss" else "Торкніться, щоб сховати"
+            typographyNoticeTv.contentDescription = "${notice.summary}. $dismissHint"
+            typographyNoticeTv.visibility = View.VISIBLE
+        }
+    }
     internal fun capturePaginationDiagnosticSnapshot(): PaginatedDiagnosticSnapshot =
         paginatedController.diagnosticSnapshot()
     internal fun setLayoutModeForTest(mode: ReaderLayoutMode) {
@@ -2373,6 +2427,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun isReaderContentRtl(): Boolean {
         if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+            return true
+        }
+        val opfDir = epubSession?.resolvePageProgressionDirection()
+        if (opfDir == com.holos.reader.epub.TextDirectionHint.RTL) {
+            return true
+        }
+        if (currentChapterWritingMode == com.holos.reader.epub.WritingModeHint.VERTICAL_RL) {
             return true
         }
         val sample = currentBlocks.take(12)
@@ -2914,6 +2975,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (e <= s) continue
             ssb.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             ssb.setSpan(ForegroundColorSpan(p.accentBlue), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val blockLangTag = block.lang?.trim()?.takeIf { it.isNotEmpty() }
+        if (blockLangTag != null && ssb.isNotEmpty()) {
+            ssb.setSpan(
+                android.text.style.LocaleSpan(java.util.Locale.forLanguageTag(blockLangTag)),
+                0,
+                ssb.length,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
         }
         for (ls in block.langSpans) {
             val langTag = ls.lang?.trim()?.takeIf { it.isNotEmpty() } ?: continue
@@ -3824,6 +3894,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 tv.clearWordHighlight()
             }
             tv.setTextColor(if (block.type == BlockType.CAPTION || block.type == BlockType.FOOTNOTE) p.secondaryText else p.primaryText)
+            tv.textLocale = block.lang?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { java.util.Locale.forLanguageTag(it) }
+                ?: java.util.Locale.getDefault()
             tv.textDirection = when (block.dir) {
                 com.holos.reader.epub.TextDirectionHint.RTL -> View.TEXT_DIRECTION_RTL
                 com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
@@ -3866,7 +3939,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     tv.setPaddingRelative(d(4) + cssStartPad, d(10), d(4) + cssEndPad, d(6))
                 }
                 BlockType.BLOCKQUOTE -> {
-                    tv.textSize = fontSize - 1f
+                    val bqSize = typo.fontSizeEm?.let { (fontSize * it).coerceIn(11f, 44f) } ?: (fontSize - 1f)
+                    tv.textSize = bqSize
                     tv.setTypeface(tf, Typeface.ITALIC)
                     tv.setPaddingRelative(d(20) + cssStartPad, d(6), d(8) + cssEndPad, d(6))
                 }
@@ -3887,7 +3961,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     tv.setPaddingRelative(d(8) + cssStartPad, d(4), d(8) + cssEndPad, d(8))
                 }
                 else -> {
-                    tv.textSize = fontSize
+                    val bodySize = typo.fontSizeEm?.let { (fontSize * it).coerceIn(11f, 44f) } ?: fontSize
+                    tv.textSize = bodySize
                     val baseTf = if (typo.isMonospace) Typeface.MONOSPACE else tf
                     val styleBits = when {
                         typo.isBold && typo.isItalic -> Typeface.BOLD_ITALIC

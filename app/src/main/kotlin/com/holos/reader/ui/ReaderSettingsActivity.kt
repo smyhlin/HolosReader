@@ -435,6 +435,15 @@ class ReaderSettingsActivity : Activity() {
                 initial = prefs.overrideBookFont,
                 onChanged = { prefs.overrideBookFont = it; refreshPreview() },
             ),
+            toggleRow(
+                label = tr("Стилі видавця (EPUB CSS)", "Respect Publisher Styles"),
+                subtitle = tr(
+                    "Вимкнено: ваші поля, відступи, інтервал і вирівнювання перевизначають CSS книги",
+                    "Off: user margins, indents, line height, and alignment override book CSS",
+                ),
+                initial = prefs.respectPublisherStyles,
+                onChanged = { prefs.respectPublisherStyles = it; refreshPreview() },
+            ),
         )))
 
         host.addView(sectionLabel(tr("Розмір і насиченість", "Size & Weight")))
