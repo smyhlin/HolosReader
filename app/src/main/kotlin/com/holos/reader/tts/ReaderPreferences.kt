@@ -564,6 +564,36 @@ class ReaderPreferences internal constructor(
         get() = prefs.getBoolean("reading_stats_hide_goal_notifications", false)
         set(v) = prefs.edit().putBoolean("reading_stats_hide_goal_notifications", v).apply()
 
+    // --- Offline Dictionary & Optional Server Lookup (#194, S#28) ---
+    var dictionarySourceLang: String
+        get() = prefs.getString("dictionary_source_lang", "auto") ?: "auto"
+        set(v) = prefs.edit().putString("dictionary_source_lang", v.ifBlank { "auto" }).apply()
+
+    var dictionaryTargetLang: String
+        get() = prefs.getString("dictionary_target_lang", "en") ?: "en"
+        set(v) = prefs.edit().putString("dictionary_target_lang", v.ifBlank { "en" }).apply()
+
+    var dictionaryPreferBilingual: Boolean
+        get() = prefs.getBoolean("dictionary_prefer_bilingual", true)
+        set(v) = prefs.edit().putBoolean("dictionary_prefer_bilingual", v).apply()
+
+    // Strictly opt-in and independent from narration server consent
+    var dictionaryServerLookupEnabled: Boolean
+        get() = prefs.getBoolean("dictionary_server_lookup_enabled", false)
+        set(v) = prefs.edit().putBoolean("dictionary_server_lookup_enabled", v).apply()
+
+    var dictionaryServerOrigin: String
+        get() = prefs.getString("dictionary_server_origin", "") ?: ""
+        set(v) = prefs.edit().putString("dictionary_server_origin", v.trim()).apply()
+
+    var dictionaryServerToken: String
+        get() = prefs.getString("dictionary_server_token", "") ?: ""
+        set(v) = prefs.edit().putString("dictionary_server_token", v.trim()).apply()
+
+    var dictionaryServerAllowExternal: Boolean
+        get() = prefs.getBoolean("dictionary_server_allow_external", false)
+        set(v) = prefs.edit().putBoolean("dictionary_server_allow_external", v).apply()
+
     var openLastBookOnStart: Boolean
         get() = prefs.getBoolean("open_last", false)
         set(v) = prefs.edit().putBoolean("open_last", v).apply()

@@ -38,6 +38,7 @@ import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
+import com.holos.reader.ui.DictionaryGlossaryInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -198,7 +199,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { LocalAudiobookInstrumentedTests.exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume(this) } + Case(
             LocalAudiobookInstrumentedTests::class.java.name,
             "syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap",
-        ) { LocalAudiobookInstrumentedTests.syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap(this) }
+        ) { LocalAudiobookInstrumentedTests.syntheticAuthoredM4bLongFileMissingChaptersMp3AndW3cManifestGap(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition",
+        ) { DictionaryGlossaryInstrumentedTests.offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerAwareGlossaryDualAliasEditionsAndRollback",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) }
         val ordinaryCases = localCases + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
