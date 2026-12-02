@@ -819,9 +819,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         autoScrollHandler.removeCallbacksAndMessages(null)
         pageMapHandler.removeCallbacks(rebuildPageMap)
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        var ownedAudioService = false
         if (::mediaOverlayController.isInitialized) {
             mediaOverlayController.close()
             if (ReaderAudioService.activeController === mediaOverlayController) {
+                ownedAudioService = true
                 ReaderAudioService.activeController = null
                 ReaderAudioService.onSkipNextAction = null
                 ReaderAudioService.onSkipPrevAction = null
@@ -831,6 +833,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (::controller.isInitialized) {
             controller.close()
             if (ReaderAudioService.activeController === controller) {
+                ownedAudioService = true
                 ReaderAudioService.activeController = null
                 ReaderAudioService.onSkipNextAction = null
                 ReaderAudioService.onSkipPrevAction = null
@@ -840,7 +843,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         activeNarrationExportCancel?.set(true)
         if (::audioSheet.isInitialized) audioSheet.destroy()
         if (::tocSheet.isInitialized) tocSheet.destroy()
-        ReaderAudioService.stop(this)
+        if (ownedAudioService) {
+            ReaderAudioService.stop(this)
+        }
         epubSession?.close()
         bgExecutor.shutdownNow()
         super.onDestroy()
@@ -2044,7 +2049,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         speed = mediaOverlayController.playbackSpeed,
                     )
                 } else if (!controller.isPlaying) {
-                    ReaderAudioService.stop(this@ReaderActivity)
+                    ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                 }
             }
         }
@@ -2142,7 +2147,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (nextLinear != null) {
                     loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true)
                 } else {
-                    ReaderAudioService.stop(this@ReaderActivity)
+                    ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                     miniPlayBtn.setImageResource(R.drawable.ic_play)
                 }
             }
@@ -2491,7 +2496,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     speed = prefs.speechSpeed,
                 )
             } else if (!isPlaying) {
-                ReaderAudioService.stop(this)
+                ReaderAudioService.stopIfOwner(this, controller)
             }
         }
     }
