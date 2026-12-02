@@ -740,6 +740,90 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /**
+     * Replaces an existing serial chapter EPUB in-place only after explicit user confirmation,
+     * preserving book ID, annotations, and manual bookmarks while updating title/content hashes.
+     */
+    internal fun replaceReviewedArticle(
+        bookId: String,
+        article: WebArticle,
+        title: String,
+        selected: List<WebArticle.Block>,
+    ): BookRecord {
+        require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
+        val markup = buildString {
+            var listTag: String? = null
+            for (block in selected) {
+                checkImportCancelled()
+                val next = when (block.kind) {
+                    WebArticle.Kind.ORDERED_ITEM -> "ol"
+                    WebArticle.Kind.UNORDERED_ITEM -> "ul"
+                    else -> null
+                }
+                if (listTag != next) {
+                    listTag?.let { append("</").append(it).append('>') }
+                    next?.let { append('<').append(it).append('>') }
+                    listTag = next
+                }
+                val tag = block.kind.tag
+                append('<').append(tag).append('>').append(xmlText(block.text)).append("</").append(tag).append('>')
+            }
+            listTag?.let { append("</").append(it).append('>') }
+        }
+        val contentDigest = MessageDigest.getInstance("SHA-256").digest(markup.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        val staged = File.createTempFile("serial-replace-", ".part", booksDir)
+        try {
+            writeSingleChapterEpub(
+                staged, title, markup, article.source.host, article.language,
+                article.source.toASCIIString(),
+            )
+            val fileSha256 = computeFileSha256(staged)
+            return synchronized(importIndexLock) {
+                val existing = getBook(bookId)
+                    ?: return@synchronized importReviewedArticle(article, title, selected).first
+                val dest = getBookFile(existing)
+                val backup = File(booksDir, "${existing.fileName}.bak")
+                if (dest.isFile) dest.copyTo(backup, overwrite = true)
+                val db = writableDatabase
+                db.beginTransaction()
+                var replaced = false
+                try {
+                    checkImportCancelled()
+                    check(staged.renameTo(dest)) { "Unable to replace chapter EPUB file" }
+                    replaced = true
+                    db.update(
+                        "books",
+                        ContentValues().apply {
+                            put("title", title)
+                            put("content_sha256", fileSha256)
+                            put("web_content_sha256", contentDigest)
+                        },
+                        "id=?",
+                        arrayOf(bookId),
+                    )
+                    db.update(
+                        "toc",
+                        ContentValues().apply { put("title", title) },
+                        "book_id=? AND ord=0",
+                        arrayOf(bookId),
+                    )
+                    db.setTransactionSuccessful()
+                } finally {
+                    try {
+                        db.endTransaction()
+                    } finally {
+                        if (replaced && backup.isFile) backup.delete()
+                        if (!replaced && backup.isFile) backup.renameTo(dest)
+                    }
+                }
+                getBook(bookId) ?: existing
+            }
+        } finally {
+            staged.delete()
+        }
+    }
+
     private fun findAllBySha256(sha256: String): List<BookRecord> {
         val out = ArrayList<BookRecord>()
         readableDatabase.rawQuery(
