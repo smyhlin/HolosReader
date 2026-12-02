@@ -197,10 +197,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
-        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false)         } + Case(
             RtfImportInstrumentedTests::class.java.name,
             "rtfImportPreviewCancelSearchRotateAndReopen",
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfCancellationIntegrityControlMatrix",
+        ) { RtfImportInstrumentedTests.rtfCancellationIntegrityControlMatrix(this) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
         ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
