@@ -1,5 +1,9 @@
 package com.holos.reader.ui
 
+import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.ReaderAccessibilitySemantics
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.epub.TableCellMetadata
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -125,6 +129,118 @@ class ChapterSwipePolicyTest {
         assertEquals(
             ChapterSwipeOutcome.Navigate(0, ChapterSwipeDirection.PREVIOUS),
             ChapterSwipePolicy.resolveTargetChapter(ChapterSwipeDirection.PREVIOUS, previousLinearIndex = 0, nextLinearIndex = 2),
+        )
+    }
+
+    @Test
+    fun scaled200ThreeColumnTableYieldsHorizontalSwipeWhileProseRowCommitsNext() {
+        // Exact 3-column table from richChapterHtml (HolosReader #313) on a 1080px @ 420dpi (~411dp) portrait viewport.
+        val portraitWidthPx = 1080
+        val density = 2.625f
+        val portraitWidthDp = portraitWidthPx / density // 411.4dp
+        val minEdgeInsetPx = ChapterSwipePolicy.DEFAULT_EDGE_EXCLUSION_DP * density
+        val touchSlopPx = 8f * density
+        val startX = portraitWidthPx * 0.78f
+        val dragDx = portraitWidthPx * (0.22f - 0.78f) // right-to-left swipe for NEXT
+
+        val blocks = listOf(
+            ReaderBlock(index = 0, type = BlockType.PARAGRAPH, text = "Intro prose paragraph."),
+            ReaderBlock(
+                index = 1,
+                type = BlockType.TABLE_ROW,
+                text = "Metric | Portrait | Landscape",
+                isTableHeader = true,
+                tableRowIndex = 0,
+                tableRowCount = 2,
+                tableColumnCount = 3,
+                tableCells = listOf(
+                    TableCellMetadata(text = "Metric", isHeader = true, rowIndex = 0, colIndex = 0),
+                    TableCellMetadata(text = "Portrait", isHeader = true, rowIndex = 0, colIndex = 1),
+                    TableCellMetadata(text = "Landscape", isHeader = true, rowIndex = 0, colIndex = 2),
+                ),
+            ),
+            ReaderBlock(
+                index = 2,
+                type = BlockType.TABLE_ROW,
+                text = "Swipe | Verified | Verified",
+                isTableHeader = false,
+                tableRowIndex = 1,
+                tableRowCount = 2,
+                tableColumnCount = 3,
+                tableCells = listOf(
+                    TableCellMetadata(text = "Swipe", isHeader = false, rowIndex = 1, colIndex = 0),
+                    TableCellMetadata(text = "Verified", isHeader = false, rowIndex = 1, colIndex = 1),
+                    TableCellMetadata(text = "Verified", isHeader = false, rowIndex = 1, colIndex = 2),
+                ),
+            ),
+            ReaderBlock(index = 3, type = BlockType.PARAGRAPH, text = "Body prose paragraph below table."),
+        )
+
+        val widthsAt200 = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(
+            blocks = blocks,
+            tableRowPosition = 1,
+            fontSizeSp = 18f,
+            fontScale = 2.0f,
+        )
+        val widthsAt100 = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(
+            blocks = blocks,
+            tableRowPosition = 1,
+            fontSizeSp = 18f,
+            fontScale = 1.0f,
+        )
+
+        assertEquals(3, widthsAt200.size)
+        val totalTableWidth200Dp = widthsAt200.sum()
+        val totalTableWidth100Dp = widthsAt100.sum()
+        assertTrue(
+            "Expected 200%-scaled 3-column table ($totalTableWidth200Dp dp) to exceed 411dp portrait viewport",
+            totalTableWidth200Dp >= 540 && totalTableWidth200Dp > portraitWidthDp,
+        )
+        assertTrue(
+            "Expected 100%-scaled 3-column table ($totalTableWidth100Dp dp) to fit within 411dp portrait viewport",
+            totalTableWidth100Dp < portraitWidthDp,
+        )
+
+        val tableCanScrollHorizontallyAt200 = totalTableWidth200Dp > portraitWidthDp
+        assertTrue(tableCanScrollHorizontallyAt200)
+
+        // Swiping over the 200%-scaled wide table must yield to the child HorizontalScrollView.
+        assertFalse(
+            ChapterSwipePolicy.shouldBeginHorizontalDrag(
+                enabled = true,
+                startX = startX,
+                viewportWidth = portraitWidthPx,
+                dx = dragDx,
+                dy = 0f,
+                touchSlopPx = touchSlopPx,
+                minEdgeInsetPx = minEdgeInsetPx,
+                childCanScrollHorizontally = tableCanScrollHorizontallyAt200,
+            ),
+        )
+
+        // Swiping over a non-horizontally-scrollable prose row begins the drag and commits NEXT.
+        assertTrue(
+            ChapterSwipePolicy.shouldBeginHorizontalDrag(
+                enabled = true,
+                startX = startX,
+                viewportWidth = portraitWidthPx,
+                dx = dragDx,
+                dy = 0f,
+                touchSlopPx = touchSlopPx,
+                minEdgeInsetPx = minEdgeInsetPx,
+                childCanScrollHorizontally = false,
+            ),
+        )
+        assertEquals(
+            ChapterSwipeDirection.NEXT,
+            ChapterSwipePolicy.resolveCommittedDirection(
+                dx = dragDx,
+                dy = 0f,
+                velocityXPxPerSec = 0f,
+                viewportWidth = portraitWidthPx,
+                density = density,
+                isRtl = false,
+            ),
         )
     }
 }
