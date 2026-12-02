@@ -1,4 +1,33 @@
 import java.io.File
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
+abstract class SyncLicensesToAssetsTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceLicensesDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputAssetsDir: DirectoryProperty
+
+    @get:Inject
+    abstract val fs: FileSystemOperations
+
+    @TaskAction
+    fun sync() {
+        fs.sync {
+            from(sourceLicensesDir)
+            into(outputAssetsDir.dir("licenses"))
+        }
+    }
+}
 
 plugins {
     id("com.android.application")
@@ -91,6 +120,19 @@ android {
     lint {
         abortOnError = true
         checkReleaseBuilds = false
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskName = "sync${variant.name.replaceFirstChar { it.uppercase() }}LicenseAssets"
+        val syncTask = tasks.register<SyncLicensesToAssetsTask>(taskName) {
+            sourceLicensesDir.set(rootProject.layout.projectDirectory.dir("licenses"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            syncTask,
+            SyncLicensesToAssetsTask::outputAssetsDir,
+        )
     }
 }
 

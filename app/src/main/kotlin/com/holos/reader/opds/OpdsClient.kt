@@ -4,19 +4,40 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.HttpURLConnection
 import java.net.URI
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 
-internal class OpdsHttpException(val status: Int) : IOException("Catalog HTTP status $status")
+internal class OpdsHttpException(
+    val status: Int,
+    val authDocument: OpdsAuthDocument? = null,
+    val retryAfterMillis: Long? = null,
+) : IOException("Catalog HTTP status $status")
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
+
+internal fun parseRetryAfterMillis(header: String?, nowMillis: Long = System.currentTimeMillis()): Long? {
+    val trimmed = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val seconds = trimmed.toLongOrNull()
+    if (seconds != null) {
+        return (seconds.coerceAtLeast(0L) * 1_000L).coerceAtMost(3_600_000L)
+    }
+    return try {
+        val targetMs = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        (targetMs - nowMillis).coerceIn(0L, 3_600_000L)
+    } catch (_: Exception) {
+        null
+    }
+}
 
 /** Cancellation actively closes a blocked socket, as well as preventing later redirects/search requests. */
 internal class OpdsRequest {
     private val cancelled = AtomicBoolean()
-    private val active = AtomicReference<HttpsURLConnection?>()
+    private val active = AtomicReference<HttpURLConnection?>()
 
     fun cancel() {
         cancelled.set(true)
@@ -29,29 +50,36 @@ internal class OpdsRequest {
         }
     }
 
+    fun isCancelled(): Boolean = cancelled.get() || Thread.currentThread().isInterrupted
+
     fun check(deadline: Long) {
-        if (cancelled.get() || Thread.currentThread().isInterrupted) throw InterruptedIOException("OPDS request cancelled")
+        if (isCancelled()) throw InterruptedIOException("OPDS request cancelled")
         if (System.nanoTime() - deadline >= 0) throw java.net.SocketTimeoutException("OPDS request timed out")
     }
 
-    fun attach(connection: HttpsURLConnection, deadline: Long) {
+    fun attach(connection: HttpURLConnection, deadline: Long) {
         active.set(connection)
         check(deadline)
     }
 
-    fun detach(connection: HttpsURLConnection) { active.compareAndSet(connection, null) }
+    fun detach(connection: HttpURLConnection) { active.compareAndSet(connection, null) }
 }
 
 internal data class WebDocument(val contentType: String?, val status: Int, val etag: String?, val lastModified: String?)
 
 internal class OpdsClient(
-    private val source: URI,
+    internal val origin: URI,
     username: String = "",
     password: String = "",
-    private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
+    private val allowLoopbackHttp: Boolean = false,
+    private val connect: (URI) -> HttpURLConnection = { uri ->
+        val conn = uri.toURL().openConnection()
+        if (uri.scheme.equals("https", ignoreCase = true)) conn as HttpsURLConnection else conn as HttpURLConnection
+    },
 ) {
+    private val source: URI get() = origin
     init {
-        requireHttps(source)
+        requireWebUri(origin, allowLoopbackHttp)
         require(':' !in username && (username.isNotBlank() || password.isEmpty()) &&
             username.none { it.isISOControl() } && password.none { it == '\r' || it == '\n' }
         ) { "Invalid OPDS username" }
@@ -83,14 +111,37 @@ internal class OpdsClient(
     fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
         get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
 
+    fun <T> acquireAny(urls: List<URI>, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T {
+        require(urls.isNotEmpty()) { "No EPUB acquisition URL" }
+        var lastError: Throwable? = null
+        for ((index, url) in urls.withIndex()) {
+            try {
+                return acquire(url, request, consume)
+            } catch (error: java.net.SocketTimeoutException) {
+                if (request.isCancelled() || index == urls.lastIndex) throw error
+                lastError = error
+            } catch (error: InterruptedIOException) {
+                throw error
+            } catch (error: OpdsHttpException) {
+                if (error.status == 401 || error.status == 403 || index == urls.lastIndex) throw error
+                lastError = error
+            } catch (error: IOException) {
+                if (index == urls.lastIndex) throw error
+                lastError = error
+            }
+        }
+        throw lastError ?: IOException("EPUB acquisition failed")
+    }
+
     fun <T> document(
         url: URI,
         accept: String,
         request: OpdsRequest,
         etag: String? = null,
         lastModified: String? = null,
+        maxBytes: Long = 2L * 1024 * 1024,
         consume: (InputStream, URI, WebDocument) -> T,
-    ): T = get(url, accept, 2L * 1024 * 1024, 45, request, etag, lastModified, consume)
+    ): T = get(url, accept, maxBytes, 45, request, etag, lastModified, consume)
 
     private fun <T> get(
         start: URI,
@@ -102,7 +153,7 @@ internal class OpdsClient(
         lastModified: String? = null,
         consume: (InputStream, URI, WebDocument) -> T,
     ): T {
-        var url = requireHttps(start)
+        var url = requireWebUri(start, allowLoopbackHttp)
         val deadline = System.nanoTime() + maxSeconds * 1_000_000_000L
         repeat(6) {
             request.check(deadline)
@@ -124,7 +175,7 @@ internal class OpdsClient(
                 val status = connection.responseCode
                 request.check(deadline)
                 if (status in listOf(301, 302, 303, 307, 308)) {
-                    url = connection.getHeaderField("Location")?.let { resolveHttps(url, it) }
+                    url = connection.getHeaderField("Location")?.let { resolveWebUri(url, it, allowLoopbackHttp) }
                         ?: throw IOException("Unsafe or missing OPDS redirect")
                 } else {
                     val response = WebDocument(
@@ -133,10 +184,24 @@ internal class OpdsClient(
                         connection.getHeaderField("Last-Modified").safeValidator(),
                     )
                     if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
-                    if (status != 200) throw OpdsHttpException(status)
-                    if (connection.contentLengthLong > maxBytes) throw OpdsLimitException()
+                    if (status != 200) {
+                        val authDoc = if (status == 401 && response.contentType == OpdsAuthDocument.MIME) {
+                            runCatching {
+                                connection.errorStream?.use { err ->
+                                    val text = BoundedInput(err, 64L * 1024, deadline, request).readBytes().toString(Charsets.UTF_8)
+                                    OpdsAuthDocument.parse(text)
+                                }
+                            }.getOrNull()
+                        } else null
+                        val retryAfter = if (status == 429 || status == 503) {
+                            parseRetryAfterMillis(connection.getHeaderField("Retry-After"))
+                        } else null
+                        throw OpdsHttpException(status, authDoc, retryAfter)
+                    }
+                    val expectedLength = connection.contentLengthLong
+                    if (expectedLength > maxBytes) throw OpdsLimitException()
                     connection.inputStream.use {
-                        return consume(BoundedInput(it, maxBytes, deadline, request), url,
+                        return consume(BoundedInput(it, maxBytes, deadline, request, expectedLength), url,
                             if (url == start) response else response.copy(etag = null, lastModified = null))
                     }
                 }
@@ -153,21 +218,28 @@ internal class OpdsClient(
         private val maxBytes: Long,
         private val deadline: Long,
         private val request: OpdsRequest,
+        private val expectedLength: Long = -1L,
     ) : FilterInputStream(input) {
         private var total = 0L
 
         override fun read(): Int {
             request.check(deadline)
             val value = `in`.read()
-            if (value != -1) count(1)
+            if (value != -1) count(1) else verifyComplete()
             return value
         }
 
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
             request.check(deadline)
             val size = `in`.read(bytes, offset, length)
-            if (size > 0) count(size.toLong())
+            if (size > 0) count(size.toLong()) else if (size == -1) verifyComplete()
             return size
+        }
+
+        private fun verifyComplete() {
+            if (expectedLength >= 0L && total < expectedLength) {
+                throw java.io.EOFException("Truncated OPDS response ($total of $expectedLength bytes)")
+            }
         }
 
         override fun skip(n: Long): Long {
@@ -184,9 +256,13 @@ internal class OpdsClient(
 }
 
 private fun sameOrigin(a: URI, b: URI) =
-    a.scheme.equals(b.scheme, ignoreCase = true) && a.host.equals(b.host, ignoreCase = true) && httpsPort(a) == httpsPort(b)
+    a.scheme.equals(b.scheme, ignoreCase = true) && a.host.equals(b.host, ignoreCase = true) && effectivePort(a) == effectivePort(b)
 
-private fun httpsPort(uri: URI): Int = if (uri.port == -1) 443 else uri.port
+private fun effectivePort(uri: URI): Int = when {
+    uri.port != -1 -> uri.port
+    uri.scheme.equals("http", ignoreCase = true) -> 80
+    else -> 443
+}
 
 private fun String?.safeValidator(): String? = this?.takeIf { value ->
     value.length in 1..512 && value.all { it in ' '..'~' }

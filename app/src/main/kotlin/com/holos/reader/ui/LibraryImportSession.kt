@@ -6,15 +6,19 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookImportRegistry
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.RtfImporter
+import com.holos.reader.epub.TxtImporter
 import com.holos.reader.opds.OpdsRequest
 import com.holos.reader.web.FeedRef
 import com.holos.reader.web.FeedStore
 import com.holos.reader.web.WebArticle
 import com.holos.reader.web.WebArticles
 import com.holos.reader.web.WebImportException
-import java.net.URI
+import java.io.File
 import java.io.InterruptedIOException
+import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -23,6 +27,24 @@ internal class LibraryImportSession(context: Context) {
     class ArticleDraft(val article: WebArticle, val feed: FeedRef?) {
         var title = article.title
         val excluded = mutableSetOf<Int>()
+    }
+
+    class RtfDraft(
+        val uri: Uri,
+        val displayName: String?,
+        val preview: RtfImporter.RtfPreview,
+    )
+
+    class TxtImportDraft(
+        val stagedRawFile: File,
+        val rawSha256: String,
+        val displayName: String?,
+        val mimeType: String?,
+        initialPreview: TxtImporter.EncodingPreview,
+    ) {
+        var selectedCharsetOverride: String? = null
+        var preview: TxtImporter.EncodingPreview = initialPreview
+        fun cleanup() { runCatching { stagedRawFile.delete() } }
     }
 
     data class Progress(val completed: Int = 0, val total: Int? = null, val name: String? = null)
@@ -34,7 +56,9 @@ internal class LibraryImportSession(context: Context) {
         val cancelled: Boolean = false,
         val duplicate: Boolean = false,
         val article: WebArticle? = null,
+        val rtfPreview: RtfDraft? = null,
         val webError: WebImportException? = null,
+        val txtPreview: TxtImportDraft? = null,
     )
     data class State(
         val running: Boolean = false,
@@ -55,6 +79,10 @@ internal class LibraryImportSession(context: Context) {
     private var activeRequest: OpdsRequest? = null
     var articleDraft: ArticleDraft? = null
         private set
+    var rtfDraft: RtfDraft? = null
+        private set
+    var txtDraft: TxtImportDraft? = null
+        private set
     private var attemptId = 0L
     private var observer: ((State) -> Unit)? = null
     @Volatile var state = State()
@@ -74,9 +102,36 @@ internal class LibraryImportSession(context: Context) {
     fun importUris(uris: List<Uri>): Boolean = start {
         val unique = uris.distinct()
         if (unique.size == 1) {
-            val name = displayName(unique.first())
+            val uri = unique.first()
+            val name = displayName(uri) ?: uri.lastPathSegment
+            val mimeType = runCatching { app.contentResolver.getType(uri) }.getOrNull()
             progress(Progress(0, 1, name))
-            Outcome(book = db.importFromUri(unique.first(), name))
+            if (isRtfCandidate(uri, name)) {
+                val preview = buildRtfPreviewFromUri(uri, name)
+                Outcome(rtfPreview = RtfDraft(uri, name, preview))
+            } else {
+                val (stagedRaw, rawSha256) = db.stageUriToTempFile(uri)
+                if (BookImportRegistry.isTextImportCandidate(stagedRaw, name, mimeType)) {
+                    val preview = try {
+                        TxtImporter.previewFile(stagedRaw)
+                    } catch (t: Throwable) {
+                        stagedRaw.delete()
+                        throw t
+                    }
+                    val draft = TxtImportDraft(stagedRaw, rawSha256, name, mimeType, preview)
+                    synchronized(lock) {
+                        txtDraft?.cleanup()
+                        txtDraft = draft
+                    }
+                    Outcome(txtPreview = draft)
+                } else {
+                    val imported = db.importStagedRawFile(stagedRaw, rawSha256, name, mimeType)
+                    Outcome(
+                        book = imported.book,
+                        duplicate = imported.status == BookDatabase.ImportStatus.DUPLICATE,
+                    )
+                }
+            }
         } else {
             val result = BookDatabase.BatchImportResult()
             for ((index, uri) in unique.withIndex()) {
@@ -118,6 +173,101 @@ internal class LibraryImportSession(context: Context) {
         if (articleDraft === draft) articleDraft = null
     }
 
+    fun reviewRtf(draft: RtfDraft): RtfDraft = draft.also { rtfDraft = it }
+
+    fun discardRtf(draft: RtfDraft) {
+        if (rtfDraft === draft) rtfDraft = null
+    }
+
+    fun confirmRtfImport(draft: RtfDraft): Boolean {
+        if (rtfDraft !== draft) return false
+        val started = start {
+            progress(Progress(0, 1, draft.displayName ?: draft.preview.title))
+            Outcome(book = db.importFromUri(draft.uri, draft.displayName))
+        }
+        if (started) discardRtf(draft)
+        return started
+    }
+
+    private fun isRtfCandidate(uri: Uri, displayName: String?): Boolean {
+        if (displayName?.lowercase(java.util.Locale.ROOT)?.endsWith(".rtf") == true) return true
+        val mime = runCatching { app.contentResolver.getType(uri)?.lowercase(java.util.Locale.ROOT) }.getOrNull()
+        if (mime == "application/rtf" || mime == "text/rtf" || mime == "text/richtext") return true
+        return try {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(32)
+                val n = input.read(buf)
+                n > 0 && RtfImporter.looksLikeRtfHeader(buf.copyOf(n))
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildRtfPreviewFromUri(uri: Uri, displayName: String?): RtfImporter.RtfPreview {
+        val tmp = File.createTempFile("rtf-preview-", ".part", app.cacheDir)
+        try {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException("RTF preview cancelled")
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > RtfImporter.MAX_RTF_BYTES) {
+                            throw com.holos.reader.epub.RtfImportException(
+                                "RTF file exceeds the ${RtfImporter.MAX_RTF_BYTES / (1024 * 1024)} MB limit.",
+                            )
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            } ?: throw java.io.IOException("Unable to open RTF file for preview.")
+            val source = RtfImporter.readRawRtfFile(tmp)
+            return RtfImporter.preview(source, displayName, isCancelled = { cancelled.get() })
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    fun discardTxtDraft(draft: TxtImportDraft) {
+        synchronized(lock) {
+            if (txtDraft === draft) txtDraft = null
+        }
+        draft.cleanup()
+    }
+
+    fun confirmTxtImport(draft: TxtImportDraft, charsetOverride: String?): Boolean {
+        val owned = synchronized(lock) {
+            if (txtDraft !== draft) return false
+            txtDraft = null
+            true
+        }
+        if (!owned) return false
+        val started = start {
+            progress(Progress(0, 1, draft.displayName))
+            val imported = db.importStagedRawFile(
+                stagedRaw = draft.stagedRawFile,
+                rawSha256 = draft.rawSha256,
+                displayName = draft.displayName,
+                mimeType = draft.mimeType,
+                charsetOverride = charsetOverride,
+            )
+            Outcome(
+                book = imported.book,
+                duplicate = imported.status == BookDatabase.ImportStatus.DUPLICATE,
+            )
+        }
+        if (!started) {
+            synchronized(lock) { txtDraft = draft }
+        }
+        return started
+    }
+
     fun importArticle(draft: ArticleDraft): Boolean {
         if (articleDraft !== draft) return false
         val title = draft.title.trim()
@@ -132,7 +282,17 @@ internal class LibraryImportSession(context: Context) {
             }
             // An EPUB commit can win cancellation. Preserve that successful result even if the
             // separate feed cache cannot be written. A re-import will recover it by content identity.
-            draft.feed?.let { ref -> runCatching { FeedStore(app).use { it.saved(ref) } } }
+            draft.feed?.let { ref ->
+                runCatching {
+                    FeedStore(app).use { store ->
+                        val existing = store.entry(ref)
+                        val snapshot = selected.joinToString("\n") { it.text.trim() }.take(32_000)
+                        val digest = existing?.remoteEditionDigest
+                            ?: com.holos.reader.web.computeEditionDigest(title, existing?.summary.orEmpty(), snapshot, existing?.updatedAt)
+                        store.savedWithBook(ref, book.id, digest, title, snapshot)
+                    }
+                }
+            }
             Outcome(book = book, duplicate = duplicate)
         }
         if (started) discardArticle(draft)
@@ -209,7 +369,12 @@ internal class LibraryImportSession(context: Context) {
 
     fun close() {
         detach()
-        synchronized(lock) { if (closed) return; closed = true }
+        val staleTxt = synchronized(lock) {
+            if (closed) return
+            closed = true
+            txtDraft.also { txtDraft = null }
+        }
+        staleTxt?.cleanup()
         cancel()
         // Queue cleanup after the worker has released files and its database transaction.
         executor.execute { db.close() }

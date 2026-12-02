@@ -12,6 +12,20 @@ internal class ReaderNavigationHistory(private val capacity: Int = 30) {
     val canUndo: Boolean get() = back.isNotEmpty()
     val canRedo: Boolean get() = forward.isNotEmpty()
 
+    fun peekUndo(): Pair<Int, Int>? = back.lastOrNull()
+
+    fun snapshotBack(): List<Pair<Int, Int>> = back.toList()
+
+    fun restoreBack(entries: List<Pair<Int, Int>>) {
+        back.clear()
+        forward.clear()
+        for (entry in entries) {
+            if (back.lastOrNull() != entry) back.addLast(entry)
+        }
+        trim(back)
+        revision++
+    }
+
     class Move internal constructor(
         val destination: Pair<Int, Int>,
         internal val origin: Pair<Int, Int>,

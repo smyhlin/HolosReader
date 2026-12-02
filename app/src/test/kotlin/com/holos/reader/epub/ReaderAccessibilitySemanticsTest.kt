@@ -25,8 +25,14 @@ class ReaderAccessibilitySemanticsTest {
             ReaderBlock(7, BlockType.BLOCKQUOTE, "Цитата."),
         )
 
-        val headings = sequence.map { ReaderAccessibilitySemantics.textBlockSemantics(it, en = false).isHeading }
-        assertEquals(listOf(true, false, true, false, true, false, false, false), headings)
+        val semanticsUk = sequence.map { ReaderAccessibilitySemantics.textBlockSemantics(it, en = false) }
+        assertEquals(listOf(true, false, true, false, true, false, false, false), semanticsUk.map { it.isHeading })
+        assertEquals(listOf(1, null, 2, null, 3, null, null, null), semanticsUk.map { it.headingLevel })
+        assertEquals("Рівень 1", semanticsUk[0].stateDescription)
+        assertNull(semanticsUk[1].stateDescription)
+        assertEquals("Рівень 2", semanticsUk[2].stateDescription)
+        assertEquals("Рівень 3", semanticsUk[4].stateDescription)
+        assertEquals("Level 2", ReaderAccessibilitySemantics.textBlockSemantics(sequence[2], en = true).stateDescription)
 
         // HR divider is marked decorative so visual dots are skipped by TalkBack
         assertTrue(ReaderAccessibilitySemantics.textBlockSemantics(sequence[3]).isDecorative)
@@ -124,5 +130,153 @@ class ReaderAccessibilitySemanticsTest {
         assertEquals(-1, ReaderAccessibilitySemantics.resolveVisibleChildIndex(targetAdapterPosition = 4, firstVisiblePosition = 5, childCount = 6))
         assertEquals(-1, ReaderAccessibilitySemantics.resolveVisibleChildIndex(targetAdapterPosition = 11, firstVisiblePosition = 5, childCount = 6))
         assertEquals(-1, ReaderAccessibilitySemantics.resolveVisibleChildIndex(targetAdapterPosition = -1, firstVisiblePosition = 0, childCount = 4))
+    }
+
+    @Test
+    fun extractsGalleryItemsSkippingDecorativeAndBuildsViewerDescriptions() {
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.HEADING_1, "Chapter 1"),
+            ReaderBlock(1, BlockType.IMAGE, "Map of peaks", imageEntryPath = "OEBPS/fig1.png"),
+            ReaderBlock(2, BlockType.CAPTION, "Figure 1. Ridge route"),
+            ReaderBlock(3, BlockType.IMAGE, "", imageEntryPath = "OEBPS/dec.png", isDecorativeImage = true),
+            ReaderBlock(4, BlockType.IMAGE, "Sunrise ridge", imageEntryPath = "OEBPS/fig2.png"),
+            ReaderBlock(5, BlockType.CAPTION, "Sunrise ridge"),
+            ReaderBlock(6, BlockType.IMAGE, "", imageEntryPath = "OEBPS/fig3.png"),
+        )
+        val gallery = ReaderAccessibilitySemantics.extractGalleryItems(blocks)
+        assertEquals(listOf(1, 4, 6), gallery.map { it.blockPosition })
+        assertEquals("Figure 1. Ridge route", gallery[0].captionText)
+        assertEquals("", gallery[2].captionText)
+
+        assertEquals(
+            "Illustration 1 of 3. Map of peaks. Figure 1. Ridge route",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[0].altText,
+                en = true,
+                captionText = gallery[0].captionText,
+                galleryIndex = 0,
+                galleryTotal = gallery.size,
+            ),
+        )
+        // Duplicate alt and caption is not spoken twice
+        assertEquals(
+            "Illustration 2 of 3. Sunrise ridge",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[1].altText,
+                en = true,
+                captionText = gallery[1].captionText,
+                galleryIndex = 1,
+                galleryTotal = gallery.size,
+            ),
+        )
+        assertEquals(
+            "Ілюстрація 3 із 3. Ілюстрація",
+            ReaderAccessibilitySemantics.imageViewerContentDescription(
+                altText = gallery[2].altText,
+                en = false,
+                captionText = gallery[2].captionText,
+                galleryIndex = 2,
+                galleryTotal = gallery.size,
+            ),
+        )
+    }
+
+    @Test
+    fun parsesEpubAccessibilityMetadataAndDistinguishesAbsentDeclarations() {
+        val withMetaFile = java.io.File.createTempFile("a11y-declared-", ".epub")
+        val withoutMetaFile = java.io.File.createTempFile("a11y-absent-", ".epub")
+        try {
+            writeMinimalEpub(
+                withMetaFile,
+                extraMetadata = """
+                    <meta property="schema:accessMode">textual</meta>
+                    <meta property="schema:accessMode">visual</meta>
+                    <meta property="schema:accessModeSufficient">textual</meta>
+                    <meta property="schema:accessibilityFeature">structuralNavigation</meta>
+                    <meta property="schema:accessibilityFeature">alternativeText</meta>
+                    <meta property="schema:accessibilityFeature">tableOfContents</meta>
+                    <meta property="schema:accessibilityHazard">noFlashingHazard</meta>
+                    <meta property="schema:accessibilityHazard">noSoundHazard</meta>
+                    <meta property="schema:accessibilitySummary">Includes heading hierarchy, alt text &amp; print page list.</meta>
+                    <link rel="dcterms:conformsTo" href="http://www.idpf.org/epub/a11y/accessibility-20170105.html#wcag-aa"/>
+                    <meta property="a11y:certifiedBy">Example Accessibility Lab</meta>
+                """.trimIndent(),
+            )
+            writeMinimalEpub(withoutMetaFile, extraMetadata = "")
+
+            val declaredMeta = EpubStreamingParser.parsePackage(withMetaFile).accessibility
+            assertTrue(declaredMeta.hasAnyDeclaration)
+            assertEquals(listOf("textual", "visual"), declaredMeta.accessModes)
+            assertEquals(listOf("textual"), declaredMeta.accessModeSufficient)
+            assertEquals(listOf("structuralNavigation", "alternativeText", "tableOfContents"), declaredMeta.accessibilityFeatures)
+            assertEquals(listOf("noFlashingHazard", "noSoundHazard"), declaredMeta.accessibilityHazards)
+            assertEquals("Includes heading hierarchy, alt text & print page list.", declaredMeta.accessibilitySummary)
+            assertEquals(listOf("http://www.idpf.org/epub/a11y/accessibility-20170105.html#wcag-aa"), declaredMeta.conformsTo)
+            assertEquals(listOf("Example Accessibility Lab"), declaredMeta.certifiedBy)
+
+            val declaredReport = ReaderAccessibilitySemantics.formatPublicationAccessibility(declaredMeta, en = true)
+            assertTrue(declaredReport.hasDeclaration)
+            assertTrue(declaredReport.statusTitle.contains("Publisher-declared"))
+            assertTrue(declaredReport.fields.any { it.label == "Access modes" && it.declared && it.value.contains("Textual") })
+            assertTrue(declaredReport.fields.any { it.label == "Accessibility hazards" && it.declared && it.value.contains("No flashing hazard") })
+
+            val absentMeta = EpubStreamingParser.parsePackage(withoutMetaFile).accessibility
+            assertFalse(absentMeta.hasAnyDeclaration)
+            val absentReport = ReaderAccessibilitySemantics.formatPublicationAccessibility(absentMeta, en = true)
+            assertFalse(absentReport.hasDeclaration)
+            assertTrue(absentReport.statusTitle.contains("No accessibility metadata declared"))
+            assertTrue(absentReport.fields.all { !it.declared && it.value == "Not declared by publisher" })
+
+            // Partial declaration still marks omitted fields as not declared by publisher
+            val partialReport = ReaderAccessibilitySemantics.formatPublicationAccessibility(
+                PublicationAccessibilityMetadata(accessModes = listOf("textual")),
+                en = true,
+            )
+            assertTrue(partialReport.hasDeclaration)
+            assertTrue(partialReport.fields.first { it.label == "Access modes" }.declared)
+            assertFalse(partialReport.fields.first { it.label == "Accessibility hazards" }.declared)
+            assertEquals("Not declared by publisher", partialReport.fields.first { it.label == "Accessibility hazards" }.value)
+
+            // Audio follow labels
+            assertEquals("Follow audio: on", ReaderAccessibilitySemantics.audioFollowActionLabel(true, en = true))
+            assertEquals("Follow audio: off", ReaderAccessibilitySemantics.audioFollowActionLabel(false, en = true))
+            assertEquals("Слідувати за озвученням: увімкнено", ReaderAccessibilitySemantics.audioFollowActionLabel(true, en = false))
+        } finally {
+            withMetaFile.delete()
+            withoutMetaFile.delete()
+        }
+    }
+
+    private fun writeMinimalEpub(dest: java.io.File, extraMetadata: String) {
+        java.util.zip.ZipOutputStream(dest.outputStream()).use { zos ->
+            fun add(name: String, body: String) {
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(body.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            add("mimetype", "application/epub+zip")
+            add(
+                "META-INF/container.xml",
+                """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+            )
+            add(
+                "OEBPS/content.opf",
+                """<?xml version="1.0" encoding="utf-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="uid">urn:uuid:b10-test</dc:identifier>
+                    <dc:title>Accessibility Test Book</dc:title>
+                    <dc:creator>QA Author</dc:creator>
+                    <dc:language>en</dc:language>
+                    $extraMetadata
+                  </metadata>
+                  <manifest>
+                    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="c1"/></spine>
+                </package>""".trimIndent(),
+            )
+            add("OEBPS/ch1.xhtml", """<html><body><h1>Chapter 1</h1><p>Hello world.</p></body></html>""")
+        }
     }
 }

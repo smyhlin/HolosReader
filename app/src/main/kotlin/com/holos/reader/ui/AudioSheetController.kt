@@ -40,6 +40,7 @@ import com.holos.reader.remote.ReaderChapterCache
 import com.holos.reader.remote.ReaderContextualStressProfile
 import com.holos.reader.remote.contextualPronunciationRevision
 import com.holos.reader.remote.ReaderRequestCancellation
+import com.holos.reader.remote.EffectiveLiveTransport
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.RemoteSaveService
 import com.holos.reader.remote.RemoteSaveStatus
@@ -91,6 +92,7 @@ class AudioSheetController(
     private val callbacks: Callbacks,
 ) {
     interface Callbacks {
+        fun isUiVisible(): Boolean = true
         fun onPlayPause()
         fun onJumpBlock(delta: Int)
         fun onSeekBlock(blockIndex: Int)
@@ -108,7 +110,11 @@ class AudioSheetController(
         fun getCurrentBlocks(): List<ReaderBlock>
         fun getBookId(): String
         fun getChapterIndex(): Int
+        fun getBookLanguage(): String? = null
         fun onAbLoopChanged(startBlock: Int, endBlock: Int) {}
+        fun onExportNarration() {}
+        fun hasMediaOverlay(): Boolean = false
+        fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {}
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -179,6 +185,9 @@ class AudioSheetController(
     private lateinit var speedValTv: TextView
     private lateinit var voiceValTv: TextView
     private lateinit var voiceSubTv: TextView
+    private var mediaOverlayCard: LinearLayout? = null
+    private var mediaOverlaySubTv: TextView? = null
+    private var mediaOverlayBadgeTv: TextView? = null
     private lateinit var sleepIconIv: ImageView
     private lateinit var offlineSubTv: TextView
     private lateinit var offlineBadgeTv: TextView
@@ -214,6 +223,16 @@ class AudioSheetController(
     @Volatile private var cachedOfflineReady: Boolean = false
     private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
     private var lastPlaybackUiState: PlaybackUiState? = null
+    @Volatile internal var activeEffectiveTransport: EffectiveLiveTransport? = null
+    @Volatile internal var previewEffectiveTransport: EffectiveLiveTransport? = null
+    @Volatile internal var activePreviewPcmConsentDialog: android.app.AlertDialog? = null
+
+    internal fun updateEffectiveTransport(transport: EffectiveLiveTransport?) {
+        activeEffectiveTransport = transport
+        if (::voiceSubTv.isInitialized) {
+            lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+        }
+    }
 
     fun onChapterCommitted(timeline: com.holos.reader.tts.ChapterTimeline) {
         cachedTimeline = timeline
@@ -227,7 +246,7 @@ class AudioSheetController(
         abLoopEnd = -1
         if (::abBtn.isInitialized) {
             abBtn.text = "A–B"
-            abBtn.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+            abBtn.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
         }
     }
 
@@ -291,6 +310,7 @@ class AudioSheetController(
         setExpanded(false)
         playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
+        refreshMediaOverlayCard()
         updateState(activeIdx, isPlaying, isPaused)
         overlayRoot.visibility = View.VISIBLE
     }
@@ -433,15 +453,20 @@ class AudioSheetController(
                 ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
             else -> HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
         }
+        val en = AppStrings.isEnglish(activity)
+        val liveTransport = previewEffectiveTransport ?: activeEffectiveTransport
         voiceSubTv.text = when {
             privateVoiceBlocked -> tr("Власний голос недоступний", "Private voice unavailable")
             contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
             emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
             adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            remote != null && liveTransport != null -> liveTransport.shortLabel(en)
             emotion != null -> tr("Модуляція темпу · сервер", "Emotion Pacing · server")
-            flashSr != null -> "FlashSR · 48 kHz"
-            adaptivePlan?.isSingle == false -> tr("Адаптивні голоси сервера", "Adaptive server voices")
-            remote != null -> tr("Голос сервера", "Server voice")
+            flashSr != null -> "FlashSR · 48 kHz · ${server.liveTransportPolicy().label(en)}"
+            adaptivePlan?.isSingle == false ->
+                "${tr("Адаптивні голоси сервера", "Adaptive server voices")} · ${server.liveTransportPolicy().label(en)}"
+            remote != null ->
+                "${tr("Голос сервера", "Server voice")} · ${server.liveTransportPolicy().label(en)}"
             prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
             else -> tr("Диктор", "Narrator")
         }
@@ -460,17 +485,20 @@ class AudioSheetController(
                 applyRemoteSaveStatus(remoteStatus)
                 return
             }
-            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked) {
+            val narrationControlsBlocked = server.needsNarrationControlsChoice(remote)
+            val narrationControl = remote?.let(server::narrationControlFor)
+            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
                 offlineSubTv.text = when {
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
                     flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    narrationControlsBlocked -> tr("Параметри дикції сервера недоступні.", "Server narration controls are unavailable.")
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 }
                 offlineBadgeTv.text = tr("Варіанти ›", "Options ›")
-                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 return
             }
             val wavFile = if (remote == null) getChapterWavFile() else null
@@ -480,7 +508,7 @@ class AudioSheetController(
             val pronunciation = remote?.let { HolosEngineHolder.peekRemotePronunciationRevision() }
             val primary = server.overview()?.voice?.name
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -498,7 +526,8 @@ class AudioSheetController(
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
-                                legacyAdaptiveFingerprint = legacyAdaptiveFp).find() != null
+                                legacyAdaptiveFingerprint = legacyAdaptiveFp,
+                                narrationControl = narrationControl).find() != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
@@ -508,7 +537,7 @@ class AudioSheetController(
                             if (!offlineRendering.get() && !hasDisplayedRemoteSave() && cachedOfflineKey == cacheKey) {
                                 offlineSubTv.text = if (ok) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
                                 offlineBadgeTv.text = if (ok) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
-                                offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                                offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                             }
                         }
                     }
@@ -516,7 +545,7 @@ class AudioSheetController(
             }
             offlineSubTv.text = if (cachedOfflineReady) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
             offlineBadgeTv.text = if (cachedOfflineReady) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
-            offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+            offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
         }
     }
 
@@ -585,8 +614,8 @@ class AudioSheetController(
     }
 
     fun applyPalette() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
-        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(prefs.effectiveReaderTheme))
+        val p = UiTheme.readerPalette(prefs)
+        overlayRoot.setBackgroundColor(UiTheme.modalScrimColor(UiTheme.readerPalette(prefs)))
         sheetContainer.background = UiTheme.topRounded(p.sheetBg, d(28).toFloat())
         sheetContainer.findViewWithTag<View>("handle")?.background = UiTheme.rounded(p.handleColor, d(4).toFloat())
 
@@ -661,10 +690,13 @@ class AudioSheetController(
         adaptiveTogglePill.setTextColor(if (enabled) Color.WHITE else p.secondaryText)
         adaptiveRolesRow.visibility = if (enabled) View.VISIBLE else View.GONE
 
-        val downloaded = HolosModelManager.downloadedModels(activity)
-        val defaultModel = pickerDefaultModel(downloaded)
-        val available = HolosEngineHolder.peekVoicesOrEmpty(defaultModel)
-            .ifEmpty { HolosVoiceCatalog.defaultVoicesFor(defaultModel) }
+        val remoteMultiModel = remotePlan != null && remotePlan.voiceIds.map(::serverVoiceModel).distinct().size > 1
+        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity) else emptyList()
+        val defaultModel = if (remote == null) pickerDefaultModel(downloaded) else TtsModelId.HOLOS_FP32
+        val available = if (remote == null) {
+            HolosEngineHolder.peekVoicesOrEmpty(defaultModel)
+                .ifEmpty { HolosVoiceCatalog.defaultVoicesFor(defaultModel) }
+        } else emptyList()
         for ((role, triple) in rolePills) {
             val (pill, titleV, voiceV) = triple
             val active = role == editingRole
@@ -675,14 +707,21 @@ class AudioSheetController(
                 strokeWidthPx = if (active) d(2) else 1,
             )
             titleV.setTextColor(if (active) p.accentBlue else p.primaryText)
-            val assigned = prefs.roleModel(role)?.takeIf { it in downloaded }
-            val resolved = if (assigned != null) prefs.roleVoice(role)
-            else AdaptiveVoiceRouter.resolveVoice(role, prefs, available)
-            val shortName = resolved?.let { HolosVoiceCatalog.info(it).ukrainianName } ?: tr("Авто", "Auto")
             voiceV.text = if (remote != null) {
-                remotePlan?.voiceIds?.get(role.ordinal)?.let { HolosVoiceCatalog.info(localVoiceName(it)).ukrainianName }
-                    ?: tr("Авто", "Auto")
-            } else if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
+                val remoteId = remotePlan?.voiceIds?.get(role.ordinal)
+                if (remoteId == null) tr("Авто", "Auto")
+                else {
+                    val label = if (isPrivateServerVoice(remoteId)) privateVoiceName(remoteId)
+                        else HolosVoiceCatalog.info(localVoiceName(remoteId)).ukrainianName
+                    if (remoteMultiModel) "$label\n${modelShortName(serverVoiceModel(remoteId))}" else label
+                }
+            } else {
+                val assigned = prefs.roleModel(role)?.takeIf { it in downloaded }
+                val resolved = if (assigned != null) prefs.roleVoice(role)
+                else AdaptiveVoiceRouter.resolveVoice(role, prefs, available)
+                val shortName = resolved?.let { HolosVoiceCatalog.info(it).ukrainianName } ?: tr("Авто", "Auto")
+                if (assigned == null) shortName else "$shortName\n${modelShortName(assigned)}"
+            }
             voiceV.setTextColor(p.secondaryText)
         }
     }
@@ -855,7 +894,7 @@ class AudioSheetController(
 
         autoAdvBtn = textTransportBtn(tr("АВТО", "AUTO"), 11f) {
             prefs.autoAdvanceChapter = !prefs.autoAdvanceChapter
-            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            val p = UiTheme.readerPalette(prefs)
             autoAdvBtn.setTextColor(if (prefs.autoAdvanceChapter) p.accentBlue else p.secondaryText)
             Toast.makeText(
                 activity,
@@ -875,7 +914,7 @@ class AudioSheetController(
         val nextCh = UiTheme.iconView(activity, R.drawable.ic_fast_forward, padDp = 8, tagName = "icon_btn") { callbacks.onJumpChapter(+1) }
         abBtn = textTransportBtn("A–B", 11f) {
             val en = AppStrings.isEnglish(activity)
-            val p = UiTheme.palette(prefs.effectiveReaderTheme)
+            val p = UiTheme.readerPalette(prefs)
             when {
                 abLoopStart < 0 -> {
                     abLoopStart = scrubber.progress
@@ -1040,9 +1079,109 @@ class AudioSheetController(
             addView(offlineBadgeTv)
             setOnClickListener { preRenderChapterOffline() }
         }
-        page.addView(offlineCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        page.addView(offlineCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = d(8)
+        })
+
+        // 7. Export Verified Narration Card (#224)
+        val exportTitle = TextView(activity).apply {
+            text = tr("Експорт озвучення (M4B)", "Export Narration (M4B)")
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        val exportSub = TextView(activity).apply {
+            text = tr("Портативна аудіокнига для іншого плеєра", "Portable audiobook for another player")
+            textSize = 12f
+            tag = "card_sub"
+        }
+        val exportBadge = TextView(activity).apply {
+            text = tr("Експорт ›", "Export ›")
+            textSize = 13f
+            tag = "card_sub"
+        }
+        val exportCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(exportTitle)
+            addView(exportSub)
+        }
+        val exportCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_card"
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_headphones, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(exportCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(exportBadge)
+            setOnClickListener { callbacks.onExportNarration() }
+        }
+        val moTitle = TextView(activity).apply {
+            text = tr("Авторське аудіо (Media Overlay)", "Authored Audio (Media Overlay)")
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        mediaOverlaySubTv = TextView(activity).apply {
+            textSize = 11.5f
+            tag = "card_sub"
+        }
+        mediaOverlayBadgeTv = TextView(activity).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(d(10), d(5), d(10), d(5))
+            tag = "badge_pill"
+        }
+        val moCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(moTitle)
+            addView(mediaOverlaySubTv)
+        }
+        mediaOverlayCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "pill_card"
+            visibility = View.GONE
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_headphones, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(moCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(mediaOverlayBadgeTv)
+            setOnClickListener {
+                val next = if (prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY) {
+                    com.holos.reader.tts.AudioPlaybackMode.SYNTHESIZED_TTS
+                } else {
+                    com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+                }
+                callbacks.onAudioModeToggled(next)
+                refreshMediaOverlayCard()
+            }
+        }
+        page.addView(mediaOverlayCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+        page.addView(exportCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return page
+    }
+
+    private fun refreshMediaOverlayCard() {
+        val card = mediaOverlayCard ?: return
+        val hasMo = callbacks.hasMediaOverlay()
+        card.visibility = if (hasMo) View.VISIBLE else View.GONE
+        if (!hasMo) return
+        val isMo = prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+        mediaOverlaySubTv?.text = if (isMo) {
+            tr("Увімкнено SMIL-аудіо видавця · натисніть для TTS", "Publisher SMIL audio active · tap for synthesized TTS")
+        } else {
+            tr("Увімкнено синтез голосу (TTS) · натисніть для SMIL", "Synthesized TTS active · tap for Media Overlay")
+        }
+        mediaOverlayBadgeTv?.text = if (isMo) "SMIL" else "TTS"
+        card.contentDescription = if (isMo) {
+            tr("Режим авторського аудіо Media Overlay. Натисніть, щоб перемкнути на синтез голосу.", "Authored Media Overlay mode active. Double tap to switch to synthesized TTS.")
+        } else {
+            tr("Режим синтезу голосу TTS. Натисніть, щоб перемкнути на авторське аудіо Media Overlay.", "Synthesized TTS mode active. Double tap to switch to authored Media Overlay.")
+        }
     }
 
     private fun buildVoicePage(): LinearLayout {
@@ -1052,8 +1191,8 @@ class AudioSheetController(
             stopPreview()
             voicePage.visibility = View.GONE
             playerPage.visibility = View.VISIBLE
-            voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
-            voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
+            refreshVoiceCardSummary()
+        refreshMediaOverlayCard()
         }
         voiceHeaderTv = TextView(activity).apply {
             text = tr("Голоси та озвучка", "Voices & Narration")
@@ -1123,7 +1262,7 @@ class AudioSheetController(
                 if (!prefs.adaptiveVoicesEnabled) editingRole = VoiceRole.NARRATOR
                 stopPreview()
                 pickerModel = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(editingRole) else null
-                styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+                styleAdaptiveCard(UiTheme.readerPalette(prefs))
                 renderVoiceList()
                 voiceSubTv.text = if (prefs.adaptiveVoicesEnabled) tr("Адаптивна (3)", "Adaptive (3)") else tr("Диктор", "Narrator")
                 callbacks.onVoiceSelected(prefs.selectedVoice.orEmpty())
@@ -1160,7 +1299,7 @@ class AudioSheetController(
                     editingRole = role
                     stopPreview()
                     pickerModel = prefs.roleModel(role)
-                    styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+                    styleAdaptiveCard(UiTheme.readerPalette(prefs))
                     renderVoiceList()
                 }
             }
@@ -1193,7 +1332,7 @@ class AudioSheetController(
             setPadding(d(16), d(7), d(16), d(7))
             setOnClickListener {
                 voiceFilter = key
-                styleVoiceFilterTabs(UiTheme.palette(prefs.effectiveReaderTheme))
+                styleVoiceFilterTabs(UiTheme.readerPalette(prefs))
                 renderVoiceList()
             }
         }.also { voiceFilterTabs.add(key to it) }
@@ -1243,13 +1382,13 @@ class AudioSheetController(
             onSpeedLive = { spd ->
                 speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                 speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
+                styleSpeedPresets(UiTheme.readerPalette(prefs))
             }
             onSpeedCommitted = { spd ->
                 prefs.speechSpeed = spd
                 speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                 speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
+                styleSpeedPresets(UiTheme.readerPalette(prefs))
                 callbacks.onSpeedChanged(spd)
             }
         }
@@ -1272,7 +1411,7 @@ class AudioSheetController(
                     speedRuler.setSpeed(spd)
                     speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                     speedValTv.text = String.format(Locale.US, "%.1f×", spd)
-                    styleSpeedPresets(UiTheme.palette(prefs.effectiveReaderTheme))
+                    styleSpeedPresets(UiTheme.readerPalette(prefs))
                     callbacks.onSpeedChanged(spd)
                 }
             }
@@ -1329,7 +1468,7 @@ class AudioSheetController(
                     if (server.isAllowed(remote) && server.saveTested(remote, fresh, remote)) {
                         refreshServerControls()
                         if (voicePage.visibility == View.VISIBLE) {
-                            styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+                            styleAdaptiveCard(UiTheme.readerPalette(prefs))
                             renderVoiceList()
                         }
                     }
@@ -1383,7 +1522,7 @@ class AudioSheetController(
 
     private fun renderSleepOptions() {
         sleepListContainer.removeAllViews()
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         val en = AppStrings.isEnglish(activity)
         val items = listOf(
             Triple("OFF", if (en) "No Timeout" else "Вимкнено", 0),
@@ -1454,13 +1593,43 @@ class AudioSheetController(
         TtsModelId.SUPERTONIC_3 -> "Supertonic 3"
     }
 
-    private fun localVoiceName(id: String): String = when {
-        isPrivateServerVoice(id) -> privateVoiceName(id)
-        id == "holos-uk" -> "Speaker_84"
-        id == "holos-uk-haska" -> "Гаська Шиян"
-        id.startsWith("holos-uk-speaker") -> "Speaker_" + id.removePrefix("holos-uk-speaker")
-        id.startsWith("supertonic-3-") -> id.removePrefix("supertonic-3-").uppercase(java.util.Locale.ROOT)
-        else -> id
+    private fun localVoiceName(id: String): String =
+        if (isPrivateServerVoice(id)) privateVoiceName(id)
+        else com.holos.reader.remote.remoteVoiceLocalKey(id)
+
+    private fun refreshVoiceCardSummary() {
+        val server = ReaderServerSettings(activity)
+        val remote = server.forNarration()
+        val adaptivePlan = remote?.let(server::remoteVoicePlan)
+        val flashSr = remote?.let(server::flashSrFor)
+        val emotion = remote?.let(server::emotionFor)
+        val emotionBlocked = remote != null && server.emotionWasRequested(remote) && emotion == null
+        val contextualStressBlocked = server.needsContextualStressChoice(remote)
+        val adaptiveBlocked = server.needsExplicitSingleVoice(remote)
+        val privateVoiceBlocked = adaptiveBlocked && server.privateCacheSelection(remote) != null
+        voiceValTv.text = when {
+            privateVoiceBlocked -> tr("Вибрати голос", "Choose voice")
+            remote != null -> (adaptivePlan?.voiceIds?.first() ?: server.overview()?.voice?.name)
+                ?.let { HolosVoiceCatalog.displayName(localVoiceName(it)).take(16) } ?: tr("Диктор", "Narrator")
+            else -> HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
+        }
+        val en = AppStrings.isEnglish(activity)
+        val liveTransport = previewEffectiveTransport ?: activeEffectiveTransport
+        voiceSubTv.text = when {
+            privateVoiceBlocked -> tr("Власний голос недоступний", "Private voice unavailable")
+            contextualStressBlocked -> tr("Контекстні наголоси недоступні", "Contextual Stress unavailable")
+            emotionBlocked -> tr("Модуляція темпу недоступна", "Emotion Pacing unavailable")
+            adaptiveBlocked -> tr("Адаптивне недоступне", "Adaptive unavailable")
+            remote != null && liveTransport != null -> liveTransport.shortLabel(en)
+            emotion != null -> tr("Модуляція темпу · сервер", "Emotion Pacing · server")
+            flashSr != null -> "FlashSR · 48 kHz · ${server.liveTransportPolicy().label(en)}"
+            adaptivePlan?.isSingle == false ->
+                "${tr("Адаптивні голоси сервера", "Adaptive server voices")} · ${server.liveTransportPolicy().label(en)}"
+            remote != null ->
+                "${tr("Голос сервера", "Server voice")} · ${server.liveTransportPolicy().label(en)}"
+            prefs.adaptiveVoicesEnabled -> tr("Адаптивна (3)", "Adaptive (3)")
+            else -> tr("Диктор", "Narrator")
+        }
     }
 
     private fun serverVoiceModel(id: String?): TtsModelId =
@@ -1485,7 +1654,7 @@ class AudioSheetController(
         stopPreview()
         if (plan.isSingle) editingRole = VoiceRole.NARRATOR
         refreshServerControls()
-        styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+        styleAdaptiveCard(UiTheme.readerPalette(prefs))
         renderVoiceList()
         callbacks.onVoiceSelected(ids.first())
     }
@@ -1494,7 +1663,7 @@ class AudioSheetController(
         ReaderPrivateVoiceUi(activity, prefs, callbacks::onPickPrivateVoiceSample) {
             refreshServerControls()
             if (voicePage.visibility == View.VISIBLE) {
-                styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+                styleAdaptiveCard(UiTheme.readerPalette(prefs))
                 renderVoiceList()
             }
         }
@@ -1509,7 +1678,7 @@ class AudioSheetController(
     private fun renderVoiceList() {
         voiceListContainer.removeAllViews()
         previewRowViews.clear()
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
 
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
@@ -1713,7 +1882,7 @@ class AudioSheetController(
         voiceValTv.text = HolosVoiceCatalog.displayName(displayedNarratorVoice()).take(16)
 
         if (prefs.adaptiveVoicesEnabled) {
-            styleAdaptiveCard(UiTheme.palette(prefs.effectiveReaderTheme))
+            styleAdaptiveCard(UiTheme.readerPalette(prefs))
             renderVoiceList()
             Toast.makeText(
                 activity,
@@ -1728,7 +1897,7 @@ class AudioSheetController(
     }
 
     private fun updatePreviewVisuals() {
-        val p = UiTheme.palette(prefs.effectiveReaderTheme)
+        val p = UiTheme.readerPalette(prefs)
         val active = previewingVoice
         for ((voice, pair) in previewRowViews) {
             val (row, btn) = pair
@@ -1752,7 +1921,11 @@ class AudioSheetController(
         if (voicePreview !== request) return
         voicePreview = null
         previewingVoice = null
+        previewEffectiveTransport = null
         updatePreviewVisuals()
+        if (::voiceSubTv.isInitialized) {
+            lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+        }
     }
 
     private fun playVoicePreview(request: PreviewAudioRequests.Request, outputRate: Int,
@@ -1829,8 +2002,13 @@ class AudioSheetController(
         }
     }
 
-    private fun toggleVoicePreview(model: TtsModelId, voice: String, endpoint: ReaderServerSettings.Endpoint? = null) {
-        if (previewingVoice == voice) {
+    internal fun toggleVoicePreview(
+        model: TtsModelId,
+        voice: String,
+        endpoint: ReaderServerSettings.Endpoint? = null,
+        allowMeteredPcmFallbackOnce: Boolean = false,
+    ) {
+        if (!allowMeteredPcmFallbackOnce && previewingVoice == voice) {
             stopPreview()
             return
         }
@@ -1853,6 +2031,7 @@ class AudioSheetController(
             VoiceRole.NARRATOR.previewTextUk
         }
 
+        var selectedRateForConsent = 24000
         previewWorker.execute {
             try {
                 if (request.cancelled.get()) return@execute
@@ -1871,13 +2050,34 @@ class AudioSheetController(
                     } else null
                     if (plan == null && caps.live.voice != voice) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                     val selectedRate = if (flash != null) 48000 else plan?.liveRate ?: caps.live.sampleRate
+                    selectedRateForConsent = selectedRate
                     val stressifier = HolosEngineHolder.getRemoteStressifier(activity, HolosEngineHolder.getRemotePronunciations(activity))
                     playVoicePreview(request, selectedRate) { emit ->
-                        api.streamBlock(caps, (editingRole.takeIf { server.remoteVoicePlan(endpoint)?.isSingle == false }
-                            ?: VoiceRole.NARRATOR).previewTextUk, prefs.speechSpeed, cancel, stressifier::stressify,
-                            { !request.cancelled.get() }, { server.isAllowed(endpoint) && !request.cancelled.get() },
-                            adaptivePlan = plan.takeIf { flash == null }, flashSr = flash,
-                            liveTransportPolicy = server.liveTransportPolicy(), onPcm = emit)
+                        api.streamBlock(
+                            caps,
+                            (editingRole.takeIf { server.remoteVoicePlan(endpoint)?.isSingle == false }
+                                ?: VoiceRole.NARRATOR).previewTextUk,
+                            prefs.speechSpeed,
+                            cancel,
+                            stressifier::stressify,
+                            { !request.cancelled.get() },
+                            { server.isAllowed(endpoint) && !request.cancelled.get() },
+                            adaptivePlan = plan.takeIf { flash == null },
+                            flashSr = flash,
+                            liveTransportPolicy = server.liveTransportPolicy(),
+                            allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+                            onEffectiveTransport = { transport ->
+                                activity.runOnUiThread {
+                                    if (voicePreview === request && !request.cancelled.get()) {
+                                        previewEffectiveTransport = transport
+                                        if (::voiceSubTv.isInitialized) {
+                                            lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+                                        }
+                                    }
+                                }
+                            },
+                            onPcm = emit,
+                        )
                     }
                     return@execute
                 }
@@ -1920,12 +2120,30 @@ class AudioSheetController(
             } catch (t: Throwable) {
                 activity.runOnUiThread {
                     if (voicePreview === request && !request.cancelled.get()) {
-                        val msg = if (t is ReaderApiException && t.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED) {
-                            tr("Економія трафіку блокує прев’ю без Opus у лімітованій мережі", "Data Saver blocks preview without Opus on a metered network")
+                        if (t is ReaderApiException && t.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED && endpoint != null) {
+                            activePreviewPcmConsentDialog?.dismiss()
+                            val khz = if (selectedRateForConsent % 1000 == 0) "${selectedRateForConsent / 1000} kHz" else "$selectedRateForConsent Hz"
+                            val dialog = UiTheme.dialogBuilder(activity, prefs.effectiveReaderTheme)
+                                .setTitle(tr("Економія трафіку: резервний PCM", "Data saver: PCM fallback"))
+                                .setMessage(
+                                    tr(
+                                        "Сервер або голос «$voice» не підтримує Ogg Opus. Прослуховування прев’ю у лімітованій мережі використає нестиснений PCM16 ($khz). Дозволити PCM16 для цього прев’ю?",
+                                        "The server or voice \"$voice\" does not support Ogg Opus. Previewing on this metered network will stream uncompressed PCM16 ($khz). Allow PCM16 for this preview?",
+                                    ),
+                                )
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                                .setPositiveButton(tr("Використати PCM разово", "Use PCM once")) { _, _ ->
+                                    toggleVoicePreview(model, voice, endpoint, allowMeteredPcmFallbackOnce = true)
+                                }
+                                .show()
+                            dialog.setOnDismissListener {
+                                if (activePreviewPcmConsentDialog === dialog) activePreviewPcmConsentDialog = null
+                            }
+                            activePreviewPcmConsentDialog = dialog
                         } else {
-                            tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}")
+                            val msg = tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}")
+                            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                         }
-                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             } finally {
@@ -1961,7 +2179,7 @@ class AudioSheetController(
                 return
             }
             if (server.needsFlashSrChoice(remote) || server.needsContextualStressChoice(remote) ||
-                server.needsEmotionChoice(remote)) {
+                server.needsEmotionChoice(remote) || server.needsNarrationControlsChoice(remote)) {
                 voiceChoiceError(tr("Перевірте модулі озвучення в налаштуваннях.", "Review narration add-ons in Settings."))
                 return
             }
@@ -1973,6 +2191,7 @@ class AudioSheetController(
             val flashSr = server.flashSrFor(remote)
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
+            val narrationControl = server.narrationControlFor(remote)
             val primary = server.overview()?.voice?.name
             if (server.isAllowed(remote)) {
                 val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
@@ -1993,6 +2212,7 @@ class AudioSheetController(
                         emotion = emotion,
                         primary = primary,
                         contextualStress = contextualStress,
+                        narrationControl = narrationControl,
                     ),
                     permissionHost = activity,
                 )
@@ -2005,6 +2225,7 @@ class AudioSheetController(
         if (blocks.isEmpty()) return
         val renderBookId = callbacks.getBookId()
         val renderChapterIdx = callbacks.getChapterIndex()
+        val renderBookLanguage = callbacks.getBookLanguage()
         offlineRenderCancel.set(false)
         offlineRendering.set(true)
         offlineSubTv.text = tr("Генерація офлайн-аудіо розділу (0/${blocks.size})…", "Generating chapter offline audio (0/${blocks.size})…")
@@ -2018,7 +2239,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Спочатку завантажте модель TTS", "Download a TTS model first")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 }
                 return@execute
             }
@@ -2059,7 +2280,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Офлайн-аудіо вже використовується", "Offline audio is already in use")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 }
                 return@execute
             }
@@ -2082,7 +2303,7 @@ class AudioSheetController(
                         if (offlineRenderCancel.get()) break
                         val startSample = totalPcmBytes / 2L
                         if (snapshot.adaptiveVoicesEnabled) {
-                            for (seg in AdaptiveVoiceRouter.segmentParagraph(b.text)) {
+                            for (seg in AdaptiveVoiceRouter.segmentParagraphWithSpans(b.text, b.langSpans)) {
                                 if (offlineRenderCancel.get()) break
                                 val route = roleEngines.route(seg.role)
                                 HolosSafeSynthesizer.synthesizeParagraphStreaming(
@@ -2097,6 +2318,9 @@ class AudioSheetController(
                                     supertonicSteps = snapshot.supertonicSteps,
                                     flashSr = flashSr,
                                     readyEmotion = classifyForSave(seg.text),
+                                    blockLang = b.lang,
+                                    inlineLangSpans = seg.langSpans,
+                                    bookLang = renderBookLanguage,
                                 ) { chunk ->
                                     writeFloats(roleEngines.toOutput(chunk, route, flashSr != null, outputRate))
                                 }
@@ -2114,6 +2338,9 @@ class AudioSheetController(
                                 supertonicSteps = snapshot.supertonicSteps,
                                 flashSr = flashSr,
                                 readyEmotion = classifyForSave(b.text),
+                                blockLang = b.lang,
+                                inlineLangSpans = b.langSpans,
+                                bookLang = renderBookLanguage,
                                 onChunk = writeFloats,
                             )
                         }
@@ -2146,14 +2373,14 @@ class AudioSheetController(
                         cachedOfflineReady = true
                         offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
                         offlineBadgeTv.text = tr("Готово", "Ready")
-                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).accentBlue)
+                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
                     }
                 } else {
                     tmp.delete()
                     activity.runOnUiThread {
                         offlineSubTv.text = tr("Генерацію зупинено", "Generation stopped")
                         offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                     }
                 }
             } catch (e: Exception) {
@@ -2161,7 +2388,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = tr("Помилка: ${e.message}", "Error: ${e.message}")
                     offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 }
             } finally {
                 cacheLease.close()
@@ -2174,7 +2401,7 @@ class AudioSheetController(
                 activity.runOnUiThread {
                     offlineSubTv.text = AppStrings.t(activity, "Помилка: ${e.message}", "Error: ${e.message}")
                     offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 }
             } finally {
                 offlineRendering.set(false)
@@ -2226,12 +2453,21 @@ class AudioSheetController(
         } else {
             tr("Повторити ›", "Retry ›")
         }
-        offlineBadgeTv.setTextColor(UiTheme.palette(prefs.effectiveReaderTheme).secondaryText)
+        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
         offlineSubTv.text = status.message
     }
 
+    fun onActivityResumed() {
+        val status = RemoteSaveService.status ?: return
+        if (status.running) { applyRemoteSaveStatus(status); return }
+        if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
+            applyRemoteSaveStatus(status)
+            if (presentRemoteSaveTerminal(status)) RemoteSaveService.markResultPresented(status.operationId)
+        }
+    }
+
     private fun presentRemoteSaveTerminal(status: RemoteSaveStatus): Boolean {
-        if (activity.isDestroyed || activity.isFinishing) return false
+        if (activity.isDestroyed || activity.isFinishing || !callbacks.isUiVisible()) return false
         if (!status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) return false
         if (status.resultPresented) return true
         if (status.terminal == RemoteSaveTerminal.FAILED || status.terminal == RemoteSaveTerminal.TIMED_OUT) {
@@ -2239,7 +2475,7 @@ class AudioSheetController(
                 if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
                 if (isVisible() && playerPage.visibility == View.VISIBLE) {
                     UiTheme.showThemedDialog(
-                        UiTheme.dialogBuilder(activity, prefs.effectiveReaderTheme)
+                        UiTheme.dialogBuilder(activity, UiTheme.readerPalette(prefs))
                             .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
                             .setMessage(status.message)
                             .setPositiveButton("OK", null),

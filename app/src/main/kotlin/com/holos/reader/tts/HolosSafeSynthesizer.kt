@@ -3,6 +3,7 @@ package com.holos.reader.tts
 import com.holos.reader.g2p.SentenceSplitter
 import com.holos.reader.g2p.UkrainianIpa
 import com.holos.reader.g2p.UkrainianStressifier
+import com.holos.reader.epub.InlineLanguageSpan
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.tts.FlashSrOnnx
 import com.holos.tts.SupertonicOnnx
@@ -39,6 +40,9 @@ object HolosSafeSynthesizer {
         emotionClassifier: UkrainianEmotionOnnx? = null,
         readyEmotion: UkrainianEmotion? = null,
         streamLiveFlashSr: Boolean = false,
+        blockLang: String? = null,
+        inlineLangSpans: List<InlineLanguageSpan> = emptyList(),
+        bookLang: String? = null,
         onChunk: (FloatArray) -> Unit,
     ) = synthesizeParagraphInternal(
         engine = engine,
@@ -56,6 +60,9 @@ object HolosSafeSynthesizer {
         streamLiveFlashSr = streamLiveFlashSr,
         flashSrPipeline = null,
         onPipelinedOutputFrames = {},
+        blockLang = blockLang,
+        inlineLangSpans = inlineLangSpans,
+        bookLang = bookLang,
         onChunk = onChunk,
     )
 
@@ -74,6 +81,9 @@ object HolosSafeSynthesizer {
         readyEmotion: UkrainianEmotion? = null,
         flashSrPipeline: PipelinedFlashSrStream? = null,
         onPipelinedOutputFrames: (Long) -> Unit = {},
+        blockLang: String? = null,
+        inlineLangSpans: List<InlineLanguageSpan> = emptyList(),
+        bookLang: String? = null,
         onChunk: (FloatArray) -> Unit,
     ) = synthesizeParagraphInternal(
         engine = engine,
@@ -91,6 +101,9 @@ object HolosSafeSynthesizer {
         streamLiveFlashSr = flashSrPipeline == null,
         flashSrPipeline = flashSrPipeline,
         onPipelinedOutputFrames = onPipelinedOutputFrames,
+        blockLang = blockLang,
+        inlineLangSpans = inlineLangSpans,
+        bookLang = bookLang,
         onChunk = onChunk,
     )
 
@@ -110,6 +123,9 @@ object HolosSafeSynthesizer {
         streamLiveFlashSr: Boolean,
         flashSrPipeline: PipelinedFlashSrStream?,
         onPipelinedOutputFrames: (Long) -> Unit,
+        blockLang: String? = null,
+        inlineLangSpans: List<InlineLanguageSpan> = emptyList(),
+        bookLang: String? = null,
         onChunk: (FloatArray) -> Unit,
     ) {
         val emotion = readyEmotion ?: try {
@@ -149,6 +165,9 @@ object HolosSafeSynthesizer {
                 pauseMs = pauseMs,
                 steps = supertonicSteps,
                 englishPronunciation = supertonicEnglishPronunciation,
+                blockLang = blockLang,
+                inlineLangSpans = inlineLangSpans,
+                bookLang = bookLang,
                 cancelled = cancelled,
                 onChunk = onChunk,
             )
@@ -163,11 +182,60 @@ object HolosSafeSynthesizer {
         pauseMs: Int,
         steps: Int,
         englishPronunciation: Boolean,
+        blockLang: String? = null,
+        inlineLangSpans: List<InlineLanguageSpan> = emptyList(),
+        bookLang: String? = null,
         cancelled: AtomicBoolean,
         onChunk: (FloatArray) -> Unit,
     ) {
         val rawClean = rawParagraph.trim()
         if (rawClean.isEmpty()) return
+
+        val pauseSamples = FloatArray((engine.sampleRate * pauseMs) / 1000)
+        val switchPause = FloatArray((engine.sampleRate * LANG_SWITCH_PAUSE_MS) / 1000)
+
+        val hasExplicitMarkup = inlineLangSpans.isNotEmpty() ||
+            SupertonicLanguageSplitter.resolveEffectiveBaseLang(blockLang, bookLang) != "uk" ||
+            (blockLang != null && SupertonicLanguageSplitter.normalizePrimaryLang(blockLang) != "uk")
+
+        if (hasExplicitMarkup) {
+            val spans = traceTts(TtsTraceStage.TEXT) {
+                prepareSupertonicSpansForBlock(
+                    rawText = rawParagraph,
+                    blockLang = blockLang,
+                    inlineLangSpans = inlineLangSpans,
+                    bookLang = bookLang,
+                    englishPronunciation = englishPronunciation,
+                )
+            }
+            for ((spanIdx, span) in spans.withIndex()) {
+                if (cancelled.get()) return
+                val chunks = SentenceSplitter.split(span.text, maxChars = 240)
+                for ((cIdx, chunk) in chunks.withIndex()) {
+                    if (cancelled.get()) return
+                    val wav = traceTts(TtsTraceStage.CORE_STREAM) {
+                        engine.synthesize(
+                            text = chunk,
+                            lang = span.lang,
+                            voice = voice,
+                            speed = speed,
+                            steps = steps,
+                            isCancelled = { cancelled.get() },
+                        )
+                    }
+                    if (cancelled.get() || wav.isEmpty()) continue
+                    softClampAndFadeTail(wav, fadeSamples = minOf(132, wav.size))
+                    onChunk(wav)
+                    if (!cancelled.get() && cIdx < chunks.lastIndex) {
+                        onChunk(pauseSamples)
+                    }
+                }
+                if (!cancelled.get() && spanIdx < spans.lastIndex) {
+                    onChunk(switchPause)
+                }
+            }
+            return
+        }
 
         val sentences = traceTts(TtsTraceStage.TEXT) {
             if (englishPronunciation) {
@@ -178,8 +246,6 @@ object HolosSafeSynthesizer {
                 SentenceSplitter.split(normalized, maxChars = 240)
             }
         }
-        val pauseSamples = FloatArray((engine.sampleRate * pauseMs) / 1000)
-        val switchPause = FloatArray((engine.sampleRate * LANG_SWITCH_PAUSE_MS) / 1000)
 
         for ((idx, sentence) in sentences.withIndex()) {
             if (cancelled.get()) return
@@ -404,6 +470,37 @@ object HolosSafeSynthesizer {
      * Prepares ordered `(text, lang)` spans for Supertonic 3 without destructively transliterating
      * English spans when [englishPronunciation] is enabled (H18).
      */
+    internal fun prepareSupertonicSpansForBlock(
+        rawText: String,
+        blockLang: String? = null,
+        inlineLangSpans: List<InlineLanguageSpan> = emptyList(),
+        bookLang: String? = null,
+        englishPronunciation: Boolean = false,
+    ): List<SupertonicLanguageSplitter.LanguageSpan> {
+        val rawSpans = SupertonicLanguageSplitter.splitWithMarkup(
+            text = rawText,
+            blockLang = blockLang,
+            inlineLangSpans = inlineLangSpans,
+            bookLang = bookLang,
+            englishPronunciationEnabled = englishPronunciation,
+        )
+        val out = ArrayList<SupertonicLanguageSplitter.LanguageSpan>(rawSpans.size)
+        for (span in rawSpans) {
+            val prepared = if (span.lang == "uk") {
+                UkrainianTextNormalizer.normalize(
+                    SupertonicLanguageSplitter.prepareParagraph(span.text),
+                    ensureTerminalPunctuation = rawSpans.size == 1,
+                )
+            } else {
+                span.text.trim()
+            }
+            if (prepared.isNotBlank()) {
+                out.add(SupertonicLanguageSplitter.LanguageSpan(prepared, span.lang))
+            }
+        }
+        return out
+    }
+
     internal fun prepareSupertonicSpans(
         sentence: String,
         englishPronunciation: Boolean,

@@ -183,8 +183,11 @@ object BookSearchIndex {
                     onProgress(existing)
                     return existing
                 }
-                if (existing.indexedChapters >= totalChapters) {
-                    val incomplete = existing.copy(complete = false, error = "incomplete_missing_chapters")
+                if (existing.indexedChapters >= totalChapters && existing.missingChapters > 0) {
+                    val incomplete = existing.copy(
+                        complete = false,
+                        error = "missing_chapters:${existing.missingChapters}",
+                    )
                     onProgress(incomplete)
                     return incomplete
                 }
@@ -215,7 +218,7 @@ object BookSearchIndex {
                             if (invalidated()) break
                             for (b in blocks) {
                                 if (b.text.isBlank()) continue
-                                val norm = BookSearchNormalizer.normalizeWithMapping(b.text, ignoreCombiningAcute = true).text
+                                val norm = BookSearchNormalizer.normalizeTextOnly(b.text, ignoreCombiningAcute = true)
                                 blockStmt.clearBindings()
                                 blockStmt.bindString(1, bookId)
                                 blockStmt.bindLong(2, ch.toLong())

@@ -70,6 +70,8 @@ class UkrainianPronunciationCorpusTest {
             "acronyms",
             "authored_accents",
             "literal_plus_vs_stress",
+            "alphanumeric_codes",
+            "punctuation",
         )) {
             assertTrue("Missing required corpus category: $required", required in categories)
         }
@@ -103,6 +105,9 @@ class UkrainianPronunciationCorpusTest {
                 )
                 assertEquals("prepared path not idempotent [$id]", preparedSegments.single(), secondPass)
             }
+            val expectedIpa = entry["expectedIpa"] as String
+            val actualIpa = UkrainianIpa.transcribe(preparedSegments.single(), monosyllabicAllophones = false)
+            assertEquals("IPA parity mismatch [$id]: $expectedPrepared", expectedIpa, actualIpa)
         }
     }
 
@@ -166,6 +171,16 @@ class UkrainianPronunciationCorpusTest {
             for (needle in expectedContains) {
                 assertTrue("stressify [$id] expected '$needle' in '$stressed'", needle in stressed)
             }
+            val expectedPreparedWithStress = entry["expectedPreparedWithStress"] as String
+            for (needle in expectedContains) {
+                assertTrue("expectedPreparedWithStress [$id] missing '$needle'", needle in expectedPreparedWithStress)
+            }
+            val expectedIpa = entry["expectedIpa"] as String
+            assertEquals(
+                "stressify IPA parity mismatch [$id]",
+                expectedIpa,
+                UkrainianIpa.transcribe(expectedPreparedWithStress, monosyllabicAllophones = false),
+            )
 
             // Verify exact UTF-8 byte coordinates & protection policy in PreparedStressSnapshot.
             val snapshot = PreparedStressSnapshot.prepare(
@@ -309,6 +324,117 @@ class UkrainianPronunciationCorpusTest {
     fun speaksTargetedLatinAbbreviationsInUkrainianHolosPath() {
         checkBoth("Файл PDF через USB.", "Файл пі-ді-еф через ю-ес-бі.")
         checkBoth("Навігатор GPS та AI.", "Навігатор джі-пі-ес та ей-ай.")
+    }
+
+    @Test
+    fun expandsStandaloneAlphanumericProseCodesWithoutAffectingNegativeControls() {
+        // Positive #228 prose cases: local normalize, prepared segments, and idempotence
+        val positives = listOf(
+            "Калібрований розділ 1 (F0)" to "Калібрований розділ один (е\u0301ф нуль)",
+            "Калібрований розділ 4 (F3)" to "Калібрований розділ чотири (е\u0301ф три)",
+            "Сектор F0 і F3 готові." to "Сектор е\u0301ф нуль і е\u0301ф три готові.",
+            "Блок B2 активний." to "Блок бі\u0301 два активний.",
+        )
+        for ((input, expected) in positives) {
+            checkBoth(input, expected)
+            assertEquals("idempotent: $input", expected, UkrainianTextNormalizer.normalize(expected))
+        }
+
+        // Verify readerNarrationSegments + PreparedStressSnapshot UTF-8 byte offsets stay exact
+        val multi = "Калібрований розділ 1 (F0). Калібрований розділ 4 (F3)."
+        val split = readerNarrationSegments(multi, maxPoints = 40) { it }
+        assertEquals(
+            listOf(
+                "Калібрований розділ один (е\u0301ф нуль).",
+                "Калібрований розділ чотири (е\u0301ф три).",
+            ),
+            split,
+        )
+        val snapshot = PreparedStressSnapshot.prepare(
+            blockId = 228,
+            parts = listOf(PreparedStressPart(VoiceRole.NARRATOR, "Сектор F0 і F3 готові.")),
+            maxPoints = 500,
+            stressifier = UkrainianStressifier(dict = homographDict, overrides = null, neuralAccentor = null),
+        )
+        val segment = snapshot.segments.single()
+        assertEquals("Се\u0301ктор е\u0301ф нуль і е\u0301ф три гото\u0301ві.", segment.text)
+        val utf8 = segment.utf8()
+        val efSpans = segment.spans.filter { span ->
+            utf8.decodeToString(span.byteStart, span.byteEnd, throwOnInvalidSequence = true) == "е\u0301ф"
+        }
+        assertEquals(2, efSpans.size)
+        assertTrue(efSpans.all { it.source == StressOrigin.AUTHOR })
+
+        // Negative controls: embedded/longer alphanumeric tokens, URLs, non-digit single letters
+        assertEquals("афтри", UkrainianTextNormalizer.normalize("AF3"))
+        assertEquals("фтридцять", UkrainianTextNormalizer.normalize("F30"))
+        assertEquals("ффд", UkrainianTextNormalizer.normalize("FFD"))
+        assertEquals("фсто", UkrainianTextNormalizer.normalize("F100"))
+        assertEquals("хттпс://ексампле.орґ/фтри", UkrainianTextNormalizer.normalize("https://example.org/F3"))
+        assertEquals("опис (с)", UkrainianTextNormalizer.normalize("опис (S)"))
+
+        // Negative control: voice/model IDs live in metadata recipes and are never prose-normalized
+        val recipe = AudioCacheRecipe(
+            recipeVersion = AudioCacheRecipe.CURRENT_RECIPE_VERSION,
+            modelId = "holos_fp32",
+            selectedVoice = "F1",
+            adaptiveVoicesEnabled = false,
+            speechSpeed = 1.0f,
+        )
+        assertEquals("holos_fp32", recipe.modelId)
+        assertEquals("F1", recipe.selectedVoice)
+    }
+
+    @Test
+    fun negativeControlCorpusProtectsTokensUrlsAndMetadataIds() {
+        val neg = corpus["negativeControlCases"] as Map<*, *>
+        val prose = (neg["prose"] as List<*>).asMaps()
+        assertTrue(prose.size >= 7)
+        for (entry in prose) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val expectedNorm = entry["expectedNormalized"] as String
+            val expectedPrepared = entry["expectedPrepared"] as String
+            val expectedIpa = entry["expectedIpa"] as String
+            assertEquals("negative normalize [$id]", expectedNorm, UkrainianTextNormalizer.normalize(input))
+            val segments = readerNarrationSegments(input, maxPoints = 500) { it }
+            assertEquals("negative prepared [$id]", listOf(expectedPrepared), segments)
+            assertFalse("negative prepared must not contain digits [$id]", segments.single().any(Char::isDigit))
+            assertEquals(
+                "negative IPA parity [$id]",
+                expectedIpa,
+                UkrainianIpa.transcribe(segments.single(), monosyllabicAllophones = false),
+            )
+        }
+        val metadataIds = (neg["metadataIds"] as List<*>).map { it as String }
+        assertTrue("holos_fp32" in metadataIds && "F1" in metadataIds && "reader-prepared-v1" in metadataIds)
+        val recipe = AudioCacheRecipe(
+            recipeVersion = AudioCacheRecipe.CURRENT_RECIPE_VERSION,
+            modelId = metadataIds[0],
+            selectedVoice = metadataIds[1],
+            adaptiveVoicesEnabled = false,
+            speechSpeed = 1.0f,
+        )
+        assertEquals("holos_fp32", recipe.modelId)
+        assertEquals("F1", recipe.selectedVoice)
+    }
+
+    @Test
+    fun passageContextCorpusPreservesInitialsAndCombiningStress() {
+        val passages = (corpus["passageContextCases"] as List<*>).asMaps()
+        assertTrue(passages.size >= 2)
+        for (entry in passages) {
+            val id = entry["id"] as String
+            val input = entry["input"] as String
+            val limit = entry.intField("preparedLimit")
+            val firstContains = entry["expectedFirstSpanContains"] as String
+            val segments = readerNarrationSegments(input, maxPoints = limit) { it }
+            assertTrue("passage [$id] produced no segments", segments.isNotEmpty())
+            assertTrue(
+                "passage [$id] lost expected context '$firstContains' in $segments",
+                segments.joinToString(" ").contains(firstContains),
+            )
+        }
     }
 
     private fun checkBoth(input: String, expected: String) {

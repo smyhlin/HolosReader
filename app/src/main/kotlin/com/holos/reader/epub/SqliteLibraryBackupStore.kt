@@ -1,0 +1,636 @@
+package com.holos.reader.epub
+
+import android.content.ContentValues
+import android.database.sqlite.SQLiteDatabase
+import com.holos.reader.tts.ReaderPreferences
+import java.io.File
+import org.json.JSONArray
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+
+/**
+ * Android SQLite + SharedPreferences backing store for [PortableLibraryBackup].
+ *
+ * Guarantees transactional restore:
+ * - All database mutations execute inside a single `SQLiteDatabase.beginTransaction()` block.
+ * - Any included EPUB publications are written to temporary `.stage` files first and only moved
+ *   into `books/` after the SQLite transaction commits; on cancellation or failure all staged
+ *   files are deleted and the SQLite transaction rolls back, leaving the prior library intact.
+ * - Only allowlisted non-sensitive preferences from [ReaderPreferences] are exported/imported;
+ *   `reader_server.xml` (tokens/URLs) and `custom_voices/` are never read or touched.
+ */
+internal interface RestoreFaultHook {
+    fun beforeStagePublication(index: Int, bookId: String) {}
+    fun afterStagePublication(index: Int, bookId: String, stagedFile: File) {}
+    fun beforeSqliteCommit() {}
+    fun afterSqliteCommitBeforePostCommit() {}
+    fun afterPostCommitPublication(index: Int, bookId: String, targetFile: File) {}
+    fun beforeApplyPreferences() {}
+
+    companion object {
+        val NONE = object : RestoreFaultHook {}
+    }
+}
+
+class SqliteLibraryBackupStore internal constructor(
+    private val bookDb: BookDatabase,
+    private val prefs: ReaderPreferences,
+    private val faultHook: RestoreFaultHook = RestoreFaultHook.NONE,
+) : LibraryBackupStore {
+
+    constructor(bookDb: BookDatabase, prefs: ReaderPreferences) : this(bookDb, prefs, RestoreFaultHook.NONE)
+
+    private var prefsCommittedByLastTransaction = false
+
+    override fun snapshotBooks(): List<BackupBookEntry> {
+        val books = bookDb.listBooks(searchQuery = "", sortBy = "RECENT", statusFilter = "ALL")
+        return books.map { b ->
+            BackupBookEntry(
+                id = b.id,
+                contentSha256 = b.contentSha256,
+                title = b.importedTitle,
+                author = b.importedAuthor,
+                description = b.importedDescription,
+                language = b.language,
+                fileName = b.fileName,
+                chapterCount = b.chapterCount,
+                lastChapterIndex = b.lastChapterIndex,
+                lastBlockIndex = b.lastBlockIndex,
+                status = b.status,
+                tags = b.tags,
+                readingTimeSec = b.readingTimeSec,
+                addedAtMs = b.addedAtMs,
+                lastReadAtMs = b.lastReadAtMs,
+                spineHrefs = bookDb.getAllSpineHrefs(b.id),
+            )
+        }
+    }
+
+    override fun snapshotBookmarks(): List<BackupBookmarkEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        val out = ArrayList<BackupBookmarkEntry>()
+        for (book in booksById.values) {
+            for (bm in bookDb.listBookmarks(book.id)) {
+                out.add(
+                    BackupBookmarkEntry(
+                        bookId = bm.bookId,
+                        bookContentSha256 = book.contentSha256,
+                        chapterIndex = bm.chapterIndex,
+                        blockIndex = bm.blockIndex,
+                        excerpt = bm.excerpt,
+                        createdAtMs = bm.createdAtMs,
+                        locatorJson = bm.locatorJson,
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    override fun snapshotAnnotations(): List<BackupAnnotationEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        return AnnotationStore.listAll(bookDb.readableDatabase).map { ann ->
+            BackupAnnotationEntry(
+                bookId = ann.bookId,
+                bookContentSha256 = booksById[ann.bookId]?.contentSha256,
+                kind = ann.kind,
+                colorHex = ann.colorHex,
+                noteText = ann.noteText,
+                quote = ann.quote,
+                spineIndex = ann.spineIndex,
+                blockIndex = ann.blockIndex,
+                startOffset = ann.startOffset,
+                endOffset = ann.endOffset,
+                locatorJson = ann.locatorJson,
+                createdAtMs = ann.createdAtMs,
+                updatedAtMs = ann.updatedAtMs,
+            )
+        }
+    }
+
+    override fun snapshotReadingActivity(): List<BackupActivityEntry> {
+        val out = ArrayList<BackupActivityEntry>()
+        bookDb.readableDatabase.rawQuery(
+            "SELECT day_key, seconds, pages FROM reading_activity ORDER BY day_key ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(BackupActivityEntry(c.getString(0), c.getLong(1), c.getLong(2)))
+            }
+        }
+        return out
+    }
+
+    override fun snapshotSafePreferences(): Map<String, Any> = prefs.exportSafePreferences()
+
+    override fun snapshotCollections(): List<LibraryCollection> =
+        LibraryOrganizationStore.listCollections(bookDb.readableDatabase)
+
+    override fun snapshotBookCollections(): List<BackupBookCollectionEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        return LibraryOrganizationStore.listAllBookCollectionRows(bookDb.readableDatabase).map { (cid, bid, addedAt) ->
+            BackupBookCollectionEntry(
+                collectionId = cid,
+                bookId = bid,
+                bookContentSha256 = booksById[bid]?.contentSha256,
+                addedAtMs = addedAt,
+            )
+        }
+    }
+
+    override fun snapshotUserMetadata(): List<BackupUserMetadataEntry> {
+        val booksById = bookDb.listBooks().associateBy { it.id }
+        return LibraryOrganizationStore.loadAllUserMetadata(bookDb.readableDatabase).values.map { meta ->
+            BackupUserMetadataEntry(
+                bookId = meta.bookId,
+                bookContentSha256 = booksById[meta.bookId]?.contentSha256,
+                titleOverride = meta.titleOverride,
+                authorOverride = meta.authorOverride,
+                descriptionOverride = meta.descriptionOverride,
+                seriesName = meta.seriesName,
+                seriesIndex = meta.seriesIndex,
+                seriesIndexCleared = meta.seriesIndexCleared,
+                importedSeriesName = meta.importedSeriesName,
+                importedSeriesIndex = meta.importedSeriesIndex,
+                updatedAtMs = meta.updatedAtMs,
+            )
+        }
+    }
+
+    override fun snapshotSavedViews(): List<SavedLibraryView> =
+        LibraryOrganizationStore.listSavedViews(bookDb.readableDatabase)
+
+    override fun readPublicationBytes(bookId: String): ByteArray? {
+        val rec = bookDb.getBook(bookId) ?: return null
+        val file = bookDb.getBookFile(rec)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return file.readBytes()
+    }
+
+    override fun runInTransaction(block: (LibraryBackupTxn) -> Unit) {
+        val db = bookDb.writableDatabase
+        val booksDir = bookDb.booksDirectory()
+        booksDir.mkdirs()
+        prefsCommittedByLastTransaction = false
+        recoverPendingRestore(db, booksDir, prefs)
+
+        val genId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val stageFiles = ArrayList<File>()
+        val createdGenFiles = ArrayList<File>()
+        val allocatedNames = HashSet<String>()
+        var committed = false
+
+        db.beginTransaction()
+        try {
+            ensureStateTable(db)
+            val preTxnFileNames = queryReferencedFileNames(db)
+            val txn = SqliteTxn(db, booksDir, genId, stageFiles, createdGenFiles, allocatedNames, faultHook)
+            block(txn)
+
+            val postTxnFileNames = queryReferencedFileNames(db)
+            val superseded = (preTxnFileNames - postTxnFileNames).sorted()
+            val pendingPrefsJson = txn.pendingPrefsJson
+            if (superseded.isNotEmpty() || pendingPrefsJson != null) {
+                val supersededJson = JSONArray().apply { superseded.forEach { put(it) } }.toString()
+                db.insertWithOnConflict(
+                    STATE_TABLE, null,
+                    ContentValues().apply {
+                        put("id", 1)
+                        put("generation_id", genId)
+                        if (pendingPrefsJson != null) put("pending_prefs_json", pendingPrefsJson) else putNull("pending_prefs_json")
+                        put("superseded_files_json", supersededJson)
+                        put("updated_at", System.currentTimeMillis())
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+
+            faultHook.beforeSqliteCommit()
+            db.setTransactionSuccessful()
+            committed = true
+        } finally {
+            db.endTransaction()
+            if (!committed) {
+                for (f in stageFiles) runCatching { f.delete() }
+                for (f in createdGenFiles) runCatching { f.delete() }
+            }
+        }
+        faultHook.afterSqliteCommitBeforePostCommit()
+        prefsCommittedByLastTransaction = finalizeCommittedRestore(db, booksDir, prefs, faultHook)
+    }
+
+    override fun applySafePreferences(prefs: Map<String, Any>) {
+        if (prefsCommittedByLastTransaction) {
+            prefsCommittedByLastTransaction = false
+            return
+        }
+        faultHook.beforeApplyPreferences()
+        this.prefs.applySafePreferences(prefs, synchronous = true)
+    }
+
+    private class SqliteTxn(
+        private val db: SQLiteDatabase,
+        private val booksDir: File,
+        private val genId: String,
+        private val stageFiles: MutableList<File>,
+        private val createdGenFiles: MutableList<File>,
+        private val allocatedNames: MutableSet<String>,
+        private val faultHook: RestoreFaultHook,
+    ) : LibraryBackupTxn {
+
+        var pendingPrefsJson: String? = null
+            private set
+
+        override fun clearAllData() {
+            db.delete("annotations", null, null)
+            db.delete("bookmarks", null, null)
+            db.delete("toc", null, null)
+            db.delete("spine", null, null)
+            db.delete("reading_activity", null, null)
+            LibraryOrganizationStore.clearAll(db)
+            db.delete("books", null, null)
+            runCatching { db.delete("book_search_fts", null, null) }
+            runCatching { db.delete("book_search_blocks", null, null) }
+            runCatching { db.delete("book_search_meta", null, null) }
+        }
+
+        override fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry? {
+            if (!contentSha256.isNullOrBlank()) {
+                queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE LOWER(content_sha256)=LOWER(?) LIMIT 1", arrayOf(contentSha256))?.let { return it }
+            }
+            return queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE id=? LIMIT 1", arrayOf(id))
+        }
+
+        override fun insertBook(entry: BackupBookEntry) {
+            db.insertWithOnConflict("books", null, bookValues(entry), SQLiteDatabase.CONFLICT_REPLACE)
+            db.delete("spine", "book_id=?", arrayOf(entry.id))
+            entry.spineHrefs.forEachIndexed { idx, href ->
+                db.insert("spine", null, ContentValues().apply {
+                    put("book_id", entry.id)
+                    put("idx", idx)
+                    put("item_id", "s$idx")
+                    put("href", href)
+                    put("media_type", "application/xhtml+xml")
+                    put("linear", 1)
+                })
+            }
+        }
+
+        override fun updateBook(entry: BackupBookEntry) {
+            db.update("books", ContentValues().apply {
+                put("last_chapter", entry.lastChapterIndex)
+                put("last_block", entry.lastBlockIndex)
+                put("status", entry.status.code)
+                put("tags", entry.tags)
+                put("reading_time_sec", entry.readingTimeSec)
+                put("last_read_at", entry.lastReadAtMs)
+                if (!entry.contentSha256.isNullOrBlank()) put("content_sha256", entry.contentSha256)
+            }, "id=?", arrayOf(entry.id))
+        }
+
+        override fun hasPublicationFile(bookId: String): Boolean {
+            val fileName = db.rawQuery("SELECT file_name FROM books WHERE id=? LIMIT 1", arrayOf(bookId)).use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: return false
+            val f = File(booksDir, fileName)
+            return f.exists() && f.isFile && f.length() > 0L
+        }
+
+        override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) {
+            val idx = createdGenFiles.size
+            faultHook.beforeStagePublication(idx, bookId)
+            val expectedSha = PortableLibraryBackup.sha256Hex(epubBytes)
+            val immutableName = allocateImmutableFileName(booksDir, genId, bookId, fileName, allocatedNames)
+            val tmp = File(booksDir, "$STAGE_PREFIX$genId-$idx$STAGE_SUFFIX")
+            stageFiles.add(tmp)
+
+            FileOutputStream(tmp).use { fos ->
+                fos.write(epubBytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            val diskLen = tmp.length()
+            val diskSha = sha256File(tmp)
+            if (diskLen != epubBytes.size.toLong() || !diskSha.equals(expectedSha, ignoreCase = true)) {
+                runCatching { tmp.delete() }
+                throw IOException("Staged publication verification failed for $bookId")
+            }
+            val dest = File(booksDir, immutableName)
+            if (!tmp.renameTo(dest)) {
+                runCatching { tmp.delete() }
+                throw IOException("Failed to publish staged publication $immutableName")
+            }
+            createdGenFiles.add(dest)
+            faultHook.afterStagePublication(idx, bookId, dest)
+
+            db.update("books", ContentValues().apply {
+                put("file_name", immutableName)
+                put("content_sha256", expectedSha)
+            }, "id=?", arrayOf(bookId))
+
+            runCatching {
+                val meta = EpubStreamingParser.parsePackage(dest)
+                if (meta.spine.isNotEmpty()) {
+                    db.delete("spine", "book_id=?", arrayOf(bookId))
+                    meta.spine.forEach { sp ->
+                        db.insert("spine", null, ContentValues().apply {
+                            put("book_id", bookId)
+                            put("idx", sp.index)
+                            put("item_id", sp.id)
+                            put("href", sp.href)
+                            put("media_type", sp.mediaType)
+                            put("linear", if (sp.linear) 1 else 0)
+                        })
+                    }
+                    db.delete("toc", "book_id=?", arrayOf(bookId))
+                    meta.toc.forEachIndexed { ord, t ->
+                        db.insert("toc", null, ContentValues().apply {
+                            put("book_id", bookId)
+                            put("ord", ord)
+                            put("title", t.title)
+                            put("href", t.href)
+                            put("spine_idx", t.spineIndex)
+                            put("depth", t.depth)
+                            if (t.fragment != null) put("fragment", t.fragment)
+                        })
+                    }
+                    db.update("books", ContentValues().apply {
+                        put("chapter_count", meta.spine.size)
+                    }, "id=?", arrayOf(bookId))
+                }
+            }
+        }
+
+        override fun stageSafePreferences(prefs: Map<String, Any>) {
+            val safe = PortableLibraryBackup.filterSafePreferences(prefs)
+            if (safe.isNotEmpty()) {
+                pendingPrefsJson = PortableLibraryBackup.serializeSafePreferencesJson(safe)
+            }
+        }
+
+        override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> {
+            val out = ArrayList<BackupBookmarkEntry>()
+            db.rawQuery(
+                "SELECT book_id, chapter_idx, block_idx, excerpt, created_at, locator_json FROM bookmarks WHERE book_id=?",
+                arrayOf(bookId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(BackupBookmarkEntry(c.getString(0), null, c.getInt(1), c.getInt(2), c.getString(3), c.getLong(4), c.getString(5)))
+                }
+            }
+            return out
+        }
+
+        override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) {
+            db.insert("bookmarks", null, ContentValues().apply {
+                put("book_id", bookId)
+                put("chapter_idx", entry.chapterIndex)
+                put("block_idx", entry.blockIndex)
+                put("excerpt", entry.excerpt.take(120))
+                put("created_at", entry.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis())
+                if (entry.locatorJson != null) put("locator_json", entry.locatorJson)
+            })
+        }
+
+        override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> =
+            AnnotationStore.listForBook(db, bookId)
+
+        override fun insertAnnotation(ann: BookAnnotation): Long =
+            AnnotationStore.insert(db, ann)
+
+        override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) =
+            AnnotationStore.update(db, id, colorHex, noteText, updatedAtMs)
+
+        override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
+            db.execSQL(
+                "INSERT OR IGNORE INTO reading_activity(day_key, seconds, pages) VALUES(?, 0, 0)",
+                arrayOf<Any>(dayKey),
+            )
+            if (replace) {
+                db.execSQL(
+                    "UPDATE reading_activity SET seconds = ?, pages = ? WHERE day_key = ?",
+                    arrayOf<Any>(seconds, pages, dayKey),
+                )
+            } else {
+                db.execSQL(
+                    "UPDATE reading_activity SET seconds = MAX(seconds, ?), pages = MAX(pages, ?) WHERE day_key = ?",
+                    arrayOf<Any>(seconds, pages, dayKey),
+                )
+            }
+        }
+
+        override fun listCollections(): List<LibraryCollection> =
+            LibraryOrganizationStore.listCollections(db)
+
+        override fun upsertCollection(collection: LibraryCollection) =
+            LibraryOrganizationStore.upsertCollection(db, collection)
+
+        override fun addBookToCollection(collectionId: String, bookId: String, addedAtMs: Long) =
+            LibraryOrganizationStore.addBooksToCollection(db, collectionId, listOf(bookId), addedAtMs)
+
+        override fun getUserMetadata(bookId: String): BookUserMetadata? =
+            LibraryOrganizationStore.getUserMetadata(db, bookId)
+
+        override fun upsertUserMetadata(meta: BookUserMetadata) =
+            LibraryOrganizationStore.upsertUserMetadata(db, meta)
+
+        override fun listSavedViews(): List<SavedLibraryView> =
+            LibraryOrganizationStore.listSavedViews(db)
+
+        override fun upsertSavedView(view: SavedLibraryView) {
+            LibraryOrganizationStore.saveView(db, view)
+        }
+
+        private fun queryBook(sql: String, args: Array<String>): BackupBookEntry? {
+            db.rawQuery(sql, args).use { c ->
+                if (!c.moveToFirst()) return null
+                val id = c.getString(0)
+                val spine = ArrayList<String>()
+                db.rawQuery("SELECT href FROM spine WHERE book_id=? ORDER BY idx ASC", arrayOf(id)).use { sc ->
+                    while (sc.moveToNext()) spine.add(sc.getString(0))
+                }
+                return BackupBookEntry(
+                    id = id,
+                    contentSha256 = c.getString(1),
+                    title = c.getString(2),
+                    author = c.getString(3),
+                    description = c.getString(4),
+                    language = c.getString(5),
+                    fileName = c.getString(6),
+                    chapterCount = c.getInt(7),
+                    lastChapterIndex = c.getInt(8),
+                    lastBlockIndex = c.getInt(9),
+                    status = ReadingStatus.fromCode(c.getString(10)),
+                    tags = c.getString(11),
+                    readingTimeSec = c.getLong(12),
+                    addedAtMs = c.getLong(13),
+                    lastReadAtMs = c.getLong(14),
+                    spineHrefs = spine,
+                )
+            }
+        }
+
+        private fun bookValues(e: BackupBookEntry): ContentValues = ContentValues().apply {
+            put("id", e.id)
+            put("file_name", e.fileName)
+            put("title", e.title)
+            put("author", e.author)
+            put("description", e.description)
+            put("language", e.language)
+            put("chapter_count", e.chapterCount)
+            put("last_chapter", e.lastChapterIndex)
+            put("last_block", e.lastBlockIndex)
+            put("status", e.status.code)
+            put("tags", e.tags)
+            put("reading_time_sec", e.readingTimeSec)
+            put("added_at", e.addedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis())
+            put("last_read_at", e.lastReadAtMs)
+            if (!e.contentSha256.isNullOrBlank()) put("content_sha256", e.contentSha256)
+        }
+    }
+
+    companion object {
+        private const val STATE_TABLE = "backup_restore_state"
+        private const val STAGE_PREFIX = "restore-"
+        private const val STAGE_SUFFIX = ".stage"
+        private const val GEN_PREFIX = "pub-"
+        private const val GEN_SUFFIX = ".epub"
+
+        private fun ensureStateTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $STATE_TABLE (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    generation_id TEXT NOT NULL,
+                    pending_prefs_json TEXT,
+                    superseded_files_json TEXT,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
+
+        private fun tableExists(db: SQLiteDatabase, name: String): Boolean =
+            db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", arrayOf(name)).use { it.moveToFirst() }
+
+        private fun queryReferencedFileNames(db: SQLiteDatabase): Set<String> {
+            val out = HashSet<String>()
+            if (!tableExists(db, "books")) return out
+            db.rawQuery("SELECT file_name FROM books", null).use { c ->
+                while (c.moveToNext()) {
+                    val fn = c.getString(0)
+                    if (!fn.isNullOrBlank()) out.add(fn)
+                }
+            }
+            return out
+        }
+
+        private fun allocateImmutableFileName(
+            booksDir: File, genId: String, bookId: String, requestedFileName: String, allocatedNames: MutableSet<String>,
+        ): String {
+            val rawStem = File(requestedFileName).nameWithoutExtension
+                .ifBlank { bookId }.replace(Regex("[^A-Za-z0-9_-]"), "_").take(40).ifBlank { "book" }
+            var candidate = "$GEN_PREFIX$genId-$rawStem$GEN_SUFFIX"
+            var suffix = 1
+            while (candidate in allocatedNames || File(booksDir, candidate).exists()) {
+                candidate = "$GEN_PREFIX$genId-$rawStem-$suffix$GEN_SUFFIX"
+                suffix++
+            }
+            allocatedNames.add(candidate)
+            return candidate
+        }
+
+        private fun sha256File(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        private data class PendingState(val generationId: String, val pendingPrefsJson: String?, val supersededFiles: List<String>)
+
+        private fun readPendingState(db: SQLiteDatabase): PendingState? {
+            if (!tableExists(db, STATE_TABLE)) return null
+            return db.rawQuery(
+                "SELECT generation_id, pending_prefs_json, superseded_files_json FROM $STATE_TABLE WHERE id = 1 LIMIT 1", null,
+            ).use { c ->
+                if (!c.moveToFirst()) return@use null
+                val genId = c.getString(0)
+                val prefsJson = if (c.isNull(1)) null else c.getString(1)
+                val supJson = if (c.isNull(2)) null else c.getString(2)
+                val superseded = ArrayList<String>()
+                if (!supJson.isNullOrBlank()) {
+                    runCatching {
+                        val arr = JSONArray(supJson)
+                        for (i in 0 until arr.length()) {
+                            val fn = arr.optString(i)
+                            if (fn.isNotBlank()) superseded.add(fn)
+                        }
+                    }
+                }
+                PendingState(genId, prefsJson, superseded)
+            }
+        }
+
+        private fun cleanupOrphanedRestoreFiles(db: SQLiteDatabase, booksDir: File) {
+            val entries = booksDir.listFiles() ?: return
+            val candidates = entries.filter { f ->
+                f.isFile && (
+                    (f.name.startsWith(STAGE_PREFIX) && f.name.endsWith(STAGE_SUFFIX)) ||
+                        (f.name.startsWith(GEN_PREFIX) && f.name.endsWith(GEN_SUFFIX))
+                    )
+            }
+            if (candidates.isEmpty()) return
+            val active = queryReferencedFileNames(db)
+            for (f in candidates) {
+                if (f.name !in active) runCatching { f.delete() }
+            }
+        }
+
+        private fun finalizeCommittedRestore(
+            db: SQLiteDatabase, booksDir: File, prefs: ReaderPreferences, faultHook: RestoreFaultHook,
+        ): Boolean {
+            val state = readPendingState(db)
+            var appliedPrefs = false
+            if (state != null) {
+                if (!state.pendingPrefsJson.isNullOrBlank()) {
+                    faultHook.beforeApplyPreferences()
+                    val parsed = runCatching { PortableLibraryBackup.parseSafePreferencesJson(state.pendingPrefsJson) }.getOrDefault(emptyMap())
+                    if (parsed.isNotEmpty()) {
+                        prefs.applySafePreferences(parsed, synchronous = true)
+                        appliedPrefs = true
+                    }
+                }
+                val active = queryReferencedFileNames(db)
+                state.supersededFiles.forEachIndexed { idx, fileName ->
+                    val target = File(booksDir, fileName)
+                    if (fileName !in active && target.exists() && target.isFile) runCatching { target.delete() }
+                    faultHook.afterPostCommitPublication(idx, fileName, target)
+                }
+                cleanupOrphanedRestoreFiles(db, booksDir)
+                db.delete(STATE_TABLE, "id = 1", null)
+            } else {
+                cleanupOrphanedRestoreFiles(db, booksDir)
+            }
+            return appliedPrefs
+        }
+
+        internal fun recoverPendingRestore(db: SQLiteDatabase, booksDir: File, prefs: ReaderPreferences) {
+            if (db.isReadOnly) return
+            if (readPendingState(db) != null) {
+                finalizeCommittedRestore(db, booksDir, prefs, RestoreFaultHook.NONE)
+            } else {
+                cleanupOrphanedRestoreFiles(db, booksDir)
+            }
+        }
+    }
+}

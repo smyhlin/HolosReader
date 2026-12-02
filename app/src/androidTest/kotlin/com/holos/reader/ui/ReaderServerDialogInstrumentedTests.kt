@@ -6,10 +6,13 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
@@ -70,14 +73,69 @@ object ReaderServerDialogInstrumentedTests {
         fun setAddress(address: String) { nodes().filterIsInstance<EditText>().first().setText(address) }
         fun overviewContains(value: String): Boolean = nodes().filterIsInstance<TextView>().any { value in it.text }
         fun innerButton(name: String) = nodes().filterIsInstance<Button>().single { it.text.toString().equals(name, true) }
-        fun waitUntil(reached: () -> Boolean) {
-            repeat(65) {
+        fun ensureReachable(view: View, label: String) {
+            view.requestRectangleOnScreen(Rect(0, 0, view.width.coerceAtLeast(1), view.height.coerceAtLeast(1)), true)
+            val visible = Rect()
+            val shownOnScreen = view.getGlobalVisibleRect(visible)
+            check(shownOnScreen && visible.width() > 0 && visible.height() > 0 && view.isEnabled && view.isClickable) {
+                "Control '$label' is not reachable via normal UI (shownOnScreen=$shownOnScreen, bounds=$visible, enabled=${view.isEnabled}, clickable=${view.isClickable})"
+            }
+        }
+        fun diagnosticSnapshot(): String {
+            var uiSummary = ""
+            onMain {
+                val d = opened
+                val decor = d?.window?.decorView
+                val showing = d?.isShowing == true
+                val focused = d?.currentFocus
+                val focusDesc = focused?.let { v ->
+                    val r = Rect()
+                    v.getGlobalVisibleRect(r)
+                    "${v.javaClass.simpleName}@$r"
+                } ?: "none"
+                val imeVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    decor?.rootWindowInsets?.isVisible(WindowInsets.Type.ime())
+                } else {
+                    null
+                }
+                val visibleViews = if (showing && decor != null) descendants(decor).filter { it.isShown }.toList() else emptyList()
+                val editCount = visibleViews.count { it is EditText }
+                val buttons = visibleViews.filterIsInstance<Button>().map { b ->
+                    val r = Rect()
+                    val vis = b.getGlobalVisibleRect(r)
+                    "'${b.text}'(vis=$vis,bounds=$r,en=${b.isEnabled})"
+                }
+                val texts = visibleViews.filterIsInstance<TextView>()
+                    .filterNot { it is Button || it is EditText }
+                    .map { it.text.toString().replace('\n', ' ').take(48) }
+                    .filter { it.isNotBlank() }
+                    .take(6)
+                uiSummary = "dialogShowing=$showing, hasWindowFocus=${decor?.hasWindowFocus()}, focus=$focusDesc, imeVisible=$imeVisible, editTexts=$editCount, buttons=$buttons, texts=$texts"
+            }
+            val root = runCatching { instrumentation.uiAutomation.rootInActiveWindow }.getOrNull()
+            val activeWin = if (root != null) {
+                val r = Rect()
+                root.getBoundsInScreen(r)
+                val focusNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val focusNodeDesc = focusNode?.let { "${it.className}(text='${it.text?.toString()?.take(24)}')" } ?: "none"
+                "pkg=${root.packageName}, cls=${root.className}, bounds=$r, inputFocus=$focusNodeDesc"
+            } else {
+                "null"
+            }
+            val configured = settings.configured()
+            val overview = settings.overview()
+            return "$uiSummary; activeWindow=[$activeWin]; calls=${calls.get()}; persisted=[host=${configured?.origin?.uri?.host}, active=${overview?.isActive}, hasToken=${configured?.token != null}]"
+        }
+        fun waitUntil(description: String, timeoutMs: Long = 5_000L, reached: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
                 var readyNow = false
                 onMain { readyNow = reached() }
                 if (readyNow) return
+                if (SystemClock.elapsedRealtime() >= deadline) break
                 SystemClock.sleep(35)
             }
-            error("The expected narration-dialog state was not shown")
+            error("Timed out after ${timeoutMs}ms waiting for $description [${diagnosticSnapshot()}]")
         }
         fun clickSupportDialog(text: String) {
             instrumentation.waitForIdleSync()
@@ -116,14 +174,18 @@ object ReaderServerDialogInstrumentedTests {
                 nodes().filterIsInstance<EditText>()[1].setText("fixture-secret")
                 positive().performClick()
             }
-            waitUntil { overviewContains("fixture-voice") }
+            waitUntil("overview card to show tested voice 'fixture-voice' after saving first.invalid") {
+                overviewContains("fixture-voice")
+            }
             onMain {
                 check(settings.overview()?.isActive == false)
                 check(nodes().none { it is EditText })
                 check(!overviewContains("fixture-secret"))
                 check(overviewContains(lang("Токен доступу збережено", "Access token saved")))
                 check(nodes().filterIsInstance<TextView>().any { it.isAccessibilityHeading })
-                innerButton(lang("Увімкнути віддалене озвучення", "Enable remote narration")).performClick()
+                val enableBtn = innerButton(lang("Увімкнути віддалене озвучення", "Enable remote narration"))
+                ensureReachable(enableBtn, "Enable remote narration")
+                enableBtn.performClick()
             }
             clickSupportDialog(lang("Скасувати", "Cancel"))
             check(settings.overview()?.isActive == false)
@@ -131,33 +193,51 @@ object ReaderServerDialogInstrumentedTests {
                 innerButton(lang("Увімкнути віддалене озвучення", "Enable remote narration")).performClick()
             }
             clickSupportDialog(lang("Дозволити", "Allow"))
-            waitUntil { settings.overview()?.isActive == true }
+            waitUntil("remote narration to become active after confirming Allow dialog") {
+                settings.overview()?.isActive == true
+            }
             onMain {
                 positive().performClick()
                 setAddress("old.invalid")
                 positive().performClick()
             }
-            waitUntil { overviewContains(lang("Налаштування не змінено.", "Settings were not changed.")) }
+            waitUntil("editor to show unsupported-server error for old.invalid") {
+                overviewContains(lang("Налаштування не змінено.", "Settings were not changed."))
+            }
             check(settings.overview()?.isActive == true)
             check(settings.configured()?.origin?.uri?.host == "first.invalid")
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-            waitUntil { dialog().isShowing && nodes().none { it is EditText } }
+            waitUntil("Back from editor to return to saved overview card (dialog showing with no EditText)") {
+                dialog().isShowing && nodes().none { it is EditText }
+            }
             onMain {
                 check(settings.overview()?.isActive == true)
+                ensureReachable(positive(), "Edit")
                 positive().performClick()
-                innerButton(lang("Видалити сервер", "Remove server")).performClick()
+            }
+            instrumentation.waitForIdleSync()
+            onMain {
+                val removeBtn = innerButton(lang("Видалити сервер", "Remove server"))
+                ensureReachable(removeBtn, "Remove server")
+                removeBtn.performClick()
             }
             clickSupportDialog(lang("Скасувати", "Cancel"))
             check(settings.overview()?.isActive == true)
             onMain {
                 setAddress("second.invalid")
+                ensureReachable(positive(), "Test and save")
                 positive().performClick()
             }
-            waitUntil { settings.configured()?.origin?.uri?.host == "second.invalid" && nodes().none { it is EditText } }
+            waitUntil("saving second.invalid to persist host and return to overview card") {
+                settings.configured()?.origin?.uri?.host == "second.invalid" && nodes().none { it is EditText }
+            }
             check(settings.overview()?.isActive == false)
             check(settings.configured()?.token == null)
             check(calls.get() == 4)
-            onMain { dialog().dismiss() }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            waitUntil("Back from saved overview card to dismiss the dialog") {
+                !dialog().isShowing
+            }
 
             // Reopen the compact saved card in a different palette; fields stay out of TalkBack.
             onMain {
@@ -169,7 +249,9 @@ object ReaderServerDialogInstrumentedTests {
                 innerButton(lang("Видалити сервер", "Remove server")).performClick()
             }
             clickSupportDialog(lang("Видалити", "Remove"))
-            waitUntil { settings.configured() == null && nodes().filterIsInstance<EditText>().size == 2 }
+            waitUntil("Remove server confirmation to clear endpoint and reopen 2-input editor") {
+                settings.configured() == null && nodes().filterIsInstance<EditText>().size == 2
+            }
             check(settings.forNarration() == null)
         } finally {
             release.countDown()

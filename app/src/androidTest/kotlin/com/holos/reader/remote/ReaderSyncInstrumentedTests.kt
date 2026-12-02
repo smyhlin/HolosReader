@@ -1,0 +1,391 @@
+package com.holos.reader.remote
+
+import android.app.Instrumentation
+import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ListView
+import android.widget.TextView
+import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.EpubStreamingParser
+import com.holos.reader.epub.PublicationLocatorResolver
+import com.holos.reader.epub.SpineItem
+import com.holos.reader.epub.SyncLocalStore
+import com.holos.reader.ui.ReaderActivity
+import java.io.File
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * End-to-end two-AVD instrumentation suite for opt-in cross-device sync (#195 / #27)
+ * against a real local HolosReaderServer on port 18412.
+ */
+object ReaderSyncInstrumentedTests {
+
+    private const val BOOK_TITLE = "C12 Sync Repeated Href"
+    private const val BOOK_AUTHOR = "C12 Author"
+    private const val ANCHOR_TEXT = "Repeated interlude body with occurrence-sensitive sync anchor."
+    private const val NOTE1_SYNC_ID = "ann-c12-note-1"
+    private const val NOTE2_SYNC_ID = "ann-c12-note-2"
+    private const val NOTE3_SYNC_ID = "ann-c12-note-3"
+    private const val NOTE3_EVENT_ID = "ev-c12-note-3-idempotent"
+
+    private fun writeRepeatedHrefEpub(
+        file: File,
+        editionShift: Boolean,
+    ) {
+        file.parentFile?.mkdirs()
+        val sharedParas = listOf(
+            "Shared interlude heading.",
+            "Shared interlude paragraph one.",
+            "Shared interlude paragraph two.",
+            "Shared interlude paragraph three.",
+            "Shared interlude paragraph four.",
+            ANCHOR_TEXT,
+        ) + (1..24).map { "Trailing scrollable filler paragraph $it for C12 sync layout." }
+
+        val files = if (!editionShift) {
+            listOf(
+                "ch0.xhtml" to listOf("Opening chapter paragraph zero.", "Opening chapter paragraph one."),
+                "shared.xhtml" to sharedParas,
+            )
+        } else {
+            listOf(
+                "ch0.xhtml" to listOf("Opening chapter paragraph zero (Edition 2).", "Opening chapter paragraph one (Edition 2)."),
+                "intro.xhtml" to listOf("Second edition foreword paragraph that shifts spine indices by +1."),
+                "shared.xhtml" to sharedParas,
+            )
+        }
+        val spineIndices = if (!editionShift) listOf(0, 1, 1) else listOf(0, 1, 2, 2)
+
+        ZipOutputStream(file.outputStream()).use { zos ->
+            val mime = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+            zos.putNextEntry(ZipEntry("mimetype").apply {
+                method = ZipEntry.STORED
+                size = mime.size.toLong()
+                compressedSize = mime.size.toLong()
+                crc = CRC32().apply { update(mime) }.value
+            })
+            zos.write(mime)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("META-INF/container.xml"))
+            zos.write(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>""".toByteArray(Charsets.UTF_8),
+            )
+            zos.closeEntry()
+
+            val manifest = files.indices.joinToString("\n") { i ->
+                """<item id="f$i" href="${files[i].first}" media-type="application/xhtml+xml"/>"""
+            }
+            val spine = spineIndices.joinToString("\n") { idx -> """<itemref idref="f$idx"/>""" }
+            zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
+            zos.write(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:c12-sync-fixture-${if (editionShift) "ed2" else "ed1"}</dc:identifier>
+    <dc:title>$BOOK_TITLE</dc:title>
+    <dc:creator>$BOOK_AUTHOR</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>$manifest</manifest>
+  <spine>$spine</spine>
+</package>""".toByteArray(Charsets.UTF_8),
+            )
+            zos.closeEntry()
+
+            files.forEachIndexed { i, (href, paras) ->
+                val body = paras.mapIndexed { pIdx, p -> """<p id="p${i}_$pIdx">$p</p>""" }.joinToString("\n")
+                zos.putNextEntry(ZipEntry("OEBPS/$href"))
+                zos.write(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Section $i</title></head><body>$body</body></html>""".toByteArray(Charsets.UTF_8),
+                )
+                zos.closeEntry()
+            }
+        }
+    }
+
+    private fun configureAndEnableSync(context: Context, originUrl: String, token: String) {
+        val settings = ReaderServerSettings(context)
+        val origin = ReaderOrigin.parse(originUrl)
+        val endpoint = ReaderServerSettings.Endpoint(origin, token, confirmedPlainLan = false)
+        val caps = ReaderApiV1(origin, token, context.applicationContext, false).discover()
+        check(caps.sync != null) { "Server capabilities did not advertise sync" }
+        val saved = settings.saveTested(endpoint, caps, settings.configured())
+        check(saved) { "Failed to save tested sync endpoint" }
+        check(settings.enableSync(endpoint)) { "Failed to enable sync opt-in" }
+    }
+
+    private fun findC12Book(db: BookDatabase): SyncBookRef {
+        val book = db.listBooks().firstOrNull { it.title == BOOK_TITLE }
+            ?: error("C12 test book not found in local database")
+        return SyncBookRef(book.id, book.contentSha256, book.title, book.author, book.lastChapterIndex, book.lastBlockIndex)
+    }
+
+    private fun descendants(root: View): Sequence<View> = sequence {
+        yield(root)
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) yieldAll(descendants(root.getChildAt(i)))
+        }
+    }
+
+    fun runPhase(
+        instrumentation: Instrumentation,
+        phase: String,
+        originUrl: String,
+        token: String,
+    ) {
+        val ctx = instrumentation.targetContext
+        val db = BookDatabase(ctx)
+        try {
+            when (phase) {
+                "off_zero_requests" -> {
+                    val settings = ReaderServerSettings(ctx)
+                    settings.disableSync()
+                    check(settings.forSync() == null) { "Expected sync OFF initially" }
+                    val epub = File(ctx.cacheDir, "c12_ed1.epub")
+                    writeRepeatedHrefEpub(epub, editionShift = false)
+                    val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                    val book = SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    coord.queuePositionUpdate(book, spineIndex = 1, blockIndex = 2)
+                    val res = coord.syncNow()
+                    check(res == SyncRunResult.Disabled) { "Expected SyncRunResult.Disabled when sync OFF, got $res" }
+                }
+
+                "a_stage" -> {
+                    configureAndEnableSync(ctx, originUrl, token)
+                    val book = db.listBooks().firstOrNull { it.title == BOOK_TITLE }?.let {
+                        SyncBookRef(it.id, it.contentSha256, it.title, it.author, it.lastChapterIndex, it.lastBlockIndex)
+                    } ?: run {
+                        val epub = File(ctx.cacheDir, "c12_ed1.epub")
+                        writeRepeatedHrefEpub(epub, editionShift = false)
+                        val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                        SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
+                    }
+
+                    val spine = db.getAllSpineHrefs(book.bookId).mapIndexed { idx, href ->
+                        SpineItem(idx, "s$idx", href, "application/xhtml+xml")
+                    }
+                    val blocks = java.util.zip.ZipFile(db.getBookFile(db.getBook(book.bookId)!!)).use { zip ->
+                        EpubStreamingParser.parseChapterBlocks(zip, spine[2])
+                    }
+                    val loc = PublicationLocatorResolver.capture(
+                        publicationId = book.bookId,
+                        contentSha256 = book.contentSha256,
+                        spine = spine,
+                        spineIndex = 2,
+                        blocks = blocks,
+                        blockIndex = 5,
+                        startOffset = 0,
+                        endOffset = 30,
+                    )
+                    check(loc.hrefOccurrence == 1) { "Expected hrefOccurrence=1 on spine 2, got ${loc.hrefOccurrence}" }
+
+                    // Clear any outbox item left from off_zero_requests phase before staging clean events.
+                    SyncLocalStore.listOutbox(db.readableDatabase, 64).forEach {
+                        SyncLocalStore.removeOutbox(db.writableDatabase, it.eventId)
+                    }
+
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val now = 1_733_100_000_000L
+
+                    // Upsert 3 notes with deterministic syncIds so both devices can reference them cleanly.
+                    val notes = listOf(
+                        Triple(NOTE1_SYNC_ID, "C12 Note One Initial", "ev-c12-note-1-init"),
+                        Triple(NOTE2_SYNC_ID, "C12 Note Two Initial", "ev-c12-note-2-init"),
+                        Triple(NOTE3_SYNC_ID, "C12 Visible Repeated Href Note", NOTE3_EVENT_ID),
+                    )
+                    for ((sid, text, evId) in notes) {
+                        val rowId = SyncLocalStore.upsertAnnotationBySyncId(
+                            db.writableDatabase, sid, book.bookId, AnnotationKind.NOTE, "#FDE047",
+                            text, loc.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(), 0L, now,
+                        )
+                        val ann = db.listAnnotations(book.bookId).first { it.id == rowId }
+                        coord.queueAnnotationUpsert(book, ann, loc, clientUpdatedAtMs = now, eventId = evId)
+                    }
+
+                    db.addBookmark(book.bookId, 2, 5, ANCHOR_TEXT, loc.toJson())
+                    val bmId = db.findBookmarkId(book.bookId, 2, 5) ?: error("Bookmark not found after add")
+                    coord.queueBookmarkUpsert(book, bmId, 2, 5, ANCHOR_TEXT, loc, clientUpdatedAtMs = now)
+                    db.updateProgress(book.bookId, 2, 5)
+                    coord.queuePositionUpdate(book, 2, 5, loc, clientUpdatedAtMs = now)
+
+                    val sync1 = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced on a_stage")
+                    check(sync1.applied == 5 && sync1.conflicts == 0) { "Unexpected a_stage result: $sync1" }
+
+                    // Retry lost-response request (duplicate eventId idempotency check).
+                    val note3 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Visible Repeated Href Note" }
+                    coord.queueAnnotationUpsert(book, note3, loc, clientUpdatedAtMs = now, eventId = NOTE3_EVENT_ID)
+                    val dupRes = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced on duplicate retry")
+                    check(dupRes.duplicates == 1 && dupRes.applied == 0 && dupRes.latestSeq == sync1.latestSeq) {
+                        "Duplicate retry failed idempotency: $dupRes vs $sync1"
+                    }
+                }
+
+                "b_pull_and_order1_delete" -> {
+                    configureAndEnableSync(ctx, originUrl, token)
+                    val epub = File(ctx.cacheDir, "c12_ed2.epub")
+                    writeRepeatedHrefEpub(epub, editionShift = true)
+                    val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                    val book = SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
+
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val pulled = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced on b_pull")
+                    check(pulled.pulled >= 5) { "Expected >=5 pulled events on B, got $pulled" }
+
+                    // Verify second edition relocated spine 2 -> spine 3 (occ=1, NOT occ=0 at spine 2!)
+                    val bBook = db.getBook(book.bookId)!!
+                    check(bBook.lastChapterIndex == 3 && bBook.lastBlockIndex == 5) {
+                        "Expected B position relocated to (3,5), got (${bBook.lastChapterIndex},${bBook.lastBlockIndex})"
+                    }
+                    val note3 = db.listAnnotations(book.bookId).firstOrNull { it.noteText == "C12 Visible Repeated Href Note" }
+                        ?: error("Note 3 missing on B after pull")
+                    check(note3.spineIndex == 3 && note3.blockIndex == 5 && note3.locator()?.hrefOccurrence == 1) {
+                        "Note 3 wrong occurrence on B: spine=${note3.spineIndex}, block=${note3.blockIndex}, occ=${note3.locator()?.hrefOccurrence}"
+                    }
+
+                    // Order 1: B deletes Note 1 and pushes delete tombstone (rev 1 -> rev 2).
+                    SyncLocalStore.deleteAnnotationBySyncId(db.writableDatabase, NOTE1_SYNC_ID)
+                    coord.queueAnnotationDelete(book, NOTE1_SYNC_ID, baseRevision = 1L, clientUpdatedAtMs = 1_733_100_001_000L)
+                    val pushDel = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced on B delete push")
+                    check(pushDel.applied == 1) { "Expected B delete applied, got $pushDel" }
+
+                    // Order 2: B edits/moves Note 2 OFFLINE (do not push yet!) so A will reconnect first.
+                    val note2 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note Two Initial" }
+                    val movedNote2 = note2.copy(noteText = "C12 Note Two Moved By B", blockIndex = 4)
+                    SyncLocalStore.upsertAnnotationBySyncId(
+                        db.writableDatabase, NOTE2_SYNC_ID, book.bookId, AnnotationKind.NOTE, "#86EFAC",
+                        movedNote2.noteText, movedNote2.quote, 3, 4, 0, 10, movedNote2.locatorJson, 1L, 1_733_186_400_000L,
+                    )
+                    coord.queueAnnotationUpsert(book, movedNote2, clientUpdatedAtMs = 1_733_186_400_000L)
+                }
+
+                "a_offline_and_reconnect" -> {
+                    val book = findC12Book(db)
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+
+                    // Order 1: A edits Note 1 offline with +24h skewed clock (stale baseRevision=1 vs B's rev=2 delete).
+                    val note1 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note One Initial" }
+                    coord.queueAnnotationUpsert(
+                        book,
+                        note1.copy(noteText = "C12 Note One Offline Edit A +24h"),
+                        clientUpdatedAtMs = 1_733_186_400_000L,
+                    )
+
+                    // Order 2: A edits Note 2 offline with -24h skewed clock (baseRevision=1 -> commits rev=2 before B!).
+                    val note2 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note Two Initial" }
+                    val updatedNote2 = note2.copy(noteText = "C12 Note Two Offline Edit A -24h")
+                    db.updateAnnotation(note2.id, note2.colorHex, updatedNote2.noteText)
+                    coord.queueAnnotationUpsert(book, updatedNote2, clientUpdatedAtMs = 1_733_013_600_000L)
+
+                    val rawRes = coord.syncNow()
+                    val res = rawRes as? SyncRunResult.Synced
+                        ?: error("Expected Synced on a_offline_and_reconnect, got $rawRes")
+                    check(res.conflicts == 1 && res.applied == 1) {
+                        "Expected 1 conflict (Note 1) + 1 applied (Note 2) on A, got $res"
+                    }
+                    // Note 1 must be tombstoned (not resurrected by +24h clock skew) & preserved in conflicts.
+                    check(db.listAnnotations(book.bookId).none { it.noteText.contains("Note One") }) {
+                        "Note 1 tombstone was resurrected on A!"
+                    }
+                    val conflicts = SyncLocalStore.listUnresolvedConflicts(db.readableDatabase)
+                    check(conflicts.any { it.syncId == NOTE1_SYNC_ID && it.localJson.contains("Offline Edit A +24h") }) {
+                        "Expected preserved conflict for Note 1 on A"
+                    }
+                }
+
+                "b_reconnect_order2" -> {
+                    val book = findC12Book(db)
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val res = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced on b_reconnect_order2")
+                    check(res.conflicts == 1) { "Expected 1 conflict (Note 2) on B, got $res" }
+                    // A's rev 2 edit (-24h clock) must be authoritative on B despite B's +24h clock!
+                    val anns = db.listAnnotations(book.bookId)
+                    check(anns.any { it.noteText == "C12 Note Two Offline Edit A -24h" }) {
+                        "Expected A's rev 2 Note 2 on B, got ${anns.map { it.noteText }}"
+                    }
+                    val conflicts = SyncLocalStore.listUnresolvedConflicts(db.readableDatabase)
+                    check(conflicts.any { it.syncId == NOTE2_SYNC_ID && it.localJson.contains("Moved By B") }) {
+                        "Expected preserved conflict for Note 2 on B"
+                    }
+                }
+
+                "verify_ui_ed1", "verify_ui_ed2" -> {
+                    val expectedSpine = if (phase == "verify_ui_ed1") 2 else 3
+                    val book = findC12Book(db)
+                    // Sync against the restarted server to verify continuity after server restart!
+                    val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val syncAfterRestart = coord.syncNow() as? SyncRunResult.Synced
+                        ?: error("Expected Synced after server restart")
+                    check(syncAfterRestart.latestSeq >= 7L) { "Expected latestSeq >= 7 after restart, got $syncAfterRestart" }
+
+                    val anns = db.listAnnotations(book.bookId)
+                    check(anns.none { it.noteText.contains("Note One") }) { "Deleted Note 1 still present!" }
+                    val note2 = anns.firstOrNull { it.noteText == "C12 Note Two Offline Edit A -24h" }
+                        ?: error("Note 2 missing after relaunch: ${anns.map { it.noteText }}")
+                    val note3 = anns.firstOrNull { it.noteText == "C12 Visible Repeated Href Note" }
+                        ?: error("Note 3 missing after relaunch")
+                    check(note2.spineIndex == expectedSpine && note2.blockIndex == 5) {
+                        "Note 2 wrong jump target: (${note2.spineIndex},${note2.blockIndex}) expected ($expectedSpine,5)"
+                    }
+                    check(note3.spineIndex == expectedSpine && note3.blockIndex == 5 && note3.locator()?.hrefOccurrence == 1) {
+                        "Note 3 wrong jump target: (${note3.spineIndex},${note3.blockIndex},occ=${note3.locator()?.hrefOccurrence})"
+                    }
+
+                    // Launch real ReaderActivity and verify visible anchor text at the synced jump target!
+                    val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                        putExtra("book_id", book.bookId)
+                    }
+                    val activity = instrumentation.startActivitySync(intent) as ReaderActivity
+                    try {
+                        val deadline = SystemClock.uptimeMillis() + 12_000L
+                        var visibleMatch = false
+                        while (SystemClock.uptimeMillis() < deadline && !visibleMatch) {
+                            instrumentation.runOnMainSync {
+                                val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                                if (list != null && list.childCount > 0) {
+                                    for (i in 0 until list.childCount) {
+                                        val txt = descendants(list.getChildAt(i))
+                                            .filterIsInstance<TextView>()
+                                            .joinToString(" ") { it.text.toString() }
+                                        if (txt.contains(ANCHOR_TEXT)) {
+                                            visibleMatch = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if (!visibleMatch) SystemClock.sleep(100L)
+                        }
+                        check(visibleMatch) { "Synced anchor text '$ANCHOR_TEXT' was not visible in ReaderActivity on $phase" }
+                    } finally {
+                        instrumentation.runOnMainSync { activity.finish() }
+                    }
+                }
+
+                else -> error("Unknown c12SyncPhase: $phase")
+            }
+        } finally {
+            db.close()
+        }
+    }
+}

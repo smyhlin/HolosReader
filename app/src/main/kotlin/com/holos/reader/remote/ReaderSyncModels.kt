@@ -1,0 +1,340 @@
+package com.holos.reader.remote
+
+import com.holos.reader.util.BoundedJson
+import java.util.Locale
+
+internal data class ReaderSyncCapability(
+    val version: Int = 1,
+    val endpoint: String = "/v1/sync",
+    val ownerScope: String = "deployment-owner-v1",
+    val maxEventsPerBatch: Int = 64,
+    val maxRequestBytes: Int = 262144,
+) {
+    fun encode(): String = "$version|$endpoint|$ownerScope|$maxEventsPerBatch|$maxRequestBytes"
+
+    companion object {
+        fun decode(raw: String?): ReaderSyncCapability? {
+            val parts = raw?.split('|') ?: return null
+            if (parts.size != 5) return null
+            val v = parts[0].toIntOrNull() ?: return null
+            val maxEv = parts[3].toIntOrNull() ?: return null
+            val maxBytes = parts[4].toIntOrNull() ?: return null
+            if (v != 1 || parts[1].isBlank() || parts[2].isBlank() || maxEv !in 1..256 || maxBytes < 1024) return null
+            return ReaderSyncCapability(v, parts[1], parts[2], maxEv, maxBytes)
+        }
+    }
+}
+
+enum class SyncEntityType(val wire: String) {
+    POSITION("position"),
+    BOOKMARK("bookmark"),
+    ANNOTATION("annotation");
+
+    companion object {
+        fun fromWire(value: String?): SyncEntityType? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+enum class SyncOp(val wire: String) {
+    UPSERT("upsert"),
+    DELETE("delete");
+
+    companion object {
+        fun fromWire(value: String?): SyncOp? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+enum class SyncConflictResolution {
+    KEEP_REMOTE,
+    KEEP_LOCAL_AS_NEW_REVISION,
+    KEEP_BOTH,
+}
+
+data class SyncOutboxEvent(
+    val eventId: String,
+    val entityType: SyncEntityType,
+    val syncId: String,
+    val bookId: String,
+    val bookSha256: String?,
+    val editionGroupId: String,
+    val baseRevision: Long,
+    val op: SyncOp,
+    val payloadJson: String,
+    val clientUpdatedAtMs: Long,
+    val createdAtMs: Long = clientUpdatedAtMs,
+)
+
+data class SyncPushResultItem(
+    val eventId: String,
+    val entityType: SyncEntityType,
+    val syncId: String,
+    val status: String, // "applied", "duplicate", "conflict"
+    val serverSeq: Long,
+    val revision: Long,
+    val serverEntityJson: String? = null,
+)
+
+data class SyncPushResponse(
+    val latestSeq: Long,
+    val results: List<SyncPushResultItem>,
+)
+
+data class SyncRemoteEvent(
+    val serverSeq: Long,
+    val eventId: String,
+    val deviceId: String,
+    val deviceLabel: String,
+    val entityType: SyncEntityType,
+    val syncId: String,
+    val bookSha256: String?,
+    val editionGroupId: String,
+    val op: SyncOp,
+    val revision: Long,
+    val clientUpdatedAtMs: Long,
+    val serverReceivedAtMs: Long,
+    val payloadJson: String,
+)
+
+data class SyncPullResponse(
+    val since: Long,
+    val latestSeq: Long,
+    val hasMore: Boolean,
+    val events: List<SyncRemoteEvent>,
+)
+
+data class SyncStatusResponse(
+    val apiVersion: Int,
+    val ownerId: String,
+    val latestSeq: Long,
+    val generation: Long,
+    val positions: Int,
+    val bookmarks: Int,
+    val annotations: Int,
+    val tombstones: Int,
+)
+
+data class SyncConflictRecord(
+    val id: Long = 0L,
+    val entityType: SyncEntityType,
+    val syncId: String,
+    val bookId: String,
+    val localJson: String,
+    val remoteJson: String,
+    val remoteDeviceLabel: String = "",
+    val remoteUpdatedAtMs: Long = 0L,
+    val serverRevision: Long = 0L,
+    val resolved: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+sealed class SyncRunResult {
+    data object Disabled : SyncRunResult()
+    data class Synced(
+        val pushed: Int,
+        val applied: Int,
+        val duplicates: Int,
+        val conflicts: Int,
+        val pulled: Int,
+        val latestSeq: Long,
+    ) : SyncRunResult()
+    data class Offline(val reason: String) : SyncRunResult()
+}
+
+object SyncWireCodec {
+
+    fun editionGroupId(title: String, author: String): String {
+        val normTitle = title.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val normAuthor = author.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val combined = "$normTitle|$normAuthor".take(240)
+        return "work:$combined"
+    }
+
+    fun positionSyncId(editionGroupId: String): String {
+        val safe = editionGroupId.replace(Regex("[^a-zA-Z0-9._:-]"), "_").take(110)
+        return "pos:$safe"
+    }
+
+    fun jsonStr(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) {
+                    append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
+    }
+
+    fun encodeAny(value: Any?): String = when (value) {
+        null -> "null"
+        is String -> jsonStr(value)
+        is Boolean -> if (value) "true" else "false"
+        is Number -> value.toString()
+        is Map<*, *> -> buildString {
+            append('{')
+            var first = true
+            for ((k, v) in value) {
+                if (!first) append(',')
+                first = false
+                append(jsonStr(k.toString())).append(':').append(encodeAny(v))
+            }
+            append('}')
+        }
+        is List<*> -> buildString {
+            append('[')
+            value.forEachIndexed { idx, item ->
+                if (idx > 0) append(',')
+                append(encodeAny(item))
+            }
+            append(']')
+        }
+        else -> jsonStr(value.toString())
+    }
+
+    fun encodePositionPayload(
+        spineIndex: Int,
+        blockIndex: Int,
+        locatorJson: String?,
+    ): String = buildString(256) {
+        append("{\"spineIndex\":").append(spineIndex)
+        append(",\"blockIndex\":").append(blockIndex)
+        if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
+        append('}')
+    }
+
+    fun encodeBookmarkPayload(
+        chapterIndex: Int,
+        blockIndex: Int,
+        excerpt: String,
+        locatorJson: String?,
+    ): String = buildString(256) {
+        append("{\"chapterIndex\":").append(chapterIndex)
+        append(",\"blockIndex\":").append(blockIndex)
+        append(",\"excerpt\":").append(jsonStr(excerpt.take(256)))
+        if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
+        append('}')
+    }
+
+    fun encodeAnnotationPayload(
+        kind: String,
+        colorHex: String,
+        noteText: String,
+        quote: String,
+        spineIndex: Int,
+        blockIndex: Int,
+        startOffset: Int,
+        endOffset: Int,
+        locatorJson: String?,
+    ): String = buildString(384) {
+        append("{\"kind\":").append(jsonStr(kind))
+        append(",\"colorHex\":").append(jsonStr(colorHex))
+        append(",\"noteText\":").append(jsonStr(noteText.take(8192)))
+        append(",\"quote\":").append(jsonStr(quote.take(512)))
+        append(",\"spineIndex\":").append(spineIndex)
+        append(",\"blockIndex\":").append(blockIndex)
+        append(",\"startOffset\":").append(startOffset)
+        append(",\"endOffset\":").append(endOffset)
+        if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
+        append('}')
+    }
+
+    fun encodePushBatch(
+        deviceId: String,
+        deviceLabel: String,
+        events: List<SyncOutboxEvent>,
+    ): String = buildString(512) {
+        append("{\"deviceId\":").append(jsonStr(deviceId))
+        append(",\"deviceLabel\":").append(jsonStr(deviceLabel.take(128)))
+        append(",\"events\":[")
+        events.forEachIndexed { idx, ev ->
+            if (idx > 0) append(',')
+            append("{\"eventId\":").append(jsonStr(ev.eventId))
+            append(",\"entityType\":").append(jsonStr(ev.entityType.wire))
+            append(",\"syncId\":").append(jsonStr(ev.syncId))
+            if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(jsonStr(ev.bookSha256))
+            append(",\"editionGroupId\":").append(jsonStr(ev.editionGroupId))
+            append(",\"baseRevision\":").append(ev.baseRevision)
+            append(",\"op\":").append(jsonStr(ev.op.wire))
+            append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
+            append(",\"payload\":").append(ev.payloadJson.ifBlank { "{}" })
+            append('}')
+        }
+        append("]}")
+    }
+
+    fun parseJsonObject(raw: String): Map<String, Any?>? =
+        runCatching { BoundedJson(raw).read() }.getOrNull()
+
+    @Suppress("UNCHECKED_CAST")
+    fun parsePushResponse(raw: String): SyncPushResponse {
+        val root = parseJsonObject(raw) ?: error("Invalid sync push response")
+        val latestSeq = (root["latestSeq"] as? Number)?.toLong() ?: 0L
+        val rawResults = root["results"] as? List<*> ?: emptyList<Any>()
+        val results = rawResults.mapNotNull { item ->
+            val m = item as? Map<String, Any?> ?: return@mapNotNull null
+            val eventId = m["eventId"] as? String ?: return@mapNotNull null
+            val entityType = SyncEntityType.fromWire(m["entityType"] as? String) ?: return@mapNotNull null
+            val syncId = m["syncId"] as? String ?: return@mapNotNull null
+            val status = m["status"] as? String ?: return@mapNotNull null
+            val serverSeq = (m["serverSeq"] as? Number)?.toLong() ?: 0L
+            val revision = (m["revision"] as? Number)?.toLong() ?: 0L
+            val serverEntity = (m["serverEntity"] as? Map<*, *>)?.let { encodeAny(it) }
+            SyncPushResultItem(eventId, entityType, syncId, status, serverSeq, revision, serverEntity)
+        }
+        return SyncPushResponse(latestSeq, results)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun parsePullResponse(raw: String): SyncPullResponse {
+        val root = parseJsonObject(raw) ?: error("Invalid sync pull response")
+        val since = (root["since"] as? Number)?.toLong() ?: 0L
+        val latestSeq = (root["latestSeq"] as? Number)?.toLong() ?: 0L
+        val hasMore = root["hasMore"] as? Boolean ?: false
+        val rawEvents = root["events"] as? List<*> ?: emptyList<Any>()
+        val events = rawEvents.mapNotNull { item ->
+            val m = item as? Map<String, Any?> ?: return@mapNotNull null
+            val serverSeq = (m["serverSeq"] as? Number)?.toLong() ?: return@mapNotNull null
+            val eventId = m["eventId"] as? String ?: return@mapNotNull null
+            val deviceId = m["deviceId"] as? String ?: ""
+            val deviceLabel = m["deviceLabel"] as? String ?: ""
+            val entityType = SyncEntityType.fromWire(m["entityType"] as? String) ?: return@mapNotNull null
+            val syncId = m["syncId"] as? String ?: return@mapNotNull null
+            val bookSha = (m["bookSha256"] as? String)?.takeIf { it.isNotBlank() }
+            val editionGroupId = m["editionGroupId"] as? String ?: ""
+            val op = SyncOp.fromWire(m["op"] as? String) ?: return@mapNotNull null
+            val revision = (m["revision"] as? Number)?.toLong() ?: 0L
+            val clientUpdatedAtMs = (m["clientUpdatedAtMs"] as? Number)?.toLong() ?: 0L
+            val serverReceivedAtMs = (m["serverReceivedAtMs"] as? Number)?.toLong() ?: 0L
+            val payload = (m["payload"] as? Map<*, *>)?.let { encodeAny(it) } ?: "{}"
+            SyncRemoteEvent(
+                serverSeq, eventId, deviceId, deviceLabel, entityType, syncId,
+                bookSha, editionGroupId, op, revision, clientUpdatedAtMs, serverReceivedAtMs, payload,
+            )
+        }
+        return SyncPullResponse(since, latestSeq, hasMore, events)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun parseStatusResponse(raw: String): SyncStatusResponse {
+        val root = parseJsonObject(raw) ?: error("Invalid sync status response")
+        val counts = root["entityCounts"] as? Map<String, Any?> ?: emptyMap()
+        return SyncStatusResponse(
+            apiVersion = (root["apiVersion"] as? Number)?.toInt() ?: 1,
+            ownerId = root["ownerId"] as? String ?: "",
+            latestSeq = (root["latestSeq"] as? Number)?.toLong() ?: 0L,
+            generation = (root["generation"] as? Number)?.toLong() ?: 0L,
+            positions = (counts["positions"] as? Number)?.toInt() ?: 0,
+            bookmarks = (counts["bookmarks"] as? Number)?.toInt() ?: 0,
+            annotations = (counts["annotations"] as? Number)?.toInt() ?: 0,
+            tombstones = (counts["tombstones"] as? Number)?.toInt() ?: 0,
+        )
+    }
+}

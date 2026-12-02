@@ -45,6 +45,7 @@ class RemoteSaveService : Service() {
         val emotion: ReaderEmotionProfile?,
         val primary: String?,
         val contextualStress: ReaderContextualStressProfile?,
+        val narrationControl: ReaderNarrationControl? = null,
     )
 
     private data class ActiveRun(
@@ -121,6 +122,13 @@ class RemoteSaveService : Service() {
                     api = ReaderApiException(ReaderApiProblem.ADAPTIVE_UNAVAILABLE),
                 )
             }
+            if (settings.needsNarrationControlsChoice(req.endpoint)) {
+                throw ReaderSaveException(
+                    ReaderSaveStage.DISCOVER,
+                    ReaderSaveProblem.API,
+                    api = ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+                )
+            }
             fun stillAllowed(): Boolean = handle.canCommit {
                 settings.isAllowed(req.endpoint) &&
                     settings.remoteVoicePlan(req.endpoint) == req.adaptivePlan &&
@@ -129,6 +137,7 @@ class RemoteSaveService : Service() {
                     settings.emotionWasRequested(req.endpoint) == (req.emotion != null) &&
                     settings.emotionFor(req.endpoint) == req.emotion &&
                     settings.contextualStressMatches(req.endpoint, req.contextualStress) &&
+                    settings.narrationControlMatches(req.endpoint, req.narrationControl) &&
                     (req.emotion == null || settings.overview()?.voice?.name == req.primary)
             }
             if (!stillAllowed()) {
@@ -205,6 +214,7 @@ class RemoteSaveService : Service() {
                     req.flashSr,
                     revision,
                     emotionPacing = req.emotion?.takeIf { it.paragraphPacing },
+                    narrationControl = req.narrationControl,
                 )
                 ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                     stressifier.stressify(it)
@@ -227,7 +237,7 @@ class RemoteSaveService : Service() {
         val saveFailure = error as? ReaderSaveException
         val outcome = when {
             handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
-            handle.cancelled.get() || error is InterruptedIOException -> RemoteSaveTerminal.CANCELLED
+            handle.cancelled.get() || (error is InterruptedIOException && error !is java.net.SocketTimeoutException) -> RemoteSaveTerminal.CANCELLED
             result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
             else -> RemoteSaveTerminal.FAILED
         }
@@ -397,8 +407,10 @@ class RemoteSaveService : Service() {
         internal fun removeObserver(listener: (RemoteSaveStatus?) -> Unit) =
             coordinator.removeObserver(listener)
 
-        internal fun markResultPresented(operationId: String) =
+        internal fun markResultPresented(operationId: String) {
             coordinator.markResultPresented(operationId)
+            application?.getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIFICATION_ID)
+        }
 
         internal fun start(context: Context, request: Request, permissionHost: Activity? = null): String? {
             val appContext = context.applicationContext
@@ -541,6 +553,10 @@ class RemoteSaveService : Service() {
                         tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
                         tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
+                    ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE ->
+                        tr("Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.", "The server does not support the selected narration controls. Check the server or reset them in Settings.")
+                    ReaderApiProblem.NARRATION_CONTROLS_INVALID ->
+                        tr("Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.", "Narration controls are outside the server limits. Review narration settings.")
                     else -> when {
                         failure.api?.httpStatus == 413 ->
                             tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
