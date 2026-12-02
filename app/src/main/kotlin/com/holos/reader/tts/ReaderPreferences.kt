@@ -542,10 +542,17 @@ class ReaderPreferences(context: Context) {
         val safe = com.holos.reader.epub.PortableLibraryBackup.filterSafePreferences(values)
         if (safe.isEmpty()) return
         val editor = prefs.edit()
-        val floatKeys = setOf("font_sp", "line_spacing", "letter_spacing", "speed")
+        val floatKeys = setOf(
+            "font_sp", "line_spacing", "letter_spacing", "speed",
+            "reading_ruler_position_fraction",
+        )
         val intKeys = setOf(
             "theme", "reader_theme_override", "font_weight", "para_margin_dp",
             "text_indent_dp", "side_margin_dp", "tts_hl_color", "reading_inactivity_timeout_sec",
+            "dialogue_bg_color", "dialogue_text_color",
+            "reading_ruler_line_count", "reading_ruler_color", "reading_ruler_opacity_pct",
+            "reading_goal_daily_min", "reading_goal_weekly_min",
+            "reader_custom_bg_color", "reader_custom_text_color", "reader_custom_accent_color", "reader_bg_dimming",
         )
         for ((k, v) in safe) {
             when {
