@@ -15,6 +15,7 @@ import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
 import com.holos.reader.remote.ReaderExternalOfflineSeek
 import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
+import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
@@ -73,6 +74,11 @@ class RegressionInstrumentation : Instrumentation() {
     private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
     private var verifyC02Upgrade: Boolean = false
+    private var realTimingPhase: String? = null
+    private var realTimingOrigin: String? = null
+    private var realTimingToken: String? = null
+    private var realTimingExpectFlashSr: Boolean = false
+    private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -111,6 +117,11 @@ class RegressionInstrumentation : Instrumentation() {
         verifyBookmarkReopen = arguments?.getString("verifyBookmarkReopen") == "yes"
         stageC02Upgrade = arguments?.getString("stageC02Upgrade") == "yes"
         verifyC02Upgrade = arguments?.getString("verifyC02Upgrade") == "yes"
+        realTimingPhase = arguments?.getString("realTimingPhase")?.takeIf { it.isNotBlank() }
+        realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
+        realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
+        realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
+        realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
 
@@ -265,7 +276,32 @@ class RegressionInstrumentation : Instrumentation() {
             PreferenceUpgradeInstrumentedTests::class.java.name,
             "verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite",
         ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) }
-        val cases = if (w11BenchmarkEpub != null) {
+        val cases = if (realTimingPhase != null) {
+            when (realTimingPhase) {
+                "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runSavePhase(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for save phase" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for save phase" },
+                            realTimingExpectFlashSr,
+                            realTimingTag,
+                        )
+                    }
+                })
+                "offline_reopen" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runOfflineReopenPhase") {
+                    RealServerTimingE2eInstrumentedTest.runOfflineReopenPhase(
+                        this,
+                        realTimingTag,
+                        if (realTimingExpectFlashSr) 48000 else 24000,
+                    )
+                })
+                "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
+                    RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
+                })
+                else -> error("Unknown realTimingPhase: $realTimingPhase")
+            }
+        } else if (w11BenchmarkEpub != null) {
             listOf(Case(BookSearchInstrumentedTests::class.java.name, "benchmarksLargePublicationOnAvd") {
                 BookSearchInstrumentedTests.benchmarksLargePublicationOnAvd(this, checkNotNull(w11BenchmarkEpub), w11BenchmarkRuns)
             })
