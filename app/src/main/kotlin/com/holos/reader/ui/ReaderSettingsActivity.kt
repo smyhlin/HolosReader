@@ -2014,6 +2014,111 @@ class ReaderSettingsActivity : Activity() {
                     "The server does not support this add-on for both playback and Save Audio."),
                 tr("Недоступно", "Unavailable"),
             )
+
+            val controlsTitle = tr("Керування дикцією (v1)", "Narration controls (v1)")
+            val availableControls = remoteSettings.availableNarrationControlsFor(remote)
+            val activeControl = remoteSettings.narrationControlFor(remote)
+            val controlsBlocked = remoteSettings.needsNarrationControlsChoice(remote)
+            if (controlsBlocked) {
+                addonRows += toggleRow(
+                    label = controlsTitle,
+                    subtitle = tr(
+                        "Збережені параметри дикції більше не підтримуються сервером або рецепт змінився. Вимкніть їх, щоб продовжити без прихованої зміни озвучення.",
+                        "Saved narration controls are no longer supported by the server or the recipe changed. Turn them off to continue without an unannounced downgrade.",
+                    ),
+                    initial = true,
+                    onChanged = { on ->
+                        if (!on) remoteSettings.setNarrationControl(remote, null)
+                        refreshNarrationRows(host)
+                    },
+                )
+            } else if (availableControls != null && !remoteSettings.needsExplicitSingleVoice(remote)) {
+                val baseRecipe = availableControls.recipe
+                if (availableControls.supportsRate) {
+                    val minMilli = (availableControls.rateMin * 1000.0).toInt()
+                    val maxMilli = (availableControls.rateMax * 1000.0).toInt()
+                    addonRows += stepperRow(
+                        label = tr("Виразний темп (rate)", "Expressive rate"),
+                        valueText = {
+                            val milli = remoteSettings.narrationControlFor(remote)?.rateMilli
+                            if (milli == null) tr("Типово", "Default")
+                            else String.format(Locale.US, "%.2f×", milli / 1000.0)
+                        },
+                        onMinus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMilli = cur?.rateMilli ?: 1000
+                            val nextMilli = (curMilli - 50).coerceIn(minMilli, maxMilli)
+                            val updatedRate = nextMilli.takeUnless { it == 1000 }
+                            val updated = if (updatedRate == null && cur?.breakMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(updatedRate, cur?.breakMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                        onPlus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMilli = cur?.rateMilli ?: 1000
+                            val nextMilli = (curMilli + 50).coerceIn(minMilli, maxMilli)
+                            val updatedRate = nextMilli.takeUnless { it == 1000 }
+                            val updated = if (updatedRate == null && cur?.breakMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(updatedRate, cur?.breakMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                    )
+                } else {
+                    addonRows += remoteOptionStatus(
+                        tr("Виразний темп (rate)", "Expressive rate"),
+                        tr("Сервер не оголосив підтримку параметра rate для вибраних голосів.",
+                            "The server did not advertise rate support for the selected voices."),
+                        tr("Недоступно", "Unavailable"),
+                    )
+                }
+                if (availableControls.supportsBreakMs) {
+                    val minMs = availableControls.breakMinMs
+                    val maxMs = availableControls.breakMaxMs
+                    addonRows += stepperRow(
+                        label = tr("Пауза після сегмента (breakMs)", "Segment break (breakMs)"),
+                        valueText = {
+                            val ms = remoteSettings.narrationControlFor(remote)?.breakMs
+                            if (ms == null) tr("Типово", "Default") else "${ms} ms"
+                        },
+                        onMinus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMs = cur?.breakMs ?: 0
+                            val nextMs = (curMs - 100).coerceIn(minMs, maxMs)
+                            val updatedMs = nextMs.takeUnless { it == 0 }
+                            val updated = if (cur?.rateMilli == null && updatedMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(cur?.rateMilli, updatedMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                        onPlus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMs = cur?.breakMs ?: 0
+                            val nextMs = (curMs + 100).coerceIn(minMs, maxMs)
+                            val updatedMs = nextMs.takeUnless { it == 0 }
+                            val updated = if (cur?.rateMilli == null && updatedMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(cur?.rateMilli, updatedMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                    )
+                } else {
+                    addonRows += remoteOptionStatus(
+                        tr("Пауза після сегмента (breakMs)", "Segment break (breakMs)"),
+                        tr("Сервер не оголосив підтримку параметра breakMs для вибраних голосів.",
+                            "The server did not advertise breakMs support for the selected voices."),
+                        tr("Недоступно", "Unavailable"),
+                    )
+                }
+            } else {
+                addonRows += remoteOptionStatus(
+                    controlsTitle,
+                    tr("Сервер не оголосив підтримку структурованого керування дикцією (narrationControls v1).",
+                        "This server does not advertise structured narration controls (v1)."),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
         } else {
 
         // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)

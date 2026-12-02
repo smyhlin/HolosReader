@@ -65,6 +65,13 @@ internal fun formatServerModelInventory(caps: ReaderCapabilities, isEnglish: Boo
         if (caps.live.supportsOggOpus) {
             add(tr("Ogg Opus (живий потік): доступно", "Ogg Opus (live stream): available"))
         }
+        effectiveNarrationControlsCapability(caps, includeOffline = caps.offline != null)?.let { nc ->
+            val names = buildList {
+                if (nc.supportsRate) add("rate ${nc.rateMin}–${nc.rateMax}×")
+                if (nc.supportsBreakMs) add("breakMs ${nc.breakMinMs}–${nc.breakMaxMs} ms")
+            }.joinToString(", ")
+            add(tr("Керування дикцією (v${nc.version}): $names", "Narration controls (v${nc.version}): $names"))
+        }
     }
 
     return buildString {
