@@ -258,6 +258,9 @@ class RegressionInstrumentation : Instrumentation() {
             "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
         ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext)         } + Case(
             BookSearchInstrumentedTests::class.java.name,
+            "benchmarksSixThousandChapterSustainedScrollAndReflowOnAvd",
+        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterSustainedScrollAndReflowOnAvd(this) } + Case(
+            BookSearchInstrumentedTests::class.java.name,
             "verifiesDeleteCancelsIndexAtBatchBoundary",
         ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext) } + Case(
             BookSearchInstrumentedTests::class.java.name,
