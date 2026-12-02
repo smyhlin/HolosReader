@@ -15,12 +15,23 @@ object ReaderAccessibilitySemantics {
         val clickable: Boolean,
     )
 
+    data class TableRowAccessibilityInfo(
+        val rowIndex: Int,
+        val rowCount: Int,
+        val columnCount: Int,
+        val isHeader: Boolean,
+        val maxRowSpan: Int = 1,
+        val maxColSpan: Int = 1,
+        val hasImageInRow: Boolean = false,
+    )
+
     data class TextBlockSemantics(
         val isHeading: Boolean,
         val contentDescription: String?,
         val stateDescription: String?,
         val isDecorative: Boolean,
         val headingLevel: Int? = null,
+        val tableRowInfo: TableRowAccessibilityInfo? = null,
     )
 
     data class AccessibilityField(
@@ -179,9 +190,49 @@ object ReaderAccessibilitySemantics {
             )
         }
         val level = headingLevel(block.type)
+        val tableInfo = if (block.type == BlockType.TABLE_ROW) {
+            val rowIdx = block.tableRowIndex.coerceAtLeast(0)
+            val rowCount = block.tableRowCount.coerceAtLeast(rowIdx + 1)
+            val colCount = block.tableColumnCount.coerceAtLeast(block.tableCells.size.coerceAtLeast(1))
+            val maxRowSpan = block.tableCells.maxOfOrNull { it.rowSpan } ?: 1
+            val maxColSpan = block.tableCells.maxOfOrNull { it.colSpan } ?: 1
+            val hasImg = block.tableCells.any { it.hasImage }
+            TableRowAccessibilityInfo(
+                rowIndex = rowIdx,
+                rowCount = rowCount,
+                columnCount = colCount,
+                isHeader = block.isTableHeader || block.tableCells.any { it.isHeader },
+                maxRowSpan = maxRowSpan,
+                maxColSpan = maxColSpan,
+                hasImageInRow = hasImg,
+            )
+        } else null
         val stateDesc = when {
             level != null -> if (en) "Level $level" else "Рівень $level"
             block.type == BlockType.FOOTNOTE -> if (en) "Footnote" else "Примітка"
+            tableInfo != null -> {
+                val rowPos = tableInfo.rowIndex + 1
+                val base = when {
+                    block.isTableHeader -> if (en) {
+                        "Table header, row $rowPos of ${tableInfo.rowCount}"
+                    } else {
+                        "Заголовок таблиці, рядок $rowPos із ${tableInfo.rowCount}"
+                    }
+                    else -> if (en) {
+                        "Table row $rowPos of ${tableInfo.rowCount}"
+                    } else {
+                        "Рядок таблиці $rowPos із ${tableInfo.rowCount}"
+                    }
+                }
+                val spanParts = ArrayList<String>(2)
+                if (tableInfo.maxColSpan > 1) {
+                    spanParts.add(if (en) "spans ${tableInfo.maxColSpan} columns" else "об'єднує ${tableInfo.maxColSpan} стовпці")
+                }
+                if (tableInfo.maxRowSpan > 1) {
+                    spanParts.add(if (en) "spans ${tableInfo.maxRowSpan} rows" else "об'єднує ${tableInfo.maxRowSpan} рядки")
+                }
+                if (spanParts.isEmpty()) base else "$base, ${spanParts.joinToString(", ")}"
+            }
             else -> null
         }
         return TextBlockSemantics(
@@ -190,6 +241,7 @@ object ReaderAccessibilitySemantics {
             stateDescription = stateDesc,
             isDecorative = false,
             headingLevel = level,
+            tableRowInfo = tableInfo,
         )
     }
 

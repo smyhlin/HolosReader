@@ -187,6 +187,10 @@ class ReaderPreferences internal constructor(
         get() = prefs.getBoolean("full_justify", false)
         set(v) = prefs.edit().putBoolean("full_justify", v).apply()
 
+    var respectPublisherStyles: Boolean
+        get() = prefs.getBoolean("respect_publisher_styles", true)
+        set(v) = prefs.edit().putBoolean("respect_publisher_styles", v).apply()
+
     var sideMarginDp: Int
         get() = readIntSafely("side_margin_dp", 18).coerceIn(8, 40)
         set(v) = prefs.edit().putInt("side_margin_dp", v.coerceIn(8, 40)).apply()

@@ -1050,7 +1050,7 @@ class EpubCompatibilityCorpusTest {
             assertEquals(1, blocks.size)
             assertFalse(blocks[0].text.contains("vertical-rl"))
             assertTrue(blocks[0].text.contains("漢字"))
-            assertTrue(blocks[0].text.contains("かんじ"))
+            assertTrue(blocks[0].rubySpans.any { it.rubyText == "かんじ" })
         } finally { epub.delete() }
     }
 

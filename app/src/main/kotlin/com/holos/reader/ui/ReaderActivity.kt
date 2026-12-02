@@ -2350,11 +2350,37 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ssb.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             ssb.setSpan(ForegroundColorSpan(p.accentBlue), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-        if (prefs.bionicReading && block.type != BlockType.TABLE_ROW) {
+        for (ls in block.langSpans) {
+            val langTag = ls.lang?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val s = ls.start.coerceIn(0, ssb.length)
+            val e = ls.end.coerceIn(s, ssb.length)
+            if (e <= s) continue
+            ssb.setSpan(
+                android.text.style.LocaleSpan(java.util.Locale.forLanguageTag(langTag)),
+                s,
+                e,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        for (rb in block.rubySpans) {
+            val s = rb.start.coerceIn(0, ssb.length)
+            val e = rb.end.coerceIn(s, ssb.length)
+            if (e <= s) continue
+            ssb.setSpan(RubyAnnotationSpan(rb.rubyText), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        if (prefs.bionicReading && block.type != BlockType.TABLE_ROW && block.rubySpans.isEmpty()) {
             BionicTextHelper.applyBionic(ssb)
         }
-        if (prefs.textIndentDp > 0 && block.type == BlockType.PARAGRAPH && ssb.isNotEmpty()) {
-            ssb.setSpan(LeadingMarginSpan.Standard(d(prefs.textIndentDp), 0), 0, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (block.type == BlockType.PARAGRAPH && ssb.isNotEmpty()) {
+            val authorIndentEm = if (prefs.respectPublisherStyles) block.typography.textIndentEm else null
+            val firstLineIndentPx = when {
+                authorIndentEm != null -> (authorIndentEm * prefs.fontSizeSp * resources.displayMetrics.scaledDensity).toInt().coerceIn(0, d(64))
+                prefs.textIndentDp > 0 && !block.typography.preservesSpaces -> d(prefs.textIndentDp)
+                else -> 0
+            }
+            if (firstLineIndentPx > 0) {
+                ssb.setSpan(LeadingMarginSpan.Standard(firstLineIndentPx, 0), 0, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
         }
         if (prefs.highlightDialogues && block.type == BlockType.PARAGRAPH) {
             val spokenSpans = UkrainianDialogueSpanDetector.detectSpokenSpans(block.text)
@@ -3139,28 +3165,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 tv.stateDescription = textA11y.stateDescription
             }
-            if (!preview && block.links.isNotEmpty()) {
-                val primaryLink = block.links.first()
-                val actionLabel = if (primaryLink.isNoteRef) {
-                    tr("Відкрити примітку", "Open note")
-                } else if (primaryLink.isBacklink) {
-                    tr("Повернутися до тексту", "Return to text")
-                } else {
-                    tr("Перейти за посиланням", "Follow link")
+            val tableA11y = textA11y.tableRowInfo
+            if ((!preview && block.links.isNotEmpty()) || tableA11y != null) {
+                val primaryLink = if (!preview) block.links.firstOrNull() else null
+                val actionLabel = when {
+                    primaryLink == null -> null
+                    primaryLink.isNoteRef -> tr("Відкрити примітку", "Open note")
+                    primaryLink.isBacklink -> tr("Повернутися до тексту", "Return to text")
+                    else -> tr("Перейти за посиланням", "Follow link")
                 }
                 tv.accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                         super.onInitializeAccessibilityNodeInfo(host, info)
-                        info.addAction(
-                            AccessibilityNodeInfo.AccessibilityAction(
-                                AccessibilityNodeInfo.ACTION_CLICK,
-                                actionLabel,
-                            ),
-                        )
+                        if (tableA11y != null) {
+                            info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                                tableA11y.rowIndex,
+                                tableA11y.maxRowSpan.coerceAtLeast(1),
+                                0,
+                                tableA11y.columnCount.coerceAtLeast(1),
+                                tableA11y.isHeader,
+                            )
+                        }
+                        if (primaryLink != null && actionLabel != null) {
+                            info.addAction(
+                                AccessibilityNodeInfo.AccessibilityAction(
+                                    AccessibilityNodeInfo.ACTION_CLICK,
+                                    actionLabel,
+                                ),
+                            )
+                        }
                     }
 
                     override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                        if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                        if (primaryLink != null && action == AccessibilityNodeInfo.ACTION_CLICK) {
                             handleInlineLinkTap(primaryLink, position)
                             return true
                         }
@@ -3170,10 +3207,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             } else {
                 tv.accessibilityDelegate = null
             }
-            tv.setLineSpacing(0f, prefs.lineSpacingMult)
+            val typo = if (prefs.respectPublisherStyles) block.typography else com.holos.reader.epub.BlockTypographyStyle()
+            val effectiveLineSpacing = typo.lineHeightMult?.let { maxOf(prefs.lineSpacingMult, it) } ?: prefs.lineSpacingMult
+            tv.setLineSpacing(0f, effectiveLineSpacing)
             tv.letterSpacing = prefs.letterSpacingEm
+            tv.hyphenationFrequency = if (typo.hyphensNone || block.typography.preservesSpaces) {
+                Layout.HYPHENATION_FREQUENCY_NONE
+            } else {
+                Layout.HYPHENATION_FREQUENCY_NORMAL
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                tv.justificationMode = if (prefs.fullJustification && block.type == BlockType.PARAGRAPH) {
+                val wantJustify = (prefs.fullJustification || typo.textAlign == com.holos.reader.epub.TextAlignmentHint.JUSTIFY) &&
+                    block.type == BlockType.PARAGRAPH &&
+                    !typo.preservesSpaces
+                tv.justificationMode = if (wantJustify) {
                     Layout.JUSTIFICATION_MODE_INTER_WORD
                 } else {
                     Layout.JUSTIFICATION_MODE_NONE
@@ -3217,52 +3264,75 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
                 else -> View.TEXT_DIRECTION_FIRST_STRONG
             }
-            tv.gravity = if (block.type == BlockType.HEADING_1 || block.type == BlockType.CAPTION) Gravity.CENTER_HORIZONTAL else Gravity.START
+            tv.layoutDirection = when (block.dir) {
+                com.holos.reader.epub.TextDirectionHint.RTL -> View.LAYOUT_DIRECTION_RTL
+                com.holos.reader.epub.TextDirectionHint.LTR -> View.LAYOUT_DIRECTION_LTR
+                else -> View.LAYOUT_DIRECTION_LOCALE
+            }
+            tv.gravity = when (typo.textAlign) {
+                com.holos.reader.epub.TextAlignmentHint.CENTER -> Gravity.CENTER_HORIZONTAL
+                com.holos.reader.epub.TextAlignmentHint.END -> Gravity.END
+                com.holos.reader.epub.TextAlignmentHint.START,
+                com.holos.reader.epub.TextAlignmentHint.JUSTIFY,
+                -> Gravity.START
+                null -> if (block.type == BlockType.HEADING_1 || block.type == BlockType.CAPTION) Gravity.CENTER_HORIZONTAL else Gravity.START
+            }
             tv.background = if (block.type == BlockType.TABLE_ROW) UiTheme.rounded(p.cardBg, d(8).toFloat()) else null
             if (!preview) paintContinuePulse(tv, position, keepBackground = block.type == BlockType.TABLE_ROW)
+
+            val emPx = (fontSize * resources.displayMetrics.scaledDensity).coerceAtLeast(8f)
+            val cssStartPad = ((typo.marginStartEm ?: 0f) * emPx).toInt().coerceIn(0, d(96))
+            val cssEndPad = ((typo.marginEndEm ?: 0f) * emPx).toInt().coerceIn(0, d(96))
 
             when (block.type) {
                 BlockType.HEADING_1 -> {
                     tv.textSize = fontSize + 5f
                     tv.setTypeface(tf, Typeface.BOLD)
-                    tv.setPadding(d(4), d(14), d(4), d(10))
+                    tv.setPaddingRelative(d(4) + cssStartPad, d(14), d(4) + cssEndPad, d(10))
                 }
                 BlockType.HEADING_2 -> {
                     tv.textSize = fontSize + 3f
                     tv.setTypeface(tf, Typeface.BOLD)
-                    tv.setPadding(d(4), d(12), d(4), d(8))
+                    tv.setPaddingRelative(d(4) + cssStartPad, d(12), d(4) + cssEndPad, d(8))
                 }
                 BlockType.HEADING_3 -> {
                     tv.textSize = fontSize + 1.5f
                     tv.setTypeface(tf, Typeface.BOLD)
-                    tv.setPadding(d(4), d(10), d(4), d(6))
+                    tv.setPaddingRelative(d(4) + cssStartPad, d(10), d(4) + cssEndPad, d(6))
                 }
                 BlockType.BLOCKQUOTE -> {
                     tv.textSize = fontSize - 1f
                     tv.setTypeface(tf, Typeface.ITALIC)
-                    tv.setPadding(d(20), d(6), d(8), d(6))
+                    tv.setPaddingRelative(d(20) + cssStartPad, d(6), d(8) + cssEndPad, d(6))
                 }
                 BlockType.TABLE_ROW -> {
                     tv.textSize = fontSize - 2f
                     tv.typeface = if (block.isTableHeader) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
-                    tv.setPadding(d(10), d(6), d(10), d(6))
+                    tv.setPaddingRelative(d(10), d(6), d(10), d(6))
                 }
                 BlockType.LIST_ITEM -> {
                     tv.textSize = fontSize
                     tv.typeface = tf
-                    val indent = d(8 + block.listDepth.coerceIn(0, 4) * 16)
-                    tv.setPadding(indent, d(prefs.paragraphMarginDp), d(8), d(prefs.paragraphMarginDp))
+                    val indent = d(8 + block.listDepth.coerceIn(0, 4) * 16) + cssStartPad
+                    tv.setPaddingRelative(indent, d(prefs.paragraphMarginDp), d(8) + cssEndPad, d(prefs.paragraphMarginDp))
                 }
                 BlockType.CAPTION, BlockType.FOOTNOTE -> {
                     tv.textSize = fontSize - 3f
                     tv.setTypeface(tf, Typeface.ITALIC)
-                    tv.setPadding(d(8), d(4), d(8), d(8))
+                    tv.setPaddingRelative(d(8) + cssStartPad, d(4), d(8) + cssEndPad, d(8))
                 }
                 else -> {
                     tv.textSize = fontSize
-                    tv.typeface = tf
+                    val baseTf = if (typo.isMonospace) Typeface.MONOSPACE else tf
+                    val styleBits = when {
+                        typo.isBold && typo.isItalic -> Typeface.BOLD_ITALIC
+                        typo.isBold -> Typeface.BOLD
+                        typo.isItalic -> Typeface.ITALIC
+                        else -> Typeface.NORMAL
+                    }
+                    tv.setTypeface(baseTf, styleBits)
                     val hPad = if (!preview && position == activeBlockIndex && prefs.ttsHighlightGranularity != "OFF") d(12) else d(6)
-                    tv.setPadding(hPad, d(prefs.paragraphMarginDp), d(8), d(prefs.paragraphMarginDp))
+                    tv.setPaddingRelative(hPad + cssStartPad, d(prefs.paragraphMarginDp), d(8) + cssEndPad, d(prefs.paragraphMarginDp))
                 }
             }
 

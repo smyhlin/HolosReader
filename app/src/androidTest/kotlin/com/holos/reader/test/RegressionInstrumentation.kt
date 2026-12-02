@@ -9,6 +9,7 @@ import com.holos.reader.epub.PortableBackupRecoveryInstrumentedTests
 import com.holos.reader.epub.PreferenceUpgradeInstrumentedTests
 import com.holos.reader.epub.BookSearchInstrumentedTests
 import com.holos.reader.epub.BookmarkNoteRestoreRemappingInstrumentedTests
+import com.holos.reader.epub.XhtmlTypographyRtlInstrumentedTests
 import com.holos.reader.opds.OpdsInstrumentedTests
 import com.holos.reader.remote.ReaderServerInstrumentedTests
 import com.holos.reader.remote.ReaderExternalAdaptiveInstrumentedTest
@@ -275,7 +276,10 @@ class RegressionInstrumentation : Instrumentation() {
         ) { PreferenceUpgradeInstrumentedTests.verifiesCleanV13RestoreAlreadyCorrectMissingKeysAndRestartRecovery(this) } + Case(
             PreferenceUpgradeInstrumentedTests::class.java.name,
             "verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite",
-        ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) }
+        ) { PreferenceUpgradeInstrumentedTests.verifiesLegacyPortableArchiveImportAndOverlappingGenerationSqlite(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) }
         val cases = if (realTimingPhase != null) {
             when (realTimingPhase) {
                 "save" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runSavePhase") {
