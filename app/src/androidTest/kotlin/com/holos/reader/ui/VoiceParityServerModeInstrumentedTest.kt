@@ -41,6 +41,7 @@ object VoiceParityServerModeInstrumentedTest {
         val context = instrumentation.targetContext
         val prefs = ReaderPreferences(context)
         val settings = ReaderServerSettings(context)
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(context, "reader_server")
 
         val savedCpuThreads = prefs.cpuThreads
         val savedAccel = prefs.onnxAccelerator
@@ -328,13 +329,14 @@ object VoiceParityServerModeInstrumentedTest {
             instrumentation.waitForIdleSync()
             Log.i(TAG, "PASS_G09_VOICE_PARITY_UI")
         } finally {
-            settings.remove()
-            prefs.cpuThreads = savedCpuThreads
-            prefs.onnxAccelerator = savedAccel
-            prefs.adaptiveVoicesEnabled = savedAdaptive
-            prefs.appLanguage = savedLang
+            runCatching { savedServerPrefs.restore() }
+            runCatching { prefs.cpuThreads = savedCpuThreads }
+            runCatching { prefs.onnxAccelerator = savedAccel }
+            runCatching { prefs.adaptiveVoicesEnabled = savedAdaptive }
+            runCatching { prefs.appLanguage = savedLang }
             importedBook?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
-            epubFile.delete()
+            runCatching { epubFile.delete() }
+            runCatching { db.close() }
         }
     }
 
