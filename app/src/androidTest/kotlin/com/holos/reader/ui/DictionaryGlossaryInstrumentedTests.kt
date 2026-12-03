@@ -234,9 +234,13 @@ object DictionaryGlossaryInstrumentedTests {
         val prevOrigin = prefs.dictionaryServerOrigin
         val prevToken = prefs.dictionaryServerToken
 
-        val epubFile = createSyntheticUkrainianEpub(ctx, "d09_server_dict_join.epub")
-        val book = epubFile.inputStream().use { db.importAcquiredEpub(it, epubFile.name) }
+        var epubFile: File? = null
+        var book: com.holos.reader.epub.BookRecord? = null
         try {
+            val createdEpub = createSyntheticUkrainianEpub(ctx, "d09_server_dict_join.epub")
+            epubFile = createdEpub
+            val importedBook = createdEpub.inputStream().use { db.importAcquiredEpub(it, createdEpub.name) }
+            book = importedBook
             // 1. Separate consent from remote narration: server dictionary disabled -> Disabled (zero requests)
             prefs.dictionaryServerLookupEnabled = false
             prefs.dictionaryServerOrigin = serverOrigin
@@ -367,10 +371,10 @@ object DictionaryGlossaryInstrumentedTests {
             }
 
             // 3. UI check in ReaderActivity: popup shows separate Server Lookup & Server Translate buttons when opted in, and preserves reading position
-            db.updateProgress(book.id, 1, 1, addSeconds = 0, reachedEnd = false)
+            db.updateProgress(importedBook.id, 1, 1, addSeconds = 0, reachedEnd = false)
             val intent = Intent(ctx, ReaderActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                putExtra(ReaderActivity.EXTRA_BOOK_ID, importedBook.id)
             }
             val activity = inst.startActivitySync(intent) as ReaderActivity
             try {
@@ -394,11 +398,12 @@ object DictionaryGlossaryInstrumentedTests {
                 inst.waitForIdleSync()
             }
         } finally {
-            prefs.dictionaryServerLookupEnabled = prevDictServer
-            prefs.dictionaryServerOrigin = prevOrigin
-            prefs.dictionaryServerToken = prevToken
-            db.deleteBooks(listOf(book.id))
-            epubFile.delete()
+            runCatching { prefs.dictionaryServerLookupEnabled = prevDictServer }
+            runCatching { prefs.dictionaryServerOrigin = prevOrigin }
+            runCatching { prefs.dictionaryServerToken = prevToken }
+            book?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+            runCatching { epubFile?.delete() }
+            runCatching { db.close() }
         }
     }
 

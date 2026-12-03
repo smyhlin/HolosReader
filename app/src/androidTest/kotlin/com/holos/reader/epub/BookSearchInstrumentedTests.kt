@@ -854,7 +854,7 @@ object BookSearchInstrumentedTests {
         val savedFontSize = prefs.fontSizeSp
         val savedAudioMode = prefs.audioPlaybackMode
         val serverSettings = ReaderServerSettings(context)
-        val savedNarrationEndpoint = serverSettings.forNarration()
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(context, "reader_server")
         val db = BookDatabase(context)
         val bookIdTag = "f10-6k-${System.nanoTime()}"
         val epubFile = File(context.cacheDir, "$bookIdTag.epub")
@@ -1389,13 +1389,7 @@ object BookSearchInstrumentedTests {
             }
             runCatching { prefs.fontSizeSp = savedFontSize }
             runCatching { prefs.audioPlaybackMode = savedAudioMode }
-            runCatching {
-                if (savedNarrationEndpoint != null) {
-                    serverSettings.enableNarration(savedNarrationEndpoint)
-                } else {
-                    serverSettings.disableNarration()
-                }
-            }
+            runCatching { savedServerPrefs.restore() }
             runCatching { tmpWavFile?.delete() }
             seededWavs.forEach { w ->
                 runCatching { w.delete() }
