@@ -27,6 +27,20 @@ internal object TtsDiagnostics {
         "emotion_pacing", "remote_request", "remote_headers", "remote_first_pcm", "first_audio_frame",
     )
 
+    internal data class TraceEvent(
+        val traceId: String,
+        val stage: Int,
+        val stageName: String,
+        val block: Int,
+        val sinceStartUs: Long,
+        val a: Long,
+        val b: Long,
+        val c: Long,
+    )
+
+    @Volatile
+    var observer: ((TraceEvent) -> Unit)? = null
+
     private class Trace(val session: Long, val job: Long, val traceId: String) {
         val last = LongArray(TtsTraceStage.STAGE_COUNT)
         val durations = LongArray(TtsTraceStage.STAGE_COUNT)
@@ -167,10 +181,22 @@ internal object TtsDiagnostics {
             TtsTraceStage.REMOTE_REQUEST -> " since_start_us=${(end - trace.session) / 1_000} transport=${if (a != 0L) "opus" else "pcm"} sample_rate=$b"
             TtsTraceStage.REMOTE_HEADERS -> " since_start_us=${(end - trace.session) / 1_000} since_req_us=$a http_status=$b sample_rate=$c"
             TtsTraceStage.REMOTE_FIRST_PCM -> " since_start_us=${(end - trace.session) / 1_000} since_req_us=$a frames=$b sample_rate=$c"
-            TtsTraceStage.FIRST_AUDIO_FRAME -> " since_start_us=${(end - trace.session) / 1_000} playback_head_u32=$a sample_rate=$b"
+            TtsTraceStage.FIRST_AUDIO_FRAME -> " since_start_us=${(end - trace.session) / 1_000} playback_head_u32=$a sample_rate=$b signal=playback_head_gt_zero"
             else -> " a=$a b=$b c=$c"
         }
         log(trace, stage, block, end, fields)
+        observer?.invoke(
+            TraceEvent(
+                traceId = trace.traceId,
+                stage = stage,
+                stageName = names[stage],
+                block = block,
+                sinceStartUs = (end - trace.session) / 1_000,
+                a = a,
+                b = b,
+                c = c,
+            ),
+        )
     }
 
     private fun allowed(trace: Trace, stage: Int, now: Long, minimum: Long): Boolean {
