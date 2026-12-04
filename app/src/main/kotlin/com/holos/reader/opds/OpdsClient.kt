@@ -143,6 +143,18 @@ internal class OpdsClient(
         consume: (InputStream, URI, WebDocument) -> T,
     ): T = get(url, accept, maxBytes, 45, request, etag, lastModified, consume)
 
+    fun fetchImageBytes(
+        url: URI,
+        request: OpdsRequest = OpdsRequest(),
+        maxBytes: Long = 8L * 1024 * 1024,
+    ): ByteArray = get(
+        url,
+        "image/webp, image/jpeg, image/png, image/*;q=0.8",
+        maxBytes,
+        20,
+        request,
+    ) { input, _, _ -> input.readBytes() }
+
     private fun <T> get(
         start: URI,
         accept: String,
@@ -254,6 +266,8 @@ internal class OpdsClient(
         }
     }
 }
+
+internal fun isSameOrigin(a: URI, b: URI): Boolean = sameOrigin(a, b)
 
 private fun sameOrigin(a: URI, b: URI) =
     a.scheme.equals(b.scheme, ignoreCase = true) && a.host.equals(b.host, ignoreCase = true) && effectivePort(a) == effectivePort(b)

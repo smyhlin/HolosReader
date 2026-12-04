@@ -2,42 +2,68 @@ package com.holos.reader.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
-import android.text.InputType
-import android.text.InputFilter
+import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.Html
+import android.text.InputFilter
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.Window
+import android.view.inputmethod.EditorInfo
 import android.widget.BaseAdapter
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.holos.reader.R
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookRecord
+import com.holos.reader.opds.OpdsAuthDocument
+import com.holos.reader.opds.OpdsCatalogStore
+import com.holos.reader.opds.OpdsClient
+import com.holos.reader.opds.OpdsCoverLoader
+import com.holos.reader.opds.OpdsEntry
+import com.holos.reader.opds.OpdsFeed
 import com.holos.reader.opds.OpdsHttpException
 import com.holos.reader.opds.OpdsLimitException
 import com.holos.reader.opds.OpdsRequest
+import com.holos.reader.opds.OpdsSavedCatalog
 import com.holos.reader.opds.OpdsTask
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import java.util.concurrent.Future
-import javax.net.ssl.SSLException
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.Toast
-import com.holos.reader.epub.BookDatabase
-import com.holos.reader.opds.OpdsAuthDocument
-import com.holos.reader.opds.OpdsClient
-import com.holos.reader.opds.OpdsEntry
-import com.holos.reader.opds.OpdsFeed
+import com.holos.reader.opds.OpdsUnsupportedEntry
 import com.holos.reader.opds.OpdsUnsupportedReason
+import com.holos.reader.opds.filterOpdsEntries
+import com.holos.reader.opds.formatOpdsUpdatedDate
 import com.holos.reader.opds.requireHttps
 import com.holos.reader.tts.ReaderTheme
 import java.io.InputStream
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import javax.net.ssl.SSLException
 
 internal class OpdsLibraryDialog(
     private val activity: Activity,
@@ -45,129 +71,1612 @@ internal class OpdsLibraryDialog(
     private val worker: ExecutorService,
     private val importEpub: (InputStream, String) -> BookDatabase.ImportedBook,
     private val refreshLibrary: () -> Unit,
+    private val listLibraryBooks: () -> List<BookRecord> = { emptyList() },
+    private val openLibraryBook: ((BookRecord) -> Unit)? = null,
 ) {
-    private var currentUsername: String = ""
-    private val preferences = activity.getSharedPreferences("opds_catalogs", Context.MODE_PRIVATE)
+    private val store = OpdsCatalogStore(activity.getSharedPreferences(OpdsCatalogStore.PREFS_NAME, Context.MODE_PRIVATE))
+    private val coverLoader = OpdsCoverLoader(activity)
     private val palette = UiTheme.palette(theme)
-    private var activeDialog: AlertDialog? = null
+
+    private var browserDialog: Dialog? = null
+    private var subDialog: AlertDialog? = null
     private var activeRequest: OpdsRequest? = null
     private var activeJob: Future<*>? = null
+    private val downloadRequests = ConcurrentHashMap<URI, OpdsRequest>()
+    private val downloadingUris = ConcurrentHashMap.newKeySet<URI>()
     private var closed = false
-    private class Page(val feed: OpdsFeed, var index: Int = 0, var offset: Int = 0)
+
+    private var activeCatalog: OpdsSavedCatalog? = null
+    private var activeClient: OpdsClient? = null
+    private var currentUsername: String = ""
+    private var currentPassword: String = ""
+    private var libraryBooksCache: List<BookRecord> = emptyList()
+    private var currentFilterQuery: String = ""
+
+    private class Page(val url: URI, val feed: OpdsFeed, var index: Int = 0, var offset: Int = 0)
     private val history = ArrayDeque<Page>()
+
+    // Persistent root container inside the full-screen browser Dialog
+    private var rootContainer: FrameLayout? = null
 
     /** Called by the library when its Activity is destroyed or another catalog browser opens. */
     fun close() {
         closed = true
         activeRequest?.cancel()
         activeJob?.cancel(true)
-        activeDialog?.dismiss()
-        activeDialog = null
+        downloadRequests.values.forEach { it.cancel() }
+        downloadRequests.clear()
+        downloadingUris.clear()
+        coverLoader.shutdown()
+        subDialog?.dismiss()
+        subDialog = null
+        browserDialog?.dismiss()
+        browserDialog = null
+        rootContainer = null
         history.clear()
     }
 
     private fun available() = !closed && !activity.isFinishing && !activity.isDestroyed
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
-
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
-    private fun builder(title: String): AlertDialog.Builder =
+    private fun dialogBuilder(title: String): AlertDialog.Builder =
         UiTheme.dialogBuilder(activity, theme).setTitle(title)
 
-    private fun AlertDialog.Builder.showThemed(): AlertDialog {
-        activeDialog?.dismiss()
-        return UiTheme.showThemedDialog(this, theme).also { activeDialog = it }
+    private fun AlertDialog.Builder.showSubDialog(): AlertDialog {
+        subDialog?.dismiss()
+        return UiTheme.showThemedDialog(this, theme).also { subDialog = it }
+    }
+
+    private fun ensureBrowserDialog(): FrameLayout {
+        rootContainer?.let { existing ->
+            if (browserDialog?.isShowing == true) return existing
+        }
+        val container = FrameLayout(activity).apply {
+            setBackgroundColor(palette.canvasBg)
+            fitsSystemWindows = true
+        }
+        val dialog = object : Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
+            @Deprecated("Deprecated in Java")
+            override fun onBackPressed() {
+                handleBackNavigation()
+            }
+        }
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(container)
+        dialog.window?.apply {
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundDrawable(ColorDrawable(palette.canvasBg))
+            @Suppress("DEPRECATION")
+            statusBarColor = palette.sheetBg
+            @Suppress("DEPRECATION")
+            navigationBarColor = palette.canvasBg
+        }
+        dialog.setOnDismissListener {
+            if (!closed) {
+                activeRequest?.cancel()
+                activeJob?.cancel(true)
+                downloadRequests.values.forEach { it.cancel() }
+                downloadRequests.clear()
+                downloadingUris.clear()
+                subDialog?.dismiss()
+                subDialog = null
+            }
+        }
+        dialog.show()
+        browserDialog = dialog
+        rootContainer = container
+        return container
+    }
+
+    private fun setScreenContent(view: View) {
+        if (!available()) return
+        val container = ensureBrowserDialog()
+        container.removeAllViews()
+        container.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    private fun handleBackNavigation() {
+        if (!available()) return
+        if (activeRequest != null) {
+            cancelActiveLoad()
+            return
+        }
+        if (history.size > 1) {
+            history.removeLast()
+            currentFilterQuery = ""
+            val prev = history.last()
+            val client = activeClient
+            if (client != null) {
+                renderFeedScreen(client, prev)
+                return
+            }
+        }
+        if (history.size == 1 && activeClient != null) {
+            history.clear()
+            activeClient = null
+            currentFilterQuery = ""
+            renderCatalogManagerScreen()
+            return
+        }
+        browserDialog?.dismiss()
     }
 
     fun show() {
         if (!available()) return
         history.clear()
-        val saved = preferences.getStringSet("urls", emptySet()).orEmpty().sorted()
-        val choices = saved + tr("Додати каталог", "Add catalog")
-        builder(tr("Каталоги OPDS", "OPDS catalogs"))
-            .setItems(choices.toTypedArray()) { _, index -> sourceForm(saved.getOrNull(index)) }
-            .setNegativeButton(tr("Закрити", "Close"), null)
-            .showThemed()
+        currentFilterQuery = ""
+        refreshLibraryCacheAsync()
+        renderCatalogManagerScreen()
     }
 
-    private fun sourceForm(saved: String?, draftUrl: String = saved.orEmpty(), draftUser: String = "") {
-        val url = field(tr("HTTPS-адреса OPDS", "OPDS HTTPS URL"), InputType.TYPE_TEXT_VARIATION_URI).apply {
-            setText(draftUrl)
-        }
-        val user = field(tr("Ім’я користувача (необов’язково)", "Username (optional)")).apply { setText(draftUser) }
-        val password = field(tr("Пароль (необов’язково)", "Password (optional)"), InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val remember = CheckBox(activity).apply {
-            text = tr("Запам’ятати адресу каталогу", "Remember catalog address")
-            setTextColor(palette.primaryText)
-            minHeight = dp(48)
-            isChecked = saved != null
-        }
-        val form = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = (20 * resources.displayMetrics.density).toInt()
-            setPadding(padding, 0, padding, 0)
-            addView(TextView(activity).apply {
-                text = tr(
-                    "OPDS 1 та OPDS 2 · публічні й приватні HTTPS-каталоги. Пароль використовується лише для цього підключення й не зберігається.",
-                    "OPDS 1 and OPDS 2 · public and private HTTPS catalogs. Your password is used for this connection only and is never saved.",
-                )
-                setTextColor(palette.secondaryText)
-                textSize = 14f
-                setPadding(0, dp(4), 0, dp(12))
-            })
-            listOf(url, user, password, remember).forEach { addView(it) }
-        }
-        val dialog = builder(tr("Підключення до каталогу", "Connect to catalog"))
-            .setView(ScrollView(activity).apply { addView(form) })
-            .setPositiveButton(tr("Відкрити", "Open"), null)
-            .setNegativeButton(tr("Назад", "Back")) { _, _ -> show() }
-            .setOnCancelListener { show() }
-            .apply {
-                if (saved != null) setNeutralButton(tr("Видалити адресу", "Remove URL")) { _, _ ->
-                    updateSaved(remove = saved)
-                    show()
+    private fun refreshLibraryCacheAsync(onReady: (() -> Unit)? = null) {
+        try {
+            worker.execute {
+                val books = runCatching { listLibraryBooks() }.getOrDefault(emptyList())
+                activity.runOnUiThread {
+                    if (!available()) return@runOnUiThread
+                    libraryBooksCache = books
+                    onReady?.invoke()
                 }
             }
-            .showThemed()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    // =========================================================================
+    // 1. Saved Catalogs Manager Screen
+    // =========================================================================
+
+    private fun renderCatalogManagerScreen() {
+        if (!available()) return
+        val catalogs = store.listCatalogs()
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.canvasBg)
+        }
+
+        // Top bar
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(palette.sheetBg)
+            setPadding(dp(8), dp(8), dp(12), dp(8))
+            minimumHeight = dp(56)
+        }
+        topBar.addView(iconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
+            browserDialog?.dismiss()
+        })
+        topBar.addView(TextView(activity).apply {
+            text = tr("Каталоги OPDS", "OPDS catalogs")
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.primaryText)
+            setPadding(dp(8), 0, dp(8), 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(pillButton(
+            text = "+ " + tr("Додати", "Add"),
+            bgColor = palette.accentBlue,
+            fgColor = Color.WHITE,
+        ) {
+            showCatalogFormDialog(editing = null)
+        })
+        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(dividerView())
+
+        val scroll = ScrollView(activity).apply {
+            isFillViewport = true
+        }
+        val listWrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+
+        if (catalogs.isEmpty()) {
+            val emptyBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(20), dp(48), dp(20), dp(24))
+            }
+            emptyBox.addView(ImageView(activity).apply {
+                setImageResource(R.drawable.ic_book)
+                setColorFilter(palette.accentBlue)
+            }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { bottomMargin = dp(16) })
+            emptyBox.addView(TextView(activity).apply {
+                text = tr("Немає збережених каталогів", "No saved catalogs yet")
+                textSize = 17f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(palette.primaryText)
+                gravity = Gravity.CENTER
+            })
+            emptyBox.addView(TextView(activity).apply {
+                text = tr(
+                    "Додайте публічний або приватний HTTPS-каталог OPDS 1.2 / 2.0. За бажанням логін і пароль можна зберегти зашифровано на пристрої.",
+                    "Add a public or private OPDS 1.2 / 2.0 HTTPS catalog. Optionally save your login and password encrypted on this device.",
+                )
+                textSize = 14f
+                setTextColor(palette.secondaryText)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(8), 0, dp(20))
+            })
+            emptyBox.addView(pillButton(
+                text = tr("Додати каталог OPDS", "Add OPDS catalog"),
+                bgColor = palette.accentBlue,
+                fgColor = Color.WHITE,
+                horizontalPadDp = 20,
+                verticalPadDp = 12,
+            ) {
+                showCatalogFormDialog(editing = null)
+            })
+            listWrap.addView(emptyBox)
+        } else {
+            listWrap.addView(TextView(activity).apply {
+                text = tr(
+                    "Натисніть на каталог, щоб відкрити. Підтримуються OPDS 1.2 та OPDS 2.0.",
+                    "Tap a catalog to open it. Supports OPDS 1.2 and OPDS 2.0.",
+                )
+                textSize = 13f
+                setTextColor(palette.secondaryText)
+                setPadding(dp(4), 0, dp(4), dp(12))
+            })
+
+            catalogs.forEach { cat ->
+                listWrap.addView(
+                    buildCatalogCard(cat),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(10)
+                    },
+                )
+            }
+        }
+
+        scroll.addView(listWrap)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setScreenContent(root)
+    }
+
+    private fun buildCatalogCard(catalog: OpdsSavedCatalog): View {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(palette.cardBg, 12, strokeColor = palette.divider)
+            setPadding(dp(14), dp(12), dp(8), dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openSavedCatalog(catalog) }
+        }
+
+        val iconWrap = FrameLayout(activity).apply {
+            background = roundedRect(palette.activeCardBg, 10)
+        }
+        iconWrap.addView(ImageView(activity).apply {
+            setImageResource(R.drawable.ic_book)
+            setColorFilter(palette.accentBlue)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        card.addView(iconWrap, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
+
+        val info = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        info.addView(TextView(activity).apply {
+            text = catalog.name
+            textSize = 15.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.primaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        info.addView(TextView(activity).apply {
+            text = catalog.url
+            textSize = 12.5f
+            setTextColor(palette.secondaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, dp(2), 0, 0)
+        })
+        if (catalog.saveCredentials && catalog.username.isNotBlank()) {
+            val authNote = if (catalog.hasSavedPassword) {
+                tr("Зашифрований вхід: ${catalog.username}", "Saved encrypted login: ${catalog.username}")
+            } else {
+                tr("Користувач: ${catalog.username}", "Username: ${catalog.username}")
+            }
+            info.addView(TextView(activity).apply {
+                text = authNote
+                textSize = 11.5f
+                setTextColor(palette.accentBlue)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        card.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        card.addView(iconButton(R.drawable.ic_settings, tr("Змінити каталог", "Edit catalog")) {
+            showCatalogFormDialog(editing = catalog)
+        })
+        card.addView(iconButton(R.drawable.ic_delete, tr("Видалити каталог", "Delete catalog")) {
+            confirmDeleteCatalog(catalog)
+        })
+        return card
+    }
+
+    private fun confirmDeleteCatalog(catalog: OpdsSavedCatalog) {
+        dialogBuilder(tr("Видалити каталог?", "Delete catalog?"))
+            .setMessage(
+                tr(
+                    "Видалити «${catalog.name}» та його збережені облікові дані з пристрою?",
+                    "Remove \"${catalog.name}\" and any saved credentials from this device?",
+                ),
+            )
+            .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
+                store.deleteCatalog(catalog.id)
+                if (activeCatalog?.id == catalog.id) {
+                    activeCatalog = null
+                }
+                renderCatalogManagerScreen()
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .showSubDialog()
+    }
+
+    private fun openSavedCatalog(catalog: OpdsSavedCatalog) {
+        val uri = try {
+            requireHttps(URI(catalog.url))
+        } catch (_: Exception) {
+            showCatalogFormDialog(editing = catalog)
+            return
+        }
+        val username = if (catalog.saveCredentials) catalog.username else ""
+        val password = if (catalog.saveCredentials) store.decryptPassword(catalog) else ""
+        val client = try {
+            OpdsClient(uri, username, password)
+        } catch (_: IllegalArgumentException) {
+            showCatalogFormDialog(editing = catalog)
+            return
+        }
+        activeCatalog = catalog
+        activeClient = client
+        currentUsername = username
+        currentPassword = password
+        store.markOpened(catalog.id)
+        history.clear()
+        currentFilterQuery = ""
+        loadFeedIntoBrowser(
+            client = client,
+            url = uri,
+            pushToHistory = true,
+            onBackOnError = { renderCatalogManagerScreen() },
+        )
+    }
+
+    // =========================================================================
+    // 2. Add / Edit Catalog Form Dialog
+    // =========================================================================
+
+    private fun showCatalogFormDialog(
+        editing: OpdsSavedCatalog?,
+        draftName: String = editing?.name.orEmpty(),
+        draftUrl: String = editing?.url.orEmpty(),
+        draftUser: String = editing?.username.orEmpty(),
+        draftSaveCreds: Boolean = editing?.saveCredentials ?: false,
+    ) {
+        val nameInput = field(tr("Назва каталогу (необов’язково)", "Catalog name (optional)")).apply {
+            setText(draftName)
+        }
+        val urlInput = field(tr("HTTPS-адреса OPDS", "OPDS HTTPS URL"), InputType.TYPE_TEXT_VARIATION_URI).apply {
+            setText(draftUrl)
+        }
+        val userInput = field(tr("Ім’я користувача (необов’язково)", "Username (optional)")).apply {
+            setText(draftUser)
+        }
+        val hasExistingSavedPwd = editing?.hasSavedPassword == true
+        val passwordHint = if (hasExistingSavedPwd) {
+            tr("Пароль (залиште порожнім, щоб зберегти поточний)", "Password (leave blank to keep saved)")
+        } else {
+            tr("Пароль (необов’язково)", "Password (optional)")
+        }
+        val passwordInput = field(passwordHint, InputType.TYPE_TEXT_VARIATION_PASSWORD)
+
+        val rememberCreds = CheckBox(activity).apply {
+            text = tr(
+                "Запам’ятати логін і пароль (зашифровано на пристрої)",
+                "Remember login & password (encrypted on device)",
+            )
+            setTextColor(palette.primaryText)
+            minHeight = dp(48)
+            isChecked = draftSaveCreds
+        }
+
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(20)
+            setPadding(pad, dp(8), pad, dp(4))
+            addView(TextView(activity).apply {
+                text = tr(
+                    "OPDS 1.2 та OPDS 2.0 · публічні й приватні HTTPS-каталоги. Якщо вимкнути збереження, пароль очищається одразу.",
+                    "OPDS 1.2 and OPDS 2.0 · public and private HTTPS catalogs. Unchecking clears any saved password immediately.",
+                )
+                setTextColor(palette.secondaryText)
+                textSize = 13f
+                setPadding(0, 0, 0, dp(10))
+            })
+            listOf(nameInput, urlInput, userInput, passwordInput, rememberCreds).forEach { addView(it) }
+        }
+
+        val titleText = if (editing == null) {
+            tr("Новий каталог OPDS", "Add OPDS catalog")
+        } else {
+            tr("Налаштування каталогу", "Edit catalog")
+        }
+        val dialog = dialogBuilder(titleText)
+            .setView(ScrollView(activity).apply { addView(form) })
+            .setPositiveButton(tr("Відкрити", "Open"), null)
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .apply {
+                if (editing != null) {
+                    setNeutralButton(tr("Зберегти", "Save"), null)
+                }
+            }
+            .showSubDialog()
+
+        fun validateAndPersist(): Triple<OpdsSavedCatalog, OpdsClient, URI>? {
             val address = try {
-                requireHttps(URI(url.text.toString().trim()))
+                requireHttps(URI(urlInput.text.toString().trim()))
             } catch (_: Exception) {
-                url.error = tr("Введіть HTTPS-адресу без пароля в URL", "Enter an HTTPS URL without embedded credentials")
-                return@setOnClickListener
+                urlInput.error = tr("Введіть HTTPS-адресу без пароля в URL", "Enter an HTTPS URL without embedded credentials")
+                return null
+            }
+            val username = userInput.text.toString().trim()
+            val typedPassword = passwordInput.text.toString()
+            val saveCreds = rememberCreds.isChecked
+            val effectivePassword = when {
+                typedPassword.isNotEmpty() -> typedPassword
+                editing != null && hasExistingSavedPwd && saveCreds -> store.decryptPassword(editing)
+                else -> ""
             }
             val client = try {
-                OpdsClient(address, user.text.toString(), password.text.toString())
+                OpdsClient(address, username, effectivePassword)
+            } catch (_: IllegalArgumentException) {
+                userInput.error = tr("Перевірте ім’я користувача", "Check the username")
+                return null
+            }
+            val saved = store.saveCatalog(
+                id = editing?.id,
+                name = nameInput.text.toString().trim(),
+                url = address.toASCIIString(),
+                username = username,
+                password = if (typedPassword.isNotEmpty()) typedPassword else null,
+                saveCredentials = saveCreds,
+                preserveExistingPasswordIfBlank = saveCreds,
+            )
+            passwordInput.text.clear()
+            return Triple(saved, client, address)
+        }
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val result = validateAndPersist() ?: return@setOnClickListener
+            val (saved, client, address) = result
+            dialog.dismiss()
+            activeCatalog = saved
+            activeClient = client
+            currentUsername = if (saved.saveCredentials) saved.username else userInput.text.toString().trim()
+            currentPassword = ""
+            history.clear()
+            currentFilterQuery = ""
+            loadFeedIntoBrowser(
+                client = client,
+                url = address,
+                pushToHistory = true,
+                onBackOnError = { renderCatalogManagerScreen() },
+            )
+        }
+
+        if (editing != null) {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                if (validateAndPersist() != null) {
+                    dialog.dismiss()
+                    renderCatalogManagerScreen()
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 3. Rich OPDS Feed Browser Screen
+    // =========================================================================
+
+    private fun renderFeedScreen(client: OpdsClient, page: Page) {
+        if (!available()) return
+        val feed = page.feed
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.canvasBg)
+        }
+
+        // --- Top Bar ---
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(palette.sheetBg)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            minimumHeight = dp(56)
+        }
+        topBar.addView(iconButton(R.drawable.ic_chevron_left, tr("Назад", "Back")) {
+            handleBackNavigation()
+        })
+
+        val titleColumn = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        val displayTitle = feed.title.ifBlank { activeCatalog?.name ?: tr("Каталог OPDS", "OPDS catalog") }
+        titleColumn.addView(TextView(activity).apply {
+            text = displayTitle.take(200)
+            textSize = 16.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.primaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val breadcrumb = buildString {
+            activeCatalog?.name?.takeIf { it.isNotBlank() && it != displayTitle }?.let {
+                append(it).append(" · ")
+            }
+            val count = feed.entries.size
+            append(
+                if (feed.total != null && feed.total > count) {
+                    tr("$count із ${feed.total}", "$count of ${feed.total}")
+                } else {
+                    tr("$count поз.", "$count items")
+                },
+            )
+        }
+        titleColumn.addView(TextView(activity).apply {
+            text = breadcrumb
+            textSize = 12f
+            setTextColor(palette.secondaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        topBar.addView(titleColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        topBar.addView(iconButton(R.drawable.ic_redo, tr("Оновити", "Refresh")) {
+            coverLoader.clearFailedCache()
+            loadFeedIntoBrowser(
+                client = client,
+                url = page.url,
+                pushToHistory = false,
+                replaceCurrent = true,
+                onBackOnError = { renderFeedScreen(client, page) },
+            )
+        })
+        topBar.addView(iconButton(R.drawable.ic_menu, tr("Каталоги", "Catalogs")) {
+            renderCatalogManagerScreen()
+        })
+        topBar.addView(iconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
+            browserDialog?.dismiss()
+        })
+        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(dividerView())
+
+        // --- Search / Filter Bar ---
+        val searchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(palette.sheetBg)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val searchBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(palette.cardBg, 22, strokeColor = palette.divider)
+            setPadding(dp(12), 0, dp(8), 0)
+            minimumHeight = dp(42)
+        }
+        searchBox.addView(ImageView(activity).apply {
+            setImageResource(R.drawable.ic_search)
+            setColorFilter(palette.secondaryText)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) })
+
+        val searchInput = EditText(activity).apply {
+            hint = if (feed.search != null) {
+                tr("Фільтр або пошук у каталозі…", "Filter or search catalog…")
+            } else {
+                tr("Фільтр за назвою, автором…", "Filter by title, author…")
+            }
+            setText(currentFilterQuery)
+            setSelection(currentFilterQuery.length)
+            textSize = 14f
+            setTextColor(palette.primaryText)
+            setHintTextColor(palette.mutedText)
+            background = null
+            isSingleLine = true
+            imeOptions = if (feed.search != null) EditorInfo.IME_ACTION_SEARCH else EditorInfo.IME_ACTION_DONE
+            filters = arrayOf(InputFilter.LengthFilter(256))
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        searchBox.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val clearBtn = ImageButton(activity).apply {
+            setImageResource(R.drawable.ic_close)
+            setColorFilter(palette.secondaryText)
+            background = null
+            contentDescription = tr("Очистити", "Clear")
+            visibility = if (currentFilterQuery.isNotEmpty()) View.VISIBLE else View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setOnClickListener { searchInput.setText("") }
+        }
+        searchBox.addView(clearBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
+        searchRow.addView(searchBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val remoteSearchBtn = if (feed.search != null) {
+            pillButton(
+                text = tr("Сервер", "Search"),
+                bgColor = palette.accentBlue,
+                fgColor = Color.WHITE,
+                horizontalPadDp = 12,
+                verticalPadDp = 9,
+            ) {
+                val q = searchInput.text.toString().trim()
+                if (q.isEmpty()) {
+                    Toast.makeText(activity, tr("Введіть пошуковий запит", "Enter a search query"), Toast.LENGTH_SHORT).show()
+                } else {
+                    triggerRemoteSearch(client, feed.search, q, page)
+                }
+            }.also { btn ->
+                searchRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(8)
+                })
+            }
+        } else null
+
+        if (feed.search != null) {
+            searchInput.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    val q = searchInput.text.toString().trim()
+                    if (q.isNotEmpty()) triggerRemoteSearch(client, feed.search, q, page)
+                    true
+                } else false
+            }
+        }
+        root.addView(searchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // --- Subsections & Facets Chip Strip ---
+        val hasHomeChip = feed.start != null && feed.self != null && feed.start != feed.self
+        val chipStripVisible = hasHomeChip || feed.subsections.isNotEmpty() || feed.facets.isNotEmpty()
+        if (chipStripVisible) {
+            val hScroll = HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                setBackgroundColor(palette.sheetBg)
+                setPadding(dp(12), dp(2), dp(12), dp(10))
+                clipToPadding = false
+            }
+            val chipRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            if (hasHomeChip && feed.start != null) {
+                chipRow.addView(chipView(
+                    label = tr("Головна", "Home"),
+                    active = false,
+                ) {
+                    loadFeedIntoBrowser(client, feed.start, pushToHistory = true) { renderFeedScreen(client, page) }
+                }, chipLayoutParams())
+            }
+            feed.subsections.forEach { sub ->
+                val isCurrent = feed.self != null && feed.self == sub.href
+                chipRow.addView(chipView(
+                    label = sub.title,
+                    active = isCurrent,
+                ) {
+                    if (!isCurrent) {
+                        loadFeedIntoBrowser(client, sub.href, pushToHistory = true) { renderFeedScreen(client, page) }
+                    }
+                }, chipLayoutParams())
+            }
+            feed.facets.forEach { facet ->
+                val label = buildString {
+                    if (facet.active) append("✓ ")
+                    append(facet.title)
+                    facet.count?.let { append(" ($it)") }
+                }
+                chipRow.addView(chipView(
+                    label = label,
+                    active = facet.active,
+                ) {
+                    loadFeedIntoBrowser(client, facet.href, pushToHistory = true) { renderFeedScreen(client, page) }
+                }, chipLayoutParams())
+            }
+            hScroll.addView(chipRow)
+            root.addView(hScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        root.addView(dividerView())
+
+        // --- Entries ListView ---
+        val listView = ListView(activity).apply {
+            divider = ColorDrawable(palette.divider)
+            dividerHeight = dp(1).coerceAtLeast(1)
+            setBackgroundColor(palette.canvasBg)
+            setPadding(0, dp(4), 0, dp(8))
+            clipToPadding = false
+        }
+
+        val adapter = FeedEntryAdapter(client, page, feed)
+        listView.adapter = adapter
+        adapter.applyFilter(currentFilterQuery)
+
+        listView.setSelectionFromTop(page.index, page.offset)
+        listView.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: android.widget.AbsListView?, scrollState: Int) {}
+            override fun onScroll(view: android.widget.AbsListView?, firstVisibleItem: Int, visibleItemCount: Int, totalItemCount: Int) {
+                page.index = firstVisibleItem
+                page.offset = listView.getChildAt(0)?.top ?: 0
+            }
+        })
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val q = s?.toString().orEmpty()
+                currentFilterQuery = q
+                clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                remoteSearchBtn?.alpha = if (q.isNotBlank()) 1f else 0.7f
+                adapter.applyFilter(q)
+            }
+        })
+
+        root.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // --- Pagination Footer ---
+        if (feed.previous != null || feed.next != null) {
+            root.addView(dividerView())
+            val footer = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(palette.sheetBg)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            val prevBtn = pillButton(
+                text = "← " + tr("Попередня", "Previous"),
+                bgColor = if (feed.previous != null) palette.cardBg else Color.TRANSPARENT,
+                fgColor = if (feed.previous != null) palette.primaryText else palette.mutedText,
+                strokeColor = if (feed.previous != null) palette.divider else null,
+            ) {
+                feed.previous?.let { prevUrl ->
+                    loadFeedIntoBrowser(client, prevUrl, pushToHistory = true) { renderFeedScreen(client, page) }
+                }
+            }.apply { isEnabled = feed.previous != null }
+
+            val countLabel = TextView(activity).apply {
+                text = if (feed.total != null) {
+                    tr("${feed.entries.size} із ${feed.total}", "${feed.entries.size} of ${feed.total}")
+                } else {
+                    tr("${feed.entries.size} книг", "${feed.entries.size} items")
+                }
+                textSize = 12.5f
+                setTextColor(palette.secondaryText)
+                gravity = Gravity.CENTER
+            }
+
+            val nextBtn = pillButton(
+                text = tr("Наступна", "Next") + " →",
+                bgColor = if (feed.next != null) palette.accentBlue else Color.TRANSPARENT,
+                fgColor = if (feed.next != null) Color.WHITE else palette.mutedText,
+            ) {
+                feed.next?.let { nextUrl ->
+                    loadFeedIntoBrowser(client, nextUrl, pushToHistory = true) { renderFeedScreen(client, page) }
+                }
+            }.apply { isEnabled = feed.next != null }
+
+            footer.addView(prevBtn)
+            footer.addView(countLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            footer.addView(nextBtn)
+            root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        setScreenContent(root)
+    }
+
+    private fun triggerRemoteSearch(client: OpdsClient, search: com.holos.reader.opds.OpdsSearch, query: String, currentPage: Page) {
+        loadGeneric(
+            client = client,
+            title = tr("Пошук «$query»…", "Searching \"$query\"…"),
+            action = { c, req -> c.search(search, query, req) },
+            onBack = { renderFeedScreen(client, currentPage) },
+        ) { activeClient, nextFeed ->
+            currentFilterQuery = ""
+            val nextUrl = nextFeed.self ?: currentPage.url
+            val nextPage = Page(nextUrl, nextFeed)
+            history.addLast(nextPage)
+            while (history.size > 12) history.removeFirst()
+            renderFeedScreen(activeClient, nextPage)
+        }
+    }
+
+    // =========================================================================
+    // 4. Rich Feed Entry Adapter
+    // =========================================================================
+
+    private sealed interface RowItem {
+        data class Entry(val entry: OpdsEntry) : RowItem
+        data class Unsupported(val item: OpdsUnsupportedEntry) : RowItem
+        data class Empty(val filtered: Boolean) : RowItem
+    }
+
+    private inner class FeedEntryAdapter(
+        private val client: OpdsClient,
+        private val page: Page,
+        private val feed: OpdsFeed,
+    ) : BaseAdapter() {
+        private var rows: List<RowItem> = emptyList()
+
+        fun applyFilter(query: String) {
+            val trimmed = query.trim()
+            val matchedEntries = filterOpdsEntries(feed.entries, trimmed)
+            val list = mutableListOf<RowItem>()
+            matchedEntries.forEach { list += RowItem.Entry(it) }
+            if (trimmed.isEmpty()) {
+                feed.unsupported.forEach { list += RowItem.Unsupported(it) }
+            }
+            if (list.isEmpty()) {
+                list += RowItem.Empty(filtered = trimmed.isNotEmpty())
+            }
+            rows = list
+            notifyDataSetChanged()
+        }
+
+        override fun getCount(): Int = rows.size
+        override fun getItem(position: Int): RowItem = rows[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getViewTypeCount(): Int = 3
+        override fun getItemViewType(position: Int): Int = when (rows[position]) {
+            is RowItem.Entry -> 0
+            is RowItem.Unsupported -> 1
+            is RowItem.Empty -> 2
+        }
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            return when (val item = rows[position]) {
+                is RowItem.Entry -> bindEntryRow(item.entry, convertView)
+                is RowItem.Unsupported -> bindUnsupportedRow(item.item, convertView)
+                is RowItem.Empty -> bindEmptyRow(item.filtered)
+            }
+        }
+
+        private fun bindEntryRow(entry: OpdsEntry, convertView: View?): View {
+            val holder: EntryHolder
+            val row: LinearLayout
+            if (convertView is LinearLayout && convertView.tag is EntryHolder) {
+                row = convertView
+                holder = convertView.tag as EntryHolder
+            } else {
+                row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    minimumHeight = dp(86)
+                }
+                val coverFrame = FrameLayout(activity).apply {
+                    background = roundedRect(palette.activeCardBg, 7)
+                    clipToOutline = true
+                    outlineProvider = roundedOutlineProvider(dp(7).toFloat())
+                }
+                val coverIv = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                coverFrame.addView(coverIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                row.addView(coverFrame, LinearLayout.LayoutParams(dp(48), dp(70)).apply { marginEnd = dp(12) })
+
+                val center = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val titleTv = TextView(activity).apply {
+                    textSize = 15f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(palette.primaryText)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val authorTv = TextView(activity).apply {
+                    textSize = 12.5f
+                    setTextColor(palette.secondaryText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+                val metaRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, 0)
+                }
+                val summaryTv = TextView(activity).apply {
+                    textSize = 12f
+                    setTextColor(palette.mutedText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                }
+                center.addView(titleTv)
+                center.addView(authorTv)
+                center.addView(metaRow)
+                center.addView(summaryTv)
+                row.addView(center, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
+
+                val actionWrap = FrameLayout(activity)
+                row.addView(actionWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                holder = EntryHolder(coverIv, titleTv, authorTv, metaRow, summaryTv, actionWrap)
+                row.tag = holder
+            }
+
+            // Cover thumbnail (tag-checked against view recycling)
+            val isBook = entry.epub != null
+            val coverW = dp(48)
+            val coverH = dp(70)
+            coverLoader.loadInto(
+                imageView = holder.coverIv,
+                url = entry.cover,
+                client = client,
+                targetWidthPx = coverW,
+                targetHeightPx = coverH,
+                onBitmap = { iv, bmp ->
+                    iv.clearColorFilter()
+                    iv.setPadding(0, 0, 0, 0)
+                    iv.scaleType = ImageView.ScaleType.CENTER_CROP
+                    iv.setImageBitmap(bmp)
+                },
+                onPlaceholder = { iv ->
+                    val pad = dp(12)
+                    iv.setPadding(pad, pad, pad, pad)
+                    iv.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    iv.setImageResource(if (isBook) R.drawable.ic_book else R.drawable.ic_link)
+                    iv.setColorFilter(palette.accentBlue)
+                },
+            )
+
+            holder.titleTv.text = entry.title.take(200)
+
+            val authorLine = listOfNotNull(
+                entry.authors.joinToString(", ").takeIf(String::isNotBlank),
+                entry.section?.takeIf(String::isNotBlank),
+            ).joinToString(" · ")
+            holder.authorTv.text = authorLine
+            holder.authorTv.visibility = if (authorLine.isBlank()) View.GONE else View.VISIBLE
+
+            // Metadata pills
+            holder.metaRow.removeAllViews()
+            val matchedBook = if (isBook) findBookInLibrary(entry) else null
+            if (isBook) {
+                holder.metaRow.addView(metaPill("EPUB", palette.activeCardBg, palette.accentBlue), pillMargin())
+            } else {
+                holder.metaRow.addView(metaPill(tr("Розділ", "Catalog"), palette.activeCardBg, palette.secondaryText), pillMargin())
+            }
+            entry.language?.takeIf(String::isNotBlank)?.let { lang ->
+                holder.metaRow.addView(metaPill(lang.uppercase(Locale.ROOT).take(6), palette.cardBg, palette.secondaryText), pillMargin())
+            }
+            formatOpdsUpdatedDate(entry.updated)?.let { date ->
+                holder.metaRow.addView(metaPill(date, palette.cardBg, palette.mutedText), pillMargin())
+            }
+            entry.series?.let { s ->
+                val label = entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
+                holder.metaRow.addView(metaPill(label.take(24), palette.cardBg, palette.secondaryText), pillMargin())
+            }
+            holder.metaRow.visibility = if (holder.metaRow.childCount > 0) View.VISIBLE else View.GONE
+
+            val previewText = plainSummary(entry.summary) ?: entry.acquisitionTitle
+            holder.summaryTv.text = previewText.orEmpty().take(160)
+            holder.summaryTv.visibility = if (previewText.isNullOrBlank()) View.GONE else View.VISIBLE
+
+            // Right-side action
+            holder.actionWrap.removeAllViews()
+            if (isBook) {
+                val epubUri = entry.epub!!
+                val isDownloading = downloadingUris.contains(epubUri)
+                when {
+                    isDownloading -> {
+                        holder.actionWrap.addView(
+                            ProgressBar(activity).apply { isIndeterminate = true },
+                            FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER),
+                        )
+                    }
+                    matchedBook != null -> {
+                        val openBtn = pillButton(
+                            text = tr("Відкрити", "Open"),
+                            bgColor = palette.activeCardBg,
+                            fgColor = palette.accentBlue,
+                            strokeColor = palette.accentBlue,
+                            horizontalPadDp = 10,
+                            verticalPadDp = 7,
+                        ) {
+                            openLibraryBook?.invoke(matchedBook) ?: Toast.makeText(
+                                activity,
+                                tr("Книга вже в бібліотеці", "Already in library"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        holder.actionWrap.addView(openBtn)
+                    }
+                    else -> {
+                        val dlBtn = ImageButton(activity).apply {
+                            setImageResource(R.drawable.ic_download)
+                            setColorFilter(Color.WHITE)
+                            background = roundedRect(palette.accentBlue, 20)
+                            contentDescription = tr("Завантажити EPUB", "Download EPUB")
+                            setPadding(dp(10), dp(10), dp(10), dp(10))
+                            setOnClickListener {
+                                downloadEntryInline(client, entry, onStateChanged = { notifyDataSetChanged() })
+                            }
+                        }
+                        holder.actionWrap.addView(dlBtn, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+                    }
+                }
+            } else {
+                holder.actionWrap.addView(ImageView(activity).apply {
+                    setImageResource(R.drawable.ic_chevron_right)
+                    setColorFilter(palette.secondaryText)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            }
+
+            row.setOnClickListener {
+                if (!isBook && entry.catalog != null) {
+                    loadFeedIntoBrowser(client, entry.catalog, pushToHistory = true) { renderFeedScreen(client, page) }
+                } else {
+                    showEntryDetailsDialog(client, entry, page) { notifyDataSetChanged() }
+                }
+            }
+            return row
+        }
+
+        private fun bindUnsupportedRow(item: OpdsUnsupportedEntry, convertView: View?): View {
+            val row = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                alpha = 0.6f
+                addView(TextView(activity).apply {
+                    textSize = 14.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(palette.primaryText)
+                })
+                addView(TextView(activity).apply {
+                    textSize = 12.5f
+                    setTextColor(palette.secondaryText)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            val titleTv = row.getChildAt(0) as TextView
+            val detailTv = row.getChildAt(1) as TextView
+            val reason = when (item.reason) {
+                OpdsUnsupportedReason.LOAN -> tr("Позичання не підтримується", "Library loan is not supported")
+                OpdsUnsupportedReason.PURCHASE -> tr("Покупка не підтримується", "Purchase link is not supported")
+                OpdsUnsupportedReason.PROTECTED_OR_INDIRECT -> tr("Захищене або непряме завантаження не підтримується", "Protected or indirect acquisition is not supported")
+            }
+            titleTv.text = item.title.take(200)
+            detailTv.text = listOfNotNull(item.authors.joinToString(", ").takeIf(String::isNotBlank), reason).joinToString(" · ")
+            return row
+        }
+
+        private fun bindEmptyRow(filtered: Boolean): View = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(48), dp(24), dp(48))
+            addView(TextView(activity).apply {
+                text = if (filtered) {
+                    tr("Нічого не знайдено за фільтром", "No matching books on this page")
+                } else {
+                    tr("Немає доступних EPUB", "No available EPUBs")
+                }
+                textSize = 15.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(palette.primaryText)
+                gravity = Gravity.CENTER
+            })
+            addView(TextView(activity).apply {
+                text = if (filtered) {
+                    tr("Спробуйте інший запит або скористайтеся пошуком на сервері.", "Try another keyword or clear the filter.")
+                } else {
+                    tr("На цій сторінці немає підтримуваних книг або підкаталогів.", "This page has no supported books or subcatalogs.")
+                }
+                textSize = 13.5f
+                setTextColor(palette.secondaryText)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+    }
+
+    private class EntryHolder(
+        val coverIv: ImageView,
+        val titleTv: TextView,
+        val authorTv: TextView,
+        val metaRow: LinearLayout,
+        val summaryTv: TextView,
+        val actionWrap: FrameLayout,
+    )
+
+    // =========================================================================
+    // 5. Rich Book Details Dialog
+    // =========================================================================
+
+    private fun showEntryDetailsDialog(
+        client: OpdsClient,
+        entry: OpdsEntry,
+        page: Page,
+        onLibraryChanged: () -> Unit,
+    ) {
+        val matchedBook = findBookInLibrary(entry)
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(12))
+        }
+
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        val coverFrame = FrameLayout(activity).apply {
+            background = roundedRect(palette.activeCardBg, 8)
+            clipToOutline = true
+            outlineProvider = roundedOutlineProvider(dp(8).toFloat())
+        }
+        val coverIv = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        coverFrame.addView(coverIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        header.addView(coverFrame, LinearLayout.LayoutParams(dp(88), dp(128)).apply { marginEnd = dp(14) })
+
+        coverLoader.loadInto(
+            imageView = coverIv,
+            url = entry.detailCover,
+            client = client,
+            targetWidthPx = dp(88),
+            targetHeightPx = dp(128),
+            onBitmap = { iv, bmp ->
+                iv.clearColorFilter()
+                iv.setPadding(0, 0, 0, 0)
+                iv.scaleType = ImageView.ScaleType.CENTER_CROP
+                iv.setImageBitmap(bmp)
+            },
+            onPlaceholder = { iv ->
+                val pad = dp(20)
+                iv.setPadding(pad, pad, pad, pad)
+                iv.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                iv.setImageResource(R.drawable.ic_book)
+                iv.setColorFilter(palette.accentBlue)
+            },
+        )
+
+        val metaCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        metaCol.addView(TextView(activity).apply {
+            text = entry.title.take(200)
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.primaryText)
+        })
+        if (entry.authors.isNotEmpty()) {
+            metaCol.addView(TextView(activity).apply {
+                text = entry.authors.joinToString(", ")
+                textSize = 13.5f
+                setTextColor(palette.secondaryText)
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+        entry.series?.let { s ->
+            val label = entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
+            metaCol.addView(TextView(activity).apply {
+                text = tr("Серія: $label", "Series: $label")
+                textSize = 12.5f
+                setTextColor(palette.accentBlue)
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+        val badges = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        if (entry.epub != null) {
+            badges.addView(metaPill("EPUB", palette.activeCardBg, palette.accentBlue), pillMargin())
+        }
+        entry.language?.takeIf(String::isNotBlank)?.let { lang ->
+            badges.addView(metaPill(lang.uppercase(Locale.ROOT).take(6), palette.cardBg, palette.secondaryText), pillMargin())
+        }
+        formatOpdsUpdatedDate(entry.updated)?.let { date ->
+            badges.addView(metaPill(date, palette.cardBg, palette.mutedText), pillMargin())
+        }
+        metaCol.addView(badges)
+        if (matchedBook != null) {
+            metaCol.addView(TextView(activity).apply {
+                text = tr("✓ Вже у бібліотеці", "✓ Already in your library")
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(palette.accentBlue)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+        header.addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        content.addView(header)
+
+        entry.acquisitionTitle?.takeIf(String::isNotBlank)?.let { acq ->
+            content.addView(TextView(activity).apply {
+                text = tr("Файл: $acq", "File: $acq")
+                textSize = 12.5f
+                setTextColor(palette.mutedText)
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
+
+        val summary = plainSummary(entry.summary)
+        if (!summary.isNullOrBlank()) {
+            content.addView(TextView(activity).apply {
+                text = summary.take(8000)
+                textSize = 14f
+                setTextColor(palette.primaryText)
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
+
+        val b = UiTheme.dialogBuilder(activity, theme)
+            .setView(ScrollView(activity).apply { addView(content) })
+            .setNegativeButton(tr("Закрити", "Close"), null)
+
+        if (matchedBook != null && openLibraryBook != null) {
+            b.setPositiveButton(tr("Відкрити в читалці", "Open in reader")) { _, _ ->
+                openLibraryBook.invoke(matchedBook)
+            }
+            if (entry.allEpubLinks.isNotEmpty()) {
+                b.setNeutralButton(tr("Завантажити знову", "Re-download")) { _, _ ->
+                    downloadEntryInline(client, entry, onStateChanged = onLibraryChanged)
+                }
+            }
+        } else if (entry.allEpubLinks.isNotEmpty()) {
+            b.setPositiveButton(tr("Завантажити EPUB", "Download EPUB")) { _, _ ->
+                downloadEntryInline(client, entry, onStateChanged = onLibraryChanged)
+            }
+            if (entry.catalog != null) {
+                b.setNeutralButton(tr("Відкрити каталог", "Browse catalog")) { _, _ ->
+                    loadFeedIntoBrowser(client, entry.catalog, pushToHistory = true) { renderFeedScreen(client, page) }
+                }
+            }
+        } else if (entry.catalog != null) {
+            b.setPositiveButton(tr("Відкрити каталог", "Browse catalog")) { _, _ ->
+                loadFeedIntoBrowser(client, entry.catalog, pushToHistory = true) { renderFeedScreen(client, page) }
+            }
+        }
+        b.showSubDialog()
+    }
+
+    // =========================================================================
+    // 6. Inline EPUB Download & Library Matching
+    // =========================================================================
+
+    private fun downloadEntryInline(
+        client: OpdsClient,
+        entry: OpdsEntry,
+        onStateChanged: () -> Unit,
+    ) {
+        val epubLinks = entry.allEpubLinks
+        val primaryUri = epubLinks.firstOrNull() ?: return
+        if (!downloadingUris.add(primaryUri)) return
+        val request = OpdsRequest()
+        downloadRequests[primaryUri] = request
+        onStateChanged()
+
+        val displayName = entry.acquisitionTitle?.takeIf { it.isNotBlank() }
+            ?: entry.summary?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
+            ?: entry.title
+
+        val job = OpdsTask(
+            action = { client.acquireAny(epubLinks, request) { input -> importEpub(input, displayName) } },
+            settled = {
+                activity.runOnUiThread {
+                    if (!activity.isDestroyed && !activity.isFinishing) refreshLibrary()
+                }
+            },
+        ) { result ->
+            activity.runOnUiThread {
+                downloadingUris.remove(primaryUri)
+                downloadRequests.remove(primaryUri)
+                if (!available()) return@runOnUiThread
+                result.fold(
+                    onSuccess = { imported ->
+                        val toast = when (imported.status) {
+                            BookDatabase.ImportStatus.DUPLICATE -> tr(
+                                "Книга вже в бібліотеці — прогрес і закладки збережено",
+                                "Already in library — reading progress and bookmarks preserved",
+                            )
+                            BookDatabase.ImportStatus.REATTACHED -> tr(
+                                "Файл книги відновлено в бібліотеці",
+                                "Book file restored in the library",
+                            )
+                            BookDatabase.ImportStatus.CREATED -> tr(
+                                "Додано до бібліотеки: ${entry.title.take(60)}",
+                                "Added to library: ${entry.title.take(60)}",
+                            )
+                        }
+                        Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
+                        refreshLibraryCacheAsync { onStateChanged() }
+                    },
+                    onFailure = { error ->
+                        onStateChanged()
+                        val authError = error as? OpdsHttpException
+                        val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
+                            (authError.authDocument == null || authError.authDocument.supportsBasic)
+                        dialogBuilder(tr("Помилка завантаження", "Download failed"))
+                            .setMessage(errorMessage(error))
+                            .apply {
+                                if (canSignIn) {
+                                    setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
+                                        promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
+                                            downloadEntryInline(updatedClient, entry, onStateChanged)
+                                        }
+                                    }
+                                } else {
+                                    setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
+                                        downloadEntryInline(client, entry, onStateChanged)
+                                    }
+                                }
+                            }
+                            .setNegativeButton(tr("Закрити", "Close"), null)
+                            .showSubDialog()
+                    },
+                )
+            }
+        }
+        try {
+            worker.execute(job)
+        } catch (error: RejectedExecutionException) {
+            job.reject(error)
+        }
+    }
+
+    private fun findBookInLibrary(entry: OpdsEntry): BookRecord? {
+        val books = libraryBooksCache
+        if (books.isEmpty()) return null
+        val normTitle = normalizeMatchKey(entry.title)
+        val summaryFile = entry.summary?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
+        val acqFile = entry.acquisitionTitle?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
+        return books.firstOrNull { book ->
+            normalizeMatchKey(book.title) == normTitle ||
+                normalizeMatchKey(book.importedTitle) == normTitle ||
+                (summaryFile != null && book.fileName.equals(summaryFile, ignoreCase = true)) ||
+                (acqFile != null && book.fileName.equals(acqFile, ignoreCase = true))
+        }
+    }
+
+    private fun normalizeMatchKey(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+
+    private fun plainSummary(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return Html.fromHtml(raw, Html.FROM_HTML_MODE_LEGACY).toString().trim().takeIf { it.isNotBlank() }
+    }
+
+    // =========================================================================
+    // 7. Feed Loading, Sign-in Retry & Cancellation
+    // =========================================================================
+
+    private fun loadFeedIntoBrowser(
+        client: OpdsClient,
+        url: URI,
+        pushToHistory: Boolean,
+        replaceCurrent: Boolean = false,
+        onBackOnError: () -> Unit,
+    ) {
+        loadGeneric(
+            client = client,
+            title = tr("Завантаження каталогу…", "Loading catalog…"),
+            action = { c, req -> c.feed(url, req) },
+            onBack = onBackOnError,
+        ) { activeClient, feed ->
+            this.activeClient = activeClient
+            currentFilterQuery = ""
+            val page = Page(feed.self ?: url, feed)
+            if (replaceCurrent && history.isNotEmpty()) {
+                history.removeLast()
+                history.addLast(page)
+            } else if (pushToHistory || history.isEmpty()) {
+                history.addLast(page)
+                while (history.size > 12) history.removeFirst()
+            }
+            refreshLibraryCacheAsync()
+            renderFeedScreen(activeClient, page)
+        }
+    }
+
+    private fun cancelActiveLoad() {
+        val req = activeRequest
+        val job = activeJob
+        activeRequest = null
+        activeJob = null
+        req?.cancel()
+        job?.cancel(true)
+        if (history.isNotEmpty() && activeClient != null) {
+            renderFeedScreen(activeClient!!, history.last())
+        } else {
+            renderCatalogManagerScreen()
+        }
+    }
+
+    private fun <T> loadGeneric(
+        client: OpdsClient,
+        title: String,
+        action: (OpdsClient, OpdsRequest) -> T,
+        onBack: () -> Unit,
+        onSuccess: (OpdsClient, T) -> Unit,
+    ) {
+        if (!available()) return
+        activeRequest?.cancel()
+        activeJob?.cancel(true)
+        val request = OpdsRequest()
+        activeRequest = request
+
+        // Render clean inline loading view inside the full-screen browser
+        val loadingRoot = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(palette.canvasBg)
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+        }
+        loadingRoot.addView(ProgressBar(activity), LinearLayout.LayoutParams(dp(44), dp(44)).apply { bottomMargin = dp(18) })
+        loadingRoot.addView(TextView(activity).apply {
+            text = title
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.primaryText)
+            gravity = Gravity.CENTER
+        })
+        loadingRoot.addView(TextView(activity).apply {
+            text = tr("Підключення захищено HTTPS", "Connecting securely over HTTPS")
+            textSize = 13f
+            setTextColor(palette.secondaryText)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(20))
+        })
+        loadingRoot.addView(pillButton(
+            text = tr("Скасувати", "Cancel"),
+            bgColor = palette.cardBg,
+            fgColor = palette.primaryText,
+            strokeColor = palette.divider,
+            horizontalPadDp = 20,
+            verticalPadDp = 10,
+        ) {
+            cancelActiveLoad()
+        })
+        setScreenContent(loadingRoot)
+
+        val job = OpdsTask(action = { action(client, request) }) { result ->
+            activity.runOnUiThread {
+                if (!available() || activeRequest !== request) return@runOnUiThread
+                activeRequest = null
+                activeJob = null
+                result.fold(
+                    onSuccess = { value -> onSuccess(client, value) },
+                    onFailure = { error ->
+                        val authError = error as? OpdsHttpException
+                        val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
+                            (authError.authDocument == null || authError.authDocument.supportsBasic)
+                        dialogBuilder(tr("Не вдалося завантажити", "Couldn’t load this item"))
+                            .setMessage(errorMessage(error))
+                            .apply {
+                                if (canSignIn) {
+                                    setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
+                                        promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
+                                            loadGeneric(updatedClient, title, action, onBack, onSuccess)
+                                        }
+                                    }
+                                    setNeutralButton(tr("Повторити", "Retry")) { _, _ ->
+                                        loadGeneric(client, title, action, onBack, onSuccess)
+                                    }
+                                } else {
+                                    setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
+                                        loadGeneric(client, title, action, onBack, onSuccess)
+                                    }
+                                }
+                            }
+                            .setNegativeButton(tr("Назад", "Back")) { _, _ -> onBack() }
+                            .setOnCancelListener { onBack() }
+                            .showSubDialog()
+                    },
+                )
+            }
+        }
+        activeJob = job
+        try {
+            worker.execute(job)
+        } catch (error: RejectedExecutionException) {
+            job.reject(error)
+        }
+    }
+
+    private fun promptSignInAndRetry(
+        client: OpdsClient,
+        authDoc: OpdsAuthDocument?,
+        onSignedIn: (OpdsClient) -> Unit,
+    ) {
+        val user = field(tr("Ім’я користувача", "Username")).apply {
+            setText(currentUsername.ifBlank { activeCatalog?.username.orEmpty() })
+        }
+        val password = field(tr("Пароль", "Password"), InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val rememberCreds = CheckBox(activity).apply {
+            text = tr(
+                "Запам’ятати логін і пароль (зашифровано на пристрої)",
+                "Remember login & password (encrypted on device)",
+            )
+            setTextColor(palette.primaryText)
+            minHeight = dp(48)
+            isChecked = activeCatalog?.saveCredentials == true
+            visibility = if (activeCatalog != null) View.VISIBLE else View.GONE
+        }
+        val header = authDoc?.description ?: tr(
+            "Облікові дані для ${client.origin.host} відхилено або потрібна авторизація.",
+            "Credentials for ${client.origin.host} are required or were rejected.",
+        )
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(20)
+            setPadding(pad, dp(4), pad, 0)
+            addView(TextView(activity).apply {
+                text = header
+                setTextColor(palette.secondaryText)
+                textSize = 14f
+                setPadding(0, dp(4), 0, dp(10))
+            })
+            addView(user)
+            addView(password)
+            addView(rememberCreds)
+        }
+        val dialogTitle = authDoc?.title?.takeIf(String::isNotBlank) ?: tr("Вхід до каталогу", "Catalog sign-in")
+        val dialog = dialogBuilder(dialogTitle.take(200))
+            .setView(ScrollView(activity).apply { addView(form) })
+            .setPositiveButton(tr("Увійти", "Sign in"), null)
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
+                if (history.isNotEmpty() && activeClient != null) {
+                    renderFeedScreen(activeClient!!, history.last())
+                } else {
+                    renderCatalogManagerScreen()
+                }
+            }
+            .showSubDialog()
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val nextUser = user.text.toString().trim()
+            val nextPwd = password.text.toString()
+            val nextClient = try {
+                OpdsClient(client.origin, nextUser, nextPwd)
             } catch (_: IllegalArgumentException) {
                 user.error = tr("Перевірте ім’я користувача", "Check the username")
                 return@setOnClickListener
             }
-            val rememberAddress = remember.isChecked
-            if (rememberAddress && address.rawQuery != null) {
-                url.error = tr("Для адреси з параметрами вимкніть збереження", "Turn off remembering for a URL with query parameters")
-                return@setOnClickListener
+            activeCatalog?.let { cat ->
+                val updated = store.updateCredentials(
+                    id = cat.id,
+                    username = nextUser,
+                    password = nextPwd,
+                    saveCredentials = rememberCreds.isChecked,
+                )
+                if (updated != null) activeCatalog = updated
             }
             password.text.clear()
+            currentUsername = nextUser
+            currentPassword = ""
+            activeClient = nextClient
             dialog.dismiss()
-            val username = user.text.toString()
-            currentUsername = username
-            load(
-                client = client,
-                action = { c, req -> c.feed(address, req) },
-                back = { sourceForm(saved, address.toASCIIString(), username) },
-            ) { activeClient, feed ->
-                if (rememberAddress) updateSaved(add = address.toASCIIString(), remove = saved)
-                openFeed(activeClient, feed)
-            }
+            onSignedIn(nextClient)
         }
     }
 
-    private fun updateSaved(add: String? = null, remove: String? = null) {
-        val urls = preferences.getStringSet("urls", emptySet()).orEmpty().toMutableSet()
-        remove?.let(urls::remove)
-        add?.let(urls::add)
-        preferences.edit().putStringSet("urls", urls).apply()
-    }
+    // =========================================================================
+    // 8. UI Building Helpers & Error Messages
+    // =========================================================================
 
     private fun field(label: String, variation: Int = 0) = EditText(activity).apply {
         hint = label
@@ -180,372 +1689,86 @@ internal class OpdsLibraryDialog(
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
     }
 
-    private class Choice(
-        val label: String, val detail: String, val icon: Int, val enabled: Boolean = true, val select: () -> Unit,
-    )
+    private fun iconButton(resId: Int, desc: String, onClick: () -> Unit): ImageButton =
+        ImageButton(activity).apply {
+            setImageResource(resId)
+            setColorFilter(palette.primaryText)
+            background = null
+            contentDescription = desc
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { onClick() }
+        }
 
-    private fun openFeed(client: OpdsClient, feed: OpdsFeed, remember: Boolean = true) {
-        if (!available()) return
-        if (remember) {
-            history.addLast(Page(feed))
-            // Retain only a bounded browsing trail; each server feed may be up to 2 MB.
-            while (history.size > 12) history.removeFirst()
-        }
-        val page = history.lastOrNull() ?: Page(feed)
-        fun current() = openFeed(client, feed, remember = false)
-        fun back() {
-            if (history.size > 1) {
-                history.removeLast()
-                openFeed(client, history.last().feed, remember = false)
-            } else show()
-        }
-        val choices = buildList {
-            feed.search?.let { description ->
-                add(Choice(tr("Пошук у каталозі", "Search catalog"), tr("За назвою або автором", "Find a title or author"), R.drawable.ic_search) {
-                    val input = field(tr("Пошуковий запит", "Search query")).apply {
-                        filters = arrayOf(InputFilter.LengthFilter(1024))
-                    }
-                    val search = builder(tr("Пошук у каталозі", "Search catalog"))
-                        .setView(input)
-                        .setPositiveButton(tr("Шукати", "Search"), null)
-                        .setNegativeButton(tr("Назад", "Back")) { _, _ -> current() }
-                        .setOnCancelListener { current() }
-                        .showThemed()
-                    search.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val query = input.text.toString().trim()
-                        if (query.isEmpty()) {
-                            input.error = tr("Введіть назву або автора", "Enter a title or author")
-                        } else {
-                            search.dismiss()
-                            load(client, { c, req -> c.search(description, query, req) }, ::current) { activeClient, nextFeed ->
-                                openFeed(activeClient, nextFeed)
-                            }
-                        }
-                    }
-                })
-            }
-            val atomFacets = feed.facets.filter { facet ->
-                feed.entries.none { it.catalog == facet.href }
-            }
-            if (atomFacets.isNotEmpty()) {
-                add(Choice(
-                    tr("Фільтри каталогу", "Catalog filters"),
-                    atomFacets.joinToString(" · ") { facet ->
-                        if (facet.active) "✓ ${facet.title}" else facet.title
-                    },
-                    R.drawable.ic_label,
-                ) {
-                    val labels = atomFacets.map { facet ->
-                        val countText = facet.count?.let { " ($it)" }.orEmpty()
-                        val activeMark = if (facet.active) "✓ " else ""
-                        "${facet.group}: $activeMark${facet.title}$countText"
-                    }.toTypedArray()
-                    builder(tr("Фільтри каталогу", "Catalog filters"))
-                        .setItems(labels) { _, idx ->
-                            val chosen = atomFacets[idx]
-                            load(client, { c, req -> c.feed(chosen.href, req) }, ::current) { activeClient, nextFeed ->
-                                openFeed(activeClient, nextFeed)
-                            }
-                        }
-                        .setNegativeButton(tr("Назад", "Back")) { _, _ -> current() }
-                        .setOnCancelListener { current() }
-                        .showThemed()
-                })
-            }
-            if (feed.entries.isEmpty() && feed.unsupported.isEmpty()) {
-                add(Choice(
-                    tr("Немає доступних EPUB", "No available EPUBs"),
-                    tr("На цій сторінці немає підтримуваних книг або підкаталогів.", "This page has no supported books or subcatalogs."),
-                    R.drawable.ic_book, enabled = false,
-                ) {})
-            }
-            feed.entries.forEach { entry ->
-                val action = if (entry.epub != null) tr("EPUB · відомості та завантаження", "EPUB · details and download")
-                    else tr("Відкрити каталог", "Browse catalog")
-                val seriesLabel = entry.series?.let { s ->
-                    entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
-                }
-                val detail = listOfNotNull(
-                    entry.section,
-                    seriesLabel,
-                    entry.authors.joinToString(", ").takeIf(String::isNotBlank),
-                    action,
-                ).joinToString(" · ")
-                add(Choice(entry.title, detail, if (entry.epub != null) R.drawable.ic_book else R.drawable.ic_link) {
-                    openEntry(client, entry) { active -> openFeed(active, feed, remember = false) }
-                })
-            }
-            feed.unsupported.forEach { item ->
-                val reason = when (item.reason) {
-                    OpdsUnsupportedReason.LOAN -> tr("Позичання не підтримується", "Library loan is not supported")
-                    OpdsUnsupportedReason.PURCHASE -> tr("Покупка не підтримується", "Purchase link is not supported")
-                    OpdsUnsupportedReason.PROTECTED_OR_INDIRECT -> tr("Захищене або непряме завантаження не підтримується", "Protected or indirect acquisition is not supported")
-                }
-                val detail = listOfNotNull(item.authors.joinToString(", ").takeIf(String::isNotBlank), reason).joinToString(" · ")
-                add(Choice(item.title, detail, R.drawable.ic_book, enabled = false) {})
-            }
-            feed.previous?.let { previous ->
-                add(Choice(tr("Попередня сторінка", "Previous page"), "", R.drawable.ic_chevron_left) {
-                    load(client, { c, req -> c.feed(previous, req) }, ::current) { activeClient, nextFeed ->
-                        openFeed(activeClient, nextFeed)
-                    }
-                })
-            }
-            feed.next?.let { next ->
-                add(Choice(tr("Наступна сторінка", "Next page"), "", R.drawable.ic_chevron_right) {
-                    load(client, { c, req -> c.feed(next, req) }, ::current) { activeClient, nextFeed ->
-                        openFeed(activeClient, nextFeed)
-                    }
-                })
-            }
-        }
-        val dialog = builder(feed.title.ifBlank { tr("Каталог OPDS", "OPDS catalog") }.take(200))
-            .setAdapter(ChoiceAdapter(choices)) { _, index -> if (choices[index].enabled) choices[index].select() }
-            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
-            .setOnCancelListener { back() }
-            .showThemed()
-        dialog.listView.setSelectionFromTop(page.index, page.offset)
-        dialog.setOnDismissListener {
-            page.index = dialog.listView.firstVisiblePosition
-            page.offset = dialog.listView.getChildAt(0)?.top ?: 0
-        }
+    private fun pillButton(
+        text: String,
+        bgColor: Int,
+        fgColor: Int,
+        strokeColor: Int? = null,
+        horizontalPadDp: Int = 14,
+        verticalPadDp: Int = 8,
+        onClick: () -> Unit,
+    ): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 13f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(fgColor)
+        gravity = Gravity.CENTER
+        background = roundedRect(bgColor, 18, strokeColor)
+        setPadding(dp(horizontalPadDp), dp(verticalPadDp), dp(horizontalPadDp), dp(verticalPadDp))
+        setOnClickListener { onClick() }
     }
 
-    private class ChoiceViews(val icon: ImageView, val title: TextView, val detail: TextView)
-
-    private inner class ChoiceAdapter(private val choices: List<Choice>) : BaseAdapter() {
-        override fun getCount() = choices.size
-        override fun getItem(position: Int) = choices[position]
-        override fun getItemId(position: Int) = position.toLong()
-        override fun areAllItemsEnabled() = false
-        override fun isEnabled(position: Int) = choices[position].enabled
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val row = convertView as? LinearLayout ?: LinearLayout(activity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(64)
-                setPadding(dp(20), dp(12), dp(20), dp(12))
-                val icon = ImageView(activity).apply {
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    setColorFilter(palette.accentBlue)
-                }
-                addView(icon, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(16) })
-                val title = TextView(activity).apply {
-                    textSize = 16f
-                    setTextColor(palette.primaryText)
-                    setTypeface(typeface, Typeface.BOLD)
-                }
-                val detail = TextView(activity).apply {
-                    textSize = 13f
-                    setTextColor(palette.secondaryText)
-                    setPadding(0, dp(4), 0, 0)
-                }
-                addView(LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                    addView(title)
-                    addView(detail)
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                tag = ChoiceViews(icon, title, detail)
-            }
-            val choice = choices[position]
-            val views = row.tag as ChoiceViews
-            views.icon.setImageResource(choice.icon)
-            views.title.text = choice.label.take(200)
-            views.detail.text = choice.detail.take(500)
-            views.detail.visibility = if (choice.detail.isBlank()) View.GONE else View.VISIBLE
-            row.contentDescription = listOf(choice.label.take(200), choice.detail.take(500)).filter(String::isNotBlank).joinToString(", ")
-            return row
-        }
-    }
-
-    private fun openEntry(client: OpdsClient, entry: OpdsEntry, back: (OpdsClient) -> Unit) {
-        val epubLinks = entry.allEpubLinks
-        val catalog = entry.catalog
-        if (epubLinks.isEmpty() && catalog != null) {
-            load(client, { c, req -> c.feed(catalog, req) }, { back(client) }) { activeClient, nextFeed ->
-                openFeed(activeClient, nextFeed)
-            }
-            return
-        }
-        val summary = entry.summary?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-        val seriesLine = entry.series?.let { s ->
-            val label = entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
-            tr("Серія: $label", "Series: $label")
-        }
-        builder(entry.title.take(200))
-            .setMessage((entry.authors + listOfNotNull(seriesLine, summary)).joinToString("\n").take(12000).ifBlank { tr("Формат EPUB", "EPUB format") })
-            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back(client) }
-            .setOnCancelListener { back(client) }
-            .apply {
-                if (epubLinks.isNotEmpty()) setPositiveButton(tr("Додати EPUB", "Add EPUB")) { _, _ ->
-                    load(
-                        client = client,
-                        action = { c, request -> c.acquireAny(epubLinks, request) { input -> importEpub(input, entry.title) } },
-                        back = { back(client) },
-                        changesLibrary = true,
-                        title = tr("Додавання EPUB…", "Adding EPUB…"),
-                    ) { activeClient, imported ->
-                        val toast = when (imported.status) {
-                            BookDatabase.ImportStatus.DUPLICATE -> tr(
-                                "Книга вже в бібліотеці — прогрес і закладки збережено",
-                                "Already in library — reading progress and bookmarks preserved",
-                            )
-                            BookDatabase.ImportStatus.REATTACHED -> tr(
-                                "Файл книги відновлено в бібліотеці",
-                                "Book file restored in the library",
-                            )
-                            BookDatabase.ImportStatus.CREATED -> tr(
-                                "EPUB доступний у бібліотеці",
-                                "EPUB is available in the library",
-                            )
-                        }
-                        Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
-                        back(activeClient)
-                    }
-                }
-                if (catalog != null) setNeutralButton(tr("Відкрити каталог", "Browse catalog")) { _, _ ->
-                    load(client, { c, req -> c.feed(catalog, req) }, { back(client) }) { activeClient, nextFeed ->
-                        openFeed(activeClient, nextFeed)
-                    }
-                }
-            }
-            .showThemed()
-    }
-
-    private fun <T> signInAndRetry(
-        client: OpdsClient,
-        authDoc: OpdsAuthDocument?,
-        action: (OpdsClient, OpdsRequest) -> T,
-        back: () -> Unit,
-        changesLibrary: Boolean,
-        title: String,
-        done: (OpdsClient, T) -> Unit,
-    ) {
-        val user = field(tr("Ім’я користувача", "Username")).apply { setText(currentUsername) }
-        val password = field(tr("Пароль", "Password"), InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val header = authDoc?.description ?: tr(
-            "Сеанс або облікові дані для ${client.origin.host} відхилено. Введіть нові дані для цього підключення (пароль не зберігається).",
-            "Credentials for ${client.origin.host} were rejected or expired. Enter updated credentials for this session (passwords are never saved).",
+    private fun chipView(label: String, active: Boolean, onClick: () -> Unit): TextView = TextView(activity).apply {
+        text = label.take(64)
+        textSize = 12.5f
+        setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+        setTextColor(if (active) Color.WHITE else palette.primaryText)
+        background = roundedRect(
+            fillColor = if (active) palette.accentBlue else palette.cardBg,
+            radiusDp = 16,
+            strokeColor = if (active) null else palette.divider,
         )
-        val form = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = dp(20)
-            setPadding(padding, 0, padding, 0)
-            addView(TextView(activity).apply {
-                text = header
-                setTextColor(palette.secondaryText)
-                textSize = 14f
-                setPadding(0, dp(4), 0, dp(12))
-            })
-            addView(user)
-            addView(password)
-        }
-        val dialogTitle = authDoc?.title?.takeIf(String::isNotBlank) ?: tr("Вхід до каталогу", "Catalog sign-in")
-        val dialog = builder(dialogTitle.take(200))
-            .setView(ScrollView(activity).apply { addView(form) })
-            .setPositiveButton(tr("Увійти", "Sign in"), null)
-            .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
-            .setOnCancelListener { back() }
-            .showThemed()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val nextUser = user.text.toString()
-            val nextClient = try {
-                OpdsClient(client.origin, nextUser, password.text.toString())
-            } catch (_: IllegalArgumentException) {
-                user.error = tr("Перевірте ім’я користувача", "Check the username")
-                return@setOnClickListener
-            }
-            password.text.clear()
-            currentUsername = nextUser
-            dialog.dismiss()
-            load(nextClient, action, back, changesLibrary, title, done)
-        }
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        setOnClickListener { onClick() }
     }
 
-    private fun <T> load(
-        client: OpdsClient,
-        action: (OpdsClient, OpdsRequest) -> T,
-        back: () -> Unit,
-        changesLibrary: Boolean = false,
-        title: String = tr("Завантаження каталогу…", "Loading catalog…"),
-        done: (OpdsClient, T) -> Unit,
-    ) {
-        if (!available()) return
-        val request = OpdsRequest()
-        activeRequest = request
-        val pending = builder(title)
-            .setView(LinearLayout(activity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(24), dp(16), dp(24), dp(16))
-                addView(ProgressBar(activity), LinearLayout.LayoutParams(dp(32), dp(32)))
-                addView(TextView(activity).apply {
-                    text = tr("Підключення захищено HTTPS. Можна скасувати.", "Connecting securely over HTTPS. You can cancel.")
-                    textSize = 14f
-                    setTextColor(palette.secondaryText)
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
-            })
-            .setNegativeButton(tr("Скасувати", "Cancel"), null)
-            .showThemed()
-        val job = OpdsTask(
-            action = { action(client, request) },
-            settled = {
-                // An import can commit before cancellation or network cleanup fails. Refresh
-                // after the worker unwinds, independently of the Future's cancelled state.
-                if (changesLibrary) activity.runOnUiThread {
-                    if (!activity.isDestroyed && !activity.isFinishing) refreshLibrary()
-                }
-            },
-        ) { result ->
-            activity.runOnUiThread {
-                if (!available() || !pending.isShowing || activeRequest !== request) return@runOnUiThread
-                activeRequest = null
-                activeJob = null
-                pending.dismiss()
-                result.fold({ value -> done(client, value) }) { error ->
-                    val authError = error as? OpdsHttpException
-                    val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
-                        (authError.authDocument == null || authError.authDocument.supportsBasic)
-                    builder(tr("Не вдалося завантажити", "Couldn’t load this item"))
-                        .setMessage(errorMessage(error))
-                        .apply {
-                            if (canSignIn) {
-                                setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
-                                    signInAndRetry(client, authError?.authDocument, action, back, changesLibrary, title, done)
-                                }
-                                setNeutralButton(tr("Повторити", "Retry")) { _, _ ->
-                                    load(client, action, back, changesLibrary, title, done)
-                                }
-                            } else {
-                                setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
-                                    load(client, action, back, changesLibrary, title, done)
-                                }
-                            }
-                        }
-                        .setNegativeButton(tr("Назад", "Back")) { _, _ -> back() }
-                        .setOnCancelListener { back() }
-                        .showThemed()
-                }
-            }
+    private fun chipLayoutParams(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
         }
-        activeJob = job
-        fun cancel() {
-            if (activeRequest === request) {
-                activeRequest = null
-                activeJob = null
-            }
-            request.cancel()
-            job.cancel(true)
-            if (available()) back()
+
+    private fun metaPill(text: String, bgColor: Int, fgColor: Int): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 10.5f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(fgColor)
+        background = roundedRect(bgColor, 6)
+        setPadding(dp(6), dp(2), dp(6), dp(2))
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun pillMargin(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(6)
         }
-        pending.setOnCancelListener { cancel() }
-        pending.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-            pending.dismiss()
-            cancel()
+
+    private fun dividerView(): View = View(activity).apply {
+        setBackgroundColor(palette.divider)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
+    }
+
+    private fun roundedRect(fillColor: Int, radiusDp: Int, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+            if (strokeColor != null) setStroke(dp(1).coerceAtLeast(1), strokeColor)
         }
-        try {
-            worker.execute(job)
-        } catch (error: java.util.concurrent.RejectedExecutionException) {
-            job.reject(error)
+
+    private fun roundedOutlineProvider(radiusPx: Float): ViewOutlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
         }
     }
 

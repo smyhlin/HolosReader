@@ -63,6 +63,16 @@ internal object OpdsJsonCatalog {
                 ?: throw IllegalArgumentException("Expected an OPDS feed or downloadable publication")
         }
         val links = root.objects("links")
+        val subsections = links.mapNotNull { link ->
+            if (!link.rel("subsection") || link["templated"] == true) return@mapNotNull null
+            val mimeType = link.mime()
+            if (mimeType != null && mimeType !in catalogs) return@mapNotNull null
+            val href = link.href(source) ?: return@mapNotNull null
+            val linkTitle = localized(link["title"])?.takeIf(String::isNotBlank)
+                ?: href.path?.trim('/')?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+                ?: return@mapNotNull null
+            OpdsLink(title = linkTitle, href = href, rel = "subsection", type = mimeType)
+        }.distinctBy { it.href }
         return OpdsFeed(
             title = title,
             entries = entries.distinctBy { listOf(it.title, it.catalog, it.epub, it.section) },
@@ -79,6 +89,9 @@ internal object OpdsJsonCatalog {
             },
             facets = facets,
             unsupported = unsupported,
+            subsections = subsections,
+            start = links.firstNotNullOfOrNull { if (it.rel("start")) it.href(source) else null },
+            self = links.firstNotNullOfOrNull { if (it.rel("self")) it.href(source) else null },
         )
     }
 
@@ -98,14 +111,18 @@ internal object OpdsJsonCatalog {
         val metadata = publication.obj("metadata") ?: return null
         val title = localized(metadata["title"])?.takeIf(String::isNotBlank) ?: return null
         val links = publication.objects("links")
-        val directEpubs = links.filter { link ->
+        val directEpubPairs = links.filter { link ->
             link.mime() in setOf("application/epub+zip", "application/x-epub+zip") &&
                 link["templated"] != true && downloads.any { link.rel(it) } &&
                 link.obj("properties")?.containsKey("indirectAcquisition") != true &&
                 link.obj("properties")?.containsKey("price") != true
         }.sortedByDescending { it.rel("http://opds-spec.org/acquisition/open-access") }
-            .mapNotNull { it.href(source) }.distinct()
+            .mapNotNull { link ->
+                link.href(source)?.let { href -> href to localized(link["title"])?.takeIf(String::isNotBlank) }
+            }.distinctBy { it.first }
+        val directEpubs = directEpubPairs.map { it.first }
         val epub = directEpubs.firstOrNull()
+        val acquisitionTitle = directEpubPairs.firstOrNull()?.second
         val catalog = links.firstNotNullOfOrNull { link ->
             if (link.mime() !in catalogs || link["templated"] == true ||
                 (!link.rel("alternate") && !link.rel("self") && !link.rel("subsection"))
@@ -132,10 +149,19 @@ internal object OpdsJsonCatalog {
             if (reason != null) unsupported += OpdsUnsupportedEntry(title, contributors, reason)
             return null
         }
-        val cover = publication.objects("images").firstNotNullOfOrNull { image ->
+        val imageLinks = publication.objects("images").mapNotNull { image ->
             if (image.mime()?.startsWith("image/") == true) image.href(source) else null
         }
+        val cover = imageLinks.firstOrNull()
+        val fullCover = imageLinks.lastOrNull()
         val (series, seriesPosition) = parseSeries(metadata.obj("belongsTo")?.get("series"))
+        val language = when (val rawLang = metadata["language"]) {
+            is String -> rawLang.trim().takeIf(String::isNotBlank)
+            is List<*> -> rawLang.filterIsInstance<String>().firstOrNull()?.trim()?.takeIf(String::isNotBlank)
+            else -> null
+        }
+        val updated = (metadata["modified"] as? String ?: metadata["published"] as? String)?.trim()?.takeIf(String::isNotBlank)
+        val identifier = (metadata["identifier"] as? String)?.trim()?.takeIf(String::isNotBlank)
         return OpdsEntry(
             title = title,
             authors = contributors,
@@ -147,6 +173,11 @@ internal object OpdsJsonCatalog {
             series = series,
             seriesPosition = seriesPosition,
             epubAlternates = directEpubs.drop(1),
+            id = identifier,
+            language = language,
+            updated = updated,
+            acquisitionTitle = acquisitionTitle,
+            fullCover = fullCover,
         )
     }
 
