@@ -4312,6 +4312,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         handleReaderTap()
                     }
                 }
+                tv.customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
+                    private val MENU_XRAY_ID = 0x7010
+                    override fun onCreateActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean {
+                        menu.add(0, MENU_XRAY_ID, 0, tr("X-Ray / Глосарій", "X-Ray / Glossary"))
+                        return true
+                    }
+                    override fun onPrepareActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean = false
+                    override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
+                        if (item.itemId == MENU_XRAY_ID) {
+                            val start = tv.selectionStart.coerceAtLeast(0)
+                            val end = tv.selectionEnd.coerceAtLeast(start)
+                            val lo = minOf(start, end)
+                            val hi = maxOf(start, end)
+                            mode.finish()
+                            if (hi > lo) {
+                                openGlossaryForSelection(block, lo, hi)
+                            }
+                            return true
+                        }
+                        return false
+                    }
+                    override fun onDestroyActionMode(mode: android.view.ActionMode) {}
+                }
                 tv.setOnLongClickListener {
                     val b = book
                     if (b == null || block.text.isBlank()) {
@@ -6242,29 +6265,93 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }.getOrDefault(emptyList())
     }
 
+    private fun openGlossaryForSelection(block: ReaderBlock, startOffset: Int, endOffset: Int): AlertDialog? {
+        val b = book ?: return null
+        val safeStart = startOffset.coerceIn(0, block.text.length)
+        val safeEnd = endOffset.coerceIn(safeStart, block.text.length)
+        val selectedText = block.text.substring(safeStart, safeEnd).trim()
+        val cutoff = com.holos.reader.glossary.XRayCutoff.exactSelection(chapterIndex, block.index, safeEnd)
+        val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+        val captured = PublicationLocatorResolver.capture(
+            b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, safeStart, safeEnd,
+        )
+        val safeLocatorJson = com.holos.reader.glossary.SafeXRayEngine.sanitizeLocatorJsonAtCutoff(
+            captured.toJson(), cutoff, chapterIndex, block.index,
+        )
+        return openGlossaryDialog(
+            initialQuery = selectedText,
+            explicitCutoff = cutoff,
+            selectionExcerpt = block.text.substring(0, safeEnd).takeLast(180),
+            selectionLocatorJson = safeLocatorJson,
+        )
+    }
+
+    internal fun openGlossaryForSelectionForTest(blockIndex: Int, startOffset: Int, endOffset: Int): AlertDialog? {
+        val blk = currentBlocks.firstOrNull { it.index == blockIndex } ?: return null
+        return openGlossaryForSelection(blk, startOffset, endOffset)
+    }
+
+    internal fun tryJumpXRayCitationForTest(loc: com.holos.reader.glossary.BookLocation, locJson: String?): Boolean =
+        jumpToXRayCitationStrictly(loc, locJson)
+
+    private fun jumpToXRayCitationStrictly(loc: com.holos.reader.glossary.BookLocation, locJson: String?): Boolean {
+        val b = book ?: return false
+        val spineHrefs = db.getAllSpineHrefs(b.id)
+        if (loc.spineIndex !in 0 until spineHrefs.size) {
+            Toast.makeText(
+                this,
+                tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return false
+        }
+        val parsedLoc = PublicationLocator.fromJson(locJson)
+        if (parsedLoc != null) {
+            if (parsedLoc.contentSha256 != null && b.contentSha256 != null && parsedLoc.contentSha256 != b.contentSha256) {
+                Toast.makeText(
+                    this,
+                    tr("Цитата належить іншій редакції книги.", "This citation belongs to a different edition."),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return false
+            }
+            if (parsedLoc.spineHref.isNotBlank() && parsedLoc.spineHref != spineHrefs[loc.spineIndex]) {
+                Toast.makeText(
+                    this,
+                    tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return false
+            }
+        }
+        val targetBlocks = loadXRayChapterBlocks(loc.spineIndex)
+        val exactBlock = targetBlocks.firstOrNull { it.blockIndex == loc.blockIndex }
+        if (exactBlock == null) {
+            Toast.makeText(
+                this,
+                tr("Цільовий абзац цитати не знайдено.", "The cited paragraph could not be found."),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return false
+        }
+        navigateWithLocator(locJson, loc.spineIndex, loc.blockIndex, "")
+        return true
+    }
+
     private fun openParagraphGlossary(block: ReaderBlock) {
         val b = book ?: return
         val editionKey = com.holos.reader.glossary.GlossaryStore.editionKeyFor(b.id, b.contentSha256)
         val isUk = !AppStrings.isEnglish(this)
-        val paragraphCutoff = com.holos.reader.glossary.XRayCutoff.exactSelection(
-            spineIndex = chapterIndex,
-            blockIndex = block.index,
-            endExclusiveOffset = block.text.length,
-        )
-        val eligibleCards = com.holos.reader.glossary.SafeXRayEngine.project(
+        // Evaluate each candidate strictly at THAT candidate's own endOffset cutoff so later
+        // text in the same paragraph can NEVER leak an identity or disambiguator onto an earlier candidate!
+        val candidates = com.holos.reader.glossary.XRayTextScanner.extractParagraphCandidatesPerOffset(
+            block = com.holos.reader.glossary.XRayBlockText(chapterIndex, block.index, block.text),
             entries = db.listGlossaryEntries(b.id, editionKey),
             factsByEntryId = db.listGlossaryFacts(b.id, editionKey),
             aliasEvidenceByEntryId = db.listGlossaryAliasEvidence(b.id, editionKey),
             metadataEvidenceByEntryId = db.listGlossaryMetadataEvidence(b.id, editionKey),
             mentions = emptyList(),
-            cutoff = paragraphCutoff,
-            scope = com.holos.reader.glossary.XRayScope.BOOK_SO_FAR,
-            query = "",
             isUkrainian = isUk,
-        ).cards
-        val candidates = com.holos.reader.glossary.XRayTextScanner.extractParagraphCandidates(
-            block = com.holos.reader.glossary.XRayBlockText(chapterIndex, block.index, block.text),
-            eligibleEntries = eligibleCards,
         )
         if (candidates.isEmpty()) {
             openGlossaryDialog(
@@ -6273,22 +6360,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             )
             return
         }
-        val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
         val menuItems = candidates.map { cand ->
             IconMenuItem(
                 iconRes = R.drawable.ic_book,
                 title = cand.surfaceText,
                 subtitle = cand.subtitle.ifBlank { tr("Пошук згадок до цього місця", "Find occurrences up to here") },
             ) {
-                val loc = PublicationLocatorResolver.capture(
-                    b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, cand.startOffset, cand.endOffset,
-                )
-                openGlossaryDialog(
-                    initialQuery = cand.surfaceText,
-                    explicitCutoff = com.holos.reader.glossary.XRayCutoff.exactSelection(chapterIndex, block.index, cand.endOffset),
-                    selectionExcerpt = block.text.substring(0, cand.endOffset.coerceAtMost(block.text.length)).takeLast(180),
-                    selectionLocatorJson = loc.toJson(),
-                )
+                openGlossaryForSelection(block, cand.startOffset, cand.endOffset)
             }
         } + IconMenuItem(
             iconRes = R.drawable.ic_search,
@@ -6319,6 +6397,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val cutoff = explicitCutoff ?: run {
             if (currentBlocks.isEmpty()) {
                 com.holos.reader.glossary.XRayCutoff.UNRESOLVED
+            } else if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                val pagedAnchor = paginatedController.currentAnchorBlockIndex()
+                val realBlockIdx = currentBlocks.firstOrNull { it.index == pagedAnchor }?.index
+                    ?: currentBlocks.getOrNull(pagedAnchor)?.index
+                    ?: currentBlocks.first().index
+                com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, realBlockIdx)
             } else {
                 val adapterPos = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition.coerceAtLeast(0) else 0
                 val realBlockIdx = currentBlocks.getOrNull(adapterPos)?.index ?: currentBlocks.first().index
@@ -6335,15 +6419,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             currentLocation = currentLoc,
             initialQuery = initialQuery,
             onJumpToLocation = { loc, locJson ->
-                if (loc.spineIndex !in 0 until spineHrefs.size) {
-                    Toast.makeText(
-                        this,
-                        tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                } else {
-                    navigateWithLocator(locJson, loc.spineIndex, loc.blockIndex, "")
-                }
+                jumpToXRayCitationStrictly(loc, locJson)
             },
             onDismissed = { restoreReaderFocusAfterModal() },
             cutoff = cutoff,

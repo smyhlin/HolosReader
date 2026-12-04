@@ -288,8 +288,9 @@ object DictionaryGlossaryInstrumentedTests {
                     """
                 )
 
-                // 2. Apply v16 additive migration in place
-                GlossaryStore.createTables(v15)
+                // 2. Apply REAL BookDatabase.onUpgrade(v15, 15, 16) in place!
+                val helper = BookDatabase(ctx)
+                helper.onUpgrade(v15, 15, 16)
                 v15.version = 16
 
                 // 3. Verify pre-existing entry & fact survived with exact IDs and conservative legacy projection
@@ -329,6 +330,18 @@ object DictionaryGlossaryInstrumentedTests {
                 check(GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1")[42L].isNullOrEmpty()) {
                     "Unlinking alias did not remove row"
                 }
+                // Verify unlinked alias does NOT reappear under "Legacy aliases" on reveal!
+                val refreshedEntry = GlossaryStore.listEntriesForEdition(v15, "b1", "ed1").single()
+                val revealedAfterUnlink = SafeXRayEngine.queryRevealedDetails(
+                    entry = refreshedEntry,
+                    facts = GlossaryStore.listFactsForEdition(v15, "b1", "ed1")[42L].orEmpty(),
+                    aliasEvidences = emptyList(),
+                    metadataEvidences = emptyList(),
+                    cutoff = XRayCutoff.blockStart(1, 0),
+                )
+                check("Сова" !in revealedAfterUnlink.legacyAliases) {
+                    "Unlinked alias reappeared under legacyAliases: ${revealedAfterUnlink.legacyAliases}"
+                }
 
                 // 5. Verify canceled + retried chapter indexing has zero duplicate mentions
                 val chBlocks = listOf(XRayBlockText(0, 0, "Марта лагодила годинник біля мосту."))
@@ -345,6 +358,119 @@ object DictionaryGlossaryInstrumentedTests {
             }
         } finally {
             tmpDbFile.delete()
+        }
+    }
+
+    fun spoilerlessXRaySelectionPaginatedAndStrictJumpQualification(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val db = BookDatabase(ctx)
+        val prefs = ReaderPreferences(ctx)
+        val prevDictServer = prefs.dictionaryServerLookupEnabled
+        val prevLayoutMode = prefs.readerLayoutModeEnum
+
+        // Build a real multi-chapter Ukrainian EPUB with a same-paragraph disclosure in Ch. 3
+        val epubFile = File(ctx.cacheDir, "xray_e2e_story.epub").apply { delete() }
+        val ch3Text = "Марта взяла лист. Лише тоді вона зізналася: Сова — це я."
+        ZipOutputStream(FileOutputStream(epubFile)).use { z ->
+            z.putNextEntry(ZipEntry("mimetype"))
+            z.write("application/epub+zip".toByteArray(StandardCharsets.US_ASCII))
+            z.closeEntry()
+            z.putNextEntry(ZipEntry("META-INF/container.xml"))
+            z.write(
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>""".trimIndent().toByteArray(StandardCharsets.UTF_8)
+            )
+            z.closeEntry()
+            z.putNextEntry(ZipEntry("OEBPS/content.opf"))
+            z.write(
+                """<?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="uid">urn:xray-e2e</dc:identifier>
+                    <dc:title>Хроніка Сови</dc:title>
+                    <dc:creator>Тестовий Автор</dc:creator>
+                    <dc:language>uk</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/>
+                  </spine>
+                </package>""".trimIndent().toByteArray(StandardCharsets.UTF_8)
+            )
+            z.closeEntry()
+            fun writeCh(name: String, body: String) {
+                z.putNextEntry(ZipEntry("OEBPS/$name"))
+                z.write(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                    <html xmlns="http://www.w3.org/1999/xhtml"><head><title>$name</title></head><body>$body</body></html>"""
+                        .trimIndent().toByteArray(StandardCharsets.UTF_8)
+                )
+                z.closeEntry()
+            }
+            writeCh("ch1.xhtml", "<p>Марта лагодила годинник.</p><p>Біля мосту чекала Сова і ранкова варта.</p>")
+            writeCh("ch2.xhtml", "<p>У майстерні працював Левко.</p>")
+            writeCh("ch3.xhtml", "<p>$ch3Text</p>")
+        }
+
+        val book = epubFile.inputStream().use { db.importAcquiredEpub(it, epubFile.name) }
+        try {
+            // Enable remote dictionary consent to verify X-Ray never makes outbound requests
+            prefs.dictionaryServerLookupEnabled = true
+
+            db.updateProgress(book.id, 2, 0, addSeconds = 0, reachedEnd = false)
+            val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+            }
+            val activity = inst.startActivitySync(intent) as ReaderActivity
+            try {
+                waitUntil(10_000L) { activity.isChapterCommittedForTest(2) }
+
+                // 1. Exact selection BEFORE same-paragraph reveal ("Марта")
+                val martaEnd = ch3Text.indexOf("Марта") + "Марта".length
+                val dlgBefore = onUi(inst) { activity.openGlossaryForSelectionForTest(0, 0, martaEnd) }
+                    ?: error("Selection X-Ray dialog did not open")
+                waitUntil(5_000L) {
+                    onUi(inst) { collectAllText(dlgBefore).contains("Марта") }
+                }
+                val textBefore = onUi(inst) { collectAllText(dlgBefore) }
+                check("зізналася" !in textBefore) {
+                    "Same-paragraph reveal leaked before selection cutoff: $textBefore"
+                }
+                onUi(inst) { dlgBefore.dismiss() }
+
+                // 2. Strict citation jump rejects missing chapter and preserves reader position
+                val badJump = onUi(inst) {
+                    activity.tryJumpXRayCitationForTest(BookLocation(99, 0, 0, 5), null)
+                }
+                check(!badJump) { "Out-of-range citation jump must be rejected" }
+                check(activity.isChapterCommittedForTest(2)) { "Reader position must remain on chapter 2 after rejected jump" }
+
+                // 3. Switch to Paginated mode and open X-Ray cleanly using paginatedController anchor
+                onUi(inst) {
+                    prefs.readerLayoutModeEnum = ReaderLayoutMode.PAGINATED
+                }
+                val pagedDlg = onUi(inst) { activity.openGlossaryForTest(query = "ранкова варта") }
+                    ?: error("Paginated X-Ray dialog did not open")
+                waitUntil(5_000L) {
+                    onUi(inst) { collectAllText(pagedDlg).lowercase().contains("ранкова варта") }
+                }
+                onUi(inst) { pagedDlg.dismiss() }
+            } finally {
+                onUi(inst) { activity.finish() }
+                inst.waitForIdleSync()
+            }
+        } finally {
+            prefs.dictionaryServerLookupEnabled = prevDictServer
+            prefs.readerLayoutModeEnum = prevLayoutMode
+            db.deleteBooks(listOf(book.id))
+            epubFile.delete()
         }
     }
 

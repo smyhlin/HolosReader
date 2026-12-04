@@ -483,8 +483,37 @@ object GlossaryStore {
         return db.insertWithOnConflict("glossary_alias_evidence", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
-    fun deleteAliasEvidence(db: SQLiteDatabase, evidenceId: Long): Int =
-        db.delete("glossary_alias_evidence", "id = ?", arrayOf(evidenceId.toString()))
+    fun deleteAliasEvidence(db: SQLiteDatabase, evidenceId: Long): Int {
+        var entryId = -1L
+        var normAlias = ""
+        db.rawQuery(
+            "SELECT entry_id, normalized_alias FROM glossary_alias_evidence WHERE id = ? LIMIT 1",
+            arrayOf(evidenceId.toString()),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                entryId = c.getLong(0)
+                normAlias = c.getString(1)
+            }
+        }
+        val deleted = db.delete("glossary_alias_evidence", "id = ?", arrayOf(evidenceId.toString()))
+        if (deleted > 0 && entryId > 0L && normAlias.isNotEmpty()) {
+            // Also prune any matching copy from legacy aliases_json so an unlinked alias
+            // never reappears under "Legacy aliases" on reveal!
+            db.rawQuery(
+                "SELECT aliases_json FROM glossary_entries WHERE id = ? LIMIT 1",
+                arrayOf(entryId.toString()),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val existing = decodeStringList(c.getString(0))
+                    val pruned = existing.filter { XRayTextScanner.normalizePhrase(it) != normAlias }
+                    if (pruned.size != existing.size) {
+                        updateAliases(db, entryId, pruned)
+                    }
+                }
+            }
+        }
+        return deleted
+    }
 
     fun listAliasEvidenceForEdition(
         db: SQLiteDatabase,

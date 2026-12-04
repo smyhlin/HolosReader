@@ -187,18 +187,35 @@ class SpoilerlessXRayTest {
                         edB.entries, edB.factsByEntry, edB.aliasEvByEntry, edB.metaEvByEntry,
                         edB.mentions, cutoff, scope, q, isUkrainian = true, blockTextsByKey = edB.blockTextsByKey,
                     )
-                    fun stripOpaqueIds(r: SafeXRayResult): SafeXRayResult = r.copy(
+                    fun normalizeEditionSha(json: String?): String? =
+                        json?.replace("\"sha\":\"ed-B\"", "\"sha\":\"ed-A\"")
+                    fun normalizeResult(r: SafeXRayResult): SafeXRayResult = r.copy(
                         cards = r.cards.map { c ->
                             c.copy(
-                                recapItems = c.recapItems.map { it.copy(locatorJson = null) },
-                                occurrences = c.occurrences.map { it.copy(locatorJson = null) },
+                                recapItems = c.recapItems.map { it.copy(locatorJson = normalizeEditionSha(it.locatorJson)) },
+                                occurrences = c.occurrences.map { it.copy(locatorJson = normalizeEditionSha(it.locatorJson)) },
                             )
                         }
                     )
                     assertEquals(
-                        "Prefix equivalence failed at $cutoff scope=$scope query='$q'",
-                        stripOpaqueIds(resA),
-                        stripOpaqueIds(resB),
+                        "Prefix equivalence (with source blocks) failed at $cutoff scope=$scope query='$q'",
+                        normalizeResult(resA),
+                        normalizeResult(resB),
+                    )
+
+                    // Also verify prefix equivalence WITHOUT source blocks (cached excerpts & locators only)!
+                    val resANoBlocks = SafeXRayEngine.project(
+                        edA.entries, edA.factsByEntry, edA.aliasEvByEntry, edA.metaEvByEntry,
+                        edA.mentions, cutoff, scope, q, isUkrainian = true, blockTextsByKey = emptyMap(),
+                    )
+                    val resBNoBlocks = SafeXRayEngine.project(
+                        edB.entries, edB.factsByEntry, edB.aliasEvByEntry, edB.metaEvByEntry,
+                        edB.mentions, cutoff, scope, q, isUkrainian = true, blockTextsByKey = emptyMap(),
+                    )
+                    assertEquals(
+                        "Prefix equivalence (without source blocks) failed at $cutoff scope=$scope query='$q'",
+                        normalizeResult(resANoBlocks),
+                        normalizeResult(resBNoBlocks),
                     )
                 }
             }
@@ -245,6 +262,24 @@ class SpoilerlessXRayTest {
         assertTrue(
             "Cutoff block excerpt must be clipped before reveal sentence",
             martaCardBefore.occurrences.none { it.excerpt.contains("зізналася") || it.excerpt.contains("Сова") },
+        )
+        assertTrue(
+            "Cutoff block locatorJson suffixContext must NOT leak reveal text",
+            martaCardBefore.occurrences.none { (it.locatorJson ?: "").contains("зізналася") || (it.locatorJson ?: "").contains("Сова") },
+        )
+
+        // Verify cached-only path (no blockTextsByKey) ALSO never leaks future text in excerpt or locatorJson!
+        val martaCachedOnly = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, beforeReveal, XRayScope.BOOK_SO_FAR, "Марта", isUkrainian = true, blockTextsByKey = emptyMap(),
+        ).cards.single()
+        assertTrue(
+            "Cached-only excerpt must NOT leak future text in cutoff block",
+            martaCachedOnly.occurrences.none { it.excerpt.contains("зізналася") || it.excerpt.contains("Сова") },
+        )
+        assertTrue(
+            "Cached-only locatorJson must NOT leak future text in cutoff block",
+            martaCachedOnly.occurrences.none { (it.locatorJson ?: "").contains("зізналася") || (it.locatorJson ?: "").contains("Сова") },
         )
 
         // 2. Cutoff after full reveal span in Ch. 3 §1:
@@ -367,5 +402,140 @@ class SpoilerlessXRayTest {
         assertEquals(1, revealed.laterFacts.size)
         assertEquals(1, revealed.laterAliasLinks.size)
         assertEquals("Сова", revealed.laterAliasLinks[0].aliasText)
+    }
+
+    @Test
+    fun paragraphPickerEvaluatesEachCandidateAtItsOwnCutoffPreventingSameParagraphLeak() {
+        val text = "Біля мосту чекала Сова. Лише наприкінці абзацу Сова зняла маску — таємна командирка."
+        val sovaFirstStart = text.indexOf("Сова")
+        val sovaFirstEnd = sovaFirstStart + "Сова".length
+        val revealStart = text.indexOf("таємна командирка")
+        val revealEnd = text.length
+
+        val entry = GlossaryEntry(
+            id = 50L,
+            bookId = "b",
+            editionKey = "ed",
+            canonicalName = "Сова",
+            category = GlossaryCategory.CHARACTER,
+            firstLocation = BookLocation(0, 0, sovaFirstStart, sovaFirstEnd),
+        )
+        val lateDisambig = mapOf(
+            50L to listOf(
+                GlossaryMetadataEvidence(
+                    id = 501L,
+                    entryId = 50L,
+                    bookId = "b",
+                    editionKey = "ed",
+                    claimKind = GlossaryMetadataClaimKind.DISAMBIGUATOR,
+                    claimValue = "таємна командирка",
+                    evidenceLocation = BookLocation(0, 0, revealStart, revealEnd),
+                )
+            )
+        )
+
+        val candidates = XRayTextScanner.extractParagraphCandidatesPerOffset(
+            block = XRayBlockText(0, 0, text),
+            entries = listOf(entry),
+            factsByEntryId = emptyMap(),
+            aliasEvidenceByEntryId = emptyMap(),
+            metadataEvidenceByEntryId = lateDisambig,
+            mentions = emptyList(),
+            isUkrainian = true,
+        )
+        val earlySova = candidates.firstOrNull { it.surfaceText == "Сова" }
+        assertTrue("Expected early Сова candidate", earlySova != null)
+        assertFalse(
+            "Early Сова candidate must NOT carry disambiguator established later in the same paragraph!",
+            earlySova!!.subtitle.contains("командирка"),
+        )
+    }
+
+    @Test
+    fun earlyFactCannotUnlockFutureCanonicalNameOrPublisherFrontMatterSpoiler() {
+        // Case A: Canonical name introduced in Ch. 6, early fact in Ch. 1 -> future canonical name must NOT leak
+        val futureNameEntry = GlossaryEntry(
+            id = 60L,
+            bookId = "b",
+            editionKey = "ed",
+            canonicalName = "ІмператорТіней",
+            category = GlossaryCategory.CHARACTER,
+            firstLocation = BookLocation(5, 0, 0, 14),
+        )
+        val earlyFact = mapOf(
+            60L to listOf(
+                GlossaryFact(601L, 60L, "b", "ed", "Невідомий залишив записку.", location = BookLocation(0, 0, 0, 10)),
+            )
+        )
+        val resA = SafeXRayEngine.project(
+            entries = listOf(futureNameEntry),
+            factsByEntryId = earlyFact,
+            aliasEvidenceByEntryId = emptyMap(),
+            metadataEvidenceByEntryId = emptyMap(),
+            mentions = emptyList(),
+            cutoff = XRayCutoff.blockStart(1, 0),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "",
+            isUkrainian = true,
+        )
+        assertTrue(
+            "Future canonical name must not be unlocked by an early fact alone",
+            resA.cards.none { it.displayTitle.contains("ІмператорТіней") },
+        )
+
+        // Case B: Publisher front-matter cast list (spine 0) + benign Ch. 2 narrative fact -> front-matter spoiler stays hidden
+        val pubEntry = GlossaryEntry(
+            id = 61L,
+            bookId = "b",
+            editionKey = "ed",
+            canonicalName = "Сова",
+            category = GlossaryCategory.CHARACTER,
+            firstLocation = BookLocation(0, 0, 0, 4),
+            sourceKind = GlossarySourceKind.PUBLICATION,
+        )
+        val pubFacts = mapOf(
+            61L to listOf(
+                GlossaryFact(610L, 61L, "b", "ed", "ФРОНТ-СПОЙЛЕР: головний зрадник.", location = BookLocation(0, 0, 0, 30)),
+                GlossaryFact(611L, 61L, "b", "ed", "Звичайна згадка у другому розділі.", location = BookLocation(1, 0, 0, 30)),
+            )
+        )
+        val resB = SafeXRayEngine.project(
+            entries = listOf(pubEntry),
+            factsByEntryId = pubFacts,
+            aliasEvidenceByEntryId = emptyMap(),
+            metadataEvidenceByEntryId = emptyMap(),
+            mentions = emptyList(),
+            cutoff = XRayCutoff.blockStart(2, 0),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "",
+            isUkrainian = true,
+            includeFrontMatterCast = false,
+        )
+        assertTrue(
+            "Front-matter cast-list spoiler must NOT be unlocked by a Ch. 2 narrative fact",
+            resB.cards.flatMap { it.recapItems }.none { it.text.contains("ФРОНТ-СПОЙЛЕР") },
+        )
+    }
+
+    @Test
+    fun lowercaseMultiWordLiteralPhraseMatchesInUnannotatedBook() {
+        val block = XRayBlockText(0, 0, "На світанку ранкова варта змінила пости біля брами.")
+        val mentions = XRayTextScanner.scanBlock(block, "unannotated", "ed-1", "ch0.xhtml")
+        val res = SafeXRayEngine.project(
+            entries = emptyList(),
+            factsByEntryId = emptyMap(),
+            aliasEvidenceByEntryId = emptyMap(),
+            metadataEvidenceByEntryId = emptyMap(),
+            mentions = mentions,
+            cutoff = XRayCutoff.exactSelection(0, 0, block.text.length),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "ранкова варта",
+            isUkrainian = true,
+            blockTextsByKey = mapOf((0 to 0) to block.text),
+        )
+        assertEquals("Expected literal phrase card for 'ранкова варта'", 1, res.cards.size)
+        assertFalse(res.cards[0].isSavedInGlossary)
+        assertEquals("ранкова варта", res.cards[0].displayTitle.lowercase())
+        assertEquals(1, res.cards[0].mentionCount)
     }
 }

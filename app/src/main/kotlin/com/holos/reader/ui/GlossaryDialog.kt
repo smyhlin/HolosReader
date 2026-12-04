@@ -89,6 +89,16 @@ object GlossaryDialog {
         val queryGen = AtomicLong(0L)
         val dismissed = AtomicBoolean(false)
 
+        data class CachedEditionSnapshot(
+            val entries: List<GlossaryEntry>,
+            val factsByEntry: Map<Long, List<GlossaryFact>>,
+            val aliasEvByEntry: Map<Long, List<GlossaryAliasEvidence>>,
+            val metaEvByEntry: Map<Long, List<GlossaryMetadataEvidence>>,
+            val mentions: List<com.holos.reader.glossary.XRayMention>,
+            val blockTextsByKey: Map<Pair<Int, Int>, String>,
+        )
+        val cachedSnapshot = java.util.concurrent.atomic.AtomicReference<CachedEditionSnapshot?>(null)
+
         fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = d(radiusDp).toFloat()
@@ -196,7 +206,7 @@ object GlossaryDialog {
             .setNegativeButton(tr("Закрити", "Close"), null)
             .create()
 
-        lateinit var triggerReload: () -> Unit
+        lateinit var triggerReload: (Boolean) -> Unit
 
         fun renderResult(result: SafeXRayResult) {
             listContainer.removeAllViews()
@@ -320,7 +330,7 @@ object GlossaryDialog {
                                 dialog.dismiss()
                                 onJumpToLocation(loc, locJson)
                             },
-                            onMutated = { triggerReload() },
+                            onMutated = { triggerReload(true) },
                         )
                     }
                 }
@@ -338,10 +348,12 @@ object GlossaryDialog {
                                 prefs = prefs,
                                 book = book,
                                 initialName = card.displayTitle,
-                                initialFact = card.recapItems.firstOrNull()?.text.orEmpty(),
-                                currentLocation = card.firstSeenLocation,
-                                locatorJson = card.occurrences.firstOrNull()?.locatorJson ?: selectionLocatorJson,
-                                onSaved = { triggerReload() },
+                                initialFact = "",
+                                currentLocation = effectiveCutoff.toBookLocation(),
+                                locatorJson = selectionLocatorJson,
+                                onSaved = { triggerReload(true) },
+                                firstSeenLocation = card.firstSeenLocation,
+                                firstSeenLocatorJson = card.occurrences.firstOrNull()?.locatorJson,
                             )
                         }
                     }
@@ -352,6 +364,10 @@ object GlossaryDialog {
                         textSize = 12f
                         tag = "glossary_link_${card.cardKey}"
                         setOnClickListener {
+                            // Keep evidenceLocation and evidenceLocatorJson strictly paired to the same anchor!
+                            val pairedLoc = effectiveCutoff.toBookLocation()
+                            val pairedLocator = selectionLocatorJson
+                            val pairedExcerpt = if (selectionExcerpt.isNotBlank()) selectionExcerpt else ""
                             showLinkAliasDialog(
                                 activity = activity,
                                 db = db,
@@ -359,11 +375,11 @@ object GlossaryDialog {
                                 book = book,
                                 editionKey = editionKey,
                                 aliasSurface = card.displayTitle,
-                                evidenceLocation = effectiveCutoff.toBookLocation(),
-                                evidenceLocatorJson = selectionLocatorJson ?: card.occurrences.lastOrNull()?.locatorJson,
-                                evidenceExcerpt = selectionExcerpt.ifBlank { card.recapItems.firstOrNull()?.text.orEmpty() },
+                                evidenceLocation = pairedLoc,
+                                evidenceLocatorJson = pairedLocator,
+                                evidenceExcerpt = pairedExcerpt,
                                 cutoff = effectiveCutoff,
-                                onLinked = { triggerReload() },
+                                onLinked = { triggerReload(true) },
                             )
                         }
                     }
@@ -375,70 +391,81 @@ object GlossaryDialog {
             }
         }
 
-        triggerReload = {
+        triggerReload = { forceDbReload ->
             val gen = queryGen.incrementAndGet()
             val q = searchEt.text.toString().trim()
             val scopeSnapshot = activeScope
-            loadingRow.visibility = if (loadChapterBlocks != null && effectiveCutoff.isResolved) View.VISIBLE else View.GONE
+            val existingSnapshot = cachedSnapshot.get()
+            val needDbLoad = forceDbReload || existingSnapshot == null
+            loadingRow.visibility = if (needDbLoad && loadChapterBlocks != null && effectiveCutoff.isResolved) View.VISIBLE else View.GONE
 
             xrayExecutor.execute {
                 if (dismissed.get() || queryGen.get() != gen) return@execute
                 try {
-                    val blockTextsByKey = HashMap<Pair<Int, Int>, String>()
-                    if (effectiveCutoff.isResolved && loadChapterBlocks != null) {
-                        val maxSpine = effectiveCutoff.spineIndex.coerceAtLeast(0)
-                        for (si in 0..maxSpine) {
-                            if (dismissed.get() || queryGen.get() != gen) return@execute
-                            if (!db.isXRayChapterIndexed(book.id, editionKey, book.parserVersion, si)) {
-                                val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
-                                if (blocks.isNotEmpty()) {
-                                    val href = spineHrefs.getOrNull(si).orEmpty()
-                                    val occ = if (href.isNotEmpty()) spineHrefs.subList(0, si).count { it == href } else 0
-                                    db.indexXRayChapter(
-                                        bookId = book.id,
-                                        editionKey = editionKey,
-                                        parserVersion = book.parserVersion,
-                                        spineIndex = si,
-                                        blocks = blocks,
-                                        spineHref = href,
-                                        hrefOccurrence = occ,
-                                        contentSha256 = book.contentSha256,
-                                        isCancelled = { dismissed.get() || queryGen.get() != gen },
-                                    )
-                                    if (si == effectiveCutoff.spineIndex) {
-                                        blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                    val snapshot = if (!forceDbReload && existingSnapshot != null) {
+                        existingSnapshot
+                    } else {
+                        val blockTextsByKey = HashMap<Pair<Int, Int>, String>()
+                        if (effectiveCutoff.isResolved && loadChapterBlocks != null) {
+                            val maxSpine = effectiveCutoff.spineIndex.coerceAtLeast(0)
+                            for (si in 0..maxSpine) {
+                                if (dismissed.get() || queryGen.get() != gen) return@execute
+                                if (!db.isXRayChapterIndexed(book.id, editionKey, book.parserVersion, si)) {
+                                    val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
+                                    if (blocks.isNotEmpty()) {
+                                        val href = spineHrefs.getOrNull(si).orEmpty()
+                                        val occ = if (href.isNotEmpty()) spineHrefs.subList(0, si).count { it == href } else 0
+                                        db.indexXRayChapter(
+                                            bookId = book.id,
+                                            editionKey = editionKey,
+                                            parserVersion = book.parserVersion,
+                                            spineIndex = si,
+                                            blocks = blocks,
+                                            spineHref = href,
+                                            hrefOccurrence = occ,
+                                            contentSha256 = book.contentSha256,
+                                            isCancelled = { dismissed.get() || queryGen.get() != gen },
+                                        )
+                                        if (si == effectiveCutoff.spineIndex) {
+                                            blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                                        }
                                     }
+                                } else if (si == effectiveCutoff.spineIndex) {
+                                    val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
+                                    blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
                                 }
-                            } else if (si == effectiveCutoff.spineIndex) {
-                                val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
-                                blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
                             }
                         }
-                    }
-                    if (dismissed.get() || queryGen.get() != gen) return@execute
+                        if (dismissed.get() || queryGen.get() != gen) return@execute
 
-                    val allEntries = db.listGlossaryEntries(book.id, editionKey)
-                    val factsByEntry = db.listGlossaryFacts(book.id, editionKey)
-                    val aliasEvByEntry = db.listGlossaryAliasEvidence(book.id, editionKey)
-                    val metaEvByEntry = db.listGlossaryMetadataEvidence(book.id, editionKey)
-                    val mentions = if (effectiveCutoff.isResolved) {
-                        db.listXRayMentionsUpToSpine(book.id, editionKey, book.parserVersion, effectiveCutoff.spineIndex)
-                    } else {
-                        emptyList()
+                        val loaded = CachedEditionSnapshot(
+                            entries = db.listGlossaryEntries(book.id, editionKey),
+                            factsByEntry = db.listGlossaryFacts(book.id, editionKey),
+                            aliasEvByEntry = db.listGlossaryAliasEvidence(book.id, editionKey),
+                            metaEvByEntry = db.listGlossaryMetadataEvidence(book.id, editionKey),
+                            mentions = if (effectiveCutoff.isResolved) {
+                                db.listXRayMentionsUpToSpine(book.id, editionKey, book.parserVersion, effectiveCutoff.spineIndex)
+                            } else {
+                                emptyList()
+                            },
+                            blockTextsByKey = blockTextsByKey,
+                        )
+                        cachedSnapshot.set(loaded)
+                        loaded
                     }
                     if (dismissed.get() || queryGen.get() != gen) return@execute
 
                     val result = SafeXRayEngine.project(
-                        entries = allEntries,
-                        factsByEntryId = factsByEntry,
-                        aliasEvidenceByEntryId = aliasEvByEntry,
-                        metadataEvidenceByEntryId = metaEvByEntry,
-                        mentions = mentions,
+                        entries = snapshot.entries,
+                        factsByEntryId = snapshot.factsByEntry,
+                        aliasEvidenceByEntryId = snapshot.aliasEvByEntry,
+                        metadataEvidenceByEntryId = snapshot.metaEvByEntry,
+                        mentions = snapshot.mentions,
                         cutoff = effectiveCutoff,
                         scope = scopeSnapshot,
                         query = q,
                         isUkrainian = isUk,
-                        blockTextsByKey = blockTextsByKey,
+                        blockTextsByKey = snapshot.blockTextsByKey,
                     )
 
                     activity.runOnUiThread {
@@ -462,14 +489,14 @@ object GlossaryDialog {
             if (activeScope != XRayScope.IN_THIS_CHAPTER) {
                 activeScope = XRayScope.IN_THIS_CHAPTER
                 updateTabVisuals()
-                triggerReload()
+                triggerReload(false)
             }
         }
         bookTabBtn.setOnClickListener {
             if (activeScope != XRayScope.BOOK_SO_FAR) {
                 activeScope = XRayScope.BOOK_SO_FAR
                 updateTabVisuals()
-                triggerReload()
+                triggerReload(false)
             }
         }
 
@@ -483,7 +510,7 @@ object GlossaryDialog {
                 initialFact = selectionExcerpt,
                 currentLocation = effectiveCutoff.toBookLocation(),
                 locatorJson = selectionLocatorJson,
-                onSaved = { triggerReload() },
+                onSaved = { triggerReload(true) },
             )
         }
 
@@ -491,17 +518,18 @@ object GlossaryDialog {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                triggerReload()
+                triggerReload(false)
             }
         })
 
         dialog.setOnDismissListener {
             dismissed.set(true)
             queryGen.incrementAndGet()
+            cachedSnapshot.set(null)
             onDismissed?.invoke()
         }
         UiTheme.showThemedDialog(dialog, p)
-        triggerReload()
+        triggerReload(true)
         return dialog
     }
 
@@ -897,6 +925,8 @@ object GlossaryDialog {
         currentLocation: BookLocation,
         locatorJson: String?,
         onSaved: () -> Unit,
+        firstSeenLocation: BookLocation = currentLocation,
+        firstSeenLocatorJson: String? = locatorJson,
     ) {
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int): Int = (v * dp).toInt()
@@ -984,16 +1014,20 @@ object GlossaryDialog {
                         )
                     } else null
 
+                    // Anchor all newly authored facts, aliases, and disambiguator claims strictly
+                    // at currentLocation (never backdated to firstSeenLocation!), and store new
+                    // aliases/disambiguators solely in evidence tables so unlinking never leaves
+                    // a ghost copy reclassified as legacy.
                     db.addGlossaryEntryAtomic(
                         entry = GlossaryEntry(
                             bookId = book.id,
                             editionKey = editionKey,
                             canonicalName = name,
-                            disambiguator = disambig,
+                            disambiguator = "",
                             category = GlossaryCategory.CHARACTER,
-                            aliases = aliases,
-                            firstLocation = currentLocation,
-                            firstLocatorJson = locatorJson,
+                            aliases = emptyList(),
+                            firstLocation = firstSeenLocation,
+                            firstLocatorJson = firstSeenLocatorJson,
                             sourceKind = GlossarySourceKind.SELECTION,
                         ),
                         initialFact = initialFactObj,

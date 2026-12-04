@@ -456,6 +456,76 @@ object XRayTextScanner {
      * the paragraph menu without an explicit text selection. Never falls back to blindly
      * returning the first word of the paragraph.
      */
+    /**
+     * Evaluates each candidate span in [block] strictly at THAT candidate's own end-exclusive
+     * UTF-16 cutoff so an early mention in a paragraph can NEVER carry an identity, alias link,
+     * or disambiguator established later in the same paragraph.
+     */
+    fun extractParagraphCandidatesPerOffset(
+        block: XRayBlockText,
+        entries: List<GlossaryEntry>,
+        factsByEntryId: Map<Long, List<GlossaryFact>>,
+        aliasEvidenceByEntryId: Map<Long, List<GlossaryAliasEvidence>>,
+        metadataEvidenceByEntryId: Map<Long, List<GlossaryMetadataEvidence>>,
+        mentions: List<XRayMention>,
+        isUkrainian: Boolean,
+    ): List<ParagraphTermCandidate> {
+        val blockMentions = scanBlock(block)
+        if (blockMentions.isEmpty()) return emptyList()
+
+        val candidates = ArrayList<ParagraphTermCandidate>()
+        val seenKeys = HashSet<String>()
+
+        for (m in blockMentions) {
+            val candCutoff = XRayCutoff.exactSelection(block.spineIndex, block.blockIndex, m.endOffset)
+            val projected = SafeXRayEngine.project(
+                entries = entries,
+                factsByEntryId = factsByEntryId,
+                aliasEvidenceByEntryId = aliasEvidenceByEntryId,
+                metadataEvidenceByEntryId = metadataEvidenceByEntryId,
+                mentions = emptyList(),
+                cutoff = candCutoff,
+                scope = XRayScope.BOOK_SO_FAR,
+                query = m.surfaceText,
+                isUkrainian = isUkrainian,
+            )
+            val savedMatches = projected.cards.filter { it.isSavedInGlossary }
+            if (savedMatches.isNotEmpty()) {
+                for (card in savedMatches) {
+                    val dedupe = "e:${card.cardKey}:${m.normalizedKey}"
+                    if (seenKeys.add(dedupe)) {
+                        candidates.add(
+                            ParagraphTermCandidate(
+                                surfaceText = m.surfaceText,
+                                normalizedKey = m.normalizedKey,
+                                startOffset = m.startOffset,
+                                endOffset = m.endOffset,
+                                entryId = card.entryId,
+                                subtitle = card.safeDisambiguator.ifBlank { card.firstSeenCitation },
+                            )
+                        )
+                    }
+                }
+            } else if (m.isProperCandidate) {
+                val dedupe = "p:${m.normalizedKey}"
+                if (seenKeys.add(dedupe) && candidates.none { it.normalizedKey == m.normalizedKey }) {
+                    candidates.add(
+                        ParagraphTermCandidate(
+                            surfaceText = m.surfaceText,
+                            normalizedKey = m.normalizedKey,
+                            startOffset = m.startOffset,
+                            endOffset = m.endOffset,
+                            entryId = null,
+                            subtitle = "",
+                        )
+                    )
+                }
+            }
+            if (candidates.size >= 12) break
+        }
+        return candidates
+    }
+
     fun extractParagraphCandidates(
         block: XRayBlockText,
         eligibleEntries: List<SafeXRayCard>,
@@ -643,41 +713,51 @@ object SafeXRayEngine {
 
         val eligibleAuthored = ArrayList<EligibleAuthored>()
         for (entry in entries) {
-            // Front-matter cast list opt-in gate
-            if (entry.sourceKind == GlossarySourceKind.PUBLICATION &&
+            val isFrontMatterPublisher = entry.sourceKind == GlossarySourceKind.PUBLICATION &&
                 entry.firstLocation.spineIndex == 0 && !includeFrontMatterCast
-            ) {
-                val hasNarrativeFact = factsByEntryId[entry.id].orEmpty().any { fact ->
-                    fact.location.spineIndex > 0 && cutoff.isLocationEligible(fact.location, isBlockOnlyLegacy = isBlockOnly(fact.location))
-                }
-                if (!hasNarrativeFact) continue
-            }
 
             val entryFacts = factsByEntryId[entry.id].orEmpty()
                 .filter { fact ->
+                    // Never let an ordinary narrative fact unlock a gated front-matter cast-list fact
+                    if (isFrontMatterPublisher && fact.location.spineIndex == 0) return@filter false
                     cutoff.isLocationEligible(fact.location, isBlockOnlyLegacy = isBlockOnly(fact.location))
                 }
                 .sortedWith(compareBy<GlossaryFact>({ it.location.spineIndex }, { it.location.blockIndex }, { it.location.startOffset }))
 
             val entryAliasEv = aliasEvidenceByEntryId[entry.id].orEmpty()
                 .filter { ev ->
+                    if (isFrontMatterPublisher && ev.sourceKind == GlossarySourceKind.PUBLICATION && ev.evidenceLocation.spineIndex == 0) {
+                        return@filter false
+                    }
                     cutoff.isLocationEligible(ev.evidenceLocation, isBlockOnlyLegacy = isBlockOnly(ev.evidenceLocation))
                 }
                 .sortedWith(compareBy<GlossaryAliasEvidence>({ it.evidenceLocation.spineIndex }, { it.evidenceLocation.blockIndex }, { it.evidenceLocation.startOffset }))
 
             val entryMetaEv = metadataEvidenceByEntryId[entry.id].orEmpty()
                 .filter { ev ->
+                    if (isFrontMatterPublisher && ev.sourceKind == GlossarySourceKind.PUBLICATION && ev.evidenceLocation.spineIndex == 0) {
+                        return@filter false
+                    }
                     cutoff.isLocationEligible(ev.evidenceLocation, isBlockOnlyLegacy = isBlockOnly(ev.evidenceLocation))
                 }
                 .sortedWith(compareBy<GlossaryMetadataEvidence>({ it.evidenceLocation.spineIndex }, { it.evidenceLocation.blockIndex }, { it.evidenceLocation.startOffset }))
 
-            val entryFirstEligible = cutoff.isLocationEligible(
+            // Front-matter publisher introduction is gated unless explicitly opted in
+            val entryFirstEligible = !isFrontMatterPublisher && cutoff.isLocationEligible(
                 entry.firstLocation,
                 isBlockOnlyLegacy = isBlockOnly(entry.firstLocation),
             )
 
-            // Entry is visible ONLY if its introduction OR at least one anchored fact/alias/metadata is eligible!
-            if (!entryFirstEligible && entryFacts.isEmpty() && entryAliasEv.isEmpty() && entryMetaEv.isEmpty()) {
+            // Gate canonical name strictly on eligible evidence: an early fact alone MUST NOT
+            // unlock a canonical name whose own introduction is still in the future!
+            val eligibleNameClaim = entryMetaEv
+                .lastOrNull { it.claimKind == GlossaryMetadataClaimKind.CANONICAL_NAME }
+                ?.claimValue
+            val safeName = eligibleNameClaim
+                ?: if (entryFirstEligible) entry.canonicalName else entryAliasEv.firstOrNull()?.aliasText
+
+            // Entry is visible ONLY when at least one eligible name or alias establishes how it is known at cutoff.
+            if (safeName.isNullOrBlank()) {
                 continue
             }
 
@@ -688,14 +768,15 @@ object SafeXRayEngine {
                 entryMetaEv.firstOrNull()?.evidenceLocation,
             ).minOrNull() ?: continue
 
-            val safeName = entryMetaEv.lastOrNull { it.claimKind == GlossaryMetadataClaimKind.CANONICAL_NAME }?.claimValue
-                ?: entry.canonicalName
-
             // Conservative legacy rule: unanchored legacy disambiguator is NOT leaked by default;
             // only eligible GlossaryMetadataEvidence(DISAMBIGUATOR) is surfaced.
-            val safeDisambig = entryMetaEv.lastOrNull { it.claimKind == GlossaryMetadataClaimKind.DISAMBIGUATOR }?.claimValue.orEmpty()
+            val safeDisambig = entryMetaEv
+                .lastOrNull { it.claimKind == GlossaryMetadataClaimKind.DISAMBIGUATOR }
+                ?.claimValue.orEmpty()
 
-            val safeCategory = entryMetaEv.lastOrNull { it.claimKind == GlossaryMetadataClaimKind.CATEGORY }
+            // Gate category strictly on its own eligible claim or eligible entry introduction
+            val safeCategory = entryMetaEv
+                .lastOrNull { it.claimKind == GlossaryMetadataClaimKind.CATEGORY }
                 ?.let { GlossaryCategory.fromCode(it.claimValue) }
                 ?: if (entryFirstEligible) entry.category else null
 
@@ -760,7 +841,7 @@ object SafeXRayEngine {
                 val safeExcerpt = clipFactExcerpt(f, cutoff, blockTextsByKey)
                 SafeXRayOccurrence(
                     location = f.location,
-                    locatorJson = f.locatorJson,
+                    locatorJson = sanitizeLocatorJsonAtCutoff(f.locatorJson, cutoff, f.location.spineIndex, f.location.blockIndex),
                     citationLabel = formatCitation(f.location, isUkrainian),
                     excerpt = safeExcerpt.ifBlank { f.factText },
                     matchedSurface = a.safeName,
@@ -783,7 +864,7 @@ object SafeXRayEngine {
                             kind = XRayRecapKind.AUTHORED_FACT,
                             text = f.factText,
                             location = f.location,
-                            locatorJson = f.locatorJson,
+                            locatorJson = sanitizeLocatorJsonAtCutoff(f.locatorJson, cutoff, f.location.spineIndex, f.location.blockIndex),
                             citationLabel = formatCitation(f.location, isUkrainian),
                         )
                     )
@@ -861,13 +942,22 @@ object SafeXRayEngine {
                 card.copy(matchedSurface = trimmedQuery)
             }
 
-            // Also surface ambiguous or unattributed textual matches for this query
-            val matchingTextMentions = (ambiguousMentions + unattributedMentions).filter { m ->
+            // Also surface ambiguous or unattributed textual matches for this query,
+            // including literal multi-word phrases (e.g. "ранкова варта") in unannotated books!
+            val directTextMentions = (ambiguousMentions + unattributedMentions).filter { m ->
                 m.normalizedKey == normQuery ||
                     m.lemmaKey == normQuery ||
                     m.lemmaKey in queryLemmas ||
                     (normQuery.length >= 3 && m.normalizedKey.contains(normQuery))
             }
+            val phraseMentions = if (' ' in normQuery && directTextMentions.isEmpty()) {
+                findLiteralPhraseMentions(eligibleMentions, normQuery)
+            } else {
+                emptyList()
+            }
+            val matchingTextMentions = (directTextMentions + phraseMentions)
+                .distinctBy { listOf(it.spineIndex, it.blockIndex, it.startOffset) }
+                .sortedWith(compareBy<XRayMention>({ it.spineIndex }, { it.blockIndex }, { it.startOffset }))
 
             val cards = ArrayList<SafeXRayCard>()
             cards.addAll(matchedAuthored)
@@ -1055,6 +1145,88 @@ object SafeXRayEngine {
 
     private fun isBlockOnly(loc: BookLocation): Boolean = loc.startOffset == 0 && loc.endOffset == 0
 
+    private fun findLiteralPhraseMentions(
+        eligibleMentions: List<XRayMention>,
+        normQuery: String,
+    ): List<XRayMention> {
+        val queryTokens = normQuery.split(' ').filter { it.isNotEmpty() }
+        if (queryTokens.size < 2) return emptyList()
+        val singleWordsByBlock = eligibleMentions
+            .filter { ' ' !in it.normalizedKey }
+            .groupBy { it.spineIndex to it.blockIndex }
+        val out = ArrayList<XRayMention>()
+        for ((_, blockTokens) in singleWordsByBlock) {
+            val sorted = blockTokens.sortedBy { it.startOffset }
+            if (sorted.size < queryTokens.size) continue
+            for (i in 0..(sorted.size - queryTokens.size)) {
+                var matched = true
+                for (k in queryTokens.indices) {
+                    val tok = sorted[i + k]
+                    if (tok.normalizedKey != queryTokens[k] && tok.lemmaKey != queryTokens[k]) {
+                        matched = false
+                        break
+                    }
+                    if (k > 0) {
+                        val prev = sorted[i + k - 1]
+                        if (tok.startOffset - prev.endOffset > 4) {
+                            matched = false
+                            break
+                        }
+                    }
+                }
+                if (matched) {
+                    val first = sorted[i]
+                    val last = sorted[i + queryTokens.size - 1]
+                    val surface = (i until i + queryTokens.size).joinToString(" ") { sorted[it].surfaceText }
+                    val mergedLocator = first.locatorJson?.let { raw ->
+                        PublicationLocator.fromJson(raw)?.copy(
+                            startOffset = first.startOffset,
+                            endOffset = last.endOffset,
+                            quote = surface,
+                            suffixContext = "",
+                        )?.toJson()
+                    }
+                    out.add(
+                        XRayMention(
+                            spineIndex = first.spineIndex,
+                            blockIndex = first.blockIndex,
+                            startOffset = first.startOffset,
+                            endOffset = last.endOffset,
+                            surfaceText = surface,
+                            normalizedKey = normQuery,
+                            lemmaKey = normQuery,
+                            excerpt = first.excerpt,
+                            isProperCandidate = false,
+                            locatorJson = mergedLocator,
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    internal fun sanitizeLocatorJsonAtCutoff(
+        locatorJson: String?,
+        cutoff: XRayCutoff,
+        spineIndex: Int,
+        blockIndex: Int,
+    ): String? {
+        if (locatorJson.isNullOrBlank()) return locatorJson
+        val isCutoffBlock = cutoff.precision == CutoffPrecision.EXACT_OFFSET &&
+            spineIndex == cutoff.spineIndex && blockIndex == cutoff.blockIndex
+        if (!isCutoffBlock) return locatorJson
+        val parsed = PublicationLocator.fromJson(locatorJson) ?: return null
+        val maxQuoteLen = (cutoff.endExclusiveOffset - parsed.startOffset).coerceAtLeast(0)
+        val clippedQuote = if (parsed.quote.length > maxQuoteLen) parsed.quote.substring(0, maxQuoteLen) else parsed.quote
+        val clippedEnd = parsed.endOffset.coerceAtMost(cutoff.endExclusiveOffset)
+        return parsed.copy(
+            endOffset = clippedEnd,
+            quote = clippedQuote,
+            suffixContext = "",
+        ).toJson()
+    }
+
     private fun toSafeOccurrence(
         m: XRayMention,
         cutoff: XRayCutoff,
@@ -1062,9 +1234,11 @@ object SafeXRayEngine {
         blockTextsByKey: Map<Pair<Int, Int>, String>,
         isAmbiguous: Boolean,
     ): SafeXRayOccurrence {
+        val isCutoffBlock = cutoff.precision == CutoffPrecision.EXACT_OFFSET &&
+            m.spineIndex == cutoff.spineIndex && m.blockIndex == cutoff.blockIndex
         val rawBlock = blockTextsByKey[m.spineIndex to m.blockIndex]
-        val safeExcerpt = if (rawBlock != null) {
-            XRayTextScanner.clippedExcerptAtCutoff(
+        val safeExcerpt = when {
+            rawBlock != null -> XRayTextScanner.clippedExcerptAtCutoff(
                 blockText = rawBlock,
                 matchStart = m.startOffset,
                 matchEnd = m.endOffset,
@@ -1072,12 +1246,14 @@ object SafeXRayEngine {
                 spineIndex = m.spineIndex,
                 blockIndex = m.blockIndex,
             )
-        } else {
-            m.excerpt
+            // Never fall back to full-block cached excerpt inside the cutoff block:
+            // use ONLY the verified matched surfaceText (guaranteed <= endExclusiveOffset)!
+            isCutoffBlock -> m.surfaceText
+            else -> m.excerpt
         }
         return SafeXRayOccurrence(
             location = m.location,
-            locatorJson = m.locatorJson,
+            locatorJson = sanitizeLocatorJsonAtCutoff(m.locatorJson, cutoff, m.spineIndex, m.blockIndex),
             citationLabel = formatCitation(m.location, isUkrainian),
             excerpt = safeExcerpt,
             matchedSurface = m.surfaceText,
@@ -1090,6 +1266,8 @@ object SafeXRayEngine {
         cutoff: XRayCutoff,
         blockTextsByKey: Map<Pair<Int, Int>, String>,
     ): String {
+        val isCutoffBlock = cutoff.precision == CutoffPrecision.EXACT_OFFSET &&
+            fact.location.spineIndex == cutoff.spineIndex && fact.location.blockIndex == cutoff.blockIndex
         val rawBlock = blockTextsByKey[fact.location.spineIndex to fact.location.blockIndex]
         if (rawBlock != null && fact.location.endOffset > fact.location.startOffset) {
             return XRayTextScanner.clippedExcerptAtCutoff(
@@ -1101,6 +1279,7 @@ object SafeXRayEngine {
                 blockIndex = fact.location.blockIndex,
             )
         }
+        if (isCutoffBlock) return ""
         return fact.excerpt
     }
 
