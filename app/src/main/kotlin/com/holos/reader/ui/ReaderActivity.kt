@@ -4317,42 +4317,63 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (b == null || block.text.isBlank()) {
                         startPlaybackAt(position)
                     } else {
-                        val opts = arrayOf(
-                            tr("Слухати з цього абзацу", "Play from here"),
-                            tr("Словник / Переклад", "Dictionary / Translate"),
-                            tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
-                            tr("Виділити / додати нотатку", "Highlight / add note"),
+                        UiTheme.showIconMenuDialog(
+                            activity = this@ReaderActivity,
+                            p = UiTheme.readerPalette(prefs),
+                            title = tr("Дії з абзацом", "Paragraph actions"),
+                            items = listOf(
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_play,
+                                    title = tr("Слухати з цього абзацу", "Play from here"),
+                                    subtitle = tr("Запустити озвучення з обраного абзацу", "Start narration at this paragraph"),
+                                ) {
+                                    startPlaybackAt(position)
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_translate,
+                                    title = tr("Словник / Переклад", "Dictionary / Translate"),
+                                    subtitle = tr("Значення або переклад слова", "Look up a word or translate"),
+                                ) {
+                                    openDictionaryForBlock(block, initialWord = "")
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_book,
+                                    title = tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
+                                    subtitle = tr("Персонажі й терміни до цього розділу", "Characters and terms up to this chapter"),
+                                ) {
+                                    openGlossaryDialog(
+                                        initialQuery = com.holos.reader.dictionary.UkrainianMorphology.extractWords(block.text, 1).firstOrNull()?.raw.orEmpty(),
+                                    )
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_highlight_note,
+                                    title = tr("Виділити / додати нотатку", "Highlight / add note"),
+                                    subtitle = tr("Зберегти цитату або власну примітку", "Save a highlight or personal note"),
+                                ) {
+                                    val quote = block.text.take(200)
+                                    AnnotationsDialog.showEditor(
+                                        activity = this@ReaderActivity,
+                                        prefs = prefs,
+                                        quote = quote,
+                                        onSave = { hex, note ->
+                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+                                            val loc = PublicationLocatorResolver.capture(
+                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
+                                            )
+                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                                            db.addAnnotation(BookAnnotation(
+                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
+                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
+                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
+                                            ))
+                                            refreshChapterAnnotations()
+                                            blocksAdapter.notifyDataSetChanged()
+                                        },
+                                    )
+                                },
+                            ),
+                            cancelLabel = tr("Скасувати", "Cancel"),
                         )
-                        AlertDialog.Builder(this@ReaderActivity)
-                            .setItems(opts) { _, which ->
-                                when (which) {
-                                    0 -> startPlaybackAt(position)
-                                    1 -> openDictionaryForBlock(block, initialWord = "")
-                                    2 -> openGlossaryDialog(initialQuery = com.holos.reader.dictionary.UkrainianMorphology.extractWords(block.text, 1).firstOrNull()?.raw.orEmpty())
-                                    else -> {
-                                        val quote = block.text.take(200)
-                                        AnnotationsDialog.showEditor(
-                                            activity = this@ReaderActivity,
-                                            prefs = prefs,
-                                            quote = quote,
-                                            onSave = { hex, note ->
-                                                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-                                                val loc = PublicationLocatorResolver.capture(
-                                                    b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
-                                                )
-                                                val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                                db.addAnnotation(BookAnnotation(
-                                                    bookId = b.id, kind = kind, colorHex = hex, noteText = note,
-                                                    quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
-                                                    startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                                ))
-                                                refreshChapterAnnotations()
-                                                blocksAdapter.notifyDataSetChanged()
-                                            },
-                                        )
-                                    }
-                                }
-                            }.show()
                     }
                     true
                 }
