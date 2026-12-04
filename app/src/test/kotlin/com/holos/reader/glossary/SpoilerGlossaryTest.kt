@@ -123,4 +123,64 @@ class SpoilerGlossaryTest {
         assertTrue(parsed[0].description.contains("хроніки"))
         assertEquals("Тінь", parsed[1].term)
     }
+
+    @Test
+    fun searchBySharedAliasAtEarlyPositionMustNotLeakFuturePersonOrFutureOnlyAlias() {
+        val earlyPerson = GlossaryEntry(
+            id = 101L,
+            bookId = "book-leak",
+            editionKey = "ed-1",
+            canonicalName = "Марта",
+            disambiguator = "годинникарка",
+            category = GlossaryCategory.CHARACTER,
+            aliases = listOf("Тінь"),
+            firstLocation = BookLocation(0, 0),
+        )
+        val futurePerson = GlossaryEntry(
+            id = 102L,
+            bookId = "book-leak",
+            editionKey = "ed-1",
+            canonicalName = "Роман",
+            disambiguator = "зрадник фіналу",
+            category = GlossaryCategory.CHARACTER,
+            aliases = listOf("Тінь", "МайбутнійПсевдонім"),
+            firstLocation = BookLocation(4, 2),
+        )
+        val facts = mapOf(
+            101L to listOf(
+                GlossaryFact(1001L, 101L, "book-leak", "ed-1", "Марта лагодила годинник.", location = BookLocation(0, 0)),
+            ),
+            102L to listOf(
+                GlossaryFact(1002L, 102L, "book-leak", "ed-1", "Роман з'являється лише у 5 розділі.", location = BookLocation(4, 2)),
+            ),
+        )
+
+        val earlyCutoff = BookLocation(0, 3)
+
+        // Searching shared alias early must return ONLY the already-introduced person
+        val sharedMatches = GlossarySpoilerFilter.matchSelection(
+            entries = listOf(earlyPerson, futurePerson),
+            factsByEntryId = facts,
+            selectedText = "Тінь",
+            currentLocation = earlyCutoff,
+        )
+        assertEquals("Future person leaked into shared-alias search", 1, sharedMatches.size)
+        assertEquals(101L, sharedMatches.single().entry.id)
+
+        // Searching a future-only alias must match the exact empty result of an ordinary unknown query
+        val futureOnlyMatches = GlossarySpoilerFilter.matchSelection(
+            entries = listOf(earlyPerson, futurePerson),
+            factsByEntryId = facts,
+            selectedText = "МайбутнійПсевдонім",
+            currentLocation = earlyCutoff,
+        )
+        val unknownMatches = GlossarySpoilerFilter.matchSelection(
+            entries = listOf(earlyPerson, futurePerson),
+            factsByEntryId = facts,
+            selectedText = "НеіснуючеІм'я",
+            currentLocation = earlyCutoff,
+        )
+        assertEquals("Future-only alias leaked differently from unknown query", unknownMatches.size, futureOnlyMatches.size)
+        assertTrue(futureOnlyMatches.isEmpty())
+    }
 }
