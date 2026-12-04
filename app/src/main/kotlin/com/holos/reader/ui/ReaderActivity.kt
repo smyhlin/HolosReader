@@ -2423,13 +2423,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         )
         currentTypographyNotice = notice
         if (!::typographyNoticeTv.isInitialized) return
-        if (notice == null || typographyNoticeDismissedForBook) {
+        // Keep routine publisher CSS simplifications (e.g. display: flex/grid) in diagnostics
+        // without cluttering the reading header; only show an inline banner for vertical fallback.
+        val bannerText = if (notice != null && notice.hasVerticalFallback && !typographyNoticeDismissedForBook) {
+            val modeLabel = if (currentChapterWritingMode == com.holos.reader.epub.WritingModeHint.VERTICAL_LR) {
+                "vertical-lr"
+            } else {
+                "vertical-rl"
+            }
+            if (en) {
+                "Vertical writing ($modeLabel) shown in horizontal reflow"
+            } else {
+                "Вертикальне письмо ($modeLabel) показано в горизонтальному режимі"
+            }
+        } else {
+            null
+        }
+        if (bannerText == null) {
             typographyNoticeTv.visibility = View.GONE
             typographyNoticeTv.text = ""
         } else {
-            typographyNoticeTv.text = notice.summary
+            typographyNoticeTv.text = bannerText
             val dismissHint = if (en) "Tap to dismiss" else "Торкніться, щоб сховати"
-            typographyNoticeTv.contentDescription = "${notice.summary}. $dismissHint"
+            typographyNoticeTv.contentDescription = "$bannerText. $dismissHint"
             typographyNoticeTv.visibility = View.VISIBLE
         }
     }
@@ -5006,20 +5022,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    private fun resolveDialogueTextColor(savedColor: Int, p: UiPalette): Int {
-        if (savedColor == 0) return 0
-        val r = (savedColor shr 16) and 0xFF
-        val g = (savedColor shr 8) and 0xFF
-        val b = savedColor and 0xFF
-        return if (p.isDark) {
-            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        } else {
-            val dr = (r * 0.62f).toInt().coerceIn(0, 255)
-            val dg = (g * 0.62f).toInt().coerceIn(0, 255)
-            val db = (b * 0.62f).toInt().coerceIn(0, 255)
-            (0xFF shl 24) or (dr shl 16) or (dg shl 8) or db
-        }
-    }
+    private fun resolveDialogueTextColor(savedColor: Int, p: UiPalette): Int =
+        ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(savedColor, p.canvasBg, p.isDark)
 
     private class DialogueWeightSpan(private val weight: Int) : android.text.style.MetricAffectingSpan() {
         override fun updateDrawState(tp: android.text.TextPaint) {
@@ -5172,7 +5176,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (prefs.highlightDialogues && prefs.dialogueBackgroundEnabled && blk != null && blk.type == BlockType.PARAGRAPH) {
             val detected = UkrainianDialogueSpanDetector.detectSpokenSpans(blk.text)
             if (detected.isNotEmpty()) {
-                val baseRgb = (if (prefs.dialogueBackgroundColor != 0) prefs.dialogueBackgroundColor else p.accentBlue) and 0x00FFFFFF
+                val rawBg = if (prefs.dialogueBackgroundColor != 0) prefs.dialogueBackgroundColor else p.accentBlue
+                val baseRgb = ReaderCustomPalettePolicy.resolveDialogueHighlightBaseRgb(rawBg, p.isDark)
                 val alpha = if (p.isDark) 0x24 else 0x1D
                 val fill = (alpha shl 24) or baseRgb
                 for (sp in detected) {
