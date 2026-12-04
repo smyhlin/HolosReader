@@ -487,6 +487,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
     private val scrubberPreview = BookScrubberPreview()
     private var scrubberChapter: Pair<Int, List<ReaderBlock>>? = null
+    private val scrubberChapterTitles = HashMap<Int, String>()
     private var scrubberPreviewLoading = false
     private var scrubberOriginTop = 0
     private val drawScrubberPreview = Runnable { renderScrubberPreview() }
@@ -5685,9 +5686,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun resolveScrubberChapterTitle(targetChapter: Int): String {
+        if (targetChapter == chapterIndex) return chapterTitle
+        scrubberChapterTitles[targetChapter]?.let { return it }
+        val b = book ?: return chapterTitle
+        val clamped = targetChapter.coerceIn(0, (b.chapterCount - 1).coerceAtLeast(0))
+        val rawTitle = db.getChapterTitle(b.id, clamped)
+        val label = chapterTitleLabel(rawTitle, clamped, b.chapterCount)
+        scrubberChapterTitles[clamped] = label
+        return label
+    }
+
     private fun requestScrubberPreview(page: Int) {
         val drag = scrubberPreview.active ?: return
-        drag.target = bookScrubberTarget(page, totalBookPages, chapterStartPages)
+        val target = bookScrubberTarget(page, totalBookPages, chapterStartPages)
+        drag.target = target
+        if (target != null && ::subtleHeaderTv.isInitialized) {
+            subtleHeaderTv.text = resolveScrubberChapterTitle(target.chapter)
+        }
         scheduleScrubberPreview()
     }
 
@@ -5767,11 +5783,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val origin = scrubberPreview.finish() ?: return null
         readerUiHandler.removeCallbacks(drawScrubberPreview)
         scrubberChapter = null
+        scrubberChapterTitles.clear()
         scrubberPreviewList.visibility = View.GONE
         scrubberPreviewStatus.visibility = View.GONE
         scrubberPreviewAdapter.previewBlocks = emptyList()
         scrubberPreviewAdapter.notifyDataSetChanged()
         if (::bookScrubberView.isInitialized) bookScrubberView.abortDrag()
+        if (restoreViewport && ::subtleHeaderTv.isInitialized) {
+            subtleHeaderTv.text = chapterTitle
+        }
         if (restoreViewport && origin.first == chapterIndex && origin.second in currentBlocks.indices) {
             suppressViewportScroll = true
             blocksListView.setSelectionFromTop(origin.second, scrubberOriginTop)
