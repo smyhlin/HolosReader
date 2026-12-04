@@ -985,7 +985,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             setPadding(d(16), d(8), d(18), d(10))
             setOnClickListener {
                 prefs.footerTapHidden = !prefs.footerTapHidden
-                alpha = if (prefs.footerTapHidden) 0f else 1f
+                applyFooterPresentationMode()
             }
         }
         footerRow = LinearLayout(this).apply {
@@ -1077,7 +1077,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             reduceMotionProvider = { prefs.shouldReduceMotion(this@ReaderActivity) }
             bottomInsetProvider = {
                 val progressHeight = if (chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
-                (bottomDock.height - footerRow.height - progressHeight).coerceAtLeast(0).toFloat()
+                val dockedFooterHeight = if (footerRow.parent === readerCanvas && footerRow.visibility == View.VISIBLE) footerRow.height else 0
+                (bottomDock.height - dockedFooterHeight - progressHeight).coerceAtLeast(0).toFloat()
             }
             onPreviousChapter = {
                 edgeChapter(-1)?.let { prevIdx ->
@@ -1560,9 +1561,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             warmTintView.visibility = if (prefs.warmNightTint && !prefs.eInkModeEnabled) View.VISIBLE else View.GONE
         }
         subtleHeaderTv.visibility = if (prefs.showHeader) View.VISIBLE else View.GONE
-        footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
-        footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
-        updateFullscreenStatusOverlay()
+        updateFullscreenStatusOverlay(p)
         chapterProgressBar.visibility = if (prefs.showProgressBar) View.VISIBLE else View.GONE
         syncReadingRulerState(p)
         chapterProgressBar.progressTintList = android.content.res.ColorStateList.valueOf(p.accentBlue)
@@ -5069,7 +5068,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val topInset = d(4).toFloat()
         val bottomInset = if (::bottomDock.isInitialized && bottomDock.visibility == View.VISIBLE) {
             val progressH = if (::chapterProgressBar.isInitialized && chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
-            val footerH = if (::footerRow.isInitialized) footerRow.height else 0
+            val footerH = if (::footerRow.isInitialized && footerRow.parent === readerCanvas && footerRow.visibility == View.VISIBLE) footerRow.height else 0
             (bottomDock.height - footerH - progressH).coerceAtLeast(0).toFloat()
         } else {
             d(4).toFloat()
@@ -5293,7 +5292,67 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    private fun updateFullscreenStatusOverlay() {
+    private fun isScrollFooterBlobMode(): Boolean =
+        !prefs.readerLayoutModeEnum.isPaginated &&
+            !(::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive)
+
+    private fun applyFooterPresentationMode(p: UiPalette = UiTheme.readerPalette(prefs)) {
+        if (!::footerRow.isInitialized || !::chapterPullAreaView.isInitialized || !::readerCanvas.isInitialized) return
+        val scrollBlob = isScrollFooterBlobMode()
+        val overlayVisible = ::fullscreenStatusTv.isInitialized && fullscreenStatusTv.visibility == View.VISIBLE
+        val counterVisible = prefs.showFooter && !prefs.footerTapHidden
+
+        if (scrollBlob) {
+            if (footerRow.parent !== chapterPullAreaView) {
+                (footerRow.parent as? ViewGroup)?.removeView(footerRow)
+                val lp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                    marginEnd = d(10)
+                    bottomMargin = d(8)
+                }
+                val insertIdx = if (::scrubberPreviewList.isInitialized) {
+                    chapterPullAreaView.indexOfChild(scrubberPreviewList).takeIf { it >= 0 }
+                        ?: chapterPullAreaView.childCount
+                } else {
+                    chapterPullAreaView.childCount
+                }
+                chapterPullAreaView.addView(footerRow, insertIdx, lp)
+            }
+            fullscreenStatusTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            fullscreenStatusTv.setPadding(d(6), d(3), d(6), d(3))
+            footerCounterTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            footerCounterTv.setPadding(d(6), d(3), d(6), d(3))
+            footerRow.setPadding(d(4), d(2), d(4), d(2))
+            if (counterVisible || overlayVisible) {
+                val blobBg = ReaderCustomPalettePolicy.withAlpha(p.canvasBg, if (p.isDark) 0xCC else 0xD8)
+                footerRow.background = UiTheme.rounded(blobBg, d(10).toFloat())
+            } else {
+                footerRow.background = null
+            }
+        } else {
+            if (footerRow.parent !== readerCanvas) {
+                (footerRow.parent as? ViewGroup)?.removeView(footerRow)
+                val progressIdx = if (::chapterProgressBar.isInitialized) {
+                    readerCanvas.indexOfChild(chapterProgressBar).takeIf { it >= 0 }
+                        ?: readerCanvas.childCount
+                } else {
+                    readerCanvas.childCount
+                }
+                readerCanvas.addView(footerRow, progressIdx, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            fullscreenStatusTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            fullscreenStatusTv.setPadding(d(18), d(8), d(10), d(10))
+            footerCounterTv.layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            footerCounterTv.setPadding(d(16), d(8), d(18), d(10))
+            footerRow.setPadding(0, 0, 0, 0)
+            footerRow.background = null
+        }
+
+        footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
+        footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
+        footerRow.visibility = if (prefs.showFooter || overlayVisible) View.VISIBLE else View.GONE
+    }
+
+    private fun updateFullscreenStatusOverlay(p: UiPalette = UiTheme.readerPalette(prefs)) {
         if (!::fullscreenStatusTv.isInitialized || !::footerRow.isInitialized) return
         val showOverlay = FullscreenStatusOverlayPolicy.shouldShow(
             fullscreenMode = prefs.fullscreenMode,
@@ -5318,7 +5377,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else {
             fullscreenStatusTv.visibility = View.GONE
         }
-        footerRow.visibility = if (prefs.showFooter || showOverlay) View.VISIBLE else View.GONE
+        applyFooterPresentationMode(p)
     }
 
     private fun cancelDelayedChapterPlayback() {
