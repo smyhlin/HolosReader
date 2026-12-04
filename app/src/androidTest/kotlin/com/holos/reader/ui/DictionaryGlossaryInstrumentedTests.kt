@@ -17,12 +17,20 @@ import com.holos.reader.dictionary.ServerDictionaryCache
 import com.holos.reader.dictionary.ServerLookupOutcome
 import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.epub.BookDatabase
+import android.database.sqlite.SQLiteDatabase
 import com.holos.reader.glossary.BookLocation
+import com.holos.reader.glossary.GlossaryAliasEvidence
 import com.holos.reader.glossary.GlossaryCategory
 import com.holos.reader.glossary.GlossaryEntry
 import com.holos.reader.glossary.GlossaryFact
+import com.holos.reader.glossary.GlossaryMetadataClaimKind
+import com.holos.reader.glossary.GlossaryMetadataEvidence
 import com.holos.reader.glossary.GlossarySpoilerFilter
 import com.holos.reader.glossary.GlossaryStore
+import com.holos.reader.glossary.SafeXRayEngine
+import com.holos.reader.glossary.XRayBlockText
+import com.holos.reader.glossary.XRayCutoff
+import com.holos.reader.glossary.XRayScope
 import com.holos.reader.tts.ReaderPreferences
 import java.io.File
 import java.io.FileOutputStream
@@ -136,66 +144,66 @@ object DictionaryGlossaryInstrumentedTests {
             val edKeyB = GlossaryStore.editionKeyFor(bookB.id, bookB.contentSha256)
             check(edKeyA != edKeyB) { "Expected distinct per-edition keys for two editions" }
 
-            // Two characters sharing the same canonical name and alias "Тінь" in Edition A
-            val id1 = db.addGlossaryEntry(
-                GlossaryEntry(
+            // Two characters sharing the same canonical name and alias "Тінь" in Edition A,
+            // with evidence-anchored disambiguators and alias links established in Ch. 1.
+            val id1 = db.addGlossaryEntryAtomic(
+                entry = GlossaryEntry(
                     bookId = bookA.id,
                     editionKey = edKeyA,
                     canonicalName = "Олександр",
                     disambiguator = "старший",
                     category = GlossaryCategory.CHARACTER,
                     aliases = listOf("Тінь"),
-                    firstLocation = BookLocation(0, 0),
-                )
+                    firstLocation = BookLocation(0, 0, 0, 10),
+                ),
+                initialFact = GlossaryFact(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, factText = "Літописець вежі.", location = BookLocation(0, 0, 0, 10)),
+                aliasEvidences = listOf(GlossaryAliasEvidence(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, aliasText = "Тінь", evidenceLocation = BookLocation(0, 0, 0, 10))),
+                metadataEvidences = listOf(GlossaryMetadataEvidence(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, claimKind = GlossaryMetadataClaimKind.DISAMBIGUATOR, claimValue = "старший", evidenceLocation = BookLocation(0, 0, 0, 10))),
             )
-            val id2 = db.addGlossaryEntry(
-                GlossaryEntry(
+            val id2 = db.addGlossaryEntryAtomic(
+                entry = GlossaryEntry(
                     bookId = bookA.id,
                     editionKey = edKeyA,
                     canonicalName = "Олександр",
                     disambiguator = "шпигун",
                     category = GlossaryCategory.CHARACTER,
                     aliases = listOf("Тінь"),
-                    firstLocation = BookLocation(0, 1),
-                )
+                    firstLocation = BookLocation(0, 1, 0, 10),
+                ),
+                initialFact = GlossaryFact(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, factText = "Прибув до брами.", location = BookLocation(0, 1, 0, 10)),
+                aliasEvidences = listOf(GlossaryAliasEvidence(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, aliasText = "Тінь", evidenceLocation = BookLocation(0, 1, 0, 10))),
+                metadataEvidences = listOf(GlossaryMetadataEvidence(entryId = 0L, bookId = bookA.id, editionKey = edKeyA, claimKind = GlossaryMetadataClaimKind.DISAMBIGUATOR, claimValue = "шпигун", evidenceLocation = BookLocation(0, 1, 0, 10))),
             )
-            db.addGlossaryFact(GlossaryFact(entryId = id1, bookId = bookA.id, editionKey = edKeyA, factText = "Літописець вежі.", location = BookLocation(0, 0)))
-            db.addGlossaryFact(GlossaryFact(entryId = id2, bookId = bookA.id, editionKey = edKeyA, factText = "Прибув до брами.", location = BookLocation(0, 1)))
-            db.addGlossaryFact(GlossaryFact(entryId = id2, bookId = bookA.id, editionKey = edKeyA, factText = "СПОЙЛЕР: зрадив фортецю у розділі 3.", location = BookLocation(2, 1)))
+            db.addGlossaryFact(GlossaryFact(entryId = id2, bookId = bookA.id, editionKey = edKeyA, factText = "СПОЙЛЕР: зрадив фортецю у розділі 3.", location = BookLocation(2, 1, 0, 20)))
 
             // Edition B must remain isolated (zero leaked entries from Edition A)
             check(db.listGlossaryEntries(bookB.id, edKeyB).isEmpty()) {
                 "Edition B leaked glossary entries from Edition A"
             }
 
-            // Open ReaderActivity at Chapter 0 (index 0) and search inflected alias "Тінню"
-            db.updateProgress(bookA.id, 0, 1, addSeconds = 0, reachedEnd = false)
+            // Open ReaderActivity at Chapter 1 (index 1, after both Ch. 1 entries) and search inflected alias "Тінню"
+            db.updateProgress(bookA.id, 1, 0, addSeconds = 0, reachedEnd = false)
             val intent = Intent(ctx, ReaderActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 putExtra(ReaderActivity.EXTRA_BOOK_ID, bookA.id)
             }
             val activity = inst.startActivitySync(intent) as ReaderActivity
             try {
-                waitUntil(10_000L) { activity.isChapterCommittedForTest(0) }
+                waitUntil(10_000L) { activity.isChapterCommittedForTest(1) }
                 val glossaryDialog = onUi(inst) { activity.openGlossaryForTest(query = "Тінню") }
                     ?: error("Glossary dialog did not open")
 
-                val revealBtn = onUi(inst) { findViewByTag(glossaryDialog, "glossary_reveal_$id2") }
-                check(revealBtn != null) { "Expected spoiler reveal button for future Ch. 3 fact at Ch. 1 position" }
+                waitUntil(5_000L) {
+                    onUi(inst) { findViewByTag(glossaryDialog, "glossary_card_entry:$id2") != null }
+                }
 
-                // Verify spoiler text is NOT shown before reveal, and IS shown after tapping reveal
+                // Verify both disambiguated characters appear and future spoiler is NOT shown in default list
                 val textBefore = onUi(inst) { collectAllText(glossaryDialog) }
                 check("старший" in textBefore && "шпигун" in textBefore) {
                     "Expected both disambiguated characters for alias 'Тінь': $textBefore"
                 }
                 check("СПОЙЛЕР" !in textBefore) {
                     "Future spoiler leaked before explicit reveal: $textBefore"
-                }
-
-                onUi(inst) { revealBtn.performClick() }
-                val textAfterReveal = onUi(inst) { collectAllText(glossaryDialog) }
-                check("СПОЙЛЕР" in textAfterReveal) {
-                    "Expected spoiler fact after explicit reveal: $textAfterReveal"
                 }
                 onUi(inst) { glossaryDialog.dismiss() }
 
@@ -216,6 +224,127 @@ object DictionaryGlossaryInstrumentedTests {
             db.deleteBooks(listOf(bookA.id, bookB.id))
             epubA.delete()
             epubB.delete()
+        }
+    }
+
+    fun spoilerlessXRayMigrationIdempotencyAndOfflineCheck(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val tmpDbFile = File(ctx.cacheDir, "xray_v15_upgrade_test.db").apply { delete() }
+        try {
+            // 1. Create a populated v15 schema database (only glossary_entries & glossary_facts)
+            SQLiteDatabase.openOrCreateDatabase(tmpDbFile, null).use { v15 ->
+                v15.version = 15
+                v15.execSQL(
+                    """
+                    CREATE TABLE glossary_entries (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        book_id TEXT NOT NULL,
+                        edition_key TEXT NOT NULL,
+                        canonical_name TEXT NOT NULL,
+                        disambiguator TEXT NOT NULL DEFAULT '',
+                        category TEXT NOT NULL DEFAULT 'CHARACTER',
+                        aliases_json TEXT NOT NULL DEFAULT '[]',
+                        first_spine_index INTEGER NOT NULL DEFAULT 0,
+                        first_block_index INTEGER NOT NULL DEFAULT 0,
+                        first_start_offset INTEGER NOT NULL DEFAULT 0,
+                        first_end_offset INTEGER NOT NULL DEFAULT 0,
+                        first_locator_json TEXT,
+                        source_kind TEXT NOT NULL DEFAULT 'MANUAL',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                v15.execSQL(
+                    """
+                    CREATE TABLE glossary_facts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        entry_id INTEGER NOT NULL,
+                        book_id TEXT NOT NULL,
+                        edition_key TEXT NOT NULL,
+                        fact_text TEXT NOT NULL,
+                        excerpt TEXT NOT NULL DEFAULT '',
+                        spine_index INTEGER NOT NULL DEFAULT 0,
+                        block_index INTEGER NOT NULL DEFAULT 0,
+                        start_offset INTEGER NOT NULL DEFAULT 0,
+                        end_offset INTEGER NOT NULL DEFAULT 0,
+                        locator_json TEXT,
+                        created_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                v15.execSQL(
+                    """
+                    INSERT INTO glossary_entries
+                    (id, book_id, edition_key, canonical_name, disambiguator, category, aliases_json, first_spine_index, first_block_index, created_at, updated_at)
+                    VALUES (42, 'b1', 'ed1', 'Марта', 'таємний агент', 'CHARACTER', '["Сова"]', 0, 0, 1000, 1000)
+                    """
+                )
+                v15.execSQL(
+                    """
+                    INSERT INTO glossary_facts
+                    (id, entry_id, book_id, edition_key, fact_text, spine_index, block_index, created_at)
+                    VALUES (99, 42, 'b1', 'ed1', 'Лагодила годинник.', 0, 0, 1000)
+                    """
+                )
+
+                // 2. Apply v16 additive migration in place
+                GlossaryStore.createTables(v15)
+                v15.version = 16
+
+                // 3. Verify pre-existing entry & fact survived with exact IDs and conservative legacy projection
+                val entries = GlossaryStore.listEntriesForEdition(v15, "b1", "ed1")
+                val facts = GlossaryStore.listFactsForEdition(v15, "b1", "ed1")
+                check(entries.size == 1 && entries[0].id == 42L) { "Legacy entry lost across v15->v16 migration" }
+                check(facts[42L]?.single()?.id == 99L) { "Legacy fact lost across v15->v16 migration" }
+
+                val safe = SafeXRayEngine.project(
+                    entries = entries,
+                    factsByEntryId = facts,
+                    aliasEvidenceByEntryId = GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1"),
+                    metadataEvidenceByEntryId = GlossaryStore.listMetadataEvidenceForEdition(v15, "b1", "ed1"),
+                    mentions = emptyList(),
+                    cutoff = XRayCutoff.blockStart(1, 0),
+                    scope = XRayScope.BOOK_SO_FAR,
+                    query = "",
+                    isUkrainian = true,
+                )
+                check(safe.cards.size == 1) { "Expected migrated entry in safe projection" }
+                check(safe.cards[0].safeDisambiguator.isEmpty()) { "Legacy unanchored disambiguator leaked!" }
+                check(safe.cards[0].establishedAliases.isEmpty()) { "Legacy unanchored alias leaked!" }
+
+                // 4. Verify idempotent alias linking & unlinking
+                val ev = GlossaryAliasEvidence(
+                    entryId = 42L,
+                    bookId = "b1",
+                    editionKey = "ed1",
+                    aliasText = "Сова",
+                    evidenceLocation = BookLocation(2, 0, 20, 45),
+                )
+                GlossaryStore.linkAliasEvidence(v15, ev)
+                GlossaryStore.linkAliasEvidence(v15, ev) // duplicate repeat must not double count!
+                val links = GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1")[42L].orEmpty()
+                check(links.size == 1) { "Duplicate alias link doubled count: ${links.size}" }
+                GlossaryStore.deleteAliasEvidence(v15, links[0].id)
+                check(GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1")[42L].isNullOrEmpty()) {
+                    "Unlinking alias did not remove row"
+                }
+
+                // 5. Verify canceled + retried chapter indexing has zero duplicate mentions
+                val chBlocks = listOf(XRayBlockText(0, 0, "Марта лагодила годинник біля мосту."))
+                val canceledOk = GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks, isCancelled = { true })
+                check(!canceledOk) { "Canceled chapter indexing should return false" }
+                check(!GlossaryStore.isChapterIndexed(v15, "b1", "ed1", 4, 0)) { "Canceled chapter marked indexed" }
+
+                val indexedOk = GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks)
+                check(indexedOk) { "Retry after cancellation should succeed" }
+                val count1 = GlossaryStore.listMentionsUpToSpine(v15, "b1", "ed1", 4, 0).size
+                GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks)
+                val count2 = GlossaryStore.listMentionsUpToSpine(v15, "b1", "ed1", 4, 0).size
+                check(count1 == count2 && count1 > 0) { "Re-indexing chapter duplicated mentions ($count1 vs $count2)" }
+            }
+        } finally {
+            tmpDbFile.delete()
         }
     }
 

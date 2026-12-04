@@ -178,16 +178,18 @@ object GlossarySpoilerFilter {
 
         val matches = ArrayList<SpoilerFilteredEntry>()
         for (entry in entries) {
+            val filtered = filterEntry(
+                entry = entry,
+                facts = factsByEntryId[entry.id].orEmpty(),
+                currentLocation = currentLocation,
+                revealedEntryIds = revealedEntryIds,
+            )
+            // Gate future-only entries BEFORE alias matching so a future person or future-only
+            // alias can never leak into search results.
+            if (filtered.isFutureIntroduction && filtered.visibleFacts.isEmpty()) continue
             val matchedTerm = findMatchedTerm(entry, normQuery, queryCandidates)
             if (matchedTerm != null) {
-                val filtered = filterEntry(
-                    entry = entry,
-                    facts = factsByEntryId[entry.id].orEmpty(),
-                    currentLocation = currentLocation,
-                    revealedEntryIds = revealedEntryIds,
-                    matchedAlias = matchedTerm,
-                )
-                matches.add(filtered)
+                matches.add(filtered.copy(matchedAlias = matchedTerm))
             }
         }
         return matches
@@ -292,6 +294,99 @@ object GlossaryStore {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_entries_edition ON glossary_entries(book_id, edition_key)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_facts_entry ON glossary_facts(entry_id, spine_index, block_index)")
+
+        // v16 additive tables: evidence-anchored aliases, metadata claims, and derived X-Ray mention cache
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS glossary_alias_evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id INTEGER NOT NULL,
+                book_id TEXT NOT NULL,
+                edition_key TEXT NOT NULL,
+                alias_text TEXT NOT NULL,
+                normalized_alias TEXT NOT NULL,
+                evidence_spine_index INTEGER NOT NULL,
+                evidence_block_index INTEGER NOT NULL,
+                evidence_start_offset INTEGER NOT NULL DEFAULT 0,
+                evidence_end_offset INTEGER NOT NULL DEFAULT 0,
+                evidence_locator_json TEXT,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL DEFAULT 'MANUAL',
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(entry_id) REFERENCES glossary_entries(id) ON DELETE CASCADE
+            )
+            """
+        )
+        db.execSQL(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_alias_ev_dedup
+            ON glossary_alias_evidence(
+                entry_id, book_id, edition_key, normalized_alias,
+                evidence_spine_index, evidence_block_index, evidence_start_offset, evidence_end_offset
+            )
+            """
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_alias_ev_edition ON glossary_alias_evidence(book_id, edition_key, entry_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS glossary_metadata_evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id INTEGER NOT NULL,
+                book_id TEXT NOT NULL,
+                edition_key TEXT NOT NULL,
+                claim_kind TEXT NOT NULL,
+                claim_value TEXT NOT NULL,
+                evidence_spine_index INTEGER NOT NULL,
+                evidence_block_index INTEGER NOT NULL,
+                evidence_start_offset INTEGER NOT NULL DEFAULT 0,
+                evidence_end_offset INTEGER NOT NULL DEFAULT 0,
+                evidence_locator_json TEXT,
+                source_kind TEXT NOT NULL DEFAULT 'MANUAL',
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(entry_id) REFERENCES glossary_entries(id) ON DELETE CASCADE
+            )
+            """
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_glossary_meta_ev_edition ON glossary_metadata_evidence(book_id, edition_key, entry_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS xray_index_state (
+                book_id TEXT NOT NULL,
+                edition_key TEXT NOT NULL,
+                parser_version INTEGER NOT NULL,
+                index_version INTEGER NOT NULL,
+                spine_index INTEGER NOT NULL,
+                block_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(book_id, edition_key, spine_index)
+            )
+            """
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS xray_mentions_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                book_id TEXT NOT NULL,
+                edition_key TEXT NOT NULL,
+                parser_version INTEGER NOT NULL,
+                index_version INTEGER NOT NULL,
+                spine_index INTEGER NOT NULL,
+                block_index INTEGER NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                surface_text TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                lemma_key TEXT NOT NULL,
+                excerpt TEXT NOT NULL,
+                is_proper_candidate INTEGER NOT NULL DEFAULT 0,
+                locator_json TEXT
+            )
+            """
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_xray_mentions_ed_spine ON xray_mentions_cache(book_id, edition_key, spine_index, block_index, start_offset)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_xray_mentions_ed_norm ON xray_mentions_cache(book_id, edition_key, normalized_key)")
     }
 
     fun insertEntry(db: SQLiteDatabase, entry: GlossaryEntry): Long {
@@ -339,12 +434,312 @@ object GlossaryStore {
         return db.insert("glossary_facts", null, cv)
     }
 
+    fun insertEntryAtomic(
+        db: SQLiteDatabase,
+        entry: GlossaryEntry,
+        initialFact: GlossaryFact? = null,
+        aliasEvidences: List<GlossaryAliasEvidence> = emptyList(),
+        metadataEvidences: List<GlossaryMetadataEvidence> = emptyList(),
+    ): Long {
+        db.beginTransaction()
+        try {
+            val entryId = insertEntry(db, entry)
+            require(entryId > 0L) { "Failed to insert glossary entry" }
+            if (initialFact != null && initialFact.factText.isNotBlank()) {
+                insertFact(db, initialFact.copy(entryId = entryId))
+            }
+            for (ae in aliasEvidences) {
+                linkAliasEvidence(db, ae.copy(entryId = entryId))
+            }
+            for (me in metadataEvidences) {
+                insertMetadataEvidence(db, me.copy(entryId = entryId))
+            }
+            db.setTransactionSuccessful()
+            return entryId
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun linkAliasEvidence(db: SQLiteDatabase, evidence: GlossaryAliasEvidence): Long {
+        val trimmed = evidence.aliasText.trim()
+        val norm = XRayTextScanner.normalizePhrase(trimmed)
+        if (trimmed.isEmpty() || norm.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("entry_id", evidence.entryId)
+            put("book_id", evidence.bookId)
+            put("edition_key", evidence.editionKey)
+            put("alias_text", trimmed)
+            put("normalized_alias", norm)
+            put("evidence_spine_index", evidence.evidenceLocation.spineIndex)
+            put("evidence_block_index", evidence.evidenceLocation.blockIndex)
+            put("evidence_start_offset", evidence.evidenceLocation.startOffset)
+            put("evidence_end_offset", evidence.evidenceLocation.endOffset)
+            put("evidence_locator_json", evidence.evidenceLocatorJson)
+            put("evidence_excerpt", evidence.evidenceExcerpt.trim())
+            put("source_kind", evidence.sourceKind.code)
+            put("created_at", evidence.createdAtMs)
+        }
+        return db.insertWithOnConflict("glossary_alias_evidence", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    fun deleteAliasEvidence(db: SQLiteDatabase, evidenceId: Long): Int =
+        db.delete("glossary_alias_evidence", "id = ?", arrayOf(evidenceId.toString()))
+
+    fun listAliasEvidenceForEdition(
+        db: SQLiteDatabase,
+        bookId: String,
+        editionKey: String,
+    ): Map<Long, List<GlossaryAliasEvidence>> {
+        val out = LinkedHashMap<Long, MutableList<GlossaryAliasEvidence>>()
+        db.rawQuery(
+            """
+            SELECT id, entry_id, book_id, edition_key, alias_text, normalized_alias,
+                   evidence_spine_index, evidence_block_index, evidence_start_offset, evidence_end_offset,
+                   evidence_locator_json, evidence_excerpt, source_kind, created_at
+            FROM glossary_alias_evidence
+            WHERE book_id = ? AND edition_key = ?
+            ORDER BY evidence_spine_index ASC, evidence_block_index ASC, evidence_start_offset ASC, id ASC
+            """,
+            arrayOf(bookId, editionKey),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = GlossaryAliasEvidence(
+                    id = c.getLong(0),
+                    entryId = c.getLong(1),
+                    bookId = c.getString(2),
+                    editionKey = c.getString(3),
+                    aliasText = c.getString(4),
+                    normalizedAlias = c.getString(5),
+                    evidenceLocation = BookLocation(c.getInt(6), c.getInt(7), c.getInt(8), c.getInt(9)),
+                    evidenceLocatorJson = c.getString(10),
+                    evidenceExcerpt = c.getString(11),
+                    sourceKind = GlossarySourceKind.fromCode(c.getString(12)),
+                    createdAtMs = c.getLong(13),
+                )
+                out.getOrPut(item.entryId) { ArrayList() }.add(item)
+            }
+        }
+        return out
+    }
+
+    fun insertMetadataEvidence(db: SQLiteDatabase, evidence: GlossaryMetadataEvidence): Long {
+        val trimmed = evidence.claimValue.trim()
+        if (trimmed.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("entry_id", evidence.entryId)
+            put("book_id", evidence.bookId)
+            put("edition_key", evidence.editionKey)
+            put("claim_kind", evidence.claimKind.code)
+            put("claim_value", trimmed)
+            put("evidence_spine_index", evidence.evidenceLocation.spineIndex)
+            put("evidence_block_index", evidence.evidenceLocation.blockIndex)
+            put("evidence_start_offset", evidence.evidenceLocation.startOffset)
+            put("evidence_end_offset", evidence.evidenceLocation.endOffset)
+            put("evidence_locator_json", evidence.evidenceLocatorJson)
+            put("source_kind", evidence.sourceKind.code)
+            put("created_at", evidence.createdAtMs)
+        }
+        return db.insert("glossary_metadata_evidence", null, cv)
+    }
+
+    fun listMetadataEvidenceForEdition(
+        db: SQLiteDatabase,
+        bookId: String,
+        editionKey: String,
+    ): Map<Long, List<GlossaryMetadataEvidence>> {
+        val out = LinkedHashMap<Long, MutableList<GlossaryMetadataEvidence>>()
+        db.rawQuery(
+            """
+            SELECT id, entry_id, book_id, edition_key, claim_kind, claim_value,
+                   evidence_spine_index, evidence_block_index, evidence_start_offset, evidence_end_offset,
+                   evidence_locator_json, source_kind, created_at
+            FROM glossary_metadata_evidence
+            WHERE book_id = ? AND edition_key = ?
+            ORDER BY evidence_spine_index ASC, evidence_block_index ASC, evidence_start_offset ASC, id ASC
+            """,
+            arrayOf(bookId, editionKey),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = GlossaryMetadataEvidence(
+                    id = c.getLong(0),
+                    entryId = c.getLong(1),
+                    bookId = c.getString(2),
+                    editionKey = c.getString(3),
+                    claimKind = GlossaryMetadataClaimKind.fromCode(c.getString(4)),
+                    claimValue = c.getString(5),
+                    evidenceLocation = BookLocation(c.getInt(6), c.getInt(7), c.getInt(8), c.getInt(9)),
+                    evidenceLocatorJson = c.getString(10),
+                    sourceKind = GlossarySourceKind.fromCode(c.getString(11)),
+                    createdAtMs = c.getLong(12),
+                )
+                out.getOrPut(item.entryId) { ArrayList() }.add(item)
+            }
+        }
+        return out
+    }
+
+    fun isChapterIndexed(
+        db: SQLiteDatabase,
+        bookId: String,
+        editionKey: String,
+        parserVersion: Int,
+        spineIndex: Int,
+    ): Boolean {
+        db.rawQuery(
+            """
+            SELECT 1 FROM xray_index_state
+            WHERE book_id = ? AND edition_key = ? AND spine_index = ?
+              AND parser_version = ? AND index_version = ?
+            LIMIT 1
+            """,
+            arrayOf(bookId, editionKey, spineIndex.toString(), parserVersion.toString(), XRayTextScanner.INDEX_VERSION.toString()),
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    fun indexChapterMentions(
+        db: SQLiteDatabase,
+        bookId: String,
+        editionKey: String,
+        parserVersion: Int,
+        spineIndex: Int,
+        blocks: List<XRayBlockText>,
+        spineHref: String = "",
+        hrefOccurrence: Int = 0,
+        contentSha256: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        if (isCancelled()) return false
+        val scanned = ArrayList<XRayMention>(blocks.size * 6)
+        for (blk in blocks) {
+            if (isCancelled()) return false
+            scanned.addAll(XRayTextScanner.scanBlock(blk, bookId, contentSha256, spineHref, hrefOccurrence))
+        }
+        if (isCancelled()) return false
+
+        db.beginTransaction()
+        try {
+            if (isCancelled()) return false
+            db.delete(
+                "xray_mentions_cache",
+                "book_id = ? AND edition_key = ? AND spine_index = ?",
+                arrayOf(bookId, editionKey, spineIndex.toString()),
+            )
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO xray_mentions_cache (
+                    book_id, edition_key, parser_version, index_version,
+                    spine_index, block_index, start_offset, end_offset,
+                    surface_text, normalized_key, lemma_key, excerpt,
+                    is_proper_candidate, locator_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+            )
+            try {
+                for (m in scanned) {
+                    if (isCancelled()) return false
+                    stmt.clearBindings()
+                    stmt.bindString(1, bookId)
+                    stmt.bindString(2, editionKey)
+                    stmt.bindLong(3, parserVersion.toLong())
+                    stmt.bindLong(4, XRayTextScanner.INDEX_VERSION.toLong())
+                    stmt.bindLong(5, m.spineIndex.toLong())
+                    stmt.bindLong(6, m.blockIndex.toLong())
+                    stmt.bindLong(7, m.startOffset.toLong())
+                    stmt.bindLong(8, m.endOffset.toLong())
+                    stmt.bindString(9, m.surfaceText)
+                    stmt.bindString(10, m.normalizedKey)
+                    stmt.bindString(11, m.lemmaKey)
+                    stmt.bindString(12, m.excerpt)
+                    stmt.bindLong(13, if (m.isProperCandidate) 1L else 0L)
+                    if (m.locatorJson != null) stmt.bindString(14, m.locatorJson) else stmt.bindNull(14)
+                    stmt.executeInsert()
+                }
+            } finally {
+                stmt.close()
+            }
+            val stateCv = ContentValues().apply {
+                put("book_id", bookId)
+                put("edition_key", editionKey)
+                put("parser_version", parserVersion)
+                put("index_version", XRayTextScanner.INDEX_VERSION)
+                put("spine_index", spineIndex)
+                put("block_count", blocks.size)
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("xray_index_state", null, stateCv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun listMentionsUpToSpine(
+        db: SQLiteDatabase,
+        bookId: String,
+        editionKey: String,
+        parserVersion: Int,
+        maxSpineIndex: Int,
+    ): List<XRayMention> {
+        val out = ArrayList<XRayMention>()
+        db.rawQuery(
+            """
+            SELECT spine_index, block_index, start_offset, end_offset,
+                   surface_text, normalized_key, lemma_key, excerpt,
+                   is_proper_candidate, locator_json
+            FROM xray_mentions_cache
+            WHERE book_id = ? AND edition_key = ?
+              AND parser_version = ? AND index_version = ?
+              AND spine_index <= ?
+            ORDER BY spine_index ASC, block_index ASC, start_offset ASC
+            """,
+            arrayOf(bookId, editionKey, parserVersion.toString(), XRayTextScanner.INDEX_VERSION.toString(), maxSpineIndex.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    XRayMention(
+                        spineIndex = c.getInt(0),
+                        blockIndex = c.getInt(1),
+                        startOffset = c.getInt(2),
+                        endOffset = c.getInt(3),
+                        surfaceText = c.getString(4),
+                        normalizedKey = c.getString(5),
+                        lemmaKey = c.getString(6),
+                        excerpt = c.getString(7),
+                        isProperCandidate = c.getInt(8) != 0,
+                        locatorJson = c.getString(9),
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun invalidateDerivedIndex(db: SQLiteDatabase, bookId: String, editionKey: String? = null) {
+        if (editionKey != null) {
+            db.delete("xray_mentions_cache", "book_id = ? AND edition_key = ?", arrayOf(bookId, editionKey))
+            db.delete("xray_index_state", "book_id = ? AND edition_key = ?", arrayOf(bookId, editionKey))
+        } else {
+            db.delete("xray_mentions_cache", "book_id = ?", arrayOf(bookId))
+            db.delete("xray_index_state", "book_id = ?", arrayOf(bookId))
+        }
+    }
+
     fun deleteEntry(db: SQLiteDatabase, entryId: Long) {
+        db.delete("glossary_alias_evidence", "entry_id = ?", arrayOf(entryId.toString()))
+        db.delete("glossary_metadata_evidence", "entry_id = ?", arrayOf(entryId.toString()))
         db.delete("glossary_facts", "entry_id = ?", arrayOf(entryId.toString()))
         db.delete("glossary_entries", "id = ?", arrayOf(entryId.toString()))
     }
 
     fun clearForBook(db: SQLiteDatabase, bookId: String) {
+        db.delete("xray_mentions_cache", "book_id = ?", arrayOf(bookId))
+        db.delete("xray_index_state", "book_id = ?", arrayOf(bookId))
+        db.delete("glossary_alias_evidence", "book_id = ?", arrayOf(bookId))
+        db.delete("glossary_metadata_evidence", "book_id = ?", arrayOf(bookId))
         db.delete("glossary_facts", "book_id = ?", arrayOf(bookId))
         db.delete("glossary_entries", "book_id = ?", arrayOf(bookId))
     }

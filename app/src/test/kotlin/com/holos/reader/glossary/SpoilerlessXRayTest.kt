@@ -1,0 +1,371 @@
+package com.holos.reader.glossary
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SpoilerlessXRayTest {
+
+    private data class StoryEditionFixture(
+        val blocks: List<XRayBlockText>,
+        val entries: List<GlossaryEntry>,
+        val factsByEntry: Map<Long, List<GlossaryFact>>,
+        val aliasEvByEntry: Map<Long, List<GlossaryAliasEvidence>>,
+        val metaEvByEntry: Map<Long, List<GlossaryMetadataEvidence>>,
+        val mentions: List<XRayMention>,
+        val blockTextsByKey: Map<Pair<Int, Int>, String>,
+        val ch3BeforeRevealEnd: Int,
+        val ch3AfterRevealEnd: Int,
+    )
+
+    private fun buildPairedFixture(editionB: Boolean): StoryEditionFixture {
+        val ch1b0 = "🕰️ Марта лагодила годинник."
+        val ch1b1 = "Біля мосту чекала Сова."
+        val ch2b0 = "У майстерні працював Левко з нижнього кварталу."
+        val ch2b1 = "На пристані командував Левко з північної вежі."
+        val ch2b2 = "На площі хтось гукнув: Левко, сюди!"
+        val ch3b0 = "Марта взяла лист. Лише тоді вона зізналася: Сова — це я."
+
+        val ch3BeforeRevealEnd = ch3b0.indexOf("лист.") + "лист.".length
+        val ch3AfterRevealEnd = ch3b0.length
+
+        val blocks = mutableListOf(
+            XRayBlockText(0, 0, ch1b0),
+            XRayBlockText(0, 1, ch1b1),
+            XRayBlockText(1, 0, ch2b0),
+            XRayBlockText(1, 1, ch2b1),
+            XRayBlockText(1, 2, ch2b2),
+            XRayBlockText(2, 0, ch3b0),
+        )
+
+        // Back matter <dl> (Ch. 4 = spine 3)
+        val backMatterMarker = if (editionB) "Маркер-Фінал-Б" else "Маркер-Фінал-А"
+        val backMatterHtml = "<dl><dt>Сова</dt><dd>Таємна постать ($backMatterMarker).</dd></dl>"
+        val parsedBackMatter = PublicationGlossaryParser.parseDefinitionListHtml(backMatterHtml)
+        blocks.add(XRayBlockText(3, 0, "${parsedBackMatter[0].term}: ${parsedBackMatter[0].description}"))
+
+        if (editionB) {
+            // Edition B adds 20 later mentions of Сова and 30 mentions of a future-only villain
+            for (i in 1..20) {
+                blocks.add(XRayBlockText(4, i, "Пізніше Сова зустріла Зрадника у вежі #$i."))
+            }
+        }
+
+        val martaStart = ch1b0.indexOf("Марта")
+        val martaEnd = martaStart + "Марта".length
+        val levko1Start = ch2b0.indexOf("Левко")
+        val levko1End = levko1Start + "Левко".length
+        val levko2Start = ch2b1.indexOf("Левко")
+        val levko2End = levko2Start + "Левко".length
+        val revealStart = ch3b0.indexOf("Лише")
+        val revealEnd = ch3b0.length
+
+        val martaEntry = GlossaryEntry(
+            id = 1L,
+            bookId = "story-uk",
+            editionKey = if (editionB) "ed-B" else "ed-A",
+            canonicalName = "Марта",
+            disambiguator = "непідтверджений спойлер", // Legacy unanchored disambiguator: must NOT leak!
+            category = GlossaryCategory.CHARACTER,
+            aliases = listOf("Сова", "НепідтвердженийПсевдонім"), // Unanchored legacy aliases: must NOT leak!
+            firstLocation = BookLocation(0, 0, martaStart, martaEnd),
+        )
+        val levko1 = GlossaryEntry(
+            id = 2L,
+            bookId = "story-uk",
+            editionKey = if (editionB) "ed-B" else "ed-A",
+            canonicalName = "Левко",
+            category = GlossaryCategory.CHARACTER,
+            firstLocation = BookLocation(1, 0, levko1Start, levko1End),
+        )
+        val levko2 = GlossaryEntry(
+            id = 3L,
+            bookId = "story-uk",
+            editionKey = if (editionB) "ed-B" else "ed-A",
+            canonicalName = "Левко",
+            category = GlossaryCategory.CHARACTER,
+            firstLocation = BookLocation(1, 1, levko2Start, levko2End),
+        )
+        val entries = mutableListOf(martaEntry, levko1, levko2)
+        if (editionB) {
+            entries.add(
+                GlossaryEntry(
+                    id = 4L,
+                    bookId = "story-uk",
+                    editionKey = "ed-B",
+                    canonicalName = "Зрадник",
+                    category = GlossaryCategory.CHARACTER,
+                    firstLocation = BookLocation(4, 1, 24, 32),
+                )
+            )
+        }
+
+        val facts = mutableMapOf<Long, MutableList<GlossaryFact>>(
+            1L to mutableListOf(
+                GlossaryFact(
+                    id = 10L, entryId = 1L, bookId = "story-uk", editionKey = martaEntry.editionKey,
+                    factText = "Марта лагодила годинник.",
+                    excerpt = ch1b0,
+                    location = BookLocation(0, 0, martaStart, martaEnd),
+                ),
+                GlossaryFact(
+                    id = 11L, entryId = 1L, bookId = "story-uk", editionKey = martaEntry.editionKey,
+                    factText = parsedBackMatter[0].description,
+                    location = BookLocation(3, 0, 0, 20),
+                ),
+            ),
+            2L to mutableListOf(
+                GlossaryFact(
+                    id = 20L, entryId = 2L, bookId = "story-uk", editionKey = levko1.editionKey,
+                    factText = "Працював у майстерні нижнього кварталу.",
+                    location = BookLocation(1, 0, levko1Start, levko1End),
+                ),
+            ),
+            3L to mutableListOf(
+                GlossaryFact(
+                    id = 30L, entryId = 3L, bookId = "story-uk", editionKey = levko2.editionKey,
+                    factText = "Командував на пристані північної вежі.",
+                    location = BookLocation(1, 1, levko2Start, levko2End),
+                ),
+            ),
+        )
+
+        val aliasEvidence = mapOf(
+            1L to listOf(
+                GlossaryAliasEvidence(
+                    id = 100L,
+                    entryId = 1L,
+                    bookId = "story-uk",
+                    editionKey = martaEntry.editionKey,
+                    aliasText = "Сова",
+                    evidenceLocation = BookLocation(2, 0, revealStart, revealEnd),
+                    evidenceExcerpt = ch3b0.substring(revealStart, revealEnd),
+                    sourceKind = GlossarySourceKind.SELECTION,
+                )
+            )
+        )
+
+        val mentions = blocks.flatMap { b -> XRayTextScanner.scanBlock(b, "story-uk", martaEntry.editionKey, "ch${b.spineIndex}.xhtml") }
+        val textMap = blocks.associate { (it.spineIndex to it.blockIndex) to it.text }
+
+        return StoryEditionFixture(
+            blocks = blocks,
+            entries = entries,
+            factsByEntry = facts,
+            aliasEvByEntry = aliasEvidence,
+            metaEvByEntry = emptyMap(),
+            mentions = mentions,
+            blockTextsByKey = textMap,
+            ch3BeforeRevealEnd = ch3BeforeRevealEnd,
+            ch3AfterRevealEnd = ch3AfterRevealEnd,
+        )
+    }
+
+    @Test
+    fun pairedEditionPrefixEquivalenceHoldsAcrossBrowseSearchSelectionAndAccessibility() {
+        val edA = buildPairedFixture(editionB = false)
+        val edB = buildPairedFixture(editionB = true)
+
+        val earlyCutoffs = listOf(
+            XRayCutoff.exactSelection(0, 1, edA.blocks[1].text.length),
+            XRayCutoff.blockStart(1, 2),
+            XRayCutoff.exactSelection(2, 0, edA.ch3BeforeRevealEnd),
+        )
+        val queries = listOf("", "Марта", "Сова", "Левко", "Зрадник", "НевідомеІм'я")
+        val scopes = listOf(XRayScope.IN_THIS_CHAPTER, XRayScope.BOOK_SO_FAR)
+
+        for (cutoff in earlyCutoffs) {
+            for (scope in scopes) {
+                for (q in queries) {
+                    val resA = SafeXRayEngine.project(
+                        edA.entries, edA.factsByEntry, edA.aliasEvByEntry, edA.metaEvByEntry,
+                        edA.mentions, cutoff, scope, q, isUkrainian = true, blockTextsByKey = edA.blockTextsByKey,
+                    )
+                    val resB = SafeXRayEngine.project(
+                        edB.entries, edB.factsByEntry, edB.aliasEvByEntry, edB.metaEvByEntry,
+                        edB.mentions, cutoff, scope, q, isUkrainian = true, blockTextsByKey = edB.blockTextsByKey,
+                    )
+                    fun stripOpaqueIds(r: SafeXRayResult): SafeXRayResult = r.copy(
+                        cards = r.cards.map { c ->
+                            c.copy(
+                                recapItems = c.recapItems.map { it.copy(locatorJson = null) },
+                                occurrences = c.occurrences.map { it.copy(locatorJson = null) },
+                            )
+                        }
+                    )
+                    assertEquals(
+                        "Prefix equivalence failed at $cutoff scope=$scope query='$q'",
+                        stripOpaqueIds(resA),
+                        stripOpaqueIds(resB),
+                    )
+                }
+            }
+        }
+
+        // Positive control: once cutoff advances past the ending, Edition A and Edition B MUST diverge!
+        val lateCutoff = XRayCutoff.exactSelection(4, 20, 100)
+        val lateA = SafeXRayEngine.project(
+            edA.entries, edA.factsByEntry, edA.aliasEvByEntry, edA.metaEvByEntry,
+            edA.mentions, lateCutoff, XRayScope.BOOK_SO_FAR, "Сова", isUkrainian = true, blockTextsByKey = edA.blockTextsByKey,
+        )
+        val lateB = SafeXRayEngine.project(
+            edB.entries, edB.factsByEntry, edB.aliasEvByEntry, edB.metaEvByEntry,
+            edB.mentions, lateCutoff, XRayScope.BOOK_SO_FAR, "Сова", isUkrainian = true, blockTextsByKey = edB.blockTextsByKey,
+        )
+        assertNotEquals("Positive control failed: late views should diverge between Edition A and Edition B", lateA, lateB)
+    }
+
+    @Test
+    fun sameBlockRevealGatesAliasLinkAndClipsQuotationAtExactUtf16Cutoff() {
+        val fx = buildPairedFixture(editionB = false)
+
+        // 1. Cutoff immediately after "Марта взяла лист." in Ch. 3 §1:
+        //    - Alias link "Сова" -> "Марта" is NOT eligible yet!
+        //    - Rest of sentence ("Лише тоді вона зізналася: Сова — це я.") MUST NOT leak in any excerpt!
+        val beforeReveal = XRayCutoff.exactSelection(2, 0, fx.ch3BeforeRevealEnd)
+        val sovaBefore = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, beforeReveal, XRayScope.BOOK_SO_FAR, "Сова", isUkrainian = true, blockTextsByKey = fx.blockTextsByKey,
+        )
+        assertEquals(1, sovaBefore.cards.size)
+        assertFalse("Сова must remain an unlinked textual card before reveal", sovaBefore.cards[0].isSavedInGlossary)
+        assertEquals("Сова", sovaBefore.cards[0].displayTitle)
+        assertTrue(sovaBefore.cards[0].occurrences.none { it.excerpt.contains("зізналася") })
+
+        val martaBefore = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, beforeReveal, XRayScope.BOOK_SO_FAR, "Марта", isUkrainian = true, blockTextsByKey = fx.blockTextsByKey,
+        )
+        assertEquals(1, martaBefore.cards.size)
+        val martaCardBefore = martaBefore.cards[0]
+        assertTrue("Established aliases must be empty before reveal", martaCardBefore.establishedAliases.isEmpty())
+        assertEquals("Unanchored legacy disambiguator must not leak", "", martaCardBefore.safeDisambiguator)
+        assertTrue(
+            "Cutoff block excerpt must be clipped before reveal sentence",
+            martaCardBefore.occurrences.none { it.excerpt.contains("зізналася") || it.excerpt.contains("Сова") },
+        )
+
+        // 2. Cutoff after full reveal span in Ch. 3 §1:
+        //    - Searching "Сова" NOW resolves to "Марта" with established alias "Сова" and cites earlier mentions!
+        val afterReveal = XRayCutoff.exactSelection(2, 0, fx.ch3AfterRevealEnd)
+        val sovaAfter = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, afterReveal, XRayScope.BOOK_SO_FAR, "Сова", isUkrainian = true, blockTextsByKey = fx.blockTextsByKey,
+        )
+        assertEquals(1, sovaAfter.cards.size)
+        assertTrue(sovaAfter.cards[0].isSavedInGlossary)
+        assertEquals("Марта", sovaAfter.cards[0].displayTitle)
+        assertEquals(listOf("Сова"), sovaAfter.cards[0].establishedAliases)
+
+        // 3. Rollback back to beforeReveal restores the exact earlier unlinked view!
+        val sovaRolledBack = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, beforeReveal, XRayScope.BOOK_SO_FAR, "Сова", isUkrainian = true, blockTextsByKey = fx.blockTextsByKey,
+        )
+        assertEquals(sovaBefore, sovaRolledBack)
+    }
+
+    @Test
+    fun sameNameEntriesDisambiguateByCitationAndAmbiguousMentionDoesNotInflateBothCounts() {
+        val fx = buildPairedFixture(editionB = false)
+        val cutoff = XRayCutoff.exactSelection(1, 2, fx.blocks[4].text.length)
+
+        val res = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, cutoff, XRayScope.BOOK_SO_FAR, "Левко", isUkrainian = true, blockTextsByKey = fx.blockTextsByKey,
+        )
+
+        val savedCards = res.cards.filter { it.isSavedInGlossary }
+        val textCards = res.cards.filter { !it.isSavedInGlossary }
+        assertEquals("Two distinct Левко entries must appear", 2, savedCards.size)
+        assertTrue(savedCards[0].safeDisambiguator.contains("Розд. 2, абз. 1"))
+        assertTrue(savedCards[1].safeDisambiguator.contains("Розд. 2, абз. 2"))
+        // Neither saved entry's count was inflated by the ambiguous 3rd mention in Ch. 2 §3!
+        assertEquals(1, savedCards[0].mentionCount)
+        assertEquals(1, savedCards[1].mentionCount)
+        // The ambiguous mention remains inspectable as an unattributed textual match
+        assertEquals(1, textCards.size)
+        assertTrue(textCards[0].isAmbiguousTextMatch)
+    }
+
+    @Test
+    fun futureOnlyQueryAndUnknownQueryProduceIdenticalNeutralEmptyResult() {
+        val fx = buildPairedFixture(editionB = true)
+        val earlyCutoff = XRayCutoff.blockStart(1, 0)
+
+        val futureQuery = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, earlyCutoff, XRayScope.BOOK_SO_FAR, "Зрадник", isUkrainian = true,
+        )
+        val unknownQuery = SafeXRayEngine.project(
+            fx.entries, fx.factsByEntry, fx.aliasEvByEntry, fx.metaEvByEntry,
+            fx.mentions, earlyCutoff, XRayScope.BOOK_SO_FAR, "АбсолютноНевідомий", isUkrainian = true,
+        )
+        assertTrue(futureQuery.cards.isEmpty())
+        assertTrue(unknownQuery.cards.isEmpty())
+        assertEquals(unknownQuery.cutoffLabel, futureQuery.cutoffLabel)
+        assertEquals(unknownQuery.isUnresolved, futureQuery.isUnresolved)
+    }
+
+    @Test
+    fun unresolvedAndBlockStartCutoffsEnforceConservativeBoundariesAndUnannotatedOfflineCard() {
+        val block = XRayBlockText(0, 0, "🕰️ Ма́рта лагодила годинник біля Старого Мосту.")
+        val mentions = XRayTextScanner.scanBlock(block)
+
+        // Unresolved cutoff -> neutral empty result
+        val unresolved = SafeXRayEngine.project(
+            emptyList(), emptyMap(), emptyMap(), emptyMap(),
+            mentions, XRayCutoff.UNRESOLVED, XRayScope.IN_THIS_CHAPTER, "Марта", isUkrainian = true,
+        )
+        assertTrue(unresolved.isUnresolved)
+        assertTrue(unresolved.cards.isEmpty())
+
+        // BLOCK_START at (0, 0) admits only strictly earlier blocks -> empty
+        val atBlockStart = SafeXRayEngine.project(
+            emptyList(), emptyMap(), emptyMap(), emptyMap(),
+            mentions, XRayCutoff.blockStart(0, 0), XRayScope.BOOK_SO_FAR, "Марта", isUkrainian = true,
+        )
+        assertTrue(atBlockStart.cards.isEmpty())
+
+        // Exact selection after "Ма́рта" with non-BMP surrogate pair prefix -> finds offline textual card!
+        val martaEnd = block.text.indexOf("Ма́рта") + "Ма́рта".length
+        val offlineCardRes = SafeXRayEngine.project(
+            emptyList(), emptyMap(), emptyMap(), emptyMap(),
+            mentions, XRayCutoff.exactSelection(0, 0, martaEnd), XRayScope.BOOK_SO_FAR, "Марту",
+            isUkrainian = true, blockTextsByKey = mapOf((0 to 0) to block.text),
+        )
+        assertEquals(1, offlineCardRes.cards.size)
+        assertFalse(offlineCardRes.cards[0].isSavedInGlossary)
+        assertEquals(XRayRecapKind.VERBATIM_QUOTATION, offlineCardRes.cards[0].recapItems[0].kind)
+        assertFalse("Excerpt must be clipped before 'Старого Мосту'", offlineCardRes.cards[0].recapItems[0].text.contains("Мосту"))
+    }
+
+    @Test
+    fun paragraphCandidateExtractionExcludesOrdinarySentenceStarterWords() {
+        val block = XRayBlockText(0, 1, "Сьогодні ввечері біля річки стояла Марта.")
+        val candidates = XRayTextScanner.extractParagraphCandidates(block, emptyList())
+        assertTrue("Sentence starter 'Сьогодні' must not be proposed as a proper name", candidates.none { it.surfaceText == "Сьогодні" })
+        assertTrue("Mid-sentence proper name 'Марта' should be proposed", candidates.any { it.surfaceText == "Марта" })
+    }
+
+    @Test
+    fun scopedRevealReturnsLaterAndLegacyDetailsWithoutMutatingDefaultProjection() {
+        val fx = buildPairedFixture(editionB = false)
+        val earlyCutoff = XRayCutoff.exactSelection(0, 1, fx.blocks[1].text.length)
+
+        val revealed = SafeXRayEngine.queryRevealedDetails(
+            entry = fx.entries[0],
+            facts = fx.factsByEntry[1L].orEmpty(),
+            aliasEvidences = fx.aliasEvByEntry[1L].orEmpty(),
+            metadataEvidences = emptyList(),
+            cutoff = earlyCutoff,
+        )
+        assertTrue(revealed.hasAdditionalInfo)
+        assertEquals("непідтверджений спойлер", revealed.legacyDisambiguator)
+        assertEquals(1, revealed.laterFacts.size)
+        assertEquals(1, revealed.laterAliasLinks.size)
+        assertEquals("Сова", revealed.laterAliasLinks[0].aliasText)
+    }
+}
