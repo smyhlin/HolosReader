@@ -1275,6 +1275,7 @@ class LibraryActivity : Activity() {
                         importEpub = db::importAcquiredEpubWithStatus,
                         refreshLibrary = ::refreshBooks,
                         listLibraryBooks = { db.listBooks() },
+                        isBookAvailable = { !db.isDetached(it) },
                         openLibraryBook = { book ->
                             opdsDialog?.close()
                             openBook(book)

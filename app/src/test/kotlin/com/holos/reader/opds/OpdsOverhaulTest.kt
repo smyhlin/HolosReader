@@ -120,6 +120,34 @@ class OpdsOverhaulTest {
     }
 
     @Test
+    fun remembersCredentialsOnlyForTheSameLoginAndOrigin() {
+        val store = OpdsCatalogStore(InMemoryPrefsBackend(), FakeCipher())
+        val original = store.saveCatalog(name = "Catalog", url = "https://a.example/opds",
+            username = "reader", password = "demo", saveCredentials = true)
+        val sameOrigin = store.saveCatalog(id = original.id, name = "Catalog",
+            url = "https://a.example:443/new", username = "reader", saveCredentials = true)
+        assertEquals("demo", store.decryptPassword(sameOrigin))
+        val differentUser = store.updateCredentials(original.id, "guest", null, true)!!
+        assertFalse(differentUser.hasSavedPassword)
+        store.updateCredentials(original.id, "reader", "demo", true)
+        val differentOrigin = store.saveCatalog(id = original.id, name = "Catalog",
+            url = "https://a.example:8443/opds", username = "reader", saveCredentials = true)
+        assertFalse(differentOrigin.hasSavedPassword)
+    }
+
+    @Test
+    fun remembersOnlyTheImportedIdForEachAcquisition() {
+        val backend = InMemoryPrefsBackend()
+        val store = OpdsCatalogStore(backend, FakeCipher())
+        store.rememberDownload("first-edition", "book-1")
+        store.rememberDownload("second-edition", "book-2")
+        val reopened = OpdsCatalogStore(backend, FakeCipher())
+        assertEquals("book-1", reopened.downloadedBookId("first-edition"))
+        assertEquals("book-2", reopened.downloadedBookId("second-edition"))
+        assertNull(reopened.downloadedBookId("third-edition"))
+    }
+
+    @Test
     fun ranobeWorkspaceAtomFixtureParsesSubsectionsRelativeAcquisitionCoverLanguageAndSummary() {
         val base = URI("https://uck-g2-plus.tailnet-0edd.ts.net:10000/opds")
         val xml = """

@@ -17,6 +17,7 @@ internal class OpdsHttpException(
     val status: Int,
     val authDocument: OpdsAuthDocument? = null,
     val retryAfterMillis: Long? = null,
+    val responseUrl: URI? = null,
 ) : IOException("Catalog HTTP status $status")
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
 
@@ -78,6 +79,9 @@ internal class OpdsClient(
     },
 ) {
     private val source: URI get() = origin
+    internal val accountName = username
+    // Each authenticated session starts with a fresh artwork namespace.
+    internal val privateArtworkScope = username.takeIf(String::isNotBlank)?.let { java.util.UUID.randomUUID().toString() }
     init {
         requireWebUri(origin, allowLoopbackHttp)
         require(':' !in username && (username.isNotBlank() || password.isEmpty()) &&
@@ -208,7 +212,7 @@ internal class OpdsClient(
                         val retryAfter = if (status == 429 || status == 503) {
                             parseRetryAfterMillis(connection.getHeaderField("Retry-After"))
                         } else null
-                        throw OpdsHttpException(status, authDoc, retryAfter)
+                        throw OpdsHttpException(status, authDoc, retryAfter, url)
                     }
                     val expectedLength = connection.contentLengthLong
                     if (expectedLength > maxBytes) throw OpdsLimitException()
