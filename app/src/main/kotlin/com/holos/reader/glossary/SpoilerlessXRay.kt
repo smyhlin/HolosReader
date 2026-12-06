@@ -300,6 +300,7 @@ data class ParagraphTermCandidate(
 object XRayTextScanner {
 
     const val INDEX_VERSION = 1
+    private val wordSeparators = Regex("[\\s\\p{Z}]+")
 
     private val UK_STOP_WORDS = setOf(
         "і", "й", "та", "але", "або", "що", "як", "це", "він", "вона", "воно", "вони",
@@ -625,8 +626,8 @@ object XRayTextScanner {
 
     fun normalizePhrase(raw: String): String {
         val noStress = UkrainianMorphology.stripStressMarks(UkrainianMorphology.normalizeApostrophes(raw))
-        val tokens = noStress.trim().lowercase(Locale.ROOT)
-            .split(Regex("\\s+"))
+        val tokens = noStress.lowercase(Locale.ROOT)
+            .splitToSequence(wordSeparators)
             .map { it.trim { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' } }
             .filter { it.isNotEmpty() }
         return tokens.joinToString(" ")
