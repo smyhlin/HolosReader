@@ -87,6 +87,39 @@ data class XRayCutoff(
     }
 }
 
+/** Checks the original occurrence without remapping to a different block. */
+internal fun isExactXRayCitation(
+    location: BookLocation,
+    locatorJson: String?,
+    bookId: String,
+    contentSha256: String?,
+    spineHrefs: List<String>,
+    blockText: String,
+): Boolean {
+    if (location.startOffset !in 0..blockText.length ||
+        location.endOffset !in location.startOffset..blockText.length
+    ) return false
+    if (locatorJson == null) return true
+    val locator = PublicationLocator.fromJson(locatorJson) ?: return false
+    val href = spineHrefs.getOrNull(location.spineIndex) ?: return false
+    if (locator.publicationId != bookId ||
+        (locator.contentSha256 != null && locator.contentSha256 != contentSha256) ||
+        locator.spineIndex != location.spineIndex || locator.blockIndex != location.blockIndex ||
+        locator.spineHref != href
+    ) return false
+    val hrefOccurrence = spineHrefs.take(location.spineIndex).count { it == href }
+    if (locator.hasExplicitOccurrence && locator.hrefOccurrence != hrefOccurrence) return false
+    if (locator.startOffset !in 0..blockText.length ||
+        locator.endOffset !in locator.startOffset..blockText.length
+    ) return false
+    if (location.endOffset > location.startOffset &&
+        (locator.startOffset != location.startOffset || locator.endOffset != location.endOffset)
+    ) return false
+    return locator.quote.isEmpty() ||
+        blockText.regionMatches(locator.startOffset, locator.quote, 0, locator.quote.length) &&
+        locator.quote.length <= locator.endOffset - locator.startOffset
+}
+
 enum class XRayScope {
     IN_THIS_CHAPTER,
     BOOK_SO_FAR,
@@ -927,6 +960,7 @@ object SafeXRayEngine {
         // 5. Typed search / selection query path
         if (trimmedQuery.isNotEmpty()) {
             val normQuery = XRayTextScanner.normalizePhrase(trimmedQuery)
+            if (normQuery.isEmpty()) return SafeXRayResult(scope, cutoff, cutoffLabel, trimmedQuery, emptyList())
             val queryLemmas = if (' ' !in normQuery) {
                 UkrainianMorphology.candidateLemmas(trimmedQuery).map { it.lemma }.toSet()
             } else {
@@ -951,7 +985,7 @@ object SafeXRayEngine {
                     (normQuery.length >= 3 && m.normalizedKey.contains(normQuery))
             }
             val phraseMentions = if (' ' in normQuery && directTextMentions.isEmpty()) {
-                findLiteralPhraseMentions(eligibleMentions, normQuery)
+                findLiteralPhraseMentions(eligibleMentions, normQuery, blockTextsByKey)
             } else {
                 emptyList()
             }
@@ -1148,6 +1182,7 @@ object SafeXRayEngine {
     private fun findLiteralPhraseMentions(
         eligibleMentions: List<XRayMention>,
         normQuery: String,
+        blockTextsByKey: Map<Pair<Int, Int>, String>,
     ): List<XRayMention> {
         val queryTokens = normQuery.split(' ').filter { it.isNotEmpty() }
         if (queryTokens.size < 2) return emptyList()
@@ -1155,11 +1190,13 @@ object SafeXRayEngine {
             .filter { ' ' !in it.normalizedKey }
             .groupBy { it.spineIndex to it.blockIndex }
         val out = ArrayList<XRayMention>()
-        for ((_, blockTokens) in singleWordsByBlock) {
+        for ((blockKey, blockTokens) in singleWordsByBlock) {
+            val source = blockTextsByKey[blockKey]
             val sorted = blockTokens.sortedBy { it.startOffset }
             if (sorted.size < queryTokens.size) continue
             for (i in 0..(sorted.size - queryTokens.size)) {
                 var matched = true
+                val phrase = StringBuilder()
                 for (k in queryTokens.indices) {
                     val tok = sorted[i + k]
                     if (tok.normalizedKey != queryTokens[k] && tok.lemmaKey != queryTokens[k]) {
@@ -1168,16 +1205,25 @@ object SafeXRayEngine {
                     }
                     if (k > 0) {
                         val prev = sorted[i + k - 1]
-                        if (tok.startOffset - prev.endOffset > 4) {
+                        val gapLength = tok.startOffset - prev.endOffset
+                        val gap = if (gapLength <= 0) null else if (source != null && tok.startOffset <= source.length) {
+                            source.substring(prev.endOffset, tok.startOffset)
+                        } else {
+                            PublicationLocator.fromJson(prev.locatorJson)?.suffixContext
+                                ?.takeIf { it.length >= gapLength }?.take(gapLength)
+                        }
+                        if (gap == null || gap.any { !it.isWhitespace() && !Character.isSpaceChar(it) }) {
                             matched = false
                             break
                         }
+                        phrase.append(gap)
                     }
+                    phrase.append(tok.surfaceText)
                 }
                 if (matched) {
                     val first = sorted[i]
                     val last = sorted[i + queryTokens.size - 1]
-                    val surface = (i until i + queryTokens.size).joinToString(" ") { sorted[it].surfaceText }
+                    val surface = phrase.toString()
                     val mergedLocator = first.locatorJson?.let { raw ->
                         PublicationLocator.fromJson(raw)?.copy(
                             startOffset = first.startOffset,
