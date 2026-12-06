@@ -538,4 +538,36 @@ class SpoilerlessXRayTest {
         assertEquals("ранкова варта", res.cards[0].displayTitle.lowercase())
         assertEquals(1, res.cards[0].mentionCount)
     }
+
+    @Test
+    fun literalPhrasePreservesOriginalWhitespaceAndCannotJumpAcrossOtherWords() {
+        val blocks = listOf(
+            XRayBlockText(0, 0, "Сьогодні ранкова варта прийшла."),
+            XRayBlockText(0, 1, "Ранкова й варта прийшла."),
+            XRayBlockText(0, 2, "Ранкова. Варта прийшла."),
+        )
+        val mentions = blocks.flatMap { XRayTextScanner.scanBlock(it, "book", "edition", "ch.xhtml") }
+        val result = SafeXRayEngine.project(
+            emptyList(), emptyMap(), emptyMap(), emptyMap(), mentions,
+            XRayCutoff.blockStart(1, 0), XRayScope.BOOK_SO_FAR, query = "ранкова варта",
+        )
+        val occurrence = result.cards.single().occurrences.single()
+        assertEquals(0, occurrence.location.blockIndex)
+        assertTrue(isExactXRayCitation(occurrence.location, occurrence.locatorJson, "book", "edition",
+            listOf("ch.xhtml"), blocks[0].text))
+        assertFalse(isExactXRayCitation(occurrence.location, occurrence.locatorJson, "another book", "edition",
+            listOf("ch.xhtml"), blocks[0].text))
+        assertFalse(isExactXRayCitation(occurrence.location, occurrence.locatorJson, "book", "edition",
+            listOf("ch.xhtml"), blocks[0].text.replace("ранкова", "вечірня")))
+    }
+
+    @Test
+    fun punctuationOnlyQueryDoesNotMatchAllAuthoredEntries() {
+        val entry = GlossaryEntry(id = 1, bookId = "book", editionKey = "edition", canonicalName = "Марта")
+        val result = SafeXRayEngine.project(
+            listOf(entry), emptyMap(), emptyMap(), emptyMap(), emptyList(),
+            XRayCutoff.blockStart(1, 0), XRayScope.BOOK_SO_FAR, query = "…",
+        )
+        assertTrue(result.cards.isEmpty())
+    }
 }
