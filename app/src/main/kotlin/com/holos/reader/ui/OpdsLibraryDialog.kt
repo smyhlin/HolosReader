@@ -89,6 +89,7 @@ internal class OpdsLibraryDialog(
     private val downloadRequests = ConcurrentHashMap<String, OpdsRequest>()
     private var closed = false
 
+    private var showingCatalogs = false
     private var activeCatalog: OpdsSavedCatalog? = null
     private var activeClient: OpdsClient? = null
     private var currentUsername: String = ""
@@ -189,6 +190,13 @@ internal class OpdsLibraryDialog(
             cancelActiveLoad()
             return
         }
+        if (showingCatalogs) {
+            val page = history.lastOrNull()
+            val client = activeClient
+            if (page != null && client != null) renderFeedScreen(client, page)
+            else browserDialog?.dismiss()
+            return
+        }
         if (history.size > 1) {
             history.removeLast()
             val prev = history.last()
@@ -235,6 +243,7 @@ internal class OpdsLibraryDialog(
 
     private fun renderCatalogManagerScreen() {
         if (!available()) return
+        showingCatalogs = true
         invalidateVisibleRows = null
         val catalogs = store.listCatalogs()
 
@@ -251,9 +260,10 @@ internal class OpdsLibraryDialog(
             setPadding(dp(8), dp(8), dp(12), dp(8))
             minimumHeight = dp(56)
         }
-        topBar.addView(iconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
-            browserDialog?.dismiss()
-        })
+        val canReturnToFeed = history.isNotEmpty() && activeClient != null
+        val navigationIcon = if (canReturnToFeed) R.drawable.ic_chevron_left else R.drawable.ic_close
+        val navigationLabel = if (canReturnToFeed) tr("Назад до каталогу", "Back to catalog") else tr("Закрити", "Close")
+        topBar.addView(iconButton(navigationIcon, navigationLabel, ::handleBackNavigation))
         topBar.addView(TextView(activity).apply {
             text = tr("Каталоги OPDS", "OPDS catalogs")
             textSize = 18f
@@ -416,13 +426,21 @@ internal class OpdsLibraryDialog(
             )
             .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
                 store.deleteCatalog(catalog.id)
-                if (activeCatalog?.id == catalog.id) {
-                    activeCatalog = null
-                }
+                resetCatalogSessionIfActive(catalog.id)
                 renderCatalogManagerScreen()
             }
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showSubDialog()
+    }
+
+    private fun resetCatalogSessionIfActive(catalogId: String) {
+        if (activeCatalog?.id != catalogId) return
+        activeCatalog = null
+        activeClient = null
+        currentUsername = ""
+        history.clear()
+        downloadRequests.values.forEach { it.cancel() }
+        downloadRequests.clear()
     }
 
     private fun openSavedCatalog(catalog: OpdsSavedCatalog) {
@@ -581,6 +599,7 @@ internal class OpdsLibraryDialog(
         if (editing != null) {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 if (validateAndPersist() != null) {
+                    resetCatalogSessionIfActive(editing.id)
                     dialog.dismiss()
                     renderCatalogManagerScreen()
                 }
@@ -594,6 +613,7 @@ internal class OpdsLibraryDialog(
 
     private fun renderFeedScreen(client: OpdsClient, page: Page) {
         if (!available()) return
+        showingCatalogs = false
         val feed = page.feed
 
         val root = LinearLayout(activity).apply {
@@ -727,7 +747,7 @@ internal class OpdsLibraryDialog(
 
         val remoteSearchBtn = if (feed.search != null) {
             pillButton(
-                text = tr("Сервер", "Search"),
+                text = tr("Пошук", "Search"),
                 bgColor = palette.accentBlue,
                 fgColor = Color.WHITE,
                 horizontalPadDp = 12,
