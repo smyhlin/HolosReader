@@ -207,12 +207,12 @@ object GlossaryDialog {
             orientation = LinearLayout.VERTICAL
             tag = "glossary_list_container"
         }
-        val scroll = ScrollView(activity).apply { addView(listContainer) }
-        root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, d(340)))
+        root.addView(listContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        val scroll = ScrollView(activity).apply { addView(root) }
 
         val dialog = UiTheme.dialogBuilder(activity, p)
             .setTitle(tr("X-Ray та глосарій без спойлерів", "Spoilerless X-Ray & Glossary"))
-            .setView(root)
+            .setView(scroll)
             .setNegativeButton(tr("Закрити", "Close"), null)
             .create()
 
@@ -282,117 +282,132 @@ object GlossaryDialog {
                 return
             }
 
-            for (card in result.cards) {
-                val cardView = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(d(12), d(10), d(12), d(10))
-                    background = rounded(p.cardBg, 10, p.divider)
-                    contentDescription = card.accessibilitySummary
-                    tag = "glossary_card_${card.cardKey}"
-                }
-
-                val titleLine = buildString {
-                    append(card.displayTitle)
-                    if (card.safeDisambiguator.isNotBlank()) {
-                        append(" (").append(card.safeDisambiguator).append(')')
+            fun appendCards(start: Int) {
+                val end = (start + 40).coerceAtMost(result.cards.size)
+                for (index in start until end) {
+                    val card = result.cards[index]
+                    val cardView = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(d(12), d(10), d(12), d(10))
+                        background = rounded(p.cardBg, 10, p.divider)
+                        contentDescription = card.accessibilitySummary
+                        tag = "glossary_card_${card.cardKey}"
                     }
-                    card.category?.let { cat ->
-                        append(" · ").append(AppStrings.t(activity, cat.labelUk, cat.labelEn))
-                    }
-                }
-                cardView.addView(TextView(activity).apply {
-                    text = titleLine
-                    textSize = 15f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(p.primaryText)
-                })
 
-                val metaText = buildString {
-                    append(tr("Перша поява: ", "First seen: ")).append(card.firstSeenCitation)
-                    append(" · ").append(tr("Згадок: ", "Mentions: ")).append(card.mentionCount)
-                    if (card.establishedAliases.isNotEmpty()) {
-                        append(" · ").append(tr("Псевдоніми: ", "Aliases: ")).append(card.establishedAliases.joinToString(", "))
-                    }
-                }
-                cardView.addView(TextView(activity).apply {
-                    text = metaText
-                    textSize = 12f
-                    setTextColor(p.secondaryText)
-                    setPadding(0, d(2), 0, d(4))
-                })
-
-                // Preview up to 2 safe recap items on the list card
-                card.recapItems.take(2).forEach { recap ->
-                    val prefix = if (recap.kind == XRayRecapKind.VERBATIM_QUOTATION) {
-                        tr("Цитата", "Quote") + " [${recap.citationLabel}]: «${recap.text}»"
-                    } else {
-                        "• [${recap.citationLabel}] ${recap.text}"
+                    val titleLine = buildString {
+                        append(card.displayTitle)
+                        if (card.safeDisambiguator.isNotBlank()) {
+                            append(" (").append(card.safeDisambiguator).append(')')
+                        }
+                        card.category?.let { cat ->
+                            append(" · ").append(AppStrings.t(activity, cat.labelUk, cat.labelEn))
+                        }
                     }
                     cardView.addView(TextView(activity).apply {
-                        text = prefix
-                        textSize = 13f
+                        text = titleLine
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
                         setTextColor(p.primaryText)
-                        maxLines = 3
-                        ellipsize = TextUtils.TruncateAt.END
-                        setPadding(0, d(2), 0, d(2))
                     })
-                }
 
-                // Action buttons row
-                val actionsRow = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, d(6), 0, 0)
-                }
-                val detailsBtn = Button(activity).apply {
-                    text = tr("Детальніше", "Details")
-                    textSize = 12f
-                    tag = "glossary_details_${card.cardKey}"
-                    setOnClickListener {
-                        showCardDetailsDialog(
-                            activity = activity,
-                            db = db,
-                            prefs = prefs,
-                            book = book,
-                            editionKey = editionKey,
-                            card = card,
-                            cutoff = effectiveCutoff,
-                            selectionLocatorJson = selectionLocatorJson,
-                            onJumpToLocation = { loc, locJson ->
-                                onJumpToLocation(loc, locJson).also { moved -> if (moved) dialog.dismiss() }
-                            },
-                            onMutated = { triggerReload(true) },
-                        )
+                    val metaText = buildString {
+                        append(tr("Перша поява: ", "First seen: ")).append(card.firstSeenCitation)
+                        append(" · ").append(tr("Згадок: ", "Mentions: ")).append(card.mentionCount)
+                        if (card.establishedAliases.isNotEmpty()) {
+                            append(" · ").append(tr("Псевдоніми: ", "Aliases: ")).append(card.establishedAliases.joinToString(", "))
+                        }
                     }
-                }
-                actionsRow.addView(detailsBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-
-                if (!card.isSavedInGlossary) {
-                    val saveBtn = Button(activity).apply {
-                        text = tr("Зберегти", "Save to glossary")
+                    cardView.addView(TextView(activity).apply {
+                        text = metaText
                         textSize = 12f
-                        tag = "glossary_save_${card.cardKey}"
+                        setTextColor(p.secondaryText)
+                        setPadding(0, d(2), 0, d(4))
+                    })
+
+                    // Preview up to 2 safe recap items on the list card
+                    card.recapItems.take(2).forEach { recap ->
+                        val prefix = if (recap.kind == XRayRecapKind.VERBATIM_QUOTATION) {
+                            tr("Цитата", "Quote") + " [${recap.citationLabel}]: «${recap.text}»"
+                        } else {
+                            "• [${recap.citationLabel}] ${recap.text}"
+                        }
+                        cardView.addView(TextView(activity).apply {
+                            text = prefix
+                            textSize = 13f
+                            setTextColor(p.primaryText)
+                            maxLines = 3
+                            ellipsize = TextUtils.TruncateAt.END
+                            setPadding(0, d(2), 0, d(2))
+                        })
+                    }
+
+                    // Action buttons row
+                    val actionsRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, d(6), 0, 0)
+                    }
+                    val detailsBtn = Button(activity).apply {
+                        text = tr("Детальніше", "Details")
+                        textSize = 12f
+                        tag = "glossary_details_${card.cardKey}"
                         setOnClickListener {
-                            showCreateEntryDialog(
+                            showCardDetailsDialog(
                                 activity = activity,
                                 db = db,
                                 prefs = prefs,
                                 book = book,
-                                initialName = card.displayTitle,
-                                initialFact = "",
-                                currentLocation = authoringLocation,
-                                locatorJson = selectionLocatorJson,
-                                onSaved = { triggerReload(true) },
+                                editionKey = editionKey,
+                                card = card,
+                                cutoff = effectiveCutoff,
+                                selectionLocatorJson = selectionLocatorJson,
+                                onJumpToLocation = { loc, locJson ->
+                                    onJumpToLocation(loc, locJson).also { moved -> if (moved) dialog.dismiss() }
+                                },
+                                onMutated = { triggerReload(true) },
                             )
                         }
                     }
-                    actionsRow.addView(saveBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
+                    actionsRow.addView(detailsBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
 
+                    if (!card.isSavedInGlossary) {
+                        val saveBtn = Button(activity).apply {
+                            text = tr("Зберегти", "Save to glossary")
+                            textSize = 12f
+                            tag = "glossary_save_${card.cardKey}"
+                            setOnClickListener {
+                                showCreateEntryDialog(
+                                    activity = activity,
+                                    db = db,
+                                    prefs = prefs,
+                                    book = book,
+                                    initialName = card.displayTitle,
+                                    initialFact = "",
+                                    currentLocation = authoringLocation,
+                                    locatorJson = selectionLocatorJson,
+                                    onSaved = { triggerReload(true) },
+                                )
+                            }
+                        }
+                        actionsRow.addView(saveBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
+
+                    }
+
+                    cardView.addView(actionsRow)
+                    listContainer.addView(cardView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
                 }
-
-                cardView.addView(actionsRow)
-                listContainer.addView(cardView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
+                if (end < result.cards.size) {
+                    listContainer.addView(Button(activity).apply {
+                        text = tr("Показати ще", "Show more")
+                        minHeight = d(48)
+                        setOnClickListener {
+                            listContainer.removeView(this)
+                            appendCards(end)
+                        }
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                }
             }
+            appendCards(0)
         }
 
         triggerReload = { forceDbReload ->
