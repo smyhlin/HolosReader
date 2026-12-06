@@ -383,8 +383,6 @@ object GlossaryDialog {
                                 currentLocation = authoringLocation,
                                 locatorJson = selectionLocatorJson,
                                 onSaved = { triggerReload(true) },
-                                firstSeenLocation = card.firstSeenLocation,
-                                firstSeenLocatorJson = card.occurrences.firstOrNull()?.locatorJson,
                             )
                         }
                     }
@@ -963,8 +961,6 @@ object GlossaryDialog {
         currentLocation: BookLocation,
         locatorJson: String?,
         onSaved: () -> Unit,
-        firstSeenLocation: BookLocation = currentLocation,
-        firstSeenLocatorJson: String? = locatorJson,
     ) {
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int): Int = (v * dp).toInt()
@@ -1052,10 +1048,8 @@ object GlossaryDialog {
                         )
                     } else null
 
-                    // Anchor all newly authored facts, aliases, and disambiguator claims strictly
-                    // at currentLocation (never backdated to firstSeenLocation!), and store new
-                    // aliases/disambiguators solely in evidence tables so unlinking never leaves
-                    // a ghost copy reclassified as legacy.
+                    // The entry and all user-entered details become eligible at the authoring
+                    // location. Earlier textual occurrences still carry their own citations.
                     db.addGlossaryEntryAtomic(
                         entry = GlossaryEntry(
                             bookId = book.id,
@@ -1064,8 +1058,8 @@ object GlossaryDialog {
                             disambiguator = "",
                             category = GlossaryCategory.CHARACTER,
                             aliases = emptyList(),
-                            firstLocation = firstSeenLocation,
-                            firstLocatorJson = firstSeenLocatorJson,
+                            firstLocation = currentLocation,
+                            firstLocatorJson = locatorJson,
                             sourceKind = GlossarySourceKind.SELECTION,
                         ),
                         initialFact = initialFactObj,
