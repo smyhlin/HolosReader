@@ -57,6 +57,7 @@ import android.widget.EditText
 import android.content.SharedPreferences
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -4312,29 +4313,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         handleReaderTap()
                     }
                 }
-                tv.customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
-                    private val MENU_XRAY_ID = 0x7010
-                    override fun onCreateActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean {
-                        menu.add(0, MENU_XRAY_ID, 0, tr("X-Ray / Глосарій", "X-Ray / Glossary"))
-                        return true
-                    }
-                    override fun onPrepareActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean = false
-                    override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
-                        if (item.itemId == MENU_XRAY_ID) {
-                            val start = tv.selectionStart.coerceAtLeast(0)
-                            val end = tv.selectionEnd.coerceAtLeast(start)
-                            val lo = minOf(start, end)
-                            val hi = maxOf(start, end)
-                            mode.finish()
-                            if (hi > lo) {
-                                openGlossaryForSelection(block, lo, hi)
-                            }
-                            return true
-                        }
-                        return false
-                    }
-                    override fun onDestroyActionMode(mode: android.view.ActionMode) {}
-                }
                 tv.setOnLongClickListener {
                     val b = book
                     if (b == null || block.text.isBlank()) {
@@ -4365,6 +4343,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                     subtitle = tr("Персонажі й терміни до цього розділу", "Characters and terms up to this chapter"),
                                 ) {
                                     openParagraphGlossary(block)
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_search,
+                                    title = tr("Знайти виділений текст", "Look up selected text"),
+                                    subtitle = tr("Вибрати слово або фразу для глосарія", "Select a word or phrase for the glossary"),
+                                ) {
+                                    showGlossarySelection(block)
                                 },
                                 IconMenuItem(
                                     iconRes = R.drawable.ic_highlight_note,
@@ -6265,11 +6250,57 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }.getOrDefault(emptyList())
     }
 
+    private val glossarySelectionActionId = 0x7010
+
+    private fun showGlossarySelection(block: ReaderBlock) {
+        val openingSpine = chapterIndex
+        val palette = UiTheme.readerPalette(prefs)
+        val source = TextView(this).apply {
+            text = block.text
+            textSize = 18f
+            setTextColor(palette.primaryText)
+            setPadding(d(20), d(12), d(20), d(12))
+            setTextIsSelectable(true)
+        }
+        val dialog = UiTheme.dialogBuilder(this, palette)
+            .setTitle(tr("Виділіть слово або фразу", "Select a word or phrase"))
+            .setView(ScrollView(this).apply { addView(source) })
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .create()
+        source.customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
+            override fun onCreateActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean {
+                menu.add(0, glossarySelectionActionId, 0, tr("Глосарій", "Glossary"))
+                    .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
+                if (item.itemId != glossarySelectionActionId) return false
+                val low = minOf(source.selectionStart, source.selectionEnd)
+                val high = maxOf(source.selectionStart, source.selectionEnd)
+                mode.finish()
+                if (low >= 0 && high > low && chapterIndex == openingSpine && currentBlocks.any { it === block }) {
+                    dialog.dismiss()
+                    openGlossaryForSelection(block, low, high)
+                }
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: android.view.ActionMode) = Unit
+        }
+        UiTheme.showThemedDialog(dialog, palette)
+    }
+
     private fun openGlossaryForSelection(block: ReaderBlock, startOffset: Int, endOffset: Int): AlertDialog? {
         val b = book ?: return null
-        val safeStart = startOffset.coerceIn(0, block.text.length)
-        val safeEnd = endOffset.coerceIn(safeStart, block.text.length)
+        if (currentBlocks.none { it === block }) return null
+        val safeStart = PublicationLocatorResolver.clampToSafeUtf16Boundary(block.text, startOffset)
+        val safeEnd = PublicationLocatorResolver.clampToSafeUtf16Boundary(block.text, endOffset)
+        if (safeEnd <= safeStart) return null
         val selectedText = block.text.substring(safeStart, safeEnd).trim()
+        if (selectedText.isEmpty()) return null
         val cutoff = com.holos.reader.glossary.XRayCutoff.exactSelection(chapterIndex, block.index, safeEnd)
         val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
         val captured = PublicationLocatorResolver.capture(
@@ -6281,7 +6312,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         return openGlossaryDialog(
             initialQuery = selectedText,
             explicitCutoff = cutoff,
-            selectionExcerpt = block.text.substring(0, safeEnd).takeLast(180),
+            selectionExcerpt = selectedText,
             selectionLocatorJson = safeLocatorJson,
         )
     }
@@ -6297,7 +6328,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun jumpToXRayCitationStrictly(loc: com.holos.reader.glossary.BookLocation, locJson: String?): Boolean {
         val b = book ?: return false
         val spineHrefs = db.getAllSpineHrefs(b.id)
-        if (loc.spineIndex !in 0 until spineHrefs.size) {
+        val targetBlocks = if (loc.spineIndex in spineHrefs.indices) loadXRayChapterBlocks(loc.spineIndex) else emptyList()
+        val targetPosition = targetBlocks.indexOfFirst { it.blockIndex == loc.blockIndex }
+        val target = targetBlocks.getOrNull(targetPosition)
+        val isValid = target != null && com.holos.reader.glossary.isExactXRayCitation(
+            location = loc,
+            locatorJson = locJson,
+            bookId = b.id,
+            contentSha256 = b.contentSha256,
+            spineHrefs = spineHrefs,
+            blockText = target.text,
+        )
+        if (!isValid) {
             Toast.makeText(
                 this,
                 tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
@@ -6305,36 +6347,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ).show()
             return false
         }
-        val parsedLoc = PublicationLocator.fromJson(locJson)
-        if (parsedLoc != null) {
-            if (parsedLoc.contentSha256 != null && b.contentSha256 != null && parsedLoc.contentSha256 != b.contentSha256) {
-                Toast.makeText(
-                    this,
-                    tr("Цитата належить іншій редакції книги.", "This citation belongs to a different edition."),
-                    Toast.LENGTH_SHORT,
-                ).show()
-                return false
-            }
-            if (parsedLoc.spineHref.isNotBlank() && parsedLoc.spineHref != spineHrefs[loc.spineIndex]) {
-                Toast.makeText(
-                    this,
-                    tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
-                    Toast.LENGTH_SHORT,
-                ).show()
-                return false
-            }
+        val parsed = PublicationLocator.fromJson(locJson)
+        if (parsed != null && parsed.endOffset > parsed.startOffset) {
+            activeSearchHit = Triple(loc.spineIndex, targetPosition, parsed.startOffset until parsed.endOffset)
         }
-        val targetBlocks = loadXRayChapterBlocks(loc.spineIndex)
-        val exactBlock = targetBlocks.firstOrNull { it.blockIndex == loc.blockIndex }
-        if (exactBlock == null) {
-            Toast.makeText(
-                this,
-                tr("Цільовий абзац цитати не знайдено.", "The cited paragraph could not be found."),
-                Toast.LENGTH_SHORT,
-            ).show()
-            return false
-        }
-        navigateWithLocator(locJson, loc.spineIndex, loc.blockIndex, "")
+        navigateWithHistory(loc.spineIndex, targetBlock = targetPosition, offerReturnChip = true)
         return true
     }
 
@@ -6342,17 +6359,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book ?: return
         val editionKey = com.holos.reader.glossary.GlossaryStore.editionKeyFor(b.id, b.contentSha256)
         val isUk = !AppStrings.isEnglish(this)
-        // Evaluate each candidate strictly at THAT candidate's own endOffset cutoff so later
-        // text in the same paragraph can NEVER leak an identity or disambiguator onto an earlier candidate!
-        val candidates = com.holos.reader.glossary.XRayTextScanner.extractParagraphCandidatesPerOffset(
-            block = com.holos.reader.glossary.XRayBlockText(chapterIndex, block.index, block.text),
-            entries = db.listGlossaryEntries(b.id, editionKey),
-            factsByEntryId = db.listGlossaryFacts(b.id, editionKey),
-            aliasEvidenceByEntryId = db.listGlossaryAliasEvidence(b.id, editionKey),
-            metadataEvidenceByEntryId = db.listGlossaryMetadataEvidence(b.id, editionKey),
-            mentions = emptyList(),
-            isUkrainian = isUk,
-        )
+        val openingSpine = chapterIndex
+        bgExecutor.execute {
+            val candidates = com.holos.reader.glossary.XRayTextScanner.extractParagraphCandidatesPerOffset(
+                block = com.holos.reader.glossary.XRayBlockText(openingSpine, block.index, block.text),
+                entries = db.listGlossaryEntries(b.id, editionKey),
+                factsByEntryId = db.listGlossaryFacts(b.id, editionKey),
+                aliasEvidenceByEntryId = db.listGlossaryAliasEvidence(b.id, editionKey),
+                metadataEvidenceByEntryId = db.listGlossaryMetadataEvidence(b.id, editionKey),
+                mentions = emptyList(),
+                isUkrainian = isUk,
+            )
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && book?.id == b.id &&
+                    chapterIndex == openingSpine && currentBlocks.any { it === block }
+                ) showParagraphGlossaryCandidates(block, candidates)
+            }
+        }
+    }
+
+    private fun showParagraphGlossaryCandidates(
+        block: ReaderBlock,
+        candidates: List<com.holos.reader.glossary.ParagraphTermCandidate>,
+    ) {
         if (candidates.isEmpty()) {
             openGlossaryDialog(
                 initialQuery = "",
@@ -6395,14 +6424,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ): AlertDialog? {
         val b = book ?: return null
         val cutoff = explicitCutoff ?: run {
-            if (currentBlocks.isEmpty()) {
+            if (!contentCommitted || chapterLoadPending || currentBlocks.isEmpty()) {
                 com.holos.reader.glossary.XRayCutoff.UNRESOLVED
             } else if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
                 val pagedAnchor = paginatedController.currentAnchorBlockIndex()
-                val realBlockIdx = currentBlocks.firstOrNull { it.index == pagedAnchor }?.index
-                    ?: currentBlocks.getOrNull(pagedAnchor)?.index
-                    ?: currentBlocks.first().index
-                com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, realBlockIdx)
+                currentBlocks.getOrNull(pagedAnchor)?.let {
+                    com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, it.index)
+                } ?: com.holos.reader.glossary.XRayCutoff.UNRESOLVED
             } else {
                 val adapterPos = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition.coerceAtLeast(0) else 0
                 val realBlockIdx = currentBlocks.getOrNull(adapterPos)?.index ?: currentBlocks.first().index
