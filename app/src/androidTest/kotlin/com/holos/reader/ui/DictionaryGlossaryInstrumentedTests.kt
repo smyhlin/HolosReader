@@ -437,7 +437,10 @@ object DictionaryGlossaryInstrumentedTests {
                 val dlgBefore = onUi(inst) { activity.openGlossaryForSelectionForTest(0, 0, martaEnd) }
                     ?: error("Selection X-Ray dialog did not open")
                 waitUntil(5_000L) {
-                    onUi(inst) { collectAllText(dlgBefore).contains("Марта") }
+                    onUi(inst) {
+                        val content = findViewByTag(dlgBefore, "glossary_list_container")
+                        content != null && collectViewText(content).contains("Марта")
+                    }
                 }
                 val textBefore = onUi(inst) { collectAllText(dlgBefore) }
                 check("зізналася" !in textBefore) {
@@ -459,7 +462,10 @@ object DictionaryGlossaryInstrumentedTests {
                 val pagedDlg = onUi(inst) { activity.openGlossaryForTest(query = "ранкова варта") }
                     ?: error("Paginated X-Ray dialog did not open")
                 waitUntil(5_000L) {
-                    onUi(inst) { collectAllText(pagedDlg).lowercase().contains("ранкова варта") }
+                    onUi(inst) {
+                        val content = findViewByTag(pagedDlg, "glossary_list_container")
+                        content != null && collectViewText(content).lowercase().contains("ранкова варта")
+                    }
                 }
                 onUi(inst) { pagedDlg.dismiss() }
             } finally {
@@ -477,7 +483,7 @@ object DictionaryGlossaryInstrumentedTests {
     fun optInServerDictionaryAndTranslationLiveJoin(
         inst: Instrumentation,
         serverOrigin: String = "http://127.0.0.1:18509",
-        bearerToken: String = "d09-live-dict-token-0123456789abcdef",
+        bearerToken: String,
     ) {
         val ctx = inst.targetContext
         val db = BookDatabase(ctx)
@@ -748,8 +754,10 @@ object DictionaryGlossaryInstrumentedTests {
         return root.findViewWithTag(tag)
     }
 
-    private fun collectAllText(dialog: AlertDialog): String {
-        val root = dialog.window?.decorView ?: return ""
+    private fun collectAllText(dialog: AlertDialog): String =
+        dialog.window?.decorView?.let(::collectViewText).orEmpty()
+
+    private fun collectViewText(root: View): String {
         val sb = StringBuilder()
         fun walk(v: View) {
             if (v is TextView) sb.append(v.text).append('\n')
