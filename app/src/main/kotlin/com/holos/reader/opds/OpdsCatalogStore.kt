@@ -102,6 +102,11 @@ internal class AndroidKeystoreCredentialCipher(
     }
 }
 
+internal class OpdsCredentialSaveException : IllegalStateException("Could not save encrypted OPDS credentials")
+
+internal fun sameOpdsLogin(oldUrl: String, oldUser: String, url: String, user: String): Boolean =
+    oldUser == user && runCatching { isSameOrigin(URI(oldUrl), URI(url)) }.getOrDefault(false)
+
 internal class OpdsCatalogStore(
     private val backend: OpdsPrefsBackend,
     private val cipher: OpdsCredentialCipher = AndroidKeystoreCredentialCipher(),
@@ -147,8 +152,9 @@ internal class OpdsCatalogStore(
         val previous = if (matchIndex >= 0) existingList[matchIndex] else null
         val nextEncryptedPassword: String? = when {
             !saveCredentials -> null
-            !password.isNullOrEmpty() -> cipher.encrypt(password)
-            preserveExistingPasswordIfBlank && previous != null && previous.saveCredentials -> previous.encryptedPassword
+            !password.isNullOrEmpty() -> cipher.encrypt(password) ?: throw OpdsCredentialSaveException()
+            preserveExistingPasswordIfBlank && previous != null && previous.saveCredentials &&
+                sameOpdsLogin(previous.url, previous.username, trimmedUrl, trimmedUser) -> previous.encryptedPassword
             else -> null
         }
         val updated = OpdsSavedCatalog(
@@ -189,8 +195,8 @@ internal class OpdsCatalogStore(
         val prev = list[idx]
         val nextEncrypted = when {
             !saveCredentials -> null
-            !password.isNullOrEmpty() -> cipher.encrypt(password)
-            prev.saveCredentials -> prev.encryptedPassword
+            !password.isNullOrEmpty() -> cipher.encrypt(password) ?: throw OpdsCredentialSaveException()
+            prev.saveCredentials && prev.username == username.trim() -> prev.encryptedPassword
             else -> null
         }
         val updated = prev.copy(
@@ -215,6 +221,26 @@ internal class OpdsCatalogStore(
         val encrypted = catalog.encryptedPassword?.takeIf { it.isNotBlank() } ?: return ""
         return cipher.decrypt(encrypted).orEmpty()
     }
+
+    fun downloadedBookId(key: String): String? = downloadHistory()[key]
+
+    fun rememberDownload(key: String, bookId: String) {
+        val history = downloadHistory().toMutableMap()
+        history.remove(key)
+        history[key] = bookId
+        val encoded = history.entries.toList().takeLast(512).joinToString(",", "{", "}") {
+            jsonString(it.key) + ":" + jsonString(it.value)
+        }
+        backend.putString(KEY_DOWNLOAD_HISTORY, encoded)
+    }
+
+    private fun downloadHistory(): Map<String, String> = runCatching {
+        val raw = backend.getString(KEY_DOWNLOAD_HISTORY) ?: return emptyMap()
+        val parsed = BoundedJson(raw).read() as? Map<*, *> ?: return emptyMap()
+        parsed.entries.mapNotNull { (key, id) ->
+            if (key is String && id is String) key to id else null
+        }.toMap()
+    }.getOrDefault(emptyMap())
 
     private fun loadInternal(): List<OpdsSavedCatalog> {
         val raw = backend.getString(KEY_CATALOGS_V1)
@@ -250,6 +276,7 @@ internal class OpdsCatalogStore(
     companion object {
         const val PREFS_NAME = "opds_catalogs"
         const val KEY_CATALOGS_V1 = "catalogs_v1"
+        private const val KEY_DOWNLOAD_HISTORY = "acquisitions_v1"
         const val KEY_LEGACY_URLS = "urls"
 
         fun defaultCatalogName(url: String): String = try {

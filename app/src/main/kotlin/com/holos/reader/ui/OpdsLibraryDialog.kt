@@ -38,6 +38,9 @@ import com.holos.reader.R
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.opds.OpdsAuthDocument
+import com.holos.reader.opds.isSameOrigin
+import com.holos.reader.opds.OpdsCredentialSaveException
+import com.holos.reader.opds.sameOpdsLogin
 import com.holos.reader.opds.OpdsCatalogStore
 import com.holos.reader.opds.OpdsClient
 import com.holos.reader.opds.OpdsCoverLoader
@@ -73,6 +76,7 @@ internal class OpdsLibraryDialog(
     private val refreshLibrary: () -> Unit,
     private val listLibraryBooks: () -> List<BookRecord> = { emptyList() },
     private val openLibraryBook: ((BookRecord) -> Unit)? = null,
+    private val isBookAvailable: (BookRecord) -> Boolean = { true },
 ) {
     private val store = OpdsCatalogStore(activity.getSharedPreferences(OpdsCatalogStore.PREFS_NAME, Context.MODE_PRIVATE))
     private val coverLoader = OpdsCoverLoader(activity)
@@ -82,18 +86,24 @@ internal class OpdsLibraryDialog(
     private var subDialog: AlertDialog? = null
     private var activeRequest: OpdsRequest? = null
     private var activeJob: Future<*>? = null
-    private val downloadRequests = ConcurrentHashMap<URI, OpdsRequest>()
-    private val downloadingUris = ConcurrentHashMap.newKeySet<URI>()
+    private val downloadRequests = ConcurrentHashMap<String, OpdsRequest>()
     private var closed = false
 
+    private var showingCatalogs = false
     private var activeCatalog: OpdsSavedCatalog? = null
     private var activeClient: OpdsClient? = null
     private var currentUsername: String = ""
-    private var currentPassword: String = ""
     private var libraryBooksCache: List<BookRecord> = emptyList()
-    private var currentFilterQuery: String = ""
+    private var invalidateVisibleRows: (() -> Unit)? = null
 
-    private class Page(val url: URI, val feed: OpdsFeed, var index: Int = 0, var offset: Int = 0)
+    private data class Page(
+        val url: URI,
+        val feed: OpdsFeed,
+        val reload: (OpdsClient, OpdsRequest) -> OpdsFeed,
+        var filter: String = "",
+        var index: Int = 0,
+        var offset: Int = 0,
+    )
     private val history = ArrayDeque<Page>()
 
     // Persistent root container inside the full-screen browser Dialog
@@ -106,7 +116,6 @@ internal class OpdsLibraryDialog(
         activeJob?.cancel(true)
         downloadRequests.values.forEach { it.cancel() }
         downloadRequests.clear()
-        downloadingUris.clear()
         coverLoader.shutdown()
         subDialog?.dismiss()
         subDialog = null
@@ -114,6 +123,7 @@ internal class OpdsLibraryDialog(
         browserDialog = null
         rootContainer = null
         history.clear()
+        invalidateVisibleRows = null
     }
 
     private fun available() = !closed && !activity.isFinishing && !activity.isDestroyed
@@ -153,15 +163,7 @@ internal class OpdsLibraryDialog(
             navigationBarColor = palette.canvasBg
         }
         dialog.setOnDismissListener {
-            if (!closed) {
-                activeRequest?.cancel()
-                activeJob?.cancel(true)
-                downloadRequests.values.forEach { it.cancel() }
-                downloadRequests.clear()
-                downloadingUris.clear()
-                subDialog?.dismiss()
-                subDialog = null
-            }
+            if (browserDialog === dialog && !closed) close()
         }
         dialog.show()
         browserDialog = dialog
@@ -188,9 +190,15 @@ internal class OpdsLibraryDialog(
             cancelActiveLoad()
             return
         }
+        if (showingCatalogs) {
+            val page = history.lastOrNull()
+            val client = activeClient
+            if (page != null && client != null) renderFeedScreen(client, page)
+            else browserDialog?.dismiss()
+            return
+        }
         if (history.size > 1) {
             history.removeLast()
-            currentFilterQuery = ""
             val prev = history.last()
             val client = activeClient
             if (client != null) {
@@ -201,7 +209,6 @@ internal class OpdsLibraryDialog(
         if (history.size == 1 && activeClient != null) {
             history.clear()
             activeClient = null
-            currentFilterQuery = ""
             renderCatalogManagerScreen()
             return
         }
@@ -211,7 +218,6 @@ internal class OpdsLibraryDialog(
     fun show() {
         if (!available()) return
         history.clear()
-        currentFilterQuery = ""
         refreshLibraryCacheAsync()
         renderCatalogManagerScreen()
     }
@@ -223,6 +229,7 @@ internal class OpdsLibraryDialog(
                 activity.runOnUiThread {
                     if (!available()) return@runOnUiThread
                     libraryBooksCache = books
+                    invalidateVisibleRows?.invoke()
                     onReady?.invoke()
                 }
             }
@@ -236,6 +243,8 @@ internal class OpdsLibraryDialog(
 
     private fun renderCatalogManagerScreen() {
         if (!available()) return
+        showingCatalogs = true
+        invalidateVisibleRows = null
         val catalogs = store.listCatalogs()
 
         val root = LinearLayout(activity).apply {
@@ -251,9 +260,10 @@ internal class OpdsLibraryDialog(
             setPadding(dp(8), dp(8), dp(12), dp(8))
             minimumHeight = dp(56)
         }
-        topBar.addView(iconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
-            browserDialog?.dismiss()
-        })
+        val canReturnToFeed = history.isNotEmpty() && activeClient != null
+        val navigationIcon = if (canReturnToFeed) R.drawable.ic_chevron_left else R.drawable.ic_close
+        val navigationLabel = if (canReturnToFeed) tr("Назад до каталогу", "Back to catalog") else tr("Закрити", "Close")
+        topBar.addView(iconButton(navigationIcon, navigationLabel, ::handleBackNavigation))
         topBar.addView(TextView(activity).apply {
             text = tr("Каталоги OPDS", "OPDS catalogs")
             textSize = 18f
@@ -416,13 +426,21 @@ internal class OpdsLibraryDialog(
             )
             .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
                 store.deleteCatalog(catalog.id)
-                if (activeCatalog?.id == catalog.id) {
-                    activeCatalog = null
-                }
+                resetCatalogSessionIfActive(catalog.id)
                 renderCatalogManagerScreen()
             }
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showSubDialog()
+    }
+
+    private fun resetCatalogSessionIfActive(catalogId: String) {
+        if (activeCatalog?.id != catalogId) return
+        activeCatalog = null
+        activeClient = null
+        currentUsername = ""
+        history.clear()
+        downloadRequests.values.forEach { it.cancel() }
+        downloadRequests.clear()
     }
 
     private fun openSavedCatalog(catalog: OpdsSavedCatalog) {
@@ -443,10 +461,8 @@ internal class OpdsLibraryDialog(
         activeCatalog = catalog
         activeClient = client
         currentUsername = username
-        currentPassword = password
         store.markOpened(catalog.id)
         history.clear()
-        currentFilterQuery = ""
         loadFeedIntoBrowser(
             client = client,
             url = uri,
@@ -499,8 +515,8 @@ internal class OpdsLibraryDialog(
             setPadding(pad, dp(8), pad, dp(4))
             addView(TextView(activity).apply {
                 text = tr(
-                    "OPDS 1.2 та OPDS 2.0 · публічні й приватні HTTPS-каталоги. Якщо вимкнути збереження, пароль очищається одразу.",
-                    "OPDS 1.2 and OPDS 2.0 · public and private HTTPS catalogs. Unchecking clears any saved password immediately.",
+                    "Вимкніть запам’ятовування та збережіть зміни, щоб видалити збережений пароль.",
+                    "Turn off Remember and save your changes to remove a saved password.",
                 )
                 setTextColor(palette.secondaryText)
                 textSize = 13f
@@ -537,7 +553,8 @@ internal class OpdsLibraryDialog(
             val saveCreds = rememberCreds.isChecked
             val effectivePassword = when {
                 typedPassword.isNotEmpty() -> typedPassword
-                editing != null && hasExistingSavedPwd && saveCreds -> store.decryptPassword(editing)
+                editing != null && hasExistingSavedPwd && saveCreds &&
+                    sameOpdsLogin(editing.url, editing.username, address.toASCIIString(), username) -> store.decryptPassword(editing)
                 else -> ""
             }
             val client = try {
@@ -546,15 +563,19 @@ internal class OpdsLibraryDialog(
                 userInput.error = tr("Перевірте ім’я користувача", "Check the username")
                 return null
             }
-            val saved = store.saveCatalog(
-                id = editing?.id,
-                name = nameInput.text.toString().trim(),
-                url = address.toASCIIString(),
-                username = username,
-                password = if (typedPassword.isNotEmpty()) typedPassword else null,
-                saveCredentials = saveCreds,
-                preserveExistingPasswordIfBlank = saveCreds,
-            )
+            val saved = try {
+                store.saveCatalog(
+                    id = editing?.id,
+                    name = nameInput.text.toString().trim(),
+                    url = address.toASCIIString(),
+                    username = username,
+                    password = typedPassword.takeIf(String::isNotEmpty),
+                    saveCredentials = saveCreds,
+                )
+            } catch (_: OpdsCredentialSaveException) {
+                passwordInput.error = credentialSaveError()
+                return null
+            }
             passwordInput.text.clear()
             return Triple(saved, client, address)
         }
@@ -566,9 +587,7 @@ internal class OpdsLibraryDialog(
             activeCatalog = saved
             activeClient = client
             currentUsername = if (saved.saveCredentials) saved.username else userInput.text.toString().trim()
-            currentPassword = ""
             history.clear()
-            currentFilterQuery = ""
             loadFeedIntoBrowser(
                 client = client,
                 url = address,
@@ -580,6 +599,7 @@ internal class OpdsLibraryDialog(
         if (editing != null) {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 if (validateAndPersist() != null) {
+                    resetCatalogSessionIfActive(editing.id)
                     dialog.dismiss()
                     renderCatalogManagerScreen()
                 }
@@ -593,6 +613,7 @@ internal class OpdsLibraryDialog(
 
     private fun renderFeedScreen(client: OpdsClient, page: Page) {
         if (!available()) return
+        showingCatalogs = false
         val feed = page.feed
 
         val root = LinearLayout(activity).apply {
@@ -649,13 +670,20 @@ internal class OpdsLibraryDialog(
 
         topBar.addView(iconButton(R.drawable.ic_redo, tr("Оновити", "Refresh")) {
             coverLoader.clearFailedCache()
-            loadFeedIntoBrowser(
+            loadGeneric(
                 client = client,
-                url = page.url,
-                pushToHistory = false,
-                replaceCurrent = true,
-                onBackOnError = { renderFeedScreen(client, page) },
-            )
+                title = tr("Оновлення каталогу…", "Refreshing catalog…"),
+                action = page.reload,
+                onBack = { renderFeedScreen(client, page) },
+            ) { refreshedClient, feed ->
+                activeClient = refreshedClient
+                val refreshed = page.copy(feed = feed)
+                if (history.lastOrNull() === page) {
+                    history.removeLast()
+                    history.addLast(refreshed)
+                }
+                renderFeedScreen(refreshedClient, refreshed)
+            }
         })
         topBar.addView(iconButton(R.drawable.ic_menu, tr("Каталоги", "Catalogs")) {
             renderCatalogManagerScreen()
@@ -692,8 +720,8 @@ internal class OpdsLibraryDialog(
             } else {
                 tr("Фільтр за назвою, автором…", "Filter by title, author…")
             }
-            setText(currentFilterQuery)
-            setSelection(currentFilterQuery.length)
+            setText(page.filter)
+            setSelection(page.filter.length)
             textSize = 14f
             setTextColor(palette.primaryText)
             setHintTextColor(palette.mutedText)
@@ -710,7 +738,7 @@ internal class OpdsLibraryDialog(
             setColorFilter(palette.secondaryText)
             background = null
             contentDescription = tr("Очистити", "Clear")
-            visibility = if (currentFilterQuery.isNotEmpty()) View.VISIBLE else View.GONE
+            visibility = if (page.filter.isNotEmpty()) View.VISIBLE else View.GONE
             setPadding(dp(6), dp(6), dp(6), dp(6))
             setOnClickListener { searchInput.setText("") }
         }
@@ -719,7 +747,7 @@ internal class OpdsLibraryDialog(
 
         val remoteSearchBtn = if (feed.search != null) {
             pillButton(
-                text = tr("Сервер", "Search"),
+                text = tr("Пошук", "Search"),
                 bgColor = palette.accentBlue,
                 fgColor = Color.WHITE,
                 horizontalPadDp = 12,
@@ -811,7 +839,8 @@ internal class OpdsLibraryDialog(
 
         val adapter = FeedEntryAdapter(client, page, feed)
         listView.adapter = adapter
-        adapter.applyFilter(currentFilterQuery)
+        invalidateVisibleRows = { adapter.notifyDataSetChanged() }
+        adapter.applyFilter(page.filter)
 
         listView.setSelectionFromTop(page.index, page.offset)
         listView.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
@@ -827,10 +856,11 @@ internal class OpdsLibraryDialog(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val q = s?.toString().orEmpty()
-                currentFilterQuery = q
+                page.filter = q
                 clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                 remoteSearchBtn?.alpha = if (q.isNotBlank()) 1f else 0.7f
                 adapter.applyFilter(q)
+                listView.setSelection(0)
             }
         })
 
@@ -856,17 +886,6 @@ internal class OpdsLibraryDialog(
                 }
             }.apply { isEnabled = feed.previous != null }
 
-            val countLabel = TextView(activity).apply {
-                text = if (feed.total != null) {
-                    tr("${feed.entries.size} із ${feed.total}", "${feed.entries.size} of ${feed.total}")
-                } else {
-                    tr("${feed.entries.size} книг", "${feed.entries.size} items")
-                }
-                textSize = 12.5f
-                setTextColor(palette.secondaryText)
-                gravity = Gravity.CENTER
-            }
-
             val nextBtn = pillButton(
                 text = tr("Наступна", "Next") + " →",
                 bgColor = if (feed.next != null) palette.accentBlue else Color.TRANSPARENT,
@@ -877,9 +896,10 @@ internal class OpdsLibraryDialog(
                 }
             }.apply { isEnabled = feed.next != null }
 
-            footer.addView(prevBtn)
-            footer.addView(countLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            footer.addView(nextBtn)
+            footer.addView(prevBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            footer.addView(nextBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+            })
             root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
@@ -887,15 +907,15 @@ internal class OpdsLibraryDialog(
     }
 
     private fun triggerRemoteSearch(client: OpdsClient, search: com.holos.reader.opds.OpdsSearch, query: String, currentPage: Page) {
+        val searchRequest: (OpdsClient, OpdsRequest) -> OpdsFeed = { c, req -> c.search(search, query, req) }
         loadGeneric(
             client = client,
             title = tr("Пошук «$query»…", "Searching \"$query\"…"),
-            action = { c, req -> c.search(search, query, req) },
+            action = searchRequest,
             onBack = { renderFeedScreen(client, currentPage) },
         ) { activeClient, nextFeed ->
-            currentFilterQuery = ""
-            val nextUrl = nextFeed.self ?: currentPage.url
-            val nextPage = Page(nextUrl, nextFeed)
+            this.activeClient = activeClient
+            val nextPage = Page(nextFeed.self ?: currentPage.url, nextFeed, searchRequest)
             history.addLast(nextPage)
             while (history.size > 12) history.removeFirst()
             renderFeedScreen(activeClient, nextPage)
@@ -1053,7 +1073,7 @@ internal class OpdsLibraryDialog(
 
             // Metadata pills
             holder.metaRow.removeAllViews()
-            val matchedBook = if (isBook) findBookInLibrary(entry) else null
+            val matchedBook = if (isBook) findBookInLibrary(client, entry) else null
             if (isBook) {
                 holder.metaRow.addView(metaPill("EPUB", palette.activeCardBg, palette.accentBlue), pillMargin())
             } else {
@@ -1078,12 +1098,14 @@ internal class OpdsLibraryDialog(
             // Right-side action
             holder.actionWrap.removeAllViews()
             if (isBook) {
-                val epubUri = entry.epub!!
-                val isDownloading = downloadingUris.contains(epubUri)
+                val isDownloading = acquisitionKey(client, entry)?.let(downloadRequests::containsKey) == true
                 when {
                     isDownloading -> {
                         holder.actionWrap.addView(
-                            ProgressBar(activity).apply { isIndeterminate = true },
+                            ProgressBar(activity).apply {
+                                isIndeterminate = true
+                                contentDescription = tr("Завантаження · ${entry.title}", "Downloading · ${entry.title}")
+                            },
                             FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER),
                         )
                     }
@@ -1109,13 +1131,13 @@ internal class OpdsLibraryDialog(
                             setImageResource(R.drawable.ic_download)
                             setColorFilter(Color.WHITE)
                             background = roundedRect(palette.accentBlue, 20)
-                            contentDescription = tr("Завантажити EPUB", "Download EPUB")
+                            contentDescription = tr("Завантажити EPUB · ${entry.title}", "Download EPUB · ${entry.title}")
                             setPadding(dp(10), dp(10), dp(10), dp(10))
                             setOnClickListener {
                                 downloadEntryInline(client, entry, onStateChanged = { notifyDataSetChanged() })
                             }
                         }
-                        holder.actionWrap.addView(dlBtn, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+                        holder.actionWrap.addView(dlBtn, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
                     }
                 }
             } else {
@@ -1212,7 +1234,7 @@ internal class OpdsLibraryDialog(
         page: Page,
         onLibraryChanged: () -> Unit,
     ) {
-        val matchedBook = findBookInLibrary(entry)
+        val matchedBook = findBookInLibrary(client, entry)
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(14), dp(20), dp(12))
@@ -1364,10 +1386,10 @@ internal class OpdsLibraryDialog(
         onStateChanged: () -> Unit,
     ) {
         val epubLinks = entry.allEpubLinks
-        val primaryUri = epubLinks.firstOrNull() ?: return
-        if (!downloadingUris.add(primaryUri)) return
+        val acquisition = acquisitionKey(client, entry) ?: return
         val request = OpdsRequest()
-        downloadRequests[primaryUri] = request
+        if (downloadRequests.putIfAbsent(acquisition, request) != null) return
+        val originatingPage = history.lastOrNull()
         onStateChanged()
 
         val displayName = entry.acquisitionTitle?.takeIf { it.isNotBlank() }
@@ -1383,8 +1405,7 @@ internal class OpdsLibraryDialog(
             },
         ) { result ->
             activity.runOnUiThread {
-                downloadingUris.remove(primaryUri)
-                downloadRequests.remove(primaryUri)
+                downloadRequests.remove(acquisition, request)
                 if (!available()) return@runOnUiThread
                 result.fold(
                     onSuccess = { imported ->
@@ -1402,14 +1423,24 @@ internal class OpdsLibraryDialog(
                                 "Added to library: ${entry.title.take(60)}",
                             )
                         }
+                        store.rememberDownload(acquisition, imported.book.id)
+                        libraryBooksCache = (libraryBooksCache.filterNot { it.id == imported.book.id } + imported.book)
+                        invalidateVisibleRows?.invoke()
                         Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
                         refreshLibraryCacheAsync { onStateChanged() }
                     },
                     onFailure = { error ->
                         onStateChanged()
+                        invalidateVisibleRows?.invoke()
+                        if (history.lastOrNull() !== originatingPage || activeClient !== client) {
+                            return@fold
+                        }
                         val authError = error as? OpdsHttpException
-                        val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
-                            (authError.authDocument == null || authError.authDocument.supportsBasic)
+                        val canSignIn = authError?.let { error ->
+                            (error.status == 401 || error.status == 403) &&
+                                error.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
+                                (error.authDocument == null || error.authDocument.supportsBasic)
+                        } == true
                         dialogBuilder(tr("Помилка завантаження", "Download failed"))
                             .setMessage(errorMessage(error))
                             .apply {
@@ -1438,22 +1469,20 @@ internal class OpdsLibraryDialog(
         }
     }
 
-    private fun findBookInLibrary(entry: OpdsEntry): BookRecord? {
-        val books = libraryBooksCache
-        if (books.isEmpty()) return null
-        val normTitle = normalizeMatchKey(entry.title)
-        val summaryFile = entry.summary?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
-        val acqFile = entry.acquisitionTitle?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
-        return books.firstOrNull { book ->
-            normalizeMatchKey(book.title) == normTitle ||
-                normalizeMatchKey(book.importedTitle) == normTitle ||
-                (summaryFile != null && book.fileName.equals(summaryFile, ignoreCase = true)) ||
-                (acqFile != null && book.fileName.equals(acqFile, ignoreCase = true))
-        }
+    private fun acquisitionKey(client: OpdsClient, entry: OpdsEntry): String? {
+        val acquisition = entry.epub ?: return null
+        val fields = listOf(client.origin.toASCIIString(), client.accountName, acquisition.toASCIIString(),
+            entry.id.orEmpty(), entry.updated.orEmpty())
+        val identity = fields.joinToString("") { "${it.length}:$it" }
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
-    private fun normalizeMatchKey(raw: String): String =
-        raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+    private fun findBookInLibrary(client: OpdsClient, entry: OpdsEntry): BookRecord? {
+        val key = acquisitionKey(client, entry) ?: return null
+        val bookId = store.downloadedBookId(key) ?: return null
+        return libraryBooksCache.firstOrNull { it.id == bookId && isBookAvailable(it) }
+    }
 
     private fun plainSummary(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -1468,22 +1497,18 @@ internal class OpdsLibraryDialog(
         client: OpdsClient,
         url: URI,
         pushToHistory: Boolean,
-        replaceCurrent: Boolean = false,
         onBackOnError: () -> Unit,
     ) {
+        val feedRequest: (OpdsClient, OpdsRequest) -> OpdsFeed = { c, req -> c.feed(url, req) }
         loadGeneric(
             client = client,
             title = tr("Завантаження каталогу…", "Loading catalog…"),
-            action = { c, req -> c.feed(url, req) },
+            action = feedRequest,
             onBack = onBackOnError,
         ) { activeClient, feed ->
             this.activeClient = activeClient
-            currentFilterQuery = ""
-            val page = Page(feed.self ?: url, feed)
-            if (replaceCurrent && history.isNotEmpty()) {
-                history.removeLast()
-                history.addLast(page)
-            } else if (pushToHistory || history.isEmpty()) {
+            val page = Page(feed.self ?: url, feed, feedRequest)
+            if (pushToHistory || history.isEmpty()) {
                 history.addLast(page)
                 while (history.size > 12) history.removeFirst()
             }
@@ -1562,8 +1587,11 @@ internal class OpdsLibraryDialog(
                     onSuccess = { value -> onSuccess(client, value) },
                     onFailure = { error ->
                         val authError = error as? OpdsHttpException
-                        val canSignIn = authError != null && (authError.status == 401 || authError.status == 403) &&
-                            (authError.authDocument == null || authError.authDocument.supportsBasic)
+                        val canSignIn = authError?.let { error ->
+                            (error.status == 401 || error.status == 403) &&
+                                error.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
+                                (error.authDocument == null || error.authDocument.supportsBasic)
+                        } == true
                         dialogBuilder(tr("Не вдалося завантажити", "Couldn’t load this item"))
                             .setMessage(errorMessage(error))
                             .apply {
@@ -1635,16 +1663,17 @@ internal class OpdsLibraryDialog(
             addView(rememberCreds)
         }
         val dialogTitle = authDoc?.title?.takeIf(String::isNotBlank) ?: tr("Вхід до каталогу", "Catalog sign-in")
+        val returnToPage = {
+            val previous = history.lastOrNull()
+            val previousClient = activeClient
+            if (previous != null && previousClient != null) renderFeedScreen(previousClient, previous)
+            else renderCatalogManagerScreen()
+        }
         val dialog = dialogBuilder(dialogTitle.take(200))
             .setView(ScrollView(activity).apply { addView(form) })
             .setPositiveButton(tr("Увійти", "Sign in"), null)
-            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
-                if (history.isNotEmpty() && activeClient != null) {
-                    renderFeedScreen(activeClient!!, history.last())
-                } else {
-                    renderCatalogManagerScreen()
-                }
-            }
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> returnToPage() }
+            .setOnCancelListener { returnToPage() }
             .showSubDialog()
 
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -1656,18 +1685,22 @@ internal class OpdsLibraryDialog(
                 user.error = tr("Перевірте ім’я користувача", "Check the username")
                 return@setOnClickListener
             }
-            activeCatalog?.let { cat ->
-                val updated = store.updateCredentials(
-                    id = cat.id,
-                    username = nextUser,
-                    password = nextPwd,
-                    saveCredentials = rememberCreds.isChecked,
-                )
-                if (updated != null) activeCatalog = updated
+            try {
+                activeCatalog?.takeIf { sameOpdsLogin(it.url, nextUser, client.origin.toASCIIString(), nextUser) }?.let { cat ->
+                    val updated = store.updateCredentials(
+                        id = cat.id,
+                        username = nextUser,
+                        password = nextPwd,
+                        saveCredentials = rememberCreds.isChecked,
+                    )
+                    if (updated != null) activeCatalog = updated
+                }
+            } catch (_: OpdsCredentialSaveException) {
+                password.error = credentialSaveError()
+                return@setOnClickListener
             }
             password.text.clear()
             currentUsername = nextUser
-            currentPassword = ""
             activeClient = nextClient
             dialog.dismiss()
             onSignedIn(nextClient)
@@ -1677,6 +1710,11 @@ internal class OpdsLibraryDialog(
     // =========================================================================
     // 8. UI Building Helpers & Error Messages
     // =========================================================================
+
+    private fun credentialSaveError(): String = tr(
+        "Не вдалося зберегти пароль. Спробуйте ще раз або вимкніть запам’ятовування.",
+        "Couldn’t save the password. Try again or turn off Remember.",
+    )
 
     private fun field(label: String, variation: Int = 0) = EditText(activity).apply {
         hint = label
@@ -1695,7 +1733,9 @@ internal class OpdsLibraryDialog(
             setColorFilter(palette.primaryText)
             background = null
             contentDescription = desc
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { onClick() }
         }
 
@@ -1713,6 +1753,7 @@ internal class OpdsLibraryDialog(
         setTypeface(typeface, Typeface.BOLD)
         setTextColor(fgColor)
         gravity = Gravity.CENTER
+        minimumHeight = dp(48)
         background = roundedRect(bgColor, 18, strokeColor)
         setPadding(dp(horizontalPadDp), dp(verticalPadDp), dp(horizontalPadDp), dp(verticalPadDp))
         setOnClickListener { onClick() }

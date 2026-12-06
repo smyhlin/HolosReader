@@ -35,9 +35,6 @@ internal class OpdsCoverLoader(
         failedUrls.clear()
     }
 
-    fun getCached(url: URI, targetWidthPx: Int, targetHeightPx: Int): Bitmap? =
-        memoryCache.get(cacheKey(url, targetWidthPx, targetHeightPx))
-
     fun loadInto(
         imageView: ImageView,
         url: URI?,
@@ -47,13 +44,14 @@ internal class OpdsCoverLoader(
         onBitmap: (ImageView, Bitmap) -> Unit,
         onPlaceholder: (ImageView) -> Unit,
     ) {
-        val tagValue = url?.toASCIIString()
+        val namespace = client.privateArtworkScope
+        val tagValue = url?.let { cacheKey(it, targetWidthPx, targetHeightPx, namespace) }
         imageView.tag = tagValue
         if (url == null || shutdownFlag.get()) {
             onPlaceholder(imageView)
             return
         }
-        val key = cacheKey(url, targetWidthPx, targetHeightPx)
+        val key = checkNotNull(tagValue)
         val cached = memoryCache.get(key)
         if (cached != null && !cached.isRecycled) {
             onBitmap(imageView, cached)
@@ -107,8 +105,10 @@ internal class OpdsCoverLoader(
         targetWidthPx: Int,
         targetHeightPx: Int,
     ): Bitmap? {
-        val diskFile = File(diskDir, sha256Hex(url.toASCIIString()) + ".img")
-        if (diskFile.isFile && diskFile.length() in 1L..MAX_COVER_BYTES) {
+        val diskFile = if (client.privateArtworkScope == null) {
+            File(diskDir, sha256Hex("public-v2|" + url.toASCIIString()) + ".img")
+        } else null
+        if (diskFile != null && diskFile.isFile && diskFile.length() in 1L..MAX_COVER_BYTES) {
             val bytes = runCatching { diskFile.readBytes() }.getOrNull()
             if (bytes != null && bytes.isNotEmpty()) {
                 val decoded = decodeBounded(bytes, targetWidthPx, targetHeightPx)
@@ -125,20 +125,20 @@ internal class OpdsCoverLoader(
         val bytes = client.fetchImageBytes(url, request, MAX_COVER_BYTES)
         if (bytes.isEmpty()) return null
         val decoded = decodeBounded(bytes, targetWidthPx, targetHeightPx) ?: return null
-        writeDiskCache(diskFile, bytes)
+        if (diskFile != null) writeDiskCache(diskFile, bytes)
         return decoded
     }
 
     private fun writeDiskCache(target: File, bytes: ByteArray) {
         runCatching {
             if (!diskDir.exists()) diskDir.mkdirs()
-            val tmp = File(diskDir, target.name + ".tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(bytes)
+            val tmp = File.createTempFile("cover-", ".tmp", diskDir)
+            try {
+                tmp.writeBytes(bytes)
+                if (tmp.renameTo(target)) pruneDiskCacheIfNeeded()
+            } finally {
                 tmp.delete()
             }
-            pruneDiskCacheIfNeeded()
         }
     }
 
@@ -164,7 +164,8 @@ internal class OpdsCoverLoader(
         private const val MAX_DISK_BYTES = 20L * 1024 * 1024 // 20 MB
         private const val MAX_DISK_FILES = 200
 
-        private fun cacheKey(url: URI, w: Int, h: Int): String = "${url.toASCIIString()}|${w}x${h}"
+        private fun cacheKey(url: URI, w: Int, h: Int, privateScope: String?): String =
+            "${privateScope.orEmpty()}|${url.toASCIIString()}|${w}x${h}"
 
         private fun sha256Hex(value: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
