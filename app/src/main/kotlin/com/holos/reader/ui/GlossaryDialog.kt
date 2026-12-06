@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import com.holos.reader.epub.PublicationLocator
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -68,7 +69,7 @@ object GlossaryDialog {
         book: BookRecord,
         currentLocation: BookLocation,
         initialQuery: String = "",
-        onJumpToLocation: (BookLocation, String?) -> Unit,
+        onJumpToLocation: (BookLocation, String?) -> Boolean,
         onDismissed: (() -> Unit)? = null,
         cutoff: XRayCutoff = XRayCutoff.blockStart(currentLocation.spineIndex, currentLocation.blockIndex),
         initialScope: XRayScope = XRayScope.IN_THIS_CHAPTER,
@@ -84,6 +85,12 @@ object GlossaryDialog {
         val p = UiTheme.readerPalette(prefs)
         val editionKey = GlossaryStore.editionKeyFor(book.id, book.contentSha256)
         val effectiveCutoff = cutoff
+        val selectedLocation = PublicationLocator.fromJson(selectionLocatorJson)?.takeIf { locator ->
+            locator.publicationId == book.id && locator.spineIndex == cutoff.spineIndex &&
+                locator.blockIndex == cutoff.blockIndex && locator.endOffset == cutoff.endExclusiveOffset &&
+                locator.endOffset > locator.startOffset
+        }?.let { BookLocation(it.spineIndex, it.blockIndex, it.startOffset, it.endOffset) }
+        val authoringLocation = selectedLocation ?: effectiveCutoff.toBookLocation()
 
         var activeScope = if (initialQuery.isNotBlank()) XRayScope.BOOK_SO_FAR else initialScope
         val queryGen = AtomicLong(0L)
@@ -98,6 +105,7 @@ object GlossaryDialog {
             val blockTextsByKey: Map<Pair<Int, Int>, String>,
         )
         val cachedSnapshot = java.util.concurrent.atomic.AtomicReference<CachedEditionSnapshot?>(null)
+        val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
         fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -174,6 +182,8 @@ object GlossaryDialog {
         val addBtn = Button(activity).apply {
             text = tr("+ Запис", "+ Entry")
             tag = "glossary_add_btn"
+            isEnabled = effectiveCutoff.isResolved
+            minHeight = d(48)
         }
         topRow.addView(searchEt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         topRow.addView(addBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
@@ -207,6 +217,29 @@ object GlossaryDialog {
             .create()
 
         lateinit var triggerReload: (Boolean) -> Unit
+        val runSearch = Runnable { triggerReload(false) }
+        if (selectedLocation != null) {
+            root.addView(Button(activity).apply {
+                text = tr("Прив’язати псевдонім у цьому уривку", "Link an alias at this passage")
+                minHeight = d(48)
+                tag = "glossary_link_selected_passage"
+                setOnClickListener {
+                    showLinkAliasDialog(
+                        activity = activity,
+                        db = db,
+                        prefs = prefs,
+                        book = book,
+                        editionKey = editionKey,
+                        aliasSurface = searchEt.text.toString().trim(),
+                        evidenceLocation = selectedLocation,
+                        evidenceLocatorJson = selectionLocatorJson,
+                        evidenceExcerpt = selectionExcerpt,
+                        cutoff = effectiveCutoff,
+                        onLinked = { triggerReload(true) },
+                    )
+                }
+            }, root.indexOfChild(loadingRow), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
 
         fun renderResult(result: SafeXRayResult) {
             listContainer.removeAllViews()
@@ -324,11 +357,9 @@ object GlossaryDialog {
                             editionKey = editionKey,
                             card = card,
                             cutoff = effectiveCutoff,
-                            selectionExcerpt = selectionExcerpt,
                             selectionLocatorJson = selectionLocatorJson,
                             onJumpToLocation = { loc, locJson ->
-                                dialog.dismiss()
-                                onJumpToLocation(loc, locJson)
+                                onJumpToLocation(loc, locJson).also { moved -> if (moved) dialog.dismiss() }
                             },
                             onMutated = { triggerReload(true) },
                         )
@@ -349,7 +380,7 @@ object GlossaryDialog {
                                 book = book,
                                 initialName = card.displayTitle,
                                 initialFact = "",
-                                currentLocation = effectiveCutoff.toBookLocation(),
+                                currentLocation = authoringLocation,
                                 locatorJson = selectionLocatorJson,
                                 onSaved = { triggerReload(true) },
                                 firstSeenLocation = card.firstSeenLocation,
@@ -359,31 +390,6 @@ object GlossaryDialog {
                     }
                     actionsRow.addView(saveBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
 
-                    val linkBtn = Button(activity).apply {
-                        text = tr("Прив’язати псевдонім", "Link alias")
-                        textSize = 12f
-                        tag = "glossary_link_${card.cardKey}"
-                        setOnClickListener {
-                            // Keep evidenceLocation and evidenceLocatorJson strictly paired to the same anchor!
-                            val pairedLoc = effectiveCutoff.toBookLocation()
-                            val pairedLocator = selectionLocatorJson
-                            val pairedExcerpt = if (selectionExcerpt.isNotBlank()) selectionExcerpt else ""
-                            showLinkAliasDialog(
-                                activity = activity,
-                                db = db,
-                                prefs = prefs,
-                                book = book,
-                                editionKey = editionKey,
-                                aliasSurface = card.displayTitle,
-                                evidenceLocation = pairedLoc,
-                                evidenceLocatorJson = pairedLocator,
-                                evidenceExcerpt = pairedExcerpt,
-                                cutoff = effectiveCutoff,
-                                onLinked = { triggerReload(true) },
-                            )
-                        }
-                    }
-                    actionsRow.addView(linkBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
                 }
 
                 cardView.addView(actionsRow)
@@ -392,6 +398,8 @@ object GlossaryDialog {
         }
 
         triggerReload = { forceDbReload ->
+            searchHandler.removeCallbacks(runSearch)
+            if (forceDbReload) cachedSnapshot.set(null)
             val gen = queryGen.incrementAndGet()
             val q = searchEt.text.toString().trim()
             val scopeSnapshot = activeScope
@@ -450,6 +458,7 @@ object GlossaryDialog {
                             },
                             blockTextsByKey = blockTextsByKey,
                         )
+                        if (dismissed.get() || queryGen.get() != gen) return@execute
                         cachedSnapshot.set(loaded)
                         loaded
                     }
@@ -475,10 +484,16 @@ object GlossaryDialog {
                         loadingRow.visibility = View.GONE
                         renderResult(result)
                     }
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     activity.runOnUiThread {
-                        if (!dismissed.get() && !activity.isFinishing && !activity.isDestroyed) {
+                        if (!dismissed.get() && queryGen.get() == gen && !activity.isFinishing && !activity.isDestroyed) {
                             loadingRow.visibility = View.GONE
+                            listContainer.removeAllViews()
+                            listContainer.addView(Button(activity).apply {
+                                text = tr("Повторити пошук", "Retry glossary lookup")
+                                minHeight = d(48)
+                                setOnClickListener { triggerReload(true) }
+                            })
                         }
                     }
                 }
@@ -508,7 +523,7 @@ object GlossaryDialog {
                 book = book,
                 initialName = searchEt.text.toString().trim(),
                 initialFact = selectionExcerpt,
-                currentLocation = effectiveCutoff.toBookLocation(),
+                currentLocation = authoringLocation,
                 locatorJson = selectionLocatorJson,
                 onSaved = { triggerReload(true) },
             )
@@ -518,11 +533,17 @@ object GlossaryDialog {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                triggerReload(false)
+                queryGen.incrementAndGet()
+                for (i in 0 until listContainer.childCount) {
+                    listContainer.getChildAt(i).visibility = View.INVISIBLE
+                }
+                searchHandler.removeCallbacks(runSearch)
+                searchHandler.postDelayed(runSearch, 140L)
             }
         })
 
         dialog.setOnDismissListener {
+            searchHandler.removeCallbacks(runSearch)
             dismissed.set(true)
             queryGen.incrementAndGet()
             cachedSnapshot.set(null)
@@ -541,9 +562,8 @@ object GlossaryDialog {
         editionKey: String,
         card: SafeXRayCard,
         cutoff: XRayCutoff,
-        selectionExcerpt: String,
         selectionLocatorJson: String?,
-        onJumpToLocation: (BookLocation, String?) -> Unit,
+        onJumpToLocation: (BookLocation, String?) -> Boolean,
         onMutated: () -> Unit,
     ) {
         val dp = activity.resources.displayMetrics.density
@@ -622,8 +642,7 @@ object GlossaryDialog {
                         setTextColor(p.primaryText)
                         setPadding(0, d(4), 0, d(4))
                         setOnClickListener {
-                            detailDialog.dismiss()
-                            onJumpToLocation(recap.location, recap.locatorJson)
+                            if (onJumpToLocation(recap.location, recap.locatorJson)) detailDialog.dismiss()
                         }
                     })
                 }
@@ -676,8 +695,7 @@ object GlossaryDialog {
                     setPadding(d(8), d(6), d(8), d(6))
                     setBackgroundColor(p.cardBg)
                     setOnClickListener {
-                        detailDialog.dismiss()
-                        onJumpToLocation(currentOcc.location, currentOcc.locatorJson)
+                        if (onJumpToLocation(currentOcc.location, currentOcc.locatorJson)) detailDialog.dismiss()
                     }
                 }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
 
@@ -685,8 +703,7 @@ object GlossaryDialog {
                     text = tr("Перейти до ${currentOcc.citationLabel}", "Jump to ${currentOcc.citationLabel}")
                     tag = "glossary_jump_occurrence"
                     setOnClickListener {
-                        detailDialog.dismiss()
-                        onJumpToLocation(currentOcc.location, currentOcc.locatorJson)
+                        if (onJumpToLocation(currentOcc.location, currentOcc.locatorJson)) detailDialog.dismiss()
                     }
                 }
                 container.addView(jumpBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
@@ -698,8 +715,10 @@ object GlossaryDialog {
                 val addFactBtn = Button(activity).apply {
                     text = tr("+ Додати факт у поточній позиції", "+ Add fact at current location")
                     setOnClickListener {
-                        val entry = db.listGlossaryEntries(book.id, editionKey).firstOrNull { it.id == entryId } ?: return@setOnClickListener
-                        showAddFactDialog(activity, db, book, editionKey, entry, cutoff.toBookLocation(), selectionLocatorJson) {
+                        val authoredAt = PublicationLocator.fromJson(selectionLocatorJson)?.let {
+                            BookLocation(it.spineIndex, it.blockIndex, it.startOffset, it.endOffset)
+                        } ?: cutoff.toBookLocation()
+                        showAddFactDialog(activity, db, book, editionKey, entryId, card.displayTitle, authoredAt, selectionLocatorJson) {
                             detailDialog.dismiss()
                             onMutated()
                         }
@@ -882,37 +901,56 @@ object GlossaryDialog {
         val labels = eligibleCards.map { c ->
             val sub = c.safeDisambiguator.ifBlank { c.firstSeenCitation }
             "${c.displayTitle} ($sub)"
-        }.toTypedArray()
-
+        }
         val cit = SafeXRayEngine.formatCitation(evidenceLocation, isUk)
-        UiTheme.showThemedDialog(
+        val aliasInput = EditText(activity).apply {
+            hint = tr("Псевдонім", "Alias")
+            setSingleLine(true)
+            if (aliasSurface.length <= 80 && aliasSurface.none { it in ".?!\n" }) setText(aliasSurface)
+        }
+        val entries = android.widget.Spinner(activity).apply {
+            adapter = android.widget.ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, labels)
+            contentDescription = tr("Запис глосарія", "Glossary entry")
+        }
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, padding)
+            addView(TextView(activity).apply { text = "$cit · $evidenceExcerpt" })
+            addView(aliasInput)
+            addView(entries)
+        }
+        val dialog = UiTheme.showThemedDialog(
             UiTheme.dialogBuilder(activity, p)
-                .setTitle(tr("Прив’язати «$aliasSurface» до запису ($cit)", "Link \"$aliasSurface\" to entry ($cit)"))
-                .setItems(labels) { _, idx ->
-                    val chosen = eligibleCards[idx]
-                    val targetEntryId = chosen.entryId ?: return@setItems
-                    db.linkGlossaryAliasEvidence(
-                        GlossaryAliasEvidence(
-                            entryId = targetEntryId,
-                            bookId = book.id,
-                            editionKey = editionKey,
-                            aliasText = aliasSurface,
-                            evidenceLocation = evidenceLocation,
-                            evidenceLocatorJson = evidenceLocatorJson,
-                            evidenceExcerpt = evidenceExcerpt.take(240),
-                            sourceKind = GlossarySourceKind.SELECTION,
-                        )
-                    )
-                    Toast.makeText(
-                        activity,
-                        tr("Псевдонім «$aliasSurface» прив’язано до ${chosen.displayTitle}", "Linked \"$aliasSurface\" to ${chosen.displayTitle}"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    onLinked()
-                }
+                .setTitle(tr("Прив’язати псевдонім", "Link an alias"))
+                .setView(ScrollView(activity).apply { addView(form) })
+                .setPositiveButton(tr("Прив’язати", "Link"), null)
                 .setNegativeButton(tr("Скасувати", "Cancel"), null),
             p,
         )
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val enteredAlias = aliasInput.text.toString().trim()
+            if (com.holos.reader.glossary.XRayTextScanner.normalizePhrase(enteredAlias).isEmpty()) {
+                aliasInput.error = tr("Введіть псевдонім", "Enter an alias")
+                return@setOnClickListener
+            }
+            val chosen = eligibleCards.getOrNull(entries.selectedItemPosition) ?: return@setOnClickListener
+            val targetEntryId = chosen.entryId ?: return@setOnClickListener
+            db.linkGlossaryAliasEvidence(
+                GlossaryAliasEvidence(
+                    entryId = targetEntryId,
+                    bookId = book.id,
+                    editionKey = editionKey,
+                    aliasText = enteredAlias,
+                    evidenceLocation = evidenceLocation,
+                    evidenceLocatorJson = evidenceLocatorJson,
+                    evidenceExcerpt = evidenceExcerpt.take(240),
+                    sourceKind = GlossarySourceKind.SELECTION,
+                )
+            )
+            dialog.dismiss()
+            onLinked()
+        }
     }
 
     fun showCreateEntryDialog(
@@ -1047,7 +1085,8 @@ object GlossaryDialog {
         db: BookDatabase,
         book: BookRecord,
         editionKey: String,
-        entry: GlossaryEntry,
+        entryId: Long,
+        displayName: String,
         currentLocation: BookLocation,
         locatorJson: String?,
         onSaved: () -> Unit,
@@ -1057,14 +1096,14 @@ object GlossaryDialog {
             hint = tr("Факт у позиції ${currentLocation.citationLabel()}", "Fact at ${currentLocation.citationLabel()}")
         }
         AlertDialog.Builder(activity)
-            .setTitle("${entry.canonicalName} · ${currentLocation.citationLabel()}")
+            .setTitle("$displayName · ${currentLocation.citationLabel()}")
             .setView(factEt)
             .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
                 val text = factEt.text.toString().trim()
                 if (text.isNotEmpty()) {
                     db.addGlossaryFact(
                         GlossaryFact(
-                            entryId = entry.id,
+                            entryId = entryId,
                             bookId = book.id,
                             editionKey = editionKey,
                             factText = text,
