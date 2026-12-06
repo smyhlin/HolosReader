@@ -243,6 +243,12 @@ class RegressionInstrumentation : Instrumentation() {
             DictionaryGlossaryInstrumentedTests::class.java.name,
             "spoilerAwareGlossaryDualAliasEditionsAndRollback",
         ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerlessXRayMigrationIdempotencyAndOfflineCheck",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerlessXRayMigrationIdempotencyAndOfflineCheck(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerlessXRaySelectionPaginatedAndStrictJumpQualification",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerlessXRaySelectionPaginatedAndStrictJumpQualification(this) } + Case(
             SerialUpdatesInstrumentedTests::class.java.name,
             "syntheticThousandChapterFeedAndRecoverableOfflineQueue",
         ) { SerialUpdatesInstrumentedTests.syntheticThousandChapterFeedAndRecoverableOfflineQueue(this) } + Case(
