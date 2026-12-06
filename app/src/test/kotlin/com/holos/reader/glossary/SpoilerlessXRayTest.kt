@@ -552,6 +552,7 @@ class SpoilerlessXRayTest {
             XRayCutoff.blockStart(1, 0), XRayScope.BOOK_SO_FAR, query = "ранкова варта",
         )
         val occurrence = result.cards.single().occurrences.single()
+        assertEquals("ранкова варта", XRayTextScanner.normalizePhrase("ранкова варта"))
         assertEquals(0, occurrence.location.blockIndex)
         assertTrue(isExactXRayCitation(occurrence.location, occurrence.locatorJson, "book", "edition",
             listOf("ch.xhtml"), blocks[0].text))
