@@ -842,27 +842,38 @@ object SafeXRayEngine {
             )
         }
 
-        // 3. Attribute eligible mentions to authored entries ONLY when attribution is unambiguous!
+        // Build ownership once so attribution scales with mentions plus glossary terms.
+        val ambiguousOwner = Long.MIN_VALUE
+        fun registerOwner(index: MutableMap<String, Long>, key: String, id: Long) {
+            val existing = index[key]
+            index[key] = if (existing == null || existing == id) id else ambiguousOwner
+        }
+
+        val exactOwners = HashMap<String, Long>()
+        val lemmaOwners = HashMap<String, Long>()
+        for (entry in eligibleAuthored) {
+            entry.matchTerms.forEach { registerOwner(exactOwners, it, entry.entry.id) }
+            entry.matchLemmas.forEach { registerOwner(lemmaOwners, it, entry.entry.id) }
+        }
+
         val occurrencesByEntryId = LinkedHashMap<Long, MutableList<SafeXRayOccurrence>>()
         val ambiguousMentions = ArrayList<XRayMention>()
         val unattributedMentions = ArrayList<XRayMention>()
 
-        for (m in eligibleMentions) {
-            val matchingEntries = eligibleAuthored.filter { a ->
-                m.normalizedKey in a.matchTerms || m.lemmaKey in a.matchLemmas
-            }
-            when (matchingEntries.size) {
-                0 -> unattributedMentions.add(m)
-                1 -> {
-                    val owner = matchingEntries[0]
-                    occurrencesByEntryId.getOrPut(owner.entry.id) { ArrayList() }.add(
-                        toSafeOccurrence(m, cutoff, isUkrainian, blockTextsByKey, isAmbiguous = false)
+        for (mention in eligibleMentions) {
+            val exactOwner = exactOwners[mention.normalizedKey]
+            val lemmaOwner = lemmaOwners[mention.lemmaKey]
+            when {
+                exactOwner == ambiguousOwner || lemmaOwner == ambiguousOwner ||
+                    (exactOwner != null && lemmaOwner != null && exactOwner != lemmaOwner) ->
+                    ambiguousMentions.add(mention)
+                exactOwner != null || lemmaOwner != null -> {
+                    val ownerId = exactOwner ?: requireNotNull(lemmaOwner)
+                    occurrencesByEntryId.getOrPut(ownerId) { ArrayList() }.add(
+                        toSafeOccurrence(mention, cutoff, isUkrainian, blockTextsByKey, isAmbiguous = false)
                     )
                 }
-                else -> {
-                    // Ambiguous mention (matches 2+ distinct same-name entries): do NOT inflate both counts!
-                    ambiguousMentions.add(m)
-                }
+                else -> unattributedMentions.add(mention)
             }
         }
 
@@ -1186,6 +1197,8 @@ object SafeXRayEngine {
     ): List<XRayMention> {
         val queryTokens = normQuery.split(' ').filter { it.isNotEmpty() }
         if (queryTokens.size < 2) return emptyList()
+        val firstTerm = queryTokens.first()
+        if (eligibleMentions.none { it.normalizedKey == firstTerm || it.lemmaKey == firstTerm }) return emptyList()
         val singleWordsByBlock = eligibleMentions
             .filter { ' ' !in it.normalizedKey }
             .groupBy { it.spineIndex to it.blockIndex }
@@ -1195,6 +1208,8 @@ object SafeXRayEngine {
             val sorted = blockTokens.sortedBy { it.startOffset }
             if (sorted.size < queryTokens.size) continue
             for (i in 0..(sorted.size - queryTokens.size)) {
+                val first = sorted[i]
+                if (first.normalizedKey != firstTerm && first.lemmaKey != firstTerm) continue
                 var matched = true
                 val phrase = StringBuilder()
                 for (k in queryTokens.indices) {
@@ -1221,7 +1236,6 @@ object SafeXRayEngine {
                     phrase.append(tok.surfaceText)
                 }
                 if (matched) {
-                    val first = sorted[i]
                     val last = sorted[i + queryTokens.size - 1]
                     val surface = phrase.toString()
                     val mergedLocator = first.locatorJson?.let { raw ->
