@@ -89,6 +89,47 @@ internal fun computeOpdsAcquisitionKey(origin: String, accountName: String, entr
         .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
+private typealias Page = OpdsRetainedPage
+
+internal data class OpdsRetainedPage(
+    val url: URI,
+    val feed: OpdsFeed,
+    val reload: (OpdsClient, OpdsRequest) -> OpdsFeed,
+    var filter: String = "",
+    var index: Int = 0,
+    var offset: Int = 0,
+)
+
+/**
+ * R375: In-process non-configuration OPDS session retained across Activity recreation (e.g. rotation).
+ * Keeps navigation history, filter, scroll offsets, in-memory credentials (never persisted to Bundle),
+ * and in-flight download handles alive across config changes, while explicit close cancels everything.
+ */
+internal class OpdsRetainedSession {
+    var showingCatalogs: Boolean = false
+    var activeCatalog: OpdsSavedCatalog? = null
+    var activeClient: OpdsClient? = null
+    var currentUsername: String = ""
+    val history: ArrayDeque<OpdsRetainedPage> = ArrayDeque()
+    val downloadRequests: ConcurrentHashMap<String, OpdsRequest> = ConcurrentHashMap()
+    val generation = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile var closed: Boolean = false
+
+    fun isRestorable(): Boolean = !closed && (showingCatalogs || (activeClient != null && history.isNotEmpty()))
+
+    fun cancelAndClear() {
+        closed = true
+        generation.incrementAndGet()
+        downloadRequests.values.forEach { it.cancel() }
+        downloadRequests.clear()
+        history.clear()
+        activeClient = null
+        activeCatalog = null
+        currentUsername = ""
+        showingCatalogs = false
+    }
+}
+
 internal class OpdsLibraryDialog(
     private val activity: Activity,
     private val theme: ReaderTheme,
@@ -98,6 +139,7 @@ internal class OpdsLibraryDialog(
     private val listLibraryBooks: () -> List<BookRecord> = { emptyList() },
     private val openLibraryBook: ((BookRecord) -> Unit)? = null,
     private val isBookAvailable: (BookRecord) -> Boolean = { true },
+    private val retainedSession: OpdsRetainedSession = OpdsRetainedSession(),
 ) {
     private val store = OpdsCatalogStore(activity.getSharedPreferences(OpdsCatalogStore.PREFS_NAME, Context.MODE_PRIVATE))
     private val coverLoader = OpdsCoverLoader(activity)
@@ -107,44 +149,68 @@ internal class OpdsLibraryDialog(
     private var subDialog: AlertDialog? = null
     private var activeRequest: OpdsRequest? = null
     private var activeJob: Future<*>? = null
-    private val downloadRequests = ConcurrentHashMap<String, OpdsRequest>()
+    private val downloadRequests: ConcurrentHashMap<String, OpdsRequest> get() = retainedSession.downloadRequests
     private var closed = false
 
-    private var showingCatalogs = false
-    private var activeCatalog: OpdsSavedCatalog? = null
-    private var activeClient: OpdsClient? = null
+    private var showingCatalogs: Boolean
+        get() = retainedSession.showingCatalogs
+        set(value) { retainedSession.showingCatalogs = value }
+    private var activeCatalog: OpdsSavedCatalog?
+        get() = retainedSession.activeCatalog
+        set(value) { retainedSession.activeCatalog = value }
+    private var activeClient: OpdsClient?
+        get() = retainedSession.activeClient
+        set(value) { retainedSession.activeClient = value }
     private var coverRefreshEpoch: Long = 0L
-    private var currentUsername: String = ""
+    private var currentUsername: String
+        get() = retainedSession.currentUsername
+        set(value) { retainedSession.currentUsername = value }
     private var libraryBooksCache: List<BookRecord> = emptyList()
     private var invalidateVisibleRows: (() -> Unit)? = null
 
-    private data class Page(
-        val url: URI,
-        val feed: OpdsFeed,
-        val reload: (OpdsClient, OpdsRequest) -> OpdsFeed,
-        var filter: String = "",
-        var index: Int = 0,
-        var offset: Int = 0,
-    )
-    private val history = ArrayDeque<Page>()
+    private val history: ArrayDeque<OpdsRetainedPage> get() = retainedSession.history
 
     // Persistent root container inside the full-screen browser Dialog
     private var rootContainer: FrameLayout? = null
 
-    /** Called by the library when its Activity is destroyed or another catalog browser opens. */
-    fun close() {
+    /** Detaches UI views on configuration change without cancelling in-flight downloads or history. */
+    fun detachForConfigChange(): OpdsRetainedSession? {
         closed = true
-        activeRequest?.cancel()
-        activeJob?.cancel(true)
-        downloadRequests.values.forEach { it.cancel() }
-        downloadRequests.clear()
         coverLoader.shutdown()
         subDialog?.dismiss()
         subDialog = null
         browserDialog?.dismiss()
         browserDialog = null
         rootContainer = null
-        history.clear()
+        invalidateVisibleRows = null
+        return retainedSession.takeIf { it.isRestorable() }
+    }
+
+    /** Restores a previously retained in-process OPDS session after Activity recreation. */
+    fun restoreFromRetained() {
+        if (!available() || !retainedSession.isRestorable()) return
+        refreshLibraryCacheAsync()
+        val client = activeClient
+        val currentPage = history.lastOrNull()
+        if (!showingCatalogs && client != null && currentPage != null) {
+            renderFeedScreen(client, currentPage)
+        } else {
+            renderCatalogManagerScreen()
+        }
+    }
+
+    /** Called by the library when its Activity is finishing or the user explicitly closes OPDS. */
+    fun close() {
+        closed = true
+        activeRequest?.cancel()
+        activeJob?.cancel(true)
+        retainedSession.cancelAndClear()
+        coverLoader.shutdown()
+        subDialog?.dismiss()
+        subDialog = null
+        browserDialog?.dismiss()
+        browserDialog = null
+        rootContainer = null
         invalidateVisibleRows = null
     }
 

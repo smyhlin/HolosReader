@@ -93,7 +93,12 @@ class LibraryActivity : Activity() {
     private lateinit var db: BookDatabase
     private lateinit var prefs: ReaderPreferences
     private lateinit var importSession: LibraryImportSession
+    private data class RetainedLibraryState(
+        val importSession: LibraryImportSession,
+        var opdsSession: OpdsRetainedSession? = null,
+    )
     private var opdsDialog: OpdsLibraryDialog? = null
+    private var retainedOpdsSession: OpdsRetainedSession? = null
     private var importErrorDialog: AlertDialog? = null
     private var narrationChoiceDialog: AlertDialog? = null
     private var narrationSetupNeeded = false
@@ -210,7 +215,13 @@ class LibraryActivity : Activity() {
         super.onCreate(savedInstanceState)
         db = BookDatabase(this)
         prefs = ReaderPreferences(this)
-        importSession = lastNonConfigurationInstance as? LibraryImportSession ?: LibraryImportSession(applicationContext)
+        val retained = lastNonConfigurationInstance
+        importSession = when (retained) {
+            is RetainedLibraryState -> retained.importSession
+            is LibraryImportSession -> retained
+            else -> LibraryImportSession(applicationContext)
+        }
+        retainedOpdsSession = (retained as? RetainedLibraryState)?.opdsSession?.takeIf { it.isRestorable() }
         searchQuery = savedInstanceState?.getString("library.search").orEmpty()
         autoOpenedOnce = (savedInstanceState?.getBoolean("library.autoOpened") ?: false) || importSession.state.running
         pendingRelinkBookId = savedInstanceState?.getString("library.relink")
@@ -232,9 +243,36 @@ class LibraryActivity : Activity() {
         if (savedInstanceState?.getBoolean("library.importing") == true && !importSession.state.running && lastNonConfigurationInstance == null) {
             Toast.makeText(this, tr("Імпорт перервано. Уже додані книги збережено; оберіть файли знову, щоб продовжити.", "Import was interrupted. Added books are safe; select the files again to continue."), Toast.LENGTH_LONG).show()
         }
+        retainedOpdsSession?.takeIf { it.isRestorable() }?.let { session ->
+            frameRoot.post {
+                if (!isFinishing && !isDestroyed && session.isRestorable()) {
+                    opdsDialog = createOpdsDialog(session).also { it.restoreFromRetained() }
+                }
+            }
+        }
     }
 
-    override fun onRetainNonConfigurationInstance(): Any = importSession
+    private fun createOpdsDialog(session: OpdsRetainedSession = OpdsRetainedSession()): OpdsLibraryDialog {
+        retainedOpdsSession = session
+        return OpdsLibraryDialog(
+            activity = this,
+            theme = prefs.theme,
+            worker = worker,
+            importEpub = db::importAcquiredEpubWithStatus,
+            refreshLibrary = ::refreshBooks,
+            listLibraryBooks = { db.listBooks() },
+            isBookAvailable = { !db.isDetached(it) },
+            openLibraryBook = { book ->
+                opdsDialog?.close()
+                retainedOpdsSession = null
+                openBook(book)
+            },
+            retainedSession = session,
+        )
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any =
+        RetainedLibraryState(importSession, opdsDialog?.detachForConfigChange() ?: retainedOpdsSession)
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("library.search", searchQuery)
@@ -356,7 +394,13 @@ class LibraryActivity : Activity() {
 
     override fun onDestroy() {
         feedDialog?.close()
-        opdsDialog?.close()
+        if (isChangingConfigurations) {
+            retainedOpdsSession = opdsDialog?.detachForConfigChange() ?: retainedOpdsSession
+        } else {
+            opdsDialog?.close()
+            retainedOpdsSession?.cancelAndClear()
+            retainedOpdsSession = null
+        }
         importErrorDialog?.dismiss()
         narrationChoiceDialog?.setOnDismissListener(null)
         narrationChoiceDialog?.dismiss()
@@ -1268,19 +1312,8 @@ class LibraryActivity : Activity() {
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
                     opdsDialog?.close()
-                    opdsDialog = OpdsLibraryDialog(
-                        activity = this,
-                        theme = prefs.theme,
-                        worker = worker,
-                        importEpub = db::importAcquiredEpubWithStatus,
-                        refreshLibrary = ::refreshBooks,
-                        listLibraryBooks = { db.listBooks() },
-                        isBookAvailable = { !db.isDetached(it) },
-                        openLibraryBook = { book ->
-                            opdsDialog?.close()
-                            openBook(book)
-                        },
-                    ).also { it.show() }
+                    retainedOpdsSession = null
+                    opdsDialog = createOpdsDialog().also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()

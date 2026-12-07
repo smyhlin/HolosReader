@@ -6302,33 +6302,43 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         )
     }
 
-    private fun loadXRayChapterBlocks(targetSpineIndex: Int): List<com.holos.reader.glossary.XRayBlockText> {
-        val b = book ?: return emptyList()
+    private fun loadXRayChapterBlocksTyped(targetSpineIndex: Int): XRayChapterLoadResult {
+        val b = book ?: return XRayChapterLoadResult.Unavailable
         if (targetSpineIndex == chapterIndex && currentBlocks.isNotEmpty()) {
-            return currentBlocks.map { blk ->
-                com.holos.reader.glossary.XRayBlockText(
-                    spineIndex = targetSpineIndex,
-                    blockIndex = blk.index,
-                    text = blk.text,
-                )
-            }
-        }
-        val session = epubSession ?: return emptyList()
-        val spineItem = db.getSpineItem(b.id, targetSpineIndex) ?: return emptyList()
-        return runCatching {
-            session.borrowZip { z ->
-                val parsed = EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
-                if (parsed.missingResource) emptyList()
-                else parsed.blocks.map { blk ->
+            return XRayChapterLoadResult.Loaded(
+                currentBlocks.map { blk ->
                     com.holos.reader.glossary.XRayBlockText(
                         spineIndex = targetSpineIndex,
                         blockIndex = blk.index,
                         text = blk.text,
                     )
-                }
-            }.orEmpty()
-        }.getOrDefault(emptyList())
+                },
+            )
+        }
+        val session = epubSession ?: return XRayChapterLoadResult.Unavailable
+        val spineItem = db.getSpineItem(b.id, targetSpineIndex) ?: return XRayChapterLoadResult.Unavailable
+        return runCatching {
+            session.borrowZip { z ->
+                val parsed = EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
+                if (parsed.missingResource) XRayChapterLoadResult.Unavailable
+                else XRayChapterLoadResult.Loaded(
+                    parsed.blocks.map { blk ->
+                        com.holos.reader.glossary.XRayBlockText(
+                            spineIndex = targetSpineIndex,
+                            blockIndex = blk.index,
+                            text = blk.text,
+                        )
+                    },
+                )
+            } ?: XRayChapterLoadResult.Unavailable
+        }.getOrDefault(XRayChapterLoadResult.Unavailable)
     }
+
+    private fun loadXRayChapterBlocks(targetSpineIndex: Int): List<com.holos.reader.glossary.XRayBlockText> =
+        when (val res = loadXRayChapterBlocksTyped(targetSpineIndex)) {
+            is XRayChapterLoadResult.Loaded -> res.blocks
+            is XRayChapterLoadResult.Unavailable -> emptyList()
+        }
 
     private val glossarySelectionActionId = 0x7010
 
@@ -6532,6 +6542,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onDismissed = { restoreReaderFocusAfterModal() },
             cutoff = cutoff,
             loadChapterBlocks = { si -> loadXRayChapterBlocks(si) },
+            loadChapterBlocksTyped = { si -> loadXRayChapterBlocksTyped(si) },
             spineHrefs = spineHrefs,
             selectionExcerpt = selectionExcerpt,
             selectionLocatorJson = selectionLocatorJson,
