@@ -49,6 +49,9 @@ class LaneB2SyncTest {
         override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
             outbox.values.filter { it.destinationScope == destinationScope }.take(limit)
         override fun removeOutbox(eventId: String) { outbox.remove(eventId) }
+        override fun markOutboxSubmitted(eventId: String) {
+            outbox[eventId]?.let { outbox[eventId] = it.copy(submitted = true) }
+        }
         override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
             outbox.values.any { it.entityType == entityType && it.syncId == syncId }
         override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
@@ -473,5 +476,98 @@ class LaneB2SyncTest {
         pullPhase = 2
         coord.syncNow()
         assertEquals("Genuinely newer edit at rev 4", store.annotations[syncId]?.noteText)
+    }
+
+    @Test
+    fun r414_preservesSubmittedPositionEventAcrossLostResponseAndNewerCheckpoint() {
+        val store = ScopedMemoryStore()
+        val book = SyncBookRef("b-414", "4".repeat(64), "Novel", "Author", 1, 5)
+        store.books[book.bookId] = book
+
+        // Simulated server that tracks eventId deduplication & entity revision
+        val committedByEventId = HashMap<String, Long>()
+        val serverRevBySyncId = HashMap<String, Long>()
+        var dropFirstResponseAfterCommit = true
+        val pushedEvents = mutableListOf<Pair<String, Long>>() // (eventId, baseRevision)
+
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                val parsed = SyncWireCodec.parseJsonObject(bodyJson)!!
+                val events = parsed["events"] as List<*>
+                val results = events.map { raw ->
+                    val m = raw as Map<*, *>
+                    val evId = m["eventId"] as String
+                    val syncId = m["syncId"] as String
+                    val baseRev = (m["baseRevision"] as Number).toLong()
+                    pushedEvents.add(evId to baseRev)
+                    val prevRev = committedByEventId[evId]
+                    if (prevRev != null) {
+                        SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "duplicate", prevRev, prevRev, null)
+                    } else {
+                        val cur = serverRevBySyncId[syncId] ?: 0L
+                        if (baseRev != cur) {
+                            SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "conflict", cur, cur, null)
+                        } else {
+                            val next = cur + 1L
+                            serverRevBySyncId[syncId] = next
+                            committedByEventId[evId] = next
+                            SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "applied", next, next, null)
+                        }
+                    }
+                }
+                if (dropFirstResponseAfterCommit) {
+                    dropFirstResponseAfterCommit = false
+                    throw java.io.IOException("Simulated lost HTTP response after server commit")
+                }
+                return SyncPushResponse(results.maxOf { it.revision }, results)
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, sinceSeq, false, emptyList())
+        }
+
+        val coord = ReaderSyncCoordinator("dev-a", "A", store) { transport }
+        val ev1 = coord.queuePositionUpdate(book, 1, 5, eventId = "ev-pos-1")
+        assertEquals(0L, ev1.baseRevision)
+
+        // First sync: server commits rev 1, then response is lost
+        val firstRun = coord.syncNow()
+        assertTrue(firstRun is SyncRunResult.Offline)
+        assertTrue(store.outbox["ev-pos-1"]?.submitted == true)
+
+        // User keeps reading to ch 4, blk 7 before next sync: must NOT delete submitted ev-pos-1!
+        coord.queuePositionUpdate(book, 4, 7, eventId = "ev-pos-2")
+        assertTrue(store.outbox.containsKey("ev-pos-1"))
+        assertTrue(store.outbox.containsKey("ev-pos-2"))
+
+        // Second sync recovers ev-pos-1 as duplicate(rev=1), then pushes ev-pos-2 with refreshed baseRevision=1 -> rev 2!
+        val secondRun = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(0, secondRun.conflicts)
+        assertEquals(1, secondRun.duplicates)
+        assertEquals(1, secondRun.applied)
+        assertTrue(store.outbox.isEmpty())
+        assertEquals(2L, serverRevBySyncId[ev1.syncId])
+        assertEquals(listOf("ev-pos-1" to 0L, "ev-pos-1" to 0L, "ev-pos-2" to 1L), pushedEvents)
+    }
+
+    @Test
+    fun r419_separatesMultiOwnerAccountsOnSameServerOrigin() {
+        val origin = "https://shared.example.test"
+        val capA = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262144, ownerId = "owner-alice")
+        val capB = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262144, ownerId = "owner-bob")
+        // Encode/decode round-trip preserves ownerId
+        assertEquals(capA, ReaderSyncCapability.decode(capA.encode()))
+        assertEquals(capB, ReaderSyncCapability.decode(capB.encode()))
+
+        val scopeA = ReaderSyncCoordinator.computeLogScope(origin, capA.ownerScope, capA.ownerId)
+        val scopeB = ReaderSyncCoordinator.computeLogScope(origin, capB.ownerScope, capB.ownerId)
+        val scopeLegacyNoOwner = ReaderSyncCoordinator.computeLogScope(origin, "multi-owner-v1", null)
+        assertTrue(scopeA != scopeB)
+        assertTrue(scopeA != scopeLegacyNoOwner)
+        assertTrue(scopeB != scopeLegacyNoOwner)
+
+        val store = ScopedMemoryStore()
+        store.setLastServerSeq(scopeA, 5L)
+        // Switching to account B on the same origin starts at seq 0, never reusing A's seq 5!
+        assertEquals(0L, store.getLastServerSeq(scopeB))
+        assertEquals(5L, store.getLastServerSeq(scopeA))
     }
 }

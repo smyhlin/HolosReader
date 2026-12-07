@@ -35,7 +35,8 @@ object SyncLocalStore {
                 payload_json TEXT NOT NULL,
                 client_updated_at_ms INTEGER NOT NULL,
                 created_at_ms INTEGER NOT NULL,
-                destination_scope TEXT NOT NULL DEFAULT 'default'
+                destination_scope TEXT NOT NULL DEFAULT 'default',
+                submitted INTEGER NOT NULL DEFAULT 0
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON sync_outbox(created_at_ms)")
@@ -117,6 +118,9 @@ object SyncLocalStore {
         if (outboxCols.isNotEmpty() && "destination_scope" !in outboxCols) {
             db.execSQL("ALTER TABLE sync_outbox ADD COLUMN destination_scope TEXT NOT NULL DEFAULT 'default'")
         }
+        if (outboxCols.isNotEmpty() && "submitted" !in outboxCols) {
+            db.execSQL("ALTER TABLE sync_outbox ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     fun getState(db: SQLiteDatabase, key: String): String? {
@@ -154,8 +158,14 @@ object SyncLocalStore {
             put("client_updated_at_ms", event.clientUpdatedAtMs)
             put("created_at_ms", event.createdAtMs)
             put("destination_scope", event.destinationScope.ifBlank { "default" })
+            put("submitted", if (event.submitted) 1 else 0)
         }
         db.insertWithOnConflict("sync_outbox", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun markOutboxSubmitted(db: SQLiteDatabase, eventId: String) {
+        val cv = ContentValues().apply { put("submitted", 1) }
+        db.update("sync_outbox", cv, "event_id = ?", arrayOf(eventId))
     }
 
     fun listOutbox(db: SQLiteDatabase, limit: Int = 64, destinationScope: String = "default"): List<SyncOutboxEvent> {
@@ -164,7 +174,7 @@ object SyncLocalStore {
         db.rawQuery(
             """
             SELECT event_id, entity_type, sync_id, book_id, book_sha256, edition_group_id,
-                   base_revision, op, payload_json, client_updated_at_ms, created_at_ms, destination_scope
+                   base_revision, op, payload_json, client_updated_at_ms, created_at_ms, destination_scope, submitted
             FROM sync_outbox
             WHERE destination_scope = ?
             ORDER BY created_at_ms ASC, rowid ASC
@@ -189,6 +199,7 @@ object SyncLocalStore {
                         clientUpdatedAtMs = c.getLong(9),
                         createdAtMs = c.getLong(10),
                         destinationScope = c.getString(11) ?: "default",
+                        submitted = c.getInt(12) != 0,
                     ),
                 )
             }

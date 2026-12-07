@@ -281,4 +281,105 @@ class PostCampaignFixesTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun r417_sharedRemoteOfflineResolverSelectsAdaptiveGenerationOverDefault() {
+        val root = Files.createTempDirectory("r417-m4b-adaptive").toFile()
+        try {
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе."))
+            val adaptivePlan = ReaderAdaptivePlan(
+                voiceIds = listOf("holos-a", "holos-b", "holos-a"),
+                liveRecipes = listOf("live-a", "live-b", "live-a"),
+                offlineRecipes = listOf("off-a", "off-b", "off-a"),
+                offlineRecipe = "agg-adaptive-r1",
+                liveRate = 24000,
+                offlineRate = 24000,
+            )
+            val sampleRate = 24000
+            val pauseFrames = (sampleRate * 260) / 1000
+            val speechFrames = 1200
+            val totalFrames = speechFrames + pauseFrames
+            val wav = wavBytes(sampleRate, totalFrames)
+            val idx = "0\t0\t$speechFrames\n".toByteArray()
+            val ready = "version=2\nsampleRate=$sampleRate\ndataBytes=${totalFrames * 2}\nblockCount=1\n".toByteArray()
+
+            // Seed default server WAV and adaptive server WAV side-by-side
+            val defaultCache = ReaderChapterCache(root, "book1", 0, origin, 1.0f, blocks)
+            val adaptiveCache = ReaderChapterCache(root, "book1", 0, origin, 1.0f, blocks, adaptivePlan = adaptivePlan)
+
+            fun seed(cache: ReaderChapterCache, tag: String): File {
+                val fakeJob = ReaderChapterJob(
+                    chapterIndex = 0,
+                    blocks = blocks,
+                    speed = 1.0f,
+                    capabilities = ReaderCapabilities(
+                        2000,
+                        ReaderVoice("holos-a", "live-a", "ort-cpu", 24000, true),
+                        ReaderOfflineVoice(ReaderVoice("holos-a", "off-a", "ort-cpu", 24000, true), 2, 260, 2097152, 256, 64, 16),
+                        adaptive = if (cache.adaptivePlan != null) {
+                            ReaderAdaptiveCatalog(
+                                live = mapOf(
+                                    "holos-a" to ReaderVoice("holos-a", "live-a", "ort-cpu", 24000, true),
+                                    "holos-b" to ReaderVoice("holos-b", "live-b", "ort-cpu", 24000, true),
+                                ),
+                                offline = mapOf(
+                                    "holos-a" to ReaderVoice("holos-a", "off-a", "ort-cpu", 24000, true),
+                                    "holos-b" to ReaderVoice("holos-b", "off-b", "ort-cpu", 24000, true),
+                                ),
+                                offlineRecipe = "agg-adaptive-r1",
+                            )
+                        } else null,
+                    ),
+                    offline = ReaderOfflineVoice(ReaderVoice("holos-a", "off-a", "ort-cpu", 24000, true), 2, 260, 2097152, 256, 64, 16),
+                    adaptivePlan = cache.adaptivePlan,
+                    stressify = { it },
+                )
+                val stage = cache.stage()
+                val stagedWav = File(stage, "chapter.wav")
+                stagedWav.writeBytes(wav)
+                File(stage, "chapter.wav.idx").writeBytes(idx)
+                File(stage, "chapter.wav.ready").writeBytes(ready)
+                return cache.publish(stagedWav, fakeJob) {}
+            }
+
+            val defaultFile = seed(defaultCache, "default")
+            // Before adaptive generation exists, adaptive export lookup must NOT fall back to default WAV!
+            val missingAdaptive = com.holos.reader.tts.resolveRemoteOfflineChapterFile(
+                offlineDir = root,
+                bookId = "book1",
+                chapterIndex = 0,
+                origin = origin,
+                speed = 1.0f,
+                blocks = blocks,
+                adaptivePlan = adaptivePlan,
+                flashSr = null,
+                emotion = null,
+                contextualStress = null,
+                primaryVoice = null,
+                pronunciationRevision = null,
+            )
+            assertEquals(null, missingAdaptive)
+
+            // Once adaptive generation is published, resolver picks the exact adaptive WAV (distinct from default)
+            val adaptiveFile = seed(adaptiveCache, "adaptive")
+            assertTrue(adaptiveFile.absolutePath != defaultFile.absolutePath)
+            val resolvedAdaptive = com.holos.reader.tts.resolveRemoteOfflineChapterFile(
+                offlineDir = root,
+                bookId = "book1",
+                chapterIndex = 0,
+                origin = origin,
+                speed = 1.0f,
+                blocks = blocks,
+                adaptivePlan = adaptivePlan,
+                flashSr = null,
+                emotion = null,
+                contextualStress = null,
+                primaryVoice = null,
+                pronunciationRevision = null,
+            )
+            assertEquals(adaptiveFile.absolutePath, resolvedAdaptive?.absolutePath)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
