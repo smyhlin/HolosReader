@@ -2187,8 +2187,8 @@ class LibraryActivity : Activity() {
         }
         val infoTv = TextView(this).apply {
             text = tr(
-                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nВиключено: токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
-                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nExcluded: server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
+                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nНе включає: авторський глосарій (псевдоніми й факти), картки словника та історію повторень, токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
+                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nNot included: authored glossary entries/aliases/facts, vocabulary cards and review history, server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
             )
             textSize = 13f
             setTextColor(p.secondaryText)
@@ -2271,8 +2271,8 @@ class LibraryActivity : Activity() {
     private fun showRestorePreviewDialog(tmp: File, preview: BackupPreview) {
         val m = preview.manifest
         val msg = tr(
-            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}",
-            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}",
+            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}\nНе входить до архіву: глосарій (псевдоніми й факти) та картки словника з історією повторень.",
+            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}\nNot included in archive: authored glossary aliases/facts and vocabulary cards/review history.",
         )
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))

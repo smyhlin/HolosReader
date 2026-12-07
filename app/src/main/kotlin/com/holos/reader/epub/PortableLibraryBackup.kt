@@ -223,6 +223,7 @@ object PortableLibraryBackup {
     const val MANIFEST_ENTRY = "manifest.json"
     const val PAYLOAD_ENTRY = "library.json"
     private const val MAX_JSON_BYTES = 16 * 1024 * 1024
+    private const val MAX_BACKUP_JSON_VALUES = 500_000
     private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
 
     val DOCUMENTED_EXCLUSIONS: List<String> = listOf(
@@ -230,6 +231,8 @@ object PortableLibraryBackup {
         "custom_voices_and_embeddings",
         "offline_audio_cache",
         "onnx_models_and_dictionaries",
+        "glossary_entries_and_facts",
+        "vocabulary_cards_and_review_history",
     )
 
     val SAFE_PREFERENCE_KEYS: Set<String> = setOf(
@@ -899,7 +902,7 @@ object PortableLibraryBackup {
             }
 
             val payloadRoot = try {
-                BoundedJson(payloadBytes.toString(Charsets.UTF_8)).read()
+                BoundedJson(payloadBytes.toString(Charsets.UTF_8), maxValues = MAX_BACKUP_JSON_VALUES).read()
             } catch (e: Exception) {
                 throw BackupValidationException("Malformed $PAYLOAD_ENTRY", e)
             }

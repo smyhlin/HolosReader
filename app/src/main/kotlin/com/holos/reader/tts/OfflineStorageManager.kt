@@ -12,10 +12,65 @@ import java.util.concurrent.atomic.AtomicBoolean
 object OfflineStorageManager {
 
     private val CACHE_FILE_RE = Regex("""^(.+)_ch(\d+)_([0-9a-fA-F]+)\.wav(?:\.(?:idx|ready|part|idx\.part|ready\.part))?$""")
+    private val REMOTE_STAGING_DIR_PREFIXES = listOf(".reader-audio-", ".reader-emotion-")
 
     private val lock = Any()
     private val readers = HashMap<String, Int>()
     private val writers = HashSet<String>()
+    private val activeStagingDirs = HashSet<String>()
+
+    /**
+     * Valid server-saved generations (ReaderChapterCache 80-hex and ReaderEmotionCache 72-hex)
+     * carry server-side recipe/generation digests distinct from the local on-device recipe hash (#401).
+     */
+    internal fun isServerSavedGeneration(recipeHex: String): Boolean = recipeHex.length >= 72
+
+    fun acquireStagingDir(dir: File): Lease = synchronized(lock) {
+        val path = dir.absolutePath
+        activeStagingDirs.add(path)
+        Lease { synchronized(lock) { activeStagingDirs.remove(path) } }
+    }
+
+    /**
+     * Reclaims abandoned `.reader-audio-*` and `.reader-emotion-*` staging directories left behind
+     * by killed remote Save Audio launchers, without touching active writers or published generations (#391).
+     */
+    fun reclaimAbandonedStaging(
+        directories: List<File>,
+        protectedDirPaths: Set<String> = emptySet(),
+    ): DeletionResult {
+        var freed = 0L
+        var deleted = 0
+        var skipped = 0
+        var failed = 0
+        for (parent in directories) {
+            val entries = parent.listFiles() ?: continue
+            for (child in entries) {
+                if (!child.isDirectory) continue
+                if (REMOTE_STAGING_DIR_PREFIXES.none { child.name.startsWith(it) }) continue
+                val path = child.absolutePath
+                val isActive = synchronized(lock) { path in activeStagingDirs || path in protectedDirPaths }
+                if (isActive) {
+                    skipped++
+                    continue
+                }
+                val bytes = dirSizeBytes(child)
+                if (child.deleteRecursively()) {
+                    freed += bytes
+                    deleted++
+                } else {
+                    failed++
+                }
+            }
+        }
+        return DeletionResult(freed, deleted, skipped, failed)
+    }
+
+    private fun dirSizeBytes(dir: File): Long {
+        var total = 0L
+        dir.walkTopDown().forEach { f -> if (f.isFile) total += f.length() }
+        return total
+    }
 
     class Lease internal constructor(private val release: () -> Unit) : AutoCloseable {
         private val closed = AtomicBoolean(false)
@@ -100,7 +155,10 @@ object OfflineStorageManager {
             val chIdx = m.groupValues[2].toIntOrNull() ?: -1
             val recipeHex = m.groupValues[3].lowercase()
             val valid = OfflineAudioCache.validate(wavFile) != null
-            val isCurrent = currentRecipeHex == null || recipeHex.equals(currentRecipeHex, ignoreCase = true)
+            // Preserve valid server-saved chapters independently of the local on-device recipe hash (#401)
+            val isCurrent = currentRecipeHex == null ||
+                recipeHex.equals(currentRecipeHex, ignoreCase = true) ||
+                (valid && isServerSavedGeneration(recipeHex))
             val bytes = files.sumOf { it.length() }
             val mtime = files.maxOfOrNull { it.lastModified() } ?: 0L
             byBook.getOrPut(bookId) { ArrayList() }.add(
@@ -186,8 +244,15 @@ object OfflineStorageManager {
             .filter { !it.isValid || !it.isCurrentRecipe }
             .sortedBy { it.lastModified }
 
+        val stagingCleanup = reclaimAbandonedStaging(directories)
         if (maxStaleBytes <= 0L) {
-            return deleteGenerations(allStale, protectedWavPaths, deleter, preserveNewlyValid = true)
+            val genRes = deleteGenerations(allStale, protectedWavPaths, deleter, preserveNewlyValid = true)
+            return DeletionResult(
+                freedBytes = genRes.freedBytes + stagingCleanup.freedBytes,
+                deletedFiles = genRes.deletedFiles + stagingCleanup.deletedFiles,
+                skippedActiveFiles = genRes.skippedActiveFiles + stagingCleanup.skippedActiveFiles,
+                failedFiles = genRes.failedFiles + stagingCleanup.failedFiles,
+            )
         }
 
         var remainingStale = allStale.sumOf { it.totalBytes }
@@ -197,7 +262,13 @@ object OfflineStorageManager {
             toDelete.add(g)
             remainingStale -= g.totalBytes
         }
-        return deleteGenerations(toDelete, protectedWavPaths, deleter, preserveNewlyValid = true)
+        val genRes = deleteGenerations(toDelete, protectedWavPaths, deleter, preserveNewlyValid = true)
+        return DeletionResult(
+            freedBytes = genRes.freedBytes + stagingCleanup.freedBytes,
+            deletedFiles = genRes.deletedFiles + stagingCleanup.deletedFiles,
+            skippedActiveFiles = genRes.skippedActiveFiles + stagingCleanup.skippedActiveFiles,
+            failedFiles = genRes.failedFiles + stagingCleanup.failedFiles,
+        )
     }
 
     fun clearAll(

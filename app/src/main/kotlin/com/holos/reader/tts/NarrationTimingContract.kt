@@ -196,6 +196,8 @@ class LiveTimedFrameDemuxInputStream(
 
     private var audioRemaining = 0L
     private var eof = false
+    var sawTimingEndFrame: Boolean = false
+        private set
     private val hdr = ByteArray(5)
     private val singleByte = ByteArray(1)
 
@@ -258,7 +260,12 @@ class LiveTimedFrameDemuxInputStream(
                 val buf = ByteArray(len.toInt())
                 readFully(buf, 0, buf.size)
                 val text = String(buf, Charsets.UTF_8)
-                if (type == TimingCapability.LIVE_FRAME_TIMING_SPAN) onSpanFrame(text) else onEndFrame(text)
+                if (type == TimingCapability.LIVE_FRAME_TIMING_SPAN) {
+                    onSpanFrame(text)
+                } else {
+                    sawTimingEndFrame = true
+                    onEndFrame(text)
+                }
                 true
             }
             else -> throw IOException("Unknown live frame type: $type")
