@@ -74,10 +74,18 @@ object GlossaryDialog {
         cutoff: XRayCutoff = XRayCutoff.blockStart(currentLocation.spineIndex, currentLocation.blockIndex),
         initialScope: XRayScope = XRayScope.IN_THIS_CHAPTER,
         loadChapterBlocks: ((Int) -> List<XRayBlockText>)? = null,
+        loadChapterBlocksTyped: ((Int) -> XRayChapterLoadResult)? = null,
         spineHrefs: List<String> = emptyList(),
         selectionExcerpt: String = "",
         selectionLocatorJson: String? = null,
     ): AlertDialog {
+        val chapterLoader: ((Int) -> XRayChapterLoadResult)? = loadChapterBlocksTyped
+            ?: loadChapterBlocks?.let { legacy ->
+                { si ->
+                    runCatching { XRayChapterLoadResult.Loaded(legacy(si)) }
+                        .getOrElse { XRayChapterLoadResult.Unavailable }
+                }
+            }
         val dp = activity.resources.displayMetrics.density
         fun d(v: Int): Int = (v * dp).toInt()
         fun tr(uk: String, en: String): String = AppStrings.t(activity, uk, en)
@@ -103,6 +111,7 @@ object GlossaryDialog {
             val metaEvByEntry: Map<Long, List<GlossaryMetadataEvidence>>,
             val mentions: List<com.holos.reader.glossary.XRayMention>,
             val blockTextsByKey: Map<Pair<Int, Int>, String>,
+            val coverage: XRayCoverageReport = XRayCoverageReport(emptySet()),
         )
         val cachedSnapshot = java.util.concurrent.atomic.AtomicReference<CachedEditionSnapshot?>(null)
         val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -241,7 +250,7 @@ object GlossaryDialog {
             }, root.indexOfChild(loadingRow), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
 
-        fun renderResult(result: SafeXRayResult) {
+        fun renderResult(result: SafeXRayResult, unavailableInScope: Set<Int> = emptySet(), onRetryMissing: (() -> Unit)? = null) {
             listContainer.removeAllViews()
             if (result.isUnresolved) {
                 listContainer.addView(TextView(activity).apply {
@@ -256,7 +265,42 @@ object GlossaryDialog {
                 return
             }
 
+            // R338: Disclose incomplete coverage when one or more eligible chapters could not be indexed,
+            // while keeping verified matches clickable and allowing in-dialog retry without leaking future chapters.
+            if (unavailableInScope.isNotEmpty()) {
+                val missingCount = unavailableInScope.size
+                val banner = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(p.cardBg, 10, p.divider)
+                    setPadding(d(12), d(10), d(12), d(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(10) }
+                    tag = "glossary_incomplete_coverage"
+                }
+                banner.addView(TextView(activity).apply {
+                    text = tr(
+                        "Неповне охоплення: не вдалося проіндексувати $missingCount розд. до поточної позиції.",
+                        "Incomplete coverage: $missingCount chapter(s) up to your current position could not be indexed.",
+                    )
+                    setTextColor(p.primaryText)
+                    textSize = 13f
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                if (onRetryMissing != null) {
+                    banner.addView(Button(activity).apply {
+                        text = tr("Повторити", "Retry")
+                        isAllCaps = false
+                        setOnClickListener { onRetryMissing() }
+                    })
+                }
+                listContainer.addView(banner)
+            }
+
             if (result.cards.isEmpty()) {
+                if (unavailableInScope.isNotEmpty()) return
                 // Neutral empty state: identical for future-only queries and ordinary unknown queries!
                 listContainer.addView(TextView(activity).apply {
                     text = if (result.query.isNotEmpty()) {
@@ -418,7 +462,7 @@ object GlossaryDialog {
             val scopeSnapshot = activeScope
             val existingSnapshot = cachedSnapshot.get()
             val needDbLoad = forceDbReload || existingSnapshot == null
-            loadingRow.visibility = if (needDbLoad && loadChapterBlocks != null && effectiveCutoff.isResolved) View.VISIBLE else View.GONE
+            loadingRow.visibility = if (needDbLoad && chapterLoader != null && effectiveCutoff.isResolved) View.VISIBLE else View.GONE
 
             xrayExecutor.execute {
                 if (dismissed.get() || queryGen.get() != gen) return@execute
@@ -427,33 +471,45 @@ object GlossaryDialog {
                         existingSnapshot
                     } else {
                         val blockTextsByKey = HashMap<Pair<Int, Int>, String>()
-                        if (effectiveCutoff.isResolved && loadChapterBlocks != null) {
+                        val unavailableSpines = LinkedHashSet<Int>()
+                        if (effectiveCutoff.isResolved && chapterLoader != null) {
                             val maxSpine = effectiveCutoff.spineIndex.coerceAtLeast(0)
                             for (si in 0..maxSpine) {
                                 if (dismissed.get() || queryGen.get() != gen) return@execute
                                 if (!db.isXRayChapterIndexed(book.id, editionKey, book.parserVersion, si)) {
-                                    val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
-                                    if (blocks.isNotEmpty()) {
-                                        val href = spineHrefs.getOrNull(si).orEmpty()
-                                        val occ = if (href.isNotEmpty()) spineHrefs.subList(0, si).count { it == href } else 0
-                                        db.indexXRayChapter(
-                                            bookId = book.id,
-                                            editionKey = editionKey,
-                                            parserVersion = book.parserVersion,
-                                            spineIndex = si,
-                                            blocks = blocks,
-                                            spineHref = href,
-                                            hrefOccurrence = occ,
-                                            contentSha256 = book.contentSha256,
-                                            isCancelled = { dismissed.get() || queryGen.get() != gen },
-                                        )
-                                        if (si == effectiveCutoff.spineIndex) {
-                                            blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                                    when (val loadRes = runCatching { chapterLoader(si) }.getOrElse { XRayChapterLoadResult.Unavailable }) {
+                                        is XRayChapterLoadResult.Unavailable -> {
+                                            unavailableSpines.add(si)
+                                        }
+                                        is XRayChapterLoadResult.Loaded -> {
+                                            val blocks = loadRes.blocks
+                                            val href = spineHrefs.getOrNull(si).orEmpty()
+                                            val occ = if (href.isNotEmpty()) spineHrefs.subList(0, si).count { it == href } else 0
+                                            db.indexXRayChapter(
+                                                bookId = book.id,
+                                                editionKey = editionKey,
+                                                parserVersion = book.parserVersion,
+                                                spineIndex = si,
+                                                blocks = blocks,
+                                                spineHref = href,
+                                                hrefOccurrence = occ,
+                                                contentSha256 = book.contentSha256,
+                                                isCancelled = { dismissed.get() || queryGen.get() != gen },
+                                            )
+                                            if (si == effectiveCutoff.spineIndex) {
+                                                blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                                            }
                                         }
                                     }
                                 } else if (si == effectiveCutoff.spineIndex) {
-                                    val blocks = runCatching { loadChapterBlocks(si) }.getOrDefault(emptyList())
-                                    blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                                    when (val loadRes = runCatching { chapterLoader(si) }.getOrElse { XRayChapterLoadResult.Unavailable }) {
+                                        is XRayChapterLoadResult.Loaded -> {
+                                            loadRes.blocks.forEach { b -> blockTextsByKey[si to b.blockIndex] = b.text }
+                                        }
+                                        is XRayChapterLoadResult.Unavailable -> {
+                                            unavailableSpines.add(si)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -470,6 +526,7 @@ object GlossaryDialog {
                                 emptyList()
                             },
                             blockTextsByKey = blockTextsByKey,
+                            coverage = XRayCoverageReport(unavailableSpines),
                         )
                         if (dismissed.get() || queryGen.get() != gen) return@execute
                         cachedSnapshot.set(loaded)
@@ -489,13 +546,16 @@ object GlossaryDialog {
                         isUkrainian = isUk,
                         blockTextsByKey = snapshot.blockTextsByKey,
                     )
+                    val missingInScope = if (effectiveCutoff.isResolved) {
+                        snapshot.coverage.unavailableInScope(scopeSnapshot, effectiveCutoff.spineIndex)
+                    } else emptySet()
 
                     activity.runOnUiThread {
                         if (dismissed.get() || queryGen.get() != gen || activity.isFinishing || activity.isDestroyed) {
                             return@runOnUiThread
                         }
                         loadingRow.visibility = View.GONE
-                        renderResult(result)
+                        renderResult(result, missingInScope) { triggerReload(true) }
                     }
                 } catch (_: Exception) {
                     activity.runOnUiThread {
@@ -1125,5 +1185,23 @@ object GlossaryDialog {
             }
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .show()
+    }
+}
+
+sealed class XRayChapterLoadResult {
+    data class Loaded(val blocks: List<XRayBlockText>) : XRayChapterLoadResult()
+    data object Unavailable : XRayChapterLoadResult()
+}
+
+data class XRayCoverageReport(
+    val unavailableSpines: Set<Int>,
+) {
+    /**
+     * R338: Derive scope-specific missing chapters strictly at or before [currentSpine] so
+     * future chapters are never surfaced and earlier failures do not mark IN_THIS_CHAPTER incomplete.
+     */
+    fun unavailableInScope(scope: XRayScope, currentSpine: Int): Set<Int> = when (scope) {
+        XRayScope.IN_THIS_CHAPTER -> unavailableSpines.filterTo(LinkedHashSet()) { it == currentSpine }
+        else -> unavailableSpines.filterTo(LinkedHashSet()) { it in 0..currentSpine }
     }
 }
