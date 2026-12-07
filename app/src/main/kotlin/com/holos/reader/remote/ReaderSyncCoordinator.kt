@@ -60,7 +60,12 @@ interface SyncBookStore {
 
     fun getBookProgress(bookId: String): Pair<Int, Int>
     fun getBookPositionRevision(bookId: String): Long
+    fun getPositionRevisionForSyncId(bookId: String, syncId: String): Long = getBookPositionRevision(bookId)
     fun updatePositionRevision(bookId: String, revision: Long, locatorJson: String?)
+    fun updatePositionRevisionForSyncId(bookId: String, syncId: String, revision: Long, locatorJson: String?) =
+        updatePositionRevision(bookId, revision, locatorJson)
+    fun recordDeletedEntityRevision(entityType: SyncEntityType, syncId: String, revision: Long) = Unit
+    fun getDeletedEntityRevision(entityType: SyncEntityType, syncId: String): Long = 0L
     fun applyRemotePosition(
         bookId: String,
         spineIndex: Int,
@@ -190,8 +195,24 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
     override fun getBookPositionRevision(bookId: String): Long =
         SyncLocalStore.getBookPositionSyncRevision(bookDb.readableDatabase, bookId)
 
+    override fun getPositionRevisionForSyncId(bookId: String, syncId: String): Long =
+        SyncLocalStore.getPositionRevisionForSyncId(bookDb.readableDatabase, syncId)
+
     override fun updatePositionRevision(bookId: String, revision: Long, locatorJson: String?) =
         SyncLocalStore.updateBookPositionSyncRevision(bookDb.writableDatabase, bookId, revision, locatorJson)
+
+    override fun updatePositionRevisionForSyncId(
+        bookId: String,
+        syncId: String,
+        revision: Long,
+        locatorJson: String?,
+    ) = SyncLocalStore.updatePositionRevisionForSyncId(bookDb.writableDatabase, bookId, syncId, revision, locatorJson)
+
+    override fun recordDeletedEntityRevision(entityType: SyncEntityType, syncId: String, revision: Long) =
+        SyncLocalStore.recordDeletedEntityRevision(bookDb.writableDatabase, entityType, syncId, revision)
+
+    override fun getDeletedEntityRevision(entityType: SyncEntityType, syncId: String): Long =
+        SyncLocalStore.getDeletedEntityRevision(bookDb.readableDatabase, entityType, syncId)
 
     override fun applyRemotePosition(
         bookId: String,
@@ -291,7 +312,7 @@ class ReaderSyncCoordinator(
         val scope = logScopeProvider().ifBlank { "default" }
         val group = book.editionGroupId
         val syncId = SyncWireCodec.positionSyncId(group)
-        val baseRev = store.getBookPositionRevision(book.bookId)
+        val baseRev = store.getPositionRevisionForSyncId(book.bookId, syncId)
         val payload = SyncWireCodec.encodePositionPayload(spineIndex, blockIndex, locator?.toJson())
         // R369: Coalesce prior unacknowledged local position updates for the same syncId & destination scope.
         val existingPending = store.listOutbox(256, scope)
@@ -668,13 +689,15 @@ class ReaderSyncCoordinator(
         when (orig.entityType) {
             SyncEntityType.POSITION -> {
                 val locJson = (SyncWireCodec.parseJsonObject(orig.payloadJson)?.get("locatorJson") as? String)
-                store.updatePositionRevision(orig.bookId, newRevision, locJson)
+                store.updatePositionRevisionForSyncId(orig.bookId, orig.syncId, newRevision, locJson)
             }
             SyncEntityType.BOOKMARK -> {
                 if (orig.op == SyncOp.UPSERT) store.updateBookmarkRevision(orig.syncId, newRevision)
+                else store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, orig.syncId, newRevision)
             }
             SyncEntityType.ANNOTATION -> {
                 if (orig.op == SyncOp.UPSERT) store.updateAnnotationRevision(orig.syncId, newRevision)
+                else store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, orig.syncId, newRevision)
             }
         }
     }
@@ -707,12 +730,16 @@ class ReaderSyncCoordinator(
             val payload = (serverEntityMap["payload"] as? Map<String, Any?>) ?: emptyMap()
             when (orig.entityType) {
                 SyncEntityType.BOOKMARK -> {
-                    if (deleted) store.deleteSyncedBookmark(orig.syncId)
-                    else applyBookmarkPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
+                    if (deleted) {
+                        store.deleteSyncedBookmark(orig.syncId)
+                        store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, orig.syncId, res.revision)
+                    } else applyBookmarkPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
                 }
                 SyncEntityType.ANNOTATION -> {
-                    if (deleted) store.deleteSyncedAnnotation(orig.syncId)
-                    else applyAnnotationPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
+                    if (deleted) {
+                        store.deleteSyncedAnnotation(orig.syncId)
+                        store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, orig.syncId, res.revision)
+                    } else applyAnnotationPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
                 }
                 SyncEntityType.POSITION -> Unit
             }
@@ -758,24 +785,35 @@ class ReaderSyncCoordinator(
                         book.bookId, resolved.spineIndex, resolved.blockIndex,
                         ev.revision, resolved.remappedLocatorJson, ev.clientUpdatedAtMs,
                     )
+                    store.updatePositionRevisionForSyncId(book.bookId, ev.syncId, ev.revision, resolved.remappedLocatorJson)
                     false
                 }
             }
             SyncEntityType.BOOKMARK -> {
-                // R398: Ignore stale remote revisions <= local acknowledged revision while still advancing sequence.
-                if (ev.revision <= store.getBookmarkRevision(ev.syncId)) return false
+                // R398 / R409: Guard against stale revisions using both active row revision and acknowledged tombstone revision.
+                val knownRev = maxOf(
+                    store.getBookmarkRevision(ev.syncId),
+                    store.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev.syncId),
+                )
+                if (ev.revision <= knownRev) return false
                 if (ev.op == SyncOp.DELETE) {
                     store.deleteSyncedBookmark(ev.syncId)
+                    store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, ev.syncId, ev.revision)
                 } else {
                     applyBookmarkPayload(book.bookId, book.contentSha256, ev.syncId, payload, ev.revision, ev.clientUpdatedAtMs)
                 }
                 false
             }
             SyncEntityType.ANNOTATION -> {
-                // R398: Ignore stale remote revisions <= local acknowledged revision while still advancing sequence.
-                if (ev.revision <= store.getAnnotationRevision(ev.syncId)) return false
+                // R398 / R409: Guard against stale revisions using both active row revision and acknowledged tombstone revision.
+                val knownRev = maxOf(
+                    store.getAnnotationRevision(ev.syncId),
+                    store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, ev.syncId),
+                )
+                if (ev.revision <= knownRev) return false
                 if (ev.op == SyncOp.DELETE) {
                     store.deleteSyncedAnnotation(ev.syncId)
+                    store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, ev.syncId, ev.revision)
                 } else {
                     applyAnnotationPayload(book.bookId, book.contentSha256, ev.syncId, payload, ev.revision, ev.clientUpdatedAtMs)
                 }

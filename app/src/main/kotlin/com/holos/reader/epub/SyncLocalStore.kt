@@ -75,6 +75,15 @@ object SyncLocalStore {
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved, created_at_ms)")
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_entity_revisions (
+                entity_type TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (entity_type, sync_id)
+            )
+        """)
         ensureColumns(db)
     }
 
@@ -531,5 +540,82 @@ object SyncLocalStore {
             if (updatedAtMs > 0L) put("last_read_at", updatedAtMs)
         }
         db.update("books", cv, "id = ?", arrayOf(bookId))
+    }
+
+    private fun ensureEntityRevisionsTable(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_entity_revisions (
+                entity_type TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (entity_type, sync_id)
+            )
+        """)
+    }
+
+    /**
+     * R408: Returns the acknowledged revision for the exact wire position [syncId], or 0 if this
+     * syncId has never been acknowledged (preventing pre-upgrade legacy revisions from causing
+     * false conflicts when the wire syncId changes on upgrade).
+     */
+    fun getPositionRevisionForSyncId(db: SQLiteDatabase, syncId: String): Long {
+        ensureEntityRevisionsTable(db)
+        return db.rawQuery(
+            "SELECT revision FROM sync_entity_revisions WHERE entity_type = ? AND sync_id = ?",
+            arrayOf(SyncEntityType.POSITION.wire, syncId),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+    }
+
+    fun updatePositionRevisionForSyncId(
+        db: SQLiteDatabase,
+        bookId: String,
+        syncId: String,
+        revision: Long,
+        locatorJson: String?,
+    ) {
+        ensureEntityRevisionsTable(db)
+        updateBookPositionSyncRevision(db, bookId, revision, locatorJson)
+        val cv = ContentValues().apply {
+            put("entity_type", SyncEntityType.POSITION.wire)
+            put("sync_id", syncId)
+            put("revision", revision)
+            put("deleted", 0)
+        }
+        db.insertWithOnConflict("sync_entity_revisions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * R409: Durably records the acknowledged deletion revision for [syncId] independently of the
+     * physically deleted bookmark/annotation row so replayed older upserts cannot resurrect it.
+     */
+    fun recordDeletedEntityRevision(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        revision: Long,
+    ) {
+        ensureEntityRevisionsTable(db)
+        val existing = getDeletedEntityRevision(db, entityType, syncId)
+        val effective = maxOf(existing, revision)
+        val cv = ContentValues().apply {
+            put("entity_type", entityType.wire)
+            put("sync_id", syncId)
+            put("revision", effective)
+            put("deleted", 1)
+        }
+        db.insertWithOnConflict("sync_entity_revisions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getDeletedEntityRevision(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+    ): Long {
+        ensureEntityRevisionsTable(db)
+        return db.rawQuery(
+            "SELECT revision FROM sync_entity_revisions WHERE entity_type = ? AND sync_id = ? AND deleted = 1",
+            arrayOf(entityType.wire, syncId),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
     }
 }
