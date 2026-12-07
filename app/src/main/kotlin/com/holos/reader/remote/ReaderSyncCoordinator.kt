@@ -46,7 +46,7 @@ interface SyncBookStore {
     fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
         listOutbox(limit).filter { it.destinationScope == destinationScope }
     fun removeOutbox(eventId: String)
-    fun markOutboxSubmitted(eventId: String) = Unit
+    fun markOutboxSubmitted(eventId: String, baseRevision: Long? = null) = Unit
     fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean
     fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
         hasPendingOutboxFor(entityType, syncId)
@@ -171,8 +171,8 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
         override fun removeOutbox(eventId: String) =
         SyncLocalStore.removeOutbox(bookDb.writableDatabase, eventId)
 
-    override fun markOutboxSubmitted(eventId: String) =
-        SyncLocalStore.markOutboxSubmitted(bookDb.writableDatabase, eventId)
+    override fun markOutboxSubmitted(eventId: String, baseRevision: Long?) =
+        SyncLocalStore.markOutboxSubmitted(bookDb.writableDatabase, eventId, baseRevision)
     override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
         SyncLocalStore.hasPendingOutboxFor(bookDb.readableDatabase, entityType, syncId)
     override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
@@ -516,7 +516,9 @@ class ReaderSyncCoordinator(
                 }
                 val batchById = batch.associateBy { it.eventId }
                 for (ev in batch) {
-                    if (!ev.submitted) store.markOutboxSubmitted(ev.eventId)
+                    // R429: Persist both the final rebased baseRevision and submitted=true
+                    // atomically before the first network attempt so retries replay unchanged.
+                    if (!ev.submitted) store.markOutboxSubmitted(ev.eventId, ev.baseRevision)
                 }
                 val body = SyncWireCodec.encodePushBatch(deviceId, deviceLabel, batch)
                 val resp = transport.pushEvents(body)
