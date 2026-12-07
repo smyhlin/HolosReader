@@ -38,11 +38,21 @@ interface SyncBookStore {
 
     fun getLastServerSeq(): Long
     fun setLastServerSeq(seq: Long)
+    fun getLastServerSeq(logScope: String): Long = getLastServerSeq()
+    fun setLastServerSeq(logScope: String, seq: Long) = setLastServerSeq(seq)
 
     fun enqueueOutbox(event: SyncOutboxEvent)
     fun listOutbox(limit: Int = 64): List<SyncOutboxEvent>
+    fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
+        listOutbox(limit).filter { it.destinationScope == destinationScope }
     fun removeOutbox(eventId: String)
     fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean
+    fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
+        hasPendingOutboxFor(entityType, syncId)
+
+    fun saveDeferredEvent(logScope: String, event: SyncRemoteEvent) = Unit
+    fun listDeferredEventsForBook(logScope: String, bookSha256: String?, editionGroupId: String): List<SyncRemoteEvent> = emptyList()
+    fun removeDeferredEvent(logScope: String, serverSeq: Long, eventId: String) = Unit
 
     fun recordConflict(conflict: SyncConflictRecord): Long
     fun listUnresolvedConflicts(): List<SyncConflictRecord>
@@ -143,12 +153,27 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
 
     override fun getLastServerSeq(): Long = SyncLocalStore.getLastServerSeq(bookDb.readableDatabase)
     override fun setLastServerSeq(seq: Long) = SyncLocalStore.setLastServerSeq(bookDb.writableDatabase, seq)
+    override fun getLastServerSeq(logScope: String): Long =
+        SyncLocalStore.getLastServerSeq(bookDb.readableDatabase, logScope)
+    override fun setLastServerSeq(logScope: String, seq: Long) =
+        SyncLocalStore.setLastServerSeq(bookDb.writableDatabase, seq, logScope)
 
     override fun enqueueOutbox(event: SyncOutboxEvent) = SyncLocalStore.enqueueOutbox(bookDb.writableDatabase, event)
     override fun listOutbox(limit: Int): List<SyncOutboxEvent> = SyncLocalStore.listOutbox(bookDb.readableDatabase, limit)
+    override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
+        SyncLocalStore.listOutbox(bookDb.readableDatabase, limit, destinationScope)
     override fun removeOutbox(eventId: String) = SyncLocalStore.removeOutbox(bookDb.writableDatabase, eventId)
     override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
         SyncLocalStore.hasPendingOutboxFor(bookDb.readableDatabase, entityType, syncId)
+    override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
+        SyncLocalStore.hasPendingOutboxFor(bookDb.readableDatabase, entityType, syncId, destinationScope)
+
+    override fun saveDeferredEvent(logScope: String, event: SyncRemoteEvent) =
+        SyncLocalStore.saveDeferredEvent(bookDb.writableDatabase, logScope, event)
+    override fun listDeferredEventsForBook(logScope: String, bookSha256: String?, editionGroupId: String): List<SyncRemoteEvent> =
+        SyncLocalStore.listDeferredEventsForBook(bookDb.readableDatabase, logScope, bookSha256, editionGroupId)
+    override fun removeDeferredEvent(logScope: String, serverSeq: Long, eventId: String) =
+        SyncLocalStore.removeDeferredEvent(bookDb.writableDatabase, logScope, serverSeq, eventId)
 
     override fun recordConflict(conflict: SyncConflictRecord): Long =
         SyncLocalStore.recordConflict(bookDb.writableDatabase, conflict)
@@ -252,6 +277,7 @@ class ReaderSyncCoordinator(
     private val deviceId: String,
     private val deviceLabel: String,
     private val store: SyncBookStore,
+    private val logScopeProvider: () -> String = { "default" },
     private val transportProvider: () -> SyncTransport?,
 ) {
     fun queuePositionUpdate(
@@ -262,13 +288,13 @@ class ReaderSyncCoordinator(
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
     ): SyncOutboxEvent {
+        val scope = logScopeProvider().ifBlank { "default" }
         val group = book.editionGroupId
         val syncId = SyncWireCodec.positionSyncId(group)
         val baseRev = store.getBookPositionRevision(book.bookId)
         val payload = SyncWireCodec.encodePositionPayload(spineIndex, blockIndex, locator?.toJson())
-        // R369: Coalesce prior unacknowledged local position updates for the same syncId so
-        // consecutive offline progress updates on the same device do not self-conflict.
-        val existingPending = store.listOutbox(256)
+        // R369: Coalesce prior unacknowledged local position updates for the same syncId & destination scope.
+        val existingPending = store.listOutbox(256, scope)
             .filter { it.entityType == SyncEntityType.POSITION && it.syncId == syncId }
         for (stale in existingPending) {
             store.removeOutbox(stale.eventId)
@@ -284,6 +310,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
+            destinationScope = scope,
         )
         store.enqueueOutbox(ev)
         return ev
@@ -312,6 +339,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
+            destinationScope = logScopeProvider().ifBlank { "default" },
         )
         store.enqueueOutbox(ev)
         return ev
@@ -335,6 +363,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.DELETE,
             payloadJson = "{}",
             clientUpdatedAtMs = clientUpdatedAtMs,
+            destinationScope = logScopeProvider().ifBlank { "default" },
         )
         store.enqueueOutbox(ev)
         return ev
@@ -370,6 +399,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
+            destinationScope = logScopeProvider().ifBlank { "default" },
         )
         store.enqueueOutbox(ev)
         return ev
@@ -393,25 +423,47 @@ class ReaderSyncCoordinator(
             op = SyncOp.DELETE,
             payloadJson = "{}",
             clientUpdatedAtMs = clientUpdatedAtMs,
+            destinationScope = logScopeProvider().ifBlank { "default" },
         )
         store.enqueueOutbox(ev)
         return ev
     }
 
+    /**
+     * R337: Replay durably deferred sync events for a book imported after an earlier pull.
+     */
+    fun reconcileDeferredEventsForBook(book: SyncBookRef): Int {
+        val activeScope = logScopeProvider().ifBlank { "default" }
+        val deferred = store.listDeferredEventsForBook(activeScope, book.contentSha256, book.editionGroupId)
+        var replayed = 0
+        for (ev in deferred) {
+            if (ev.deviceId == deviceId) {
+                store.removeDeferredEvent(activeScope, ev.serverSeq, ev.eventId)
+                continue
+            }
+            applyRemoteEvent(ev, activeScope, allowDefer = false)
+            store.removeDeferredEvent(activeScope, ev.serverSeq, ev.eventId)
+            replayed++
+        }
+        return replayed
+    }
+
     fun syncNow(): SyncRunResult {
         val transport = transportProvider() ?: return SyncRunResult.Disabled
+        val activeScope = logScopeProvider().ifBlank { "default" }
         var pushed = 0
         var applied = 0
         var duplicates = 0
         var conflicts = 0
         var pulled = 0
-        var latestSeq = store.getLastServerSeq()
+        var latestSeq = store.getLastServerSeq(activeScope)
 
         try {
-            // R334: Pack push batches by BOTH max event count (64) AND UTF-8 byte budget (262,144).
+            // R334 & R357: Pack destination-scoped push batches by BOTH count (64) AND UTF-8 byte budget (262,144).
             val maxPushRequestBytes = 262_144
             while (true) {
-                val candidates = store.listOutbox(64)
+                if (logScopeProvider().ifBlank { "default" } != activeScope) break
+                val candidates = store.listOutbox(64, activeScope)
                 if (candidates.isEmpty()) break
                 val batch = ArrayList<SyncOutboxEvent>(candidates.size)
                 for (ev in candidates) {
@@ -449,24 +501,27 @@ class ReaderSyncCoordinator(
                 }
             }
 
-            var cursor = store.getLastServerSeq()
+            var cursor = store.getLastServerSeq(activeScope)
             while (true) {
+                if (logScopeProvider().ifBlank { "default" } != activeScope) break
                 val pull = transport.pullEvents(cursor, 100)
+                if (logScopeProvider().ifBlank { "default" } != activeScope) break
                 var pageMaxSeq = cursor
                 for (ev in pull.events) {
                     if (ev.serverSeq > pageMaxSeq) pageMaxSeq = ev.serverSeq
                     if (ev.deviceId == deviceId) continue
                     pulled++
-                    val conflictCreated = applyRemoteEvent(ev)
+                    val conflictCreated = applyRemoteEvent(ev, activeScope, allowDefer = true)
                     if (conflictCreated) conflicts++
                 }
-                // R333: Advance cursor ONLY through events actually received on this page!
-                // Never jump to remote high-water pull.latestSeq while pull.hasMore == true.
+                // R333 & R343: Advance per-source cursor ONLY through events received on this page!
                 cursor = pageMaxSeq
                 if (!pull.hasMore && pull.latestSeq > cursor) {
                     cursor = pull.latestSeq
                 }
-                store.setLastServerSeq(cursor)
+                if (logScopeProvider().ifBlank { "default" } == activeScope) {
+                    store.setLastServerSeq(activeScope, cursor)
+                }
                 latestSeq = maxOf(latestSeq, cursor)
                 if (!pull.hasMore || pull.events.isEmpty()) break
             }
@@ -664,18 +719,25 @@ class ReaderSyncCoordinator(
         }
     }
 
-    private fun applyRemoteEvent(ev: SyncRemoteEvent): Boolean {
-        val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId) ?: return false
+    private fun applyRemoteEvent(ev: SyncRemoteEvent, logScope: String = "default", allowDefer: Boolean = true): Boolean {
+        val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId)
+        if (book == null) {
+            // R337: Durably defer unmatched events so books imported later catch up without stalling other books.
+            if (allowDefer) store.saveDeferredEvent(logScope, ev)
+            return false
+        }
         val payload = SyncWireCodec.parseJsonObject(ev.payloadJson) ?: emptyMap()
 
         return when (ev.entityType) {
             SyncEntityType.POSITION -> {
                 if (ev.op == SyncOp.DELETE) return false
                 val resolved = resolveLocatorFromPayload(book.bookId, book.contentSha256, payload)
+                // R360: Never jump reading position to an unresolved or ambiguous cross-edition target.
+                if (!resolved.placed) return false
                 val (localCh, localBlk) = store.getBookProgress(book.bookId)
                 val wouldMoveBackward = resolved.spineIndex < localCh ||
                     (resolved.spineIndex == localCh && resolved.blockIndex < localBlk)
-                val hasPending = store.hasPendingOutboxFor(SyncEntityType.POSITION, ev.syncId)
+                val hasPending = store.hasPendingOutboxFor(SyncEntityType.POSITION, ev.syncId, logScope)
                 if (hasPending || wouldMoveBackward) {
                     val localJson = SyncWireCodec.encodePositionPayload(localCh, localBlk, null)
                     store.recordConflict(
@@ -780,6 +842,7 @@ class ReaderSyncCoordinator(
         val startOffset: Int,
         val endOffset: Int,
         val remappedLocatorJson: String?,
+        val placed: Boolean = true,
     )
 
     private fun resolveLocatorFromPayload(
@@ -832,28 +895,30 @@ class ReaderSyncCoordinator(
                 ResolvedCoords(res.spineIndex, res.blockIndex, res.startOffset, res.endOffset, updated.toJson())
             }
             is LocatorResolution.Ambiguous -> {
-                val first = res.candidates.firstOrNull()
-                val sp = first?.spineIndex ?: fallbackSpine
-                val bl = first?.blockIndex ?: fallbackBlock
-                val s = first?.startOffset ?: fallbackStart
-                val e = first?.endOffset ?: fallbackEnd
-                val updated = candidateLoc.copy(
-                    contentSha256 = localBookSha256 ?: loc.contentSha256,
-                    spineIndex = sp,
-                    blockIndex = bl,
-                    startOffset = s,
-                    endOffset = e,
-                )
-                ResolvedCoords(sp, bl, s, e, updated.toJson())
+                // R360: Preserve original source locator and leave unplaced (-1, -1) rather than guessing.
+                ResolvedCoords(-1, -1, 0, 0, rawLocJson, placed = false)
             }
             is LocatorResolution.Unresolved -> {
-                val updated = candidateLoc.copy(contentSha256 = localBookSha256 ?: loc.contentSha256)
-                ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, updated.toJson())
+                // R360: Preserve original source locator and leave unplaced (-1, -1) rather than writing sender coordinates.
+                ResolvedCoords(-1, -1, 0, 0, rawLocJson, placed = false)
             }
         }
     }
 
     companion object {
+        fun computeLogScope(origin: String, ownerScope: String): String {
+            val raw = "${origin.trim().lowercase()}|${ownerScope.trim()}"
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            val hex = "0123456789abcdef"
+            return buildString(32) {
+                for (i in 0 until 16) {
+                    val v = digest[i].toInt() and 0xFF
+                    append(hex[v ushr 4])
+                    append(hex[v and 0x0F])
+                }
+            }
+        }
+
         fun forContext(context: Context, bookDb: BookDatabase): ReaderSyncCoordinator {
             val settings = ReaderServerSettings(context)
             val deviceId = settings.syncDeviceId()
@@ -862,6 +927,10 @@ class ReaderSyncCoordinator(
                 deviceId = deviceId,
                 deviceLabel = label,
                 store = SqliteSyncBookStore(bookDb),
+                logScopeProvider = {
+                    val ep = settings.forSync() ?: return@ReaderSyncCoordinator "default"
+                    computeLogScope(ep.origin.address, settings.overview()?.sync?.ownerScope ?: "default")
+                },
                 transportProvider = {
                     val endpoint = settings.forSync() ?: return@ReaderSyncCoordinator null
                     val api = ReaderApiV1(endpoint.origin, endpoint.token, context.applicationContext, endpoint.confirmedPlainLan)

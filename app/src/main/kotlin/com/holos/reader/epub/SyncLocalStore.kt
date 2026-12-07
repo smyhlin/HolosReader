@@ -6,6 +6,7 @@ import com.holos.reader.remote.SyncConflictRecord
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncOp
 import com.holos.reader.remote.SyncOutboxEvent
+import com.holos.reader.remote.SyncRemoteEvent
 import java.util.UUID
 
 /**
@@ -33,10 +34,31 @@ object SyncLocalStore {
                 op TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 client_updated_at_ms INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                destination_scope TEXT NOT NULL DEFAULT 'default'
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON sync_outbox(created_at_ms)")
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_deferred_events (
+                log_scope TEXT NOT NULL,
+                server_seq INTEGER NOT NULL,
+                event_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_label TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                book_sha256 TEXT,
+                edition_group_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                client_updated_at_ms INTEGER NOT NULL,
+                server_received_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (log_scope, server_seq, event_id)
+            )
+        """)
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_deferred_edition ON sync_deferred_events(log_scope, edition_group_id)")
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS sync_conflicts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +103,11 @@ object SyncLocalStore {
         if ("sync_position_locator_json" !in bookCols) {
             db.execSQL("ALTER TABLE books ADD COLUMN sync_position_locator_json TEXT")
         }
+
+        val outboxCols = cols("sync_outbox")
+        if (outboxCols.isNotEmpty() && "destination_scope" !in outboxCols) {
+            db.execSQL("ALTER TABLE sync_outbox ADD COLUMN destination_scope TEXT NOT NULL DEFAULT 'default'")
+        }
     }
 
     fun getState(db: SQLiteDatabase, key: String): String? {
@@ -94,11 +121,14 @@ object SyncLocalStore {
         db.execSQL("UPDATE sync_state SET value = ? WHERE key = ?", arrayOf<Any>(value, key))
     }
 
-    fun getLastServerSeq(db: SQLiteDatabase): Long =
-        getState(db, "last_server_seq")?.toLongOrNull() ?: 0L
+    private fun seqKey(logScope: String): String =
+        if (logScope == "default" || logScope.isBlank()) "last_server_seq" else "last_server_seq:$logScope"
 
-    fun setLastServerSeq(db: SQLiteDatabase, seq: Long) {
-        setState(db, "last_server_seq", seq.coerceAtLeast(0L).toString())
+    fun getLastServerSeq(db: SQLiteDatabase, logScope: String = "default"): Long =
+        getState(db, seqKey(logScope))?.toLongOrNull() ?: 0L
+
+    fun setLastServerSeq(db: SQLiteDatabase, seq: Long, logScope: String = "default") {
+        setState(db, seqKey(logScope), seq.coerceAtLeast(0L).toString())
     }
 
     fun enqueueOutbox(db: SQLiteDatabase, event: SyncOutboxEvent) {
@@ -114,21 +144,24 @@ object SyncLocalStore {
             put("payload_json", event.payloadJson)
             put("client_updated_at_ms", event.clientUpdatedAtMs)
             put("created_at_ms", event.createdAtMs)
+            put("destination_scope", event.destinationScope.ifBlank { "default" })
         }
         db.insertWithOnConflict("sync_outbox", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun listOutbox(db: SQLiteDatabase, limit: Int = 64): List<SyncOutboxEvent> {
+    fun listOutbox(db: SQLiteDatabase, limit: Int = 64, destinationScope: String = "default"): List<SyncOutboxEvent> {
         val out = ArrayList<SyncOutboxEvent>()
+        val scope = destinationScope.ifBlank { "default" }
         db.rawQuery(
             """
             SELECT event_id, entity_type, sync_id, book_id, book_sha256, edition_group_id,
-                   base_revision, op, payload_json, client_updated_at_ms, created_at_ms
+                   base_revision, op, payload_json, client_updated_at_ms, created_at_ms, destination_scope
             FROM sync_outbox
+            WHERE destination_scope = ?
             ORDER BY created_at_ms ASC, rowid ASC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(limit.coerceIn(1, 256).toString()),
+            arrayOf(scope, limit.coerceIn(1, 256).toString()),
         ).use { c ->
             while (c.moveToNext()) {
                 val type = SyncEntityType.fromWire(c.getString(1)) ?: continue
@@ -146,6 +179,7 @@ object SyncLocalStore {
                         payloadJson = c.getString(8),
                         clientUpdatedAtMs = c.getLong(9),
                         createdAtMs = c.getLong(10),
+                        destinationScope = c.getString(11) ?: "default",
                     ),
                 )
             }
@@ -157,11 +191,97 @@ object SyncLocalStore {
         db.delete("sync_outbox", "event_id = ?", arrayOf(eventId))
     }
 
-    fun hasPendingOutboxFor(db: SQLiteDatabase, entityType: SyncEntityType, syncId: String): Boolean {
+    fun hasPendingOutboxFor(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        destinationScope: String = "default",
+    ): Boolean {
+        val scope = destinationScope.ifBlank { "default" }
         db.rawQuery(
-            "SELECT 1 FROM sync_outbox WHERE entity_type = ? AND sync_id = ? LIMIT 1",
-            arrayOf(entityType.wire, syncId),
+            "SELECT 1 FROM sync_outbox WHERE entity_type = ? AND sync_id = ? AND destination_scope = ? LIMIT 1",
+            arrayOf(entityType.wire, syncId, scope),
         ).use { c -> return c.moveToFirst() }
+    }
+
+    fun saveDeferredEvent(db: SQLiteDatabase, logScope: String, event: SyncRemoteEvent) {
+        val cv = ContentValues().apply {
+            put("log_scope", logScope.ifBlank { "default" })
+            put("server_seq", event.serverSeq)
+            put("event_id", event.eventId)
+            put("device_id", event.deviceId)
+            put("device_label", event.deviceLabel)
+            put("entity_type", event.entityType.wire)
+            put("sync_id", event.syncId)
+            put("book_sha256", event.bookSha256)
+            put("edition_group_id", event.editionGroupId)
+            put("op", event.op.wire)
+            put("revision", event.revision)
+            put("client_updated_at_ms", event.clientUpdatedAtMs)
+            put("server_received_at_ms", event.serverReceivedAtMs)
+            put("payload_json", event.payloadJson)
+        }
+        db.insertWithOnConflict("sync_deferred_events", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun listDeferredEventsForBook(
+        db: SQLiteDatabase,
+        logScope: String,
+        bookSha256: String?,
+        editionGroupId: String,
+    ): List<SyncRemoteEvent> {
+        val out = ArrayList<SyncRemoteEvent>()
+        val scope = logScope.ifBlank { "default" }
+        val sql = if (!bookSha256.isNullOrBlank()) {
+            """
+            SELECT server_seq, event_id, device_id, device_label, entity_type, sync_id,
+                   book_sha256, edition_group_id, op, revision, client_updated_at_ms, server_received_at_ms, payload_json
+            FROM sync_deferred_events
+            WHERE log_scope = ? AND (LOWER(book_sha256) = LOWER(?) OR edition_group_id = ?)
+            ORDER BY server_seq ASC
+            """.trimIndent()
+        } else {
+            """
+            SELECT server_seq, event_id, device_id, device_label, entity_type, sync_id,
+                   book_sha256, edition_group_id, op, revision, client_updated_at_ms, server_received_at_ms, payload_json
+            FROM sync_deferred_events
+            WHERE log_scope = ? AND edition_group_id = ?
+            ORDER BY server_seq ASC
+            """.trimIndent()
+        }
+        val args = if (!bookSha256.isNullOrBlank()) arrayOf(scope, bookSha256, editionGroupId) else arrayOf(scope, editionGroupId)
+        db.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                val type = SyncEntityType.fromWire(c.getString(4)) ?: continue
+                val op = SyncOp.fromWire(c.getString(8)) ?: continue
+                out.add(
+                    SyncRemoteEvent(
+                        serverSeq = c.getLong(0),
+                        eventId = c.getString(1),
+                        deviceId = c.getString(2),
+                        deviceLabel = c.getString(3),
+                        entityType = type,
+                        syncId = c.getString(5),
+                        bookSha256 = if (c.isNull(6)) null else c.getString(6),
+                        editionGroupId = c.getString(7),
+                        op = op,
+                        revision = c.getLong(9),
+                        clientUpdatedAtMs = c.getLong(10),
+                        serverReceivedAtMs = c.getLong(11),
+                        payloadJson = c.getString(12),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    fun removeDeferredEvent(db: SQLiteDatabase, logScope: String, serverSeq: Long, eventId: String) {
+        db.delete(
+            "sync_deferred_events",
+            "log_scope = ? AND server_seq = ? AND event_id = ?",
+            arrayOf(logScope.ifBlank { "default" }, serverSeq.toString(), eventId),
+        )
     }
 
     fun recordConflict(db: SQLiteDatabase, conflict: SyncConflictRecord): Long {

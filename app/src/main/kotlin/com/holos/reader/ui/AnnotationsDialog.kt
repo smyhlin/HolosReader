@@ -142,8 +142,17 @@ object AnnotationsDialog {
         listView.setOnItemLongClickListener { _, _, pos, _ ->
             val ann = items.getOrNull(pos) ?: return@setOnItemLongClickListener true
             showEditor(activity, prefs, ann.quote, ann.colorHex, ann.noteText, isEditing = true,
-                onSave = { hex, note -> db.updateAnnotation(ann.id, hex, note); items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged() },
-                onDelete = { db.deleteAnnotation(ann.id); items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged() },
+                onSave = { hex, note ->
+                    db.updateAnnotation(ann.id, hex, note)
+                    val updated = db.listAnnotations(book.id).firstOrNull { it.id == ann.id }
+                    if (updated != null) com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(activity.applicationContext, book, updated)
+                    items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged()
+                },
+                onDelete = {
+                    com.holos.reader.remote.ReaderSyncController.onAnnotationDeleted(activity.applicationContext, book, ann.id)
+                    db.deleteAnnotation(ann.id)
+                    items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged()
+                },
             ); true
         }
         dialog.show()

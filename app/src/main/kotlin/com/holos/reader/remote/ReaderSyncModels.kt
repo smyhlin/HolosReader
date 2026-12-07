@@ -62,6 +62,7 @@ data class SyncOutboxEvent(
     val payloadJson: String,
     val clientUpdatedAtMs: Long,
     val createdAtMs: Long = clientUpdatedAtMs,
+    val destinationScope: String = "default",
 )
 
 data class SyncPushResultItem(

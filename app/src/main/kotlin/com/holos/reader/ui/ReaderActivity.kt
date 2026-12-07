@@ -670,6 +670,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book
         if (drained > 0L && b != null) {
             db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+            com.holos.reader.remote.ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, viewportBlockIndex)
         }
     }
 
@@ -3270,17 +3271,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
+            val bmSync = runCatching { com.holos.reader.epub.SyncLocalStore.ensureBookmarkSyncId(db.writableDatabase, existingId) }.getOrNull()
             db.deleteBookmark(existingId)
+            if (bmSync != null) {
+                com.holos.reader.remote.ReaderSyncController.onBookmarkDeleted(applicationContext, b, bmSync.first, bmSync.second)
+            }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
             val blk = currentBlocks.getOrNull(idx)
             val excerpt = blk?.text?.take(80) ?: chapterTitle
             val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-            val locJson = if (blk != null) PublicationLocatorResolver.capture(
+            val capturedLoc = if (blk != null) PublicationLocatorResolver.capture(
                 b.id, b.contentSha256, spine, chapterIndex, currentBlocks, blk.index, 0, excerpt.length,
-            ).toJson() else null
-            db.addBookmark(b.id, chapterIndex, idx, excerpt, locJson)
+            ) else null
+            db.addBookmark(b.id, chapterIndex, idx, excerpt, capturedLoc?.toJson())
+            val newBmId = db.findBookmarkId(b.id, chapterIndex, idx)
+            if (newBmId != null) {
+                com.holos.reader.remote.ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
+            }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
         }
