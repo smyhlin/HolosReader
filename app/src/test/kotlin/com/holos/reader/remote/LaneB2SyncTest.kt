@@ -28,6 +28,8 @@ class LaneB2SyncTest {
         val bookmarkRevs = HashMap<String, Long>()
         val annotations = LinkedHashMap<String, BookAnnotation>()
         val annotationRevs = HashMap<String, Long>()
+        val posRevsBySyncId = HashMap<String, Long>()
+        val deletedRevs = HashMap<Pair<SyncEntityType, String>, Long>()
 
         override fun findBookForSync(bookSha256: String?, editionGroupId: String): SyncBookRef? {
             if (!bookSha256.isNullOrBlank()) {
@@ -88,7 +90,18 @@ class LaneB2SyncTest {
         }
 
         override fun getBookPositionRevision(bookId: String): Long = posRevs[bookId] ?: 0L
+        override fun getPositionRevisionForSyncId(bookId: String, syncId: String): Long = posRevsBySyncId[syncId] ?: 0L
         override fun updatePositionRevision(bookId: String, revision: Long, locatorJson: String?) { posRevs[bookId] = revision }
+        override fun updatePositionRevisionForSyncId(bookId: String, syncId: String, revision: Long, locatorJson: String?) {
+            posRevs[bookId] = revision
+            posRevsBySyncId[syncId] = revision
+        }
+        override fun recordDeletedEntityRevision(entityType: SyncEntityType, syncId: String, revision: Long) {
+            val key = entityType to syncId
+            deletedRevs[key] = maxOf(deletedRevs[key] ?: 0L, revision)
+        }
+        override fun getDeletedEntityRevision(entityType: SyncEntityType, syncId: String): Long =
+            deletedRevs[entityType to syncId] ?: 0L
         override fun applyRemotePosition(bookId: String, spineIndex: Int, blockIndex: Int, revision: Long, locatorJson: String?, updatedAtMs: Long) {
             books[bookId]?.let { books[bookId] = it.copy(lastChapter = spineIndex, lastBlock = blockIndex) }
             posRevs[bookId] = revision
@@ -308,5 +321,157 @@ class LaneB2SyncTest {
         assertEquals(locOnSecondOcc.toJson(), savedAnn.locatorJson)
         // Reading position must NOT have jumped to an unverified target!
         assertEquals(0 to 0, store.getBookProgress(bookB.bookId))
+    }
+
+    @Test
+    fun r408_positionRevisionBoundToWireSyncIdAvoidsFalseUpgradeConflict() {
+        val store = ScopedMemoryStore()
+        val asciiBook = SyncBookRef("b-ascii", "1".repeat(64), "The Time Machine", "H. G. Wells", 2, 5)
+        val ukBook = SyncBookRef("b-uk", "2".repeat(64), "Тіні забутих предків", "Михайло Коцюбинський", 1, 3)
+        store.books[asciiBook.bookId] = asciiBook
+        store.books[ukBook.bookId] = ukBook
+        // Simulate pre-PR#406 acknowledged positive revisions stored on the book row (under old pos:work:... IDs)
+        store.posRevs[asciiBook.bookId] = 4L
+        store.posRevs[ukBook.bookId] = 2L
+
+        // Server has no prior record under the new pos:sha256:... keys (revision 0)
+        val serverRevBySyncId = HashMap<String, Long>()
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                val parsed = SyncWireCodec.parseJsonObject(bodyJson)!!
+                val events = parsed["events"] as List<*>
+                val results = events.map { raw ->
+                    val m = raw as Map<*, *>
+                    val evId = m["eventId"] as String
+                    val syncId = m["syncId"] as String
+                    val baseRev = (m["baseRevision"] as Number).toLong()
+                    val cur = serverRevBySyncId[syncId] ?: 0L
+                    if (baseRev != cur) {
+                        SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "conflict", 0L, cur, null)
+                    } else {
+                        val next = cur + 1L
+                        serverRevBySyncId[syncId] = next
+                        SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "applied", next, next, null)
+                    }
+                }
+                return SyncPushResponse(results.size.toLong(), results)
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, sinceSeq, false, emptyList())
+        }
+
+        val coord = ReaderSyncCoordinator("dev-a", "A", store) { transport }
+        val evAscii = coord.queuePositionUpdate(asciiBook, 3, 1)
+        val evUk = coord.queuePositionUpdate(ukBook, 2, 0)
+        // New wire syncIds must start cleanly at baseRevision 0 instead of reusing legacy book-row revisions
+        assertEquals(0L, evAscii.baseRevision)
+        assertEquals(0L, evUk.baseRevision)
+
+        val summary1 = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(2, summary1.applied)
+        assertEquals(0, summary1.conflicts)
+
+        // Subsequent update for the same new syncId must carry baseRevision = 1
+        val evAscii2 = coord.queuePositionUpdate(asciiBook, 4, 0)
+        assertEquals(1L, evAscii2.baseRevision)
+        val summary2 = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, summary2.applied)
+        assertEquals(0, summary2.conflicts)
+    }
+
+    @Test
+    fun r409_acknowledgedNoteDeletionSurvivesReplayedOlderEdit() {
+        val store = ScopedMemoryStore()
+        val book = SyncBookRef("b-1", "3".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val syncId = "ann-del-1"
+
+        // Device A pushes DELETE against server revision 2 -> Server acknowledges tombstone at revision 3.
+        // Then Device A pulls from checkpoint 1, replaying Device B's older rev 2 UPSERT and A's own rev 3 DELETE.
+        val bOldUpsertPayload = SyncWireCodec.encodeAnnotationPayload(
+            kind = AnnotationKind.NOTE.code,
+            colorHex = "#FDE047",
+            noteText = "Old edit from B at rev 2",
+            quote = "Some quote",
+            spineIndex = 0,
+            blockIndex = 1,
+            startOffset = 0,
+            endOffset = 10,
+            locatorJson = null,
+        )
+        val bNewerUpsertPayload = SyncWireCodec.encodeAnnotationPayload(
+            kind = AnnotationKind.NOTE.code,
+            colorHex = "#FDE047",
+            noteText = "Genuinely newer edit at rev 4",
+            quote = "Some quote",
+            spineIndex = 0,
+            blockIndex = 1,
+            startOffset = 0,
+            endOffset = 10,
+            locatorJson = null,
+        )
+        var pullPhase = 1
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                val parsed = SyncWireCodec.parseJsonObject(bodyJson)!!
+                val events = parsed["events"] as List<*>
+                val results = events.map { raw ->
+                    val m = raw as Map<*, *>
+                    SyncPushResultItem(m["eventId"] as String, SyncEntityType.ANNOTATION, syncId, "applied", 3L, 3L, null)
+                }
+                return SyncPushResponse(3L, results)
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = when (pullPhase) {
+                1 -> SyncPullResponse(
+                    since = sinceSeq,
+                    latestSeq = 3L,
+                    hasMore = false,
+                    events = listOf(
+                        SyncRemoteEvent(2L, "ev-b-2", "dev-b", "B", SyncEntityType.ANNOTATION, syncId,
+                            book.contentSha256!!, book.editionGroupId, SyncOp.UPSERT, 2L, 200L, 200L, bOldUpsertPayload),
+                        SyncRemoteEvent(3L, "ev-a-3", "dev-a", "A", SyncEntityType.ANNOTATION, syncId,
+                            book.contentSha256!!, book.editionGroupId, SyncOp.DELETE, 3L, 300L, 300L, "{}"),
+                    ),
+                )
+                else -> SyncPullResponse(
+                    since = sinceSeq,
+                    latestSeq = 4L,
+                    hasMore = false,
+                    events = listOf(
+                        SyncRemoteEvent(4L, "ev-b-4", "dev-b", "B", SyncEntityType.ANNOTATION, syncId,
+                            book.contentSha256!!, book.editionGroupId, SyncOp.UPSERT, 4L, 400L, 400L, bNewerUpsertPayload),
+                    ),
+                )
+            }
+        }
+
+        store.setLastServerSeq("default", 1L)
+        store.enqueueOutbox(
+            SyncOutboxEvent(
+                eventId = "ev-a-3",
+                entityType = SyncEntityType.ANNOTATION,
+                syncId = syncId,
+                bookId = book.bookId,
+                bookSha256 = book.contentSha256,
+                editionGroupId = book.editionGroupId,
+                baseRevision = 2L,
+                op = SyncOp.DELETE,
+                payloadJson = "{}",
+                clientUpdatedAtMs = 300L,
+                destinationScope = "default",
+            ),
+        )
+
+        val coord = ReaderSyncCoordinator("dev-a", "A", store) { transport }
+        val summary = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, summary.applied)
+        // Replayed rev 2 UPSERT from B must NOT resurrect the note deleted at rev 3!
+        assertEquals(null, store.annotations[syncId])
+        assertEquals(3L, store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, syncId))
+        assertEquals(3L, store.getLastServerSeq("default"))
+
+        // Genuinely newer rev 4 UPSERT must still be processed cleanly
+        pullPhase = 2
+        coord.syncNow()
+        assertEquals("Genuinely newer edit at rev 4", store.annotations[syncId]?.noteText)
     }
 }
