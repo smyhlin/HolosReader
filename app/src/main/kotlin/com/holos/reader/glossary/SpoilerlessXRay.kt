@@ -299,7 +299,7 @@ data class ParagraphTermCandidate(
  */
 object XRayTextScanner {
 
-    const val INDEX_VERSION = 1
+    const val INDEX_VERSION = 2
     private val wordSeparators = Regex("[\\s\\p{Z}]+")
 
     private val UK_STOP_WORDS = setOf(
@@ -378,11 +378,12 @@ object XRayTextScanner {
             ).toJson()
         }
 
-        // 1. Single-word tokens (for exact/inflected lookup & proper-name discovery)
+        // 1. Single-word tokens (retain 1-letter tokens for literal multi-word phrases like "у плащі" / "a red lantern" #384,
+        //    while keeping standalone proper-name suggestions >= 2 chars)
         for (tok in tokens) {
-            if (tok.normalized.length < 2) continue
+            if (tok.normalized.isEmpty()) continue
             val isStop = tok.normalized in UK_STOP_WORDS || tok.normalized in EN_STOP_WORDS
-            val isProper = tok.startsUppercase && !isStop && !tok.isSentenceStart
+            val isProper = tok.normalized.length >= 2 && tok.startsUppercase && !isStop && !tok.isSentenceStart
             out.add(
                 XRayMention(
                     spineIndex = block.spineIndex,
@@ -996,7 +997,9 @@ object SafeXRayEngine {
                     m.lemmaKey in queryLemmas ||
                     (normQuery.length >= 3 && m.normalizedKey.contains(normQuery))
             }
-            val phraseMentions = if (' ' in normQuery && directTextMentions.isEmpty()) {
+            // R371: Always union ordinary and literal phrase matches by source span so an
+            // earlier lowercase hit never disappears when a capitalized match becomes eligible!
+            val phraseMentions = if (' ' in normQuery) {
                 findLiteralPhraseMentions(eligibleMentions, normQuery, blockTextsByKey)
             } else {
                 emptyList()
@@ -1058,7 +1061,13 @@ object SafeXRayEngine {
                 )
             }
 
-            val ordered = cards.sortedWith(
+            // R399: Honor the active XRayScope tab (IN_THIS_CHAPTER vs BOOK_SO_FAR) during typed search!
+            val scopedCards = if (scope == XRayScope.IN_THIS_CHAPTER) {
+                cards.filter { card -> card.occurrences.any { it.location.spineIndex == cutoff.spineIndex } }
+            } else {
+                cards
+            }
+            val ordered = scopedCards.sortedWith(
                 compareByDescending<SafeXRayCard> { it.isSavedInGlossary }
                     .thenBy { it.firstSeenLocation.spineIndex }
                     .thenBy { it.firstSeenLocation.blockIndex }
