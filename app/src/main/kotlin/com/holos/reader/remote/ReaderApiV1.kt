@@ -358,6 +358,16 @@ internal class ReaderApiV1(
             onPcm(chunk)
         }
 
+        // R403: Decide live timing policy for the complete coalesced paragraph before emitting
+        // its first PCM so mixed timed + block-only role orders behave identically (block-only).
+        if (onLiveBlockTiming != null && coalesced.isNotEmpty()) {
+            val anyLiveTimed = coalesced.any { (_, voice, _) -> voice.timing.supportsLiveFramedTiming }
+            val allLiveTimed = coalesced.all { (_, voice, _) -> voice.timing.supportsLiveFramedTiming }
+            if (anyLiveTimed && !allLiveTimed) {
+                emitInvalidatedBlockTrack()
+            }
+        }
+
         for ((idx, item) in coalesced.withIndex()) {
             val (segment, voice, ctrl) = item
             if (!awaitPlayback()) return false

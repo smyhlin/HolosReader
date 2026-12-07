@@ -425,6 +425,9 @@ internal class ReaderChapterCache(
     }
 
     fun stage(): File = Files.createTempDirectory(directory.toPath(), ".reader-audio-").toFile()
+
+    fun stageWithLease(): Pair<File, OfflineStorageManager.Lease> =
+        OfflineStorageManager.createAndAcquireStagingDir(directory, ".reader-audio-")
 }
 
 internal class ReaderChapterRender(
@@ -454,6 +457,7 @@ internal class ReaderChapterRender(
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var stagingDir: File? = null
+        var stagingLease: OfflineStorageManager.Lease? = null
         var submitted: ReaderChapterJob? = null
         val total = cache.spoken.size
         fun trace(result: ReaderSaveOutcome, failure: ReaderSaveException? = null) {
@@ -508,8 +512,9 @@ internal class ReaderChapterRender(
             val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
                 cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, audioFormat,
                 narrationControl = cache.narrationControl, stressify = stressify)
-            val directory = cache.stage()
+            val (directory, lease) = cache.stageWithLease()
             stagingDir = directory
+            stagingLease = lease
             enter(ReaderSaveStage.SUBMIT)
             checkActive()
             submitted = job
@@ -662,7 +667,11 @@ internal class ReaderChapterRender(
             trace(ReaderSaveOutcome.FAILED, failure)
             throw failure
         } finally {
-            stagingDir?.deleteRecursively()
+            try {
+                stagingDir?.deleteRecursively()
+            } finally {
+                stagingLease?.close()
+            }
             submitted?.let { release(it, cancelled = runCatching { cancel.check() }.isFailure) }
         }
     }
