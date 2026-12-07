@@ -32,6 +32,19 @@ object OfflineStorageManager {
     }
 
     /**
+     * R407: Atomically creates a staging directory and registers its active lease under [lock]
+     * so concurrent `pruneStale` / `reclaimAbandonedStaging` calls can never delete an in-flight
+     * Save Audio or Emotion Save staging directory.
+     */
+    fun createAndAcquireStagingDir(parent: File, prefix: String): Pair<File, Lease> = synchronized(lock) {
+        parent.mkdirs()
+        val dir = java.nio.file.Files.createTempDirectory(parent.toPath(), prefix).toFile()
+        val path = dir.absolutePath
+        activeStagingDirs.add(path)
+        dir to Lease { synchronized(lock) { activeStagingDirs.remove(path) } }
+    }
+
+    /**
      * Reclaims abandoned `.reader-audio-*` and `.reader-emotion-*` staging directories left behind
      * by killed remote Save Audio launchers, without touching active writers or published generations (#391).
      */

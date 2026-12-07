@@ -87,6 +87,9 @@ internal class ReaderEmotionCache(
 
     fun stage(): File = Files.createTempDirectory(directory.toPath(), ".reader-emotion-").toFile()
 
+    fun stageWithLease(): Pair<File, OfflineStorageManager.Lease> =
+        OfflineStorageManager.createAndAcquireStagingDir(directory, ".reader-emotion-")
+
     fun publish(stagedWav: File, receiptHash: String, checkActive: () -> Unit): File {
         require(receiptHash.matches(Regex("[0-9a-f]{64}")) && isValid(stagedWav))
         val generation = hashEmotion("$receiptHash:${UUID.randomUUID()}".encodeToByteArray()).take(32)
@@ -153,6 +156,7 @@ internal class ReaderEmotionSave(
         var stage = ReaderSaveStage.DISCOVER
         var submitted: ReaderEmotionJob? = null
         var scratch: File? = null
+        var scratchLease: OfflineStorageManager.Lease? = null
         fun stop(problem: ReaderSaveProblem, limit: Int = 0): Nothing = throw ReaderSaveException(stage, problem, limit)
         fun checkActive() {
             cancel.check()
@@ -213,8 +217,9 @@ internal class ReaderEmotionSave(
             checkDataSaverForPcm()
             stage = ReaderSaveStage.WAV
             progress(ReaderChapterRender.Phase.DOWNLOADING, 0, ReaderChapterArtifact.entries.size)
-            val temporary = cache.stage()
+            val (temporary, lease) = cache.stageWithLease()
             scratch = temporary
+            scratchLease = lease
             val generation = retry(cancel, ::checkActive) { client.download(ready, temporary, cancel, mayContinue) }
             stage = ReaderSaveStage.PUBLISH
             val wav = File(File(generation, cache.chapterIndex.toString()), ReaderChapterArtifact.WAV.nameOnServer)
@@ -235,7 +240,11 @@ internal class ReaderEmotionSave(
                 else -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_CHAPTER)
             }
         } finally {
-            scratch?.deleteRecursively()
+            try {
+                scratch?.deleteRecursively()
+            } finally {
+                scratchLease?.close()
+            }
             val interrupted = Thread.interrupted()
             try { submitted?.let { runCatching { client.release(it, ReaderRequestCancellation()) } } }
             finally { if (interrupted) Thread.currentThread().interrupt() }
