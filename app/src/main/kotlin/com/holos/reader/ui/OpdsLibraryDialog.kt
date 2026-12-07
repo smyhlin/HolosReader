@@ -68,6 +68,27 @@ import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import javax.net.ssl.SSLException
 
+/**
+ * R400: Content-revision-aware OPDS acquisition key so in-place same-second replacements
+ * (changed size or changed title/summary metadata) do not bind Open to an older edition.
+ */
+internal fun computeOpdsAcquisitionKey(origin: String, accountName: String, entry: OpdsEntry): String? {
+    val acquisition = entry.epub ?: return null
+    val fields = listOf(
+        origin,
+        accountName,
+        acquisition.toASCIIString(),
+        entry.id.orEmpty(),
+        entry.updated.orEmpty(),
+        entry.title.trim(),
+        entry.summary.orEmpty().trim(),
+        entry.epubLength?.toString().orEmpty(),
+    )
+    val identity = fields.joinToString("") { "${it.length}:$it" }
+    return java.security.MessageDigest.getInstance("SHA-256")
+        .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+}
+
 internal class OpdsLibraryDialog(
     private val activity: Activity,
     private val theme: ReaderTheme,
@@ -92,6 +113,7 @@ internal class OpdsLibraryDialog(
     private var showingCatalogs = false
     private var activeCatalog: OpdsSavedCatalog? = null
     private var activeClient: OpdsClient? = null
+    private var coverRefreshEpoch: Long = 0L
     private var currentUsername: String = ""
     private var libraryBooksCache: List<BookRecord> = emptyList()
     private var invalidateVisibleRows: (() -> Unit)? = null
@@ -933,10 +955,13 @@ internal class OpdsLibraryDialog(
     }
 
     private inner class FeedEntryAdapter(
-        private val client: OpdsClient,
+        private val initialClient: OpdsClient,
         private val page: Page,
         private val feed: OpdsFeed,
     ) : BaseAdapter() {
+        // R340: Always resolve the latest re-authenticated session for the same origin.
+        private val client: OpdsClient
+            get() = activeClient?.takeIf { it.origin == initialClient.origin } ?: initialClient
         private var rows: List<RowItem> = emptyList()
 
         fun applyFilter(query: String) {
@@ -1047,6 +1072,7 @@ internal class OpdsLibraryDialog(
                 client = client,
                 targetWidthPx = coverW,
                 targetHeightPx = coverH,
+                revision = "${entry.updated.orEmpty()}|${entry.title.trim()}|$coverRefreshEpoch",
                 onBitmap = { iv, bmp ->
                     iv.clearColorFilter()
                     iv.setPadding(0, 0, 0, 0)
@@ -1469,14 +1495,8 @@ internal class OpdsLibraryDialog(
         }
     }
 
-    private fun acquisitionKey(client: OpdsClient, entry: OpdsEntry): String? {
-        val acquisition = entry.epub ?: return null
-        val fields = listOf(client.origin.toASCIIString(), client.accountName, acquisition.toASCIIString(),
-            entry.id.orEmpty(), entry.updated.orEmpty())
-        val identity = fields.joinToString("") { "${it.length}:$it" }
-        return java.security.MessageDigest.getInstance("SHA-256")
-            .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-    }
+    private fun acquisitionKey(client: OpdsClient, entry: OpdsEntry): String? =
+        computeOpdsAcquisitionKey(client.origin.toASCIIString(), client.accountName, entry)
 
     private fun findBookInLibrary(client: OpdsClient, entry: OpdsEntry): BookRecord? {
         val key = acquisitionKey(client, entry) ?: return null

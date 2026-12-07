@@ -4791,16 +4791,59 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 .groupBy { it.spineIndex }
                 .mapValues { (_, entries) -> entries.first().title }
             val totalChapters = b.chapterCount.coerceAtLeast(1)
+            val remoteSettings = com.holos.reader.remote.ReaderServerSettings(this)
+            val remoteEndpoint = remoteSettings.forNarration()
             val snapshot = TtsPlaybackController.resolveOfflineSnapshot(this, prefs)
-            val profile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
+            val baseProfile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
+            val sourceDisplayLabel = if (remoteEndpoint != null) {
+                tr("Сервер (${remoteEndpoint.origin.address})", "Server (${remoteEndpoint.origin.address})")
+            } else {
+                tr("На пристрої (${baseProfile.engineMode})", "On-device (${baseProfile.engineMode})")
+            }
+            val profile = if (remoteEndpoint != null) {
+                baseProfile.copy(
+                    engineMode = "remote-server",
+                    modelId = remoteEndpoint.origin.address,
+                    recipeSummary = "server:${remoteEndpoint.origin.address}",
+                )
+            } else {
+                baseProfile
+            }
+            val remotePronRev = if (remoteEndpoint != null) {
+                runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
+            } else null
+            val offlineDir = TtsPlaybackController.offlineDir(this)
 
             fun chapterTitle(idx: Int): String =
                 tocBySpine[idx]?.takeIf { it.isNotBlank() } ?: tr("Розділ ${idx + 1}", "Chapter ${idx + 1}")
 
             val allSpecs = (0 until totalChapters).map { idx ->
-                val wav = TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
-                val expectedIds = if (idx == currentChIdx) {
-                    com.holos.reader.tts.NarrationPlan.spokenBlockIds(currentChBlocks).takeIf { it.isNotEmpty() }
+                val chBlocks = if (idx == currentChIdx) currentChBlocks else runCatching {
+                    val file = db.getBookFile(b)
+                    val href = db.getAllSpineHrefs(b.id).getOrNull(idx)
+                    if (href != null && file.exists()) {
+                        java.util.zip.ZipFile(file).use { z ->
+                            com.holos.reader.epub.EpubStreamingParser.parseChapterBlocks(
+                                z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
+                            )
+                        }
+                    } else emptyList()
+                }.getOrDefault(emptyList())
+                val wav = if (remoteEndpoint != null) {
+                    com.holos.reader.remote.ReaderChapterCache(
+                        directory = offlineDir,
+                        bookId = b.id,
+                        chapterIndex = idx,
+                        origin = remoteEndpoint.origin,
+                        speed = prefs.speechSpeed,
+                        blocks = chBlocks,
+                        pronunciationRevision = remotePronRev,
+                    ).find() ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
+                } else {
+                    TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
+                }
+                val expectedIds = if (chBlocks.isNotEmpty()) {
+                    com.holos.reader.tts.NarrationPlan.spokenBlockIds(chBlocks).takeIf { it.isNotEmpty() }
                 } else null
                 com.holos.reader.tts.NarrationExporter.ExportChapterSpec(
                     chapterIndex = idx,
@@ -4820,6 +4863,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val info = buildString {
                     append(tr("Формат: M4B (AAC-LC) із мітками розділів, профілем і голосами (згенероване TTS).", "Format: M4B (AAC-LC) with chapter markers, profile, and effective voices (generated TTS)."))
+                    append("\n")
+                    append(tr("Джерело: ", "Source: "))
+                    append(sourceDisplayLabel)
                     append("\n\n")
                     append(tr("Поточний розділ (${currentChIdx + 1}): ", "Current chapter (${currentChIdx + 1}): "))
                     append(if (currentReady) tr("готовий", "ready") else tr("ще не збережений", "not saved yet"))

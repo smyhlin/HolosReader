@@ -20,6 +20,10 @@ internal class OpdsHttpException(
     val responseUrl: URI? = null,
 ) : IOException("Catalog HTTP status $status")
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
+internal class OpdsChecksumMismatchException(
+    val expectedSha256: String,
+    val actualSha256: String,
+) : IOException("OPDS EPUB checksum mismatch (expected $expectedSha256, got $actualSha256)")
 
 internal fun parseRetryAfterMillis(header: String?, nowMillis: Long = System.currentTimeMillis()): Long? {
     val trimmed = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -66,7 +70,44 @@ internal class OpdsRequest {
     fun detach(connection: HttpURLConnection) { active.compareAndSet(connection, null) }
 }
 
-internal data class WebDocument(val contentType: String?, val status: Int, val etag: String?, val lastModified: String?)
+internal data class WebDocument(
+    val contentType: String?,
+    val status: Int,
+    val etag: String?,
+    val lastModified: String?,
+    val contentSha256: String? = null,
+)
+
+private class Sha256VerifyingInputStream(
+    private val delegate: InputStream,
+    private val expectedSha256: String,
+) : InputStream() {
+    private val digest = java.security.MessageDigest.getInstance("SHA-256")
+    private var verified = false
+
+    private fun verifyAtEof() {
+        if (verified) return
+        verified = true
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            throw OpdsChecksumMismatchException(expectedSha256, actual)
+        }
+    }
+
+    override fun read(): Int {
+        val b = delegate.read()
+        if (b < 0) verifyAtEof() else digest.update(b.toByte())
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = delegate.read(b, off, len)
+        if (n < 0) verifyAtEof() else if (n > 0) digest.update(b, off, n)
+        return n
+    }
+
+    override fun close() = delegate.close()
+}
 
 internal class OpdsClient(
     internal val origin: URI,
@@ -113,7 +154,11 @@ internal class OpdsClient(
     }
 
     fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
-        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, _ -> consume(input) }
+        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, response ->
+            val expectedSha = response.contentSha256
+            val stream = if (!expectedSha.isNullOrBlank()) Sha256VerifyingInputStream(input, expectedSha) else input
+            consume(stream)
+        }
 
     fun <T> acquireAny(urls: List<URI>, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T {
         require(urls.isNotEmpty()) { "No EPUB acquisition URL" }
@@ -121,6 +166,9 @@ internal class OpdsClient(
         for ((index, url) in urls.withIndex()) {
             try {
                 return acquire(url, request, consume)
+            } catch (error: OpdsChecksumMismatchException) {
+                // R344: Never silently fall back to another mirror after an explicit checksum mismatch.
+                throw error
             } catch (error: java.net.SocketTimeoutException) {
                 if (request.isCancelled() || index == urls.lastIndex) throw error
                 lastError = error
@@ -194,10 +242,13 @@ internal class OpdsClient(
                     url = connection.getHeaderField("Location")?.let { resolveWebUri(url, it, allowLoopbackHttp) }
                         ?: throw IOException("Unsafe or missing OPDS redirect")
                 } else {
+                    val rawSha = connection.getHeaderField("X-Holos-Content-SHA256")?.trim()?.lowercase(java.util.Locale.ROOT)
+                    val validSha = rawSha?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
                     val response = WebDocument(
                         connection.contentType?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT),
                         status, connection.getHeaderField("ETag").safeValidator(),
                         connection.getHeaderField("Last-Modified").safeValidator(),
+                        validSha,
                     )
                     if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
                     if (status != 200) {

@@ -43,9 +43,10 @@ internal class OpdsCoverLoader(
         targetHeightPx: Int,
         onBitmap: (ImageView, Bitmap) -> Unit,
         onPlaceholder: (ImageView) -> Unit,
+        revision: String? = null,
     ) {
         val namespace = client.privateArtworkScope
-        val tagValue = url?.let { cacheKey(it, targetWidthPx, targetHeightPx, namespace) }
+        val tagValue = url?.let { cacheKey(it, targetWidthPx, targetHeightPx, namespace, revision) }
         imageView.tag = tagValue
         if (url == null || shutdownFlag.get()) {
             onPlaceholder(imageView)
@@ -66,7 +67,7 @@ internal class OpdsCoverLoader(
             executor.execute {
                 try {
                     if (shutdownFlag.get() || request.isCancelled()) return@execute
-                    val bitmap = loadOrFetchBitmap(url, client, request, targetWidthPx, targetHeightPx)
+                    val bitmap = loadOrFetchBitmap(url, client, request, targetWidthPx, targetHeightPx, revision)
                     if (bitmap != null && !shutdownFlag.get()) {
                         memoryCache.put(key, bitmap)
                         mainHandler.post {
@@ -104,9 +105,10 @@ internal class OpdsCoverLoader(
         request: OpdsRequest,
         targetWidthPx: Int,
         targetHeightPx: Int,
+        revision: String? = null,
     ): Bitmap? {
         val diskFile = if (client.privateArtworkScope == null) {
-            File(diskDir, sha256Hex("public-v2|" + url.toASCIIString()) + ".img")
+            File(diskDir, sha256Hex(diskCacheKey(url, revision)) + ".img")
         } else null
         if (diskFile != null && diskFile.isFile && diskFile.length() in 1L..MAX_COVER_BYTES) {
             val bytes = runCatching { diskFile.readBytes() }.getOrNull()
@@ -164,8 +166,12 @@ internal class OpdsCoverLoader(
         private const val MAX_DISK_BYTES = 20L * 1024 * 1024 // 20 MB
         private const val MAX_DISK_FILES = 200
 
-        private fun cacheKey(url: URI, w: Int, h: Int, privateScope: String?): String =
-            "${privateScope.orEmpty()}|${url.toASCIIString()}|${w}x${h}"
+        // R355: Include entry revision so same-URL cover updates invalidate memory, disk, and recycled-row tags.
+        internal fun cacheKey(url: URI, w: Int, h: Int, privateScope: String?, revision: String? = null): String =
+            "${privateScope.orEmpty()}|${url.toASCIIString()}|${revision.orEmpty()}|${w}x${h}"
+
+        internal fun diskCacheKey(url: URI, revision: String? = null): String =
+            "public-v3|${url.toASCIIString()}|${revision.orEmpty()}"
 
         private fun sha256Hex(value: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
