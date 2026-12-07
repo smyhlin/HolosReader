@@ -353,6 +353,8 @@ object TxtImportInstrumentedTests {
 
         val createdIds = mutableListOf<String>()
         var library: LibraryActivity? = null
+        var autoOpenedReader: ReaderActivity? = null
+        val readerMonitor = instrumentation.addMonitor(ReaderActivity::class.java.name, null, false)
         try {
             prefs.appLanguage = "en"
             prefs.openLastBookOnStart = false
@@ -441,6 +443,17 @@ object TxtImportInstrumentedTests {
             val importedKoi8 = checkNotNull(koi8Book)
             createdIds.add(importedKoi8.id)
 
+            // LibraryActivity auto-opens ReaderActivity upon confirmed import; finish it cleanly so
+            // singleTop ReaderActivity is not left resumed on top of the task for subsequent tests.
+            autoOpenedReader = instrumentation.waitForMonitorWithTimeout(readerMonitor, 5_000L) as? ReaderActivity
+            runCatching { instrumentation.removeMonitor(readerMonitor) }
+            autoOpenedReader?.let { reader ->
+                SystemClock.sleep(250L)
+                onMain(instrumentation) { reader.finish() }
+                SystemClock.sleep(250L)
+                autoOpenedReader = null
+            }
+
             // 3. Verify preserved bytes, identities, and visible paragraph anchors
             check(importedKoi8.sourceCharset == "KOI8-U") {
                 "Expected sourceCharset=KOI8-U, got ${importedKoi8.sourceCharset}"
@@ -492,6 +505,9 @@ object TxtImportInstrumentedTests {
                 check(stored.contentEquals(rawBytes)) { "Relinked META-INF/holos-source.txt bytes mismatch" }
             }
         } finally {
+            val leakedReader = autoOpenedReader ?: (readerMonitor.lastActivity as? ReaderActivity)
+            leakedReader?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
+            runCatching { instrumentation.removeMonitor(readerMonitor) }
             library?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
             if (createdIds.isNotEmpty()) runCatching { db.deleteBooks(createdIds.distinct()) }
             prefs.appLanguage = originalLang

@@ -87,6 +87,9 @@ internal class ReaderEmotionCache(
 
     fun stage(): File = Files.createTempDirectory(directory.toPath(), ".reader-emotion-").toFile()
 
+    fun stageWithLease(): Pair<File, OfflineStorageManager.Lease> =
+        OfflineStorageManager.createAndAcquireStagingDir(directory, ".reader-emotion-")
+
     fun publish(stagedWav: File, receiptHash: String, checkActive: () -> Unit): File {
         require(receiptHash.matches(Regex("[0-9a-f]{64}")) && isValid(stagedWav))
         val generation = hashEmotion("$receiptHash:${UUID.randomUUID()}".encodeToByteArray()).take(32)
@@ -129,8 +132,21 @@ internal class ReaderEmotionCache(
 internal class ReaderEmotionSave(
     private val client: ReaderEmotionClient,
     private val contextualStress: ReaderContextualStressSession? = null,
+    private val transportPolicy: () -> LiveTransportPolicy = { LiveTransportPolicy.AUTOMATIC },
+    private val networkCost: () -> NetworkCost = { NetworkCost.UNMETERED_WIFI },
     private val stressifier: () -> UkrainianStressifier,
 ) {
+    private fun checkDataSaverForPcm() {
+        val decision = ReaderOpusNegotiator.chooseLiveFormat(
+            policy = transportPolicy(),
+            serverSupportsOpus = false,
+            deviceHasOpusDecoder = false,
+            networkCost = networkCost(),
+        )
+        if (decision is LiveFormatDecision.Blocked) {
+            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+        }
+    }
     fun render(
         cache: ReaderEmotionCache,
         cancel: ReaderRequestCancellation,
@@ -140,6 +156,7 @@ internal class ReaderEmotionSave(
         var stage = ReaderSaveStage.DISCOVER
         var submitted: ReaderEmotionJob? = null
         var scratch: File? = null
+        var scratchLease: OfflineStorageManager.Lease? = null
         fun stop(problem: ReaderSaveProblem, limit: Int = 0): Nothing = throw ReaderSaveException(stage, problem, limit)
         fun checkActive() {
             cancel.check()
@@ -156,6 +173,8 @@ internal class ReaderEmotionSave(
                 caps.live.recipe != cache.profile.voices[cache.primary] || offline.voice.recipe != cache.profile.voices[cache.primary])) {
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
             }
+            // R381: Enforce Data Saver before preparing or submitting PCM-only emotion Save Audio jobs.
+            checkDataSaverForPcm()
             stage = ReaderSaveStage.PREPARE
             val size = cache.spoken.size
             if (size == 0) stop(ReaderSaveProblem.EMPTY)
@@ -194,10 +213,13 @@ internal class ReaderEmotionSave(
                 }
                 @Suppress("UNREACHABLE_CODE") error("Unreachable")
             }
+            // R381: Recheck Data Saver before downloading uncompressed PCM WAV artifacts.
+            checkDataSaverForPcm()
             stage = ReaderSaveStage.WAV
             progress(ReaderChapterRender.Phase.DOWNLOADING, 0, ReaderChapterArtifact.entries.size)
-            val temporary = cache.stage()
+            val (temporary, lease) = cache.stageWithLease()
             scratch = temporary
+            scratchLease = lease
             val generation = retry(cancel, ::checkActive) { client.download(ready, temporary, cancel, mayContinue) }
             stage = ReaderSaveStage.PUBLISH
             val wav = File(File(generation, cache.chapterIndex.toString()), ReaderChapterArtifact.WAV.nameOnServer)
@@ -218,7 +240,11 @@ internal class ReaderEmotionSave(
                 else -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_CHAPTER)
             }
         } finally {
-            scratch?.deleteRecursively()
+            try {
+                scratch?.deleteRecursively()
+            } finally {
+                scratchLease?.close()
+            }
             val interrupted = Thread.interrupted()
             try { submitted?.let { runCatching { client.release(it, ReaderRequestCancellation()) } } }
             finally { if (interrupted) Thread.currentThread().interrupt() }

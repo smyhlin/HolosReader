@@ -93,7 +93,12 @@ class LibraryActivity : Activity() {
     private lateinit var db: BookDatabase
     private lateinit var prefs: ReaderPreferences
     private lateinit var importSession: LibraryImportSession
+    private data class RetainedLibraryState(
+        val importSession: LibraryImportSession,
+        var opdsSession: OpdsRetainedSession? = null,
+    )
     private var opdsDialog: OpdsLibraryDialog? = null
+    private var retainedOpdsSession: OpdsRetainedSession? = null
     private var importErrorDialog: AlertDialog? = null
     private var narrationChoiceDialog: AlertDialog? = null
     private var narrationSetupNeeded = false
@@ -210,7 +215,13 @@ class LibraryActivity : Activity() {
         super.onCreate(savedInstanceState)
         db = BookDatabase(this)
         prefs = ReaderPreferences(this)
-        importSession = lastNonConfigurationInstance as? LibraryImportSession ?: LibraryImportSession(applicationContext)
+        val retained = lastNonConfigurationInstance
+        importSession = when (retained) {
+            is RetainedLibraryState -> retained.importSession
+            is LibraryImportSession -> retained
+            else -> LibraryImportSession(applicationContext)
+        }
+        retainedOpdsSession = (retained as? RetainedLibraryState)?.opdsSession?.takeIf { it.isRestorable() }
         searchQuery = savedInstanceState?.getString("library.search").orEmpty()
         autoOpenedOnce = (savedInstanceState?.getBoolean("library.autoOpened") ?: false) || importSession.state.running
         pendingRelinkBookId = savedInstanceState?.getString("library.relink")
@@ -232,9 +243,36 @@ class LibraryActivity : Activity() {
         if (savedInstanceState?.getBoolean("library.importing") == true && !importSession.state.running && lastNonConfigurationInstance == null) {
             Toast.makeText(this, tr("Імпорт перервано. Уже додані книги збережено; оберіть файли знову, щоб продовжити.", "Import was interrupted. Added books are safe; select the files again to continue."), Toast.LENGTH_LONG).show()
         }
+        retainedOpdsSession?.takeIf { it.isRestorable() }?.let { session ->
+            frameRoot.post {
+                if (!isFinishing && !isDestroyed && session.isRestorable()) {
+                    opdsDialog = createOpdsDialog(session).also { it.restoreFromRetained() }
+                }
+            }
+        }
     }
 
-    override fun onRetainNonConfigurationInstance(): Any = importSession
+    private fun createOpdsDialog(session: OpdsRetainedSession = OpdsRetainedSession()): OpdsLibraryDialog {
+        retainedOpdsSession = session
+        return OpdsLibraryDialog(
+            activity = this,
+            theme = prefs.theme,
+            worker = worker,
+            importEpub = db::importAcquiredEpubWithStatus,
+            refreshLibrary = ::refreshBooks,
+            listLibraryBooks = { db.listBooks() },
+            isBookAvailable = { !db.isDetached(it) },
+            openLibraryBook = { book ->
+                opdsDialog?.close()
+                retainedOpdsSession = null
+                openBook(book)
+            },
+            retainedSession = session,
+        )
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any =
+        RetainedLibraryState(importSession, opdsDialog?.detachForConfigChange() ?: retainedOpdsSession)
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("library.search", searchQuery)
@@ -356,7 +394,13 @@ class LibraryActivity : Activity() {
 
     override fun onDestroy() {
         feedDialog?.close()
-        opdsDialog?.close()
+        if (isChangingConfigurations) {
+            retainedOpdsSession = opdsDialog?.detachForConfigChange() ?: retainedOpdsSession
+        } else {
+            opdsDialog?.close()
+            retainedOpdsSession?.cancelAndClear()
+            retainedOpdsSession = null
+        }
         importErrorDialog?.dismiss()
         narrationChoiceDialog?.setOnDismissListener(null)
         narrationChoiceDialog?.dismiss()
@@ -1268,7 +1312,8 @@ class LibraryActivity : Activity() {
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
                     opdsDialog?.close()
-                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpubWithStatus, ::refreshBooks).also { it.show() }
+                    retainedOpdsSession = null
+                    opdsDialog = createOpdsDialog().also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()
@@ -1375,14 +1420,16 @@ class LibraryActivity : Activity() {
             .setTitle(tr("Попередній перегляд RTF", "RTF Import Preview"))
             .setView(scroll)
             .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
+                rtfPreviewDialog = null
                 importSession.discardRtf(draft)
                 Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
             }
             .setOnCancelListener {
+                rtfPreviewDialog = null
                 importSession.discardRtf(draft)
             }
             .setPositiveButton(tr("Імпортувати", "Import")) { _, _ ->
-                if (!importSession.confirmRtfImport(draft)) showImportBusy()
+                if (importSession.confirmRtfImport(draft)) rtfPreviewDialog = null else showImportBusy()
             }
             .showThemed()
     }
@@ -2173,8 +2220,8 @@ class LibraryActivity : Activity() {
         }
         val infoTv = TextView(this).apply {
             text = tr(
-                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nВиключено: токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
-                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nExcluded: server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
+                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nНе включає: авторський глосарій (псевдоніми й факти), картки словника та історію повторень, токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
+                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nNot included: authored glossary entries/aliases/facts, vocabulary cards and review history, server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
             )
             textSize = 13f
             setTextColor(p.secondaryText)
@@ -2257,8 +2304,8 @@ class LibraryActivity : Activity() {
     private fun showRestorePreviewDialog(tmp: File, preview: BackupPreview) {
         val m = preview.manifest
         val msg = tr(
-            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}",
-            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}",
+            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}\nНе входить до архіву: глосарій (псевдоніми й факти) та картки словника з історією повторень.",
+            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}\nNot included in archive: authored glossary aliases/facts and vocabulary cards/review history.",
         )
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))

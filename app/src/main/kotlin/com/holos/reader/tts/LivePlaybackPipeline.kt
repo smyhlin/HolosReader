@@ -1,0 +1,476 @@
+package com.holos.reader.tts
+
+import android.media.AudioTrack
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.g2p.UkrainianStressifier
+import com.holos.tts.FlashSrOnnx
+import java.io.File
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * Per-generation frame accounting so an obsolete producer/consumer/sync thread
+ * cannot overwrite or corrupt counters belonging to a newer playback generation.
+ */
+internal class GenerationCounters {
+    val producedFrames = AtomicLong(0L)
+    val playedFrames = AtomicLong(0L)
+
+    fun playableReserveMs(sampleRate: Int): Long {
+        if (sampleRate <= 0) return 0L
+        val queuedSamples = (producedFrames.get() - playedFrames.get()).coerceAtLeast(0L)
+        return (queuedSamples * 1000L) / sampleRate.toLong()
+    }
+}
+
+/** Ordered PCM & boundary packets passed from producer threads to the PCM consumer. */
+internal sealed class PlaybackPacket {
+    data class Audio(val blockIndex: Int, val samples: FloatArray) : PlaybackPacket()
+    data class BlockEnd(val blockIndex: Int, val speechFrames: Long) : PlaybackPacket()
+    data object ChapterEnd : PlaybackPacket()
+}
+
+/** Minimal AudioTrack seam allowing deterministic JVM consumer tests without Robolectric/hardware. */
+internal interface PcmAudioSink {
+    val playState: Int
+    val playbackHeadPosition: Int
+    val underrunCount: Int
+    fun play()
+    fun pause()
+    fun flush()
+    fun stop()
+    fun release()
+    fun write(samples: FloatArray, offset: Int, count: Int): Int
+    fun setVolume(gain: Float)
+}
+
+internal class AndroidAudioTrackSink(val track: AudioTrack) : PcmAudioSink {
+    override val playState: Int get() = track.playState
+    override val playbackHeadPosition: Int get() = track.playbackHeadPosition
+    override val underrunCount: Int get() = track.underrunCount
+    override fun play() = track.play()
+    override fun pause() = track.pause()
+    override fun flush() = track.flush()
+    override fun stop() = track.stop()
+    override fun release() = track.release()
+    override fun write(samples: FloatArray, offset: Int, count: Int): Int =
+        track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+    override fun setVolume(gain: Float) {
+        track.setVolume(gain)
+    }
+}
+
+/**
+ * FlashSR-off/on live synthesis producer loop shared by [TtsPlaybackController] and unit tests.
+ *
+ * Key invariants:
+ * - Updates [counters.producedFrames] per emitted PCM chunk so [GenerationCounters.playableReserveMs]
+ *   reflects real queued reserve mid-paragraph instead of lagging until block end.
+ * - Prefetches emotion pacing strictly over [allowedSpokenIds] with A–B loop invalidation checks.
+ * - Preserves paragraph-level emotion context and full [AdaptiveVoicePlan] / [AdaptiveEngineSet] role routing.
+ * - Checks [isCurrent] before emitting chunks, pauses, and block/chapter boundaries.
+ */
+internal object LiveProducerLoop {
+    const val ROLE_SWITCH_PAUSE_MS = 135
+    const val PARAGRAPH_PAUSE_MS = 260
+
+    data class BlockSummary(
+        val blockIndex: Int,
+        val speechFrames: Long,
+        val pauseFrames: Long,
+        val emotionId: Int?,
+        val effectiveSpeed: Float,
+        val pauseMs: Int,
+    )
+
+    fun run(
+        blocks: List<ReaderBlock>,
+        startIdx: Int,
+        allowedSpokenIds: Set<Int>,
+        engine: HolosTtsEngine,
+        stressifier: UkrainianStressifier,
+        voicePlan: AdaptiveVoicePlan,
+        roleEngines: AdaptiveEngineSet,
+        customDir: File?,
+        speed: Float,
+        supertonicEnglishPronunciation: Boolean,
+        supertonicSteps: Int,
+        flashSr: FlashSrOnnx?,
+        outputSampleRate: Int,
+        bookLanguage: String?,
+        liveEmotion: LiveEmotionPacing?,
+        abLoopBounds: () -> Pair<Int, Int>,
+        clearAbLoop: () -> Unit,
+        isCurrent: () -> Boolean,
+        cancelled: AtomicBoolean,
+        counters: GenerationCounters,
+        onProducedDelta: (Long) -> Unit = {},
+        onBlockBegin: (Int) -> Unit = {},
+        onEmotionDecision: (blockIndex: Int, emotionId: Int?, unavailable: Boolean, effectiveSpeed: Float, pauseMs: Int) -> Unit = { _, _, _, _, _ -> },
+        onBlockFailed: (Int, Throwable) -> Unit = { _, _ -> },
+        onBlockComplete: (BlockSummary) -> Unit = {},
+        offerPacket: (PlaybackPacket) -> Unit,
+        onNoSpeechProduced: () -> Unit,
+    ): Long {
+        val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
+        var i = startIdx
+        var totalProducedFrames = 0L
+        var loopIterationsWithoutSpeech = 0
+
+        while (i < blocks.size && isCurrent()) {
+            val block = blocks[i]
+            if (i in allowedSpokenIds) {
+                onBlockBegin(i)
+                val pacing = liveEmotion?.readyEmotion(block.text)
+                val effectiveSpeed = HolosSafeSynthesizer.paceSpeed(speed, pacing)
+                val pauseMs = pacing?.pauseMs ?: HolosSafeSynthesizer.INTER_SENTENCE_PAUSE_MS
+                if (liveEmotion != null) {
+                    onEmotionDecision(i, pacing?.id, liveEmotion.isUnavailable(), effectiveSpeed, pauseMs)
+                    val (loopStart, loopEnd) = abLoopBounds()
+                    val end = loopEnd.takeIf { loopStart >= 0 && it >= i } ?: blocks.lastIndex
+                    val stillRelevant = { abLoopBounds() == (loopStart to loopEnd) }
+                    if (!roleEngines.hasHolos) {
+                        val nextIdx = ((i + 1)..end.coerceAtMost(blocks.lastIndex))
+                            .firstOrNull { it in allowedSpokenIds && blocks[it].isSpeakable }
+                        if (nextIdx != null) {
+                            liveEmotion.prefetch(listOf(blocks[nextIdx].text), stillRelevant)
+                        }
+                    } else if (totalProducedFrames > 0L) {
+                        // Aim past the next block so slow inference has time to finish.
+                        val upcoming = ((i + 1)..end.coerceAtMost(blocks.lastIndex))
+                            .asSequence()
+                            .filter { it in allowedSpokenIds && blocks[it].isSpeakable }
+                            .take(2)
+                            .map { blocks[it].text }
+                            .toList()
+                        if (upcoming.isNotEmpty()) {
+                            liveEmotion.prefetch(upcoming.asReversed(), stillRelevant)
+                        }
+                    }
+                }
+
+                var speechFrames = 0L
+                fun emitPcm(samples: FloatArray) {
+                    if (!isCurrent() || samples.isEmpty()) return
+                    speechFrames += samples.size.toLong()
+                    counters.producedFrames.addAndGet(samples.size.toLong())
+                    onProducedDelta(samples.size.toLong())
+                    offerPacket(PlaybackPacket.Audio(i, samples))
+                }
+
+                try {
+                    if (voicePlan.enabled) {
+                        val segments = AdaptiveVoiceRouter.segmentParagraphWithSpans(block.text, block.langSpans)
+                        for ((segIdx, seg) in segments.withIndex()) {
+                            if (!isCurrent()) return totalProducedFrames
+                            val route = roleEngines.route(seg.role)
+                            HolosSafeSynthesizer.synthesizeParagraphStreaming(
+                                engine = route.engine,
+                                stressifier = stressifier,
+                                rawParagraph = seg.text,
+                                voice = route.voice,
+                                speed = speed,
+                                cancelled = cancelled,
+                                customVoicesDir = customDir,
+                                supertonicEnglishPronunciation = supertonicEnglishPronunciation,
+                                supertonicSteps = supertonicSteps,
+                                flashSr = flashSr,
+                                readyEmotion = pacing,
+                                streamLiveFlashSr = true,
+                                blockLang = block.lang,
+                                inlineLangSpans = seg.langSpans,
+                                bookLang = bookLanguage,
+                            ) { chunk ->
+                                val output = roleEngines.toOutput(chunk, route, flashSr != null, outputSampleRate)
+                                emitPcm(output)
+                            }
+                            if (segIdx < segments.lastIndex && isCurrent()) {
+                                val rolePause = FloatArray((outputSampleRate * ROLE_SWITCH_PAUSE_MS) / 1000)
+                                emitPcm(rolePause)
+                            }
+                        }
+                    } else {
+                        HolosSafeSynthesizer.synthesizeParagraphStreaming(
+                            engine = engine,
+                            stressifier = stressifier,
+                            rawParagraph = block.text,
+                            voice = defaultVoice,
+                            speed = speed,
+                            cancelled = cancelled,
+                            customVoicesDir = customDir,
+                            supertonicEnglishPronunciation = supertonicEnglishPronunciation,
+                            supertonicSteps = supertonicSteps,
+                            flashSr = flashSr,
+                            readyEmotion = pacing,
+                            streamLiveFlashSr = true,
+                            blockLang = block.lang,
+                            inlineLangSpans = block.langSpans,
+                            bookLang = bookLanguage,
+                        ) { chunk ->
+                            emitPcm(chunk)
+                        }
+                    }
+                } catch (blockErr: Throwable) {
+                    if (!isCurrent()) return totalProducedFrames
+                    onBlockFailed(i, blockErr)
+                }
+
+                if (isCurrent() && speechFrames > 0L) {
+                    totalProducedFrames += speechFrames
+                    loopIterationsWithoutSpeech = 0
+                    val paraPause = FloatArray((outputSampleRate * PARAGRAPH_PAUSE_MS) / 1000)
+                    counters.producedFrames.addAndGet(paraPause.size.toLong())
+                    onProducedDelta(paraPause.size.toLong())
+                    offerPacket(PlaybackPacket.Audio(i, paraPause))
+                    offerPacket(PlaybackPacket.BlockEnd(i, speechFrames))
+                    onBlockComplete(
+                        BlockSummary(
+                            blockIndex = i,
+                            speechFrames = speechFrames,
+                            pauseFrames = paraPause.size.toLong(),
+                            emotionId = pacing?.id,
+                            effectiveSpeed = effectiveSpeed,
+                            pauseMs = pauseMs,
+                        )
+                    )
+                }
+            }
+
+            // True A-B loop check
+            val (loopA, loopB) = abLoopBounds()
+            if (loopA >= 0 && loopB >= loopA && i >= loopB) {
+                val hasSpeakableInLoop = (loopA.coerceIn(0, blocks.lastIndex)..loopB.coerceIn(0, blocks.lastIndex))
+                    .any { it in allowedSpokenIds && blocks[it].isSpeakable }
+                if (hasSpeakableInLoop && loopIterationsWithoutSpeech < 2) {
+                    loopIterationsWithoutSpeech++
+                    i = loopA.coerceIn(0, blocks.lastIndex)
+                } else {
+                    clearAbLoop()
+                    i++
+                }
+            } else {
+                i++
+            }
+        }
+
+        if (isCurrent()) {
+            if (totalProducedFrames > 0L) {
+                offerPacket(PlaybackPacket.ChapterEnd)
+            } else {
+                onNoSpeechProduced()
+            }
+        }
+        return totalProducedFrames
+    }
+}
+
+/**
+ * Self-contained PCM consumer state machine mirroring [TtsPlaybackController]'s AudioTrack consumer
+ * for deterministic G06 verification of low-water behavior, pause/resume/recovery PCM integrity,
+ * monotonic progress, and generation fencing.
+ */
+internal class PcmConsumerEngine(
+    private val sink: PcmAudioSink,
+    private val sampleRate: Int,
+    private val prebufferMs: Int,
+    private val recoverFromStarvation: Boolean,
+    private val queue: BlockingQueue<PlaybackPacket>,
+    private val gen: Long,
+    private val activeGen: AtomicLong,
+    private val sessionCancel: AtomicBoolean,
+    private val pausedFlag: AtomicBoolean,
+    private val pauseLock: ReentrantLock,
+    private val pauseChanged: java.util.concurrent.locks.Condition,
+    private val counters: GenerationCounters,
+    private val pollTimeoutMs: Long = 20L,
+    private val onBufferingChanged: (Long, Boolean) -> Unit = { _, _ -> },
+    private val onQueueEmptySample: (softwareQueuedFrames: Long, audioTrackRemainingFrames: Long, playbackStarted: Boolean, triggeredRefill: Boolean) -> Unit = { _, _, _, _ -> },
+) {
+    private val trackLock = Any()
+    private val framePosition = AudioTrackFramePosition()
+    private val prebuffer = PlaybackPrefill<PlaybackPacket>(sampleRate, prebufferMs)
+
+    @Volatile var totalFramesWritten: Long = 0L
+        private set
+    @Volatile var refillPauseCount: Int = 0
+        private set
+    @Volatile var transientEmptyQueueCount: Int = 0
+        private set
+    @Volatile var chapterEndedNaturally: Boolean = false
+        private set
+    @Volatile var trackWaitingForPcm: Boolean = false
+        private set
+
+    private var trackHasPlayed = false
+    private var playbackStarted = false
+    private var recovering = false
+    private var lastEnqueuedBlock = -1
+
+    private fun isCurrent(): Boolean = !sessionCancel.get() && activeGen.get() == gen
+
+    fun readPlaybackPosition(): Long = synchronized(trackLock) {
+        val played = framePosition.update(sink.playbackHeadPosition)
+        if (played >= 0L && isCurrent()) {
+            counters.playedFrames.set(played)
+        }
+        played
+    }
+
+    fun remainingAudioTrackFrames(): Long {
+        val played = readPlaybackPosition()
+        return audioTrackQueuedFramesEstimate(totalFramesWritten, played.toInt())
+    }
+
+    private fun awaitUnpaused(): Boolean {
+        while (pausedFlag.get() && isCurrent()) {
+            pauseLock.withLock {
+                if (pausedFlag.get() && isCurrent()) {
+                    try {
+                        pauseChanged.await(100, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        return false
+                    }
+                }
+            }
+        }
+        return isCurrent()
+    }
+
+    private fun ensureTrackStarted(): Boolean = synchronized(trackLock) {
+        if (!isCurrent() || pausedFlag.get() || trackWaitingForPcm) return@synchronized false
+        if (sink.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            trackHasPlayed = true
+            sink.play()
+        }
+        isCurrent() && sink.playState == AudioTrack.PLAYSTATE_PLAYING
+    }
+
+    private fun holdTrackForRefill(): Boolean = synchronized(trackLock) {
+        if (pausedFlag.get() || !isCurrent() || sink.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            return@synchronized false
+        }
+        val played = readPlaybackPosition()
+        if (!prebuffer.trackDrained(totalFramesWritten, played)) return@synchronized false
+        sink.pause()
+        trackWaitingForPcm = true
+        true
+    }
+
+    private fun writeAudioPacket(ap: PlaybackPacket.Audio): Boolean {
+        if (!isCurrent()) return false
+        if (ap.blockIndex != lastEnqueuedBlock) {
+            lastEnqueuedBlock = ap.blockIndex
+        }
+        var offset = 0
+        val total = ap.samples.size
+        while (offset < total && isCurrent()) {
+            if (!awaitUnpaused()) return false
+            if (!isCurrent()) return false
+            if (!ensureTrackStarted()) continue
+            val w = sink.write(ap.samples, offset, total - offset)
+            if (w < 0) return false
+            if (w == 0) {
+                Thread.sleep(5)
+            } else {
+                offset += w
+                totalFramesWritten += w.toLong()
+            }
+        }
+        return isCurrent()
+    }
+
+    private fun flushPrebuffer(): Boolean {
+        if (prebuffer.packets.isEmpty() && !recovering) return true
+        if (!awaitUnpaused()) return false
+        synchronized(trackLock) {
+            trackWaitingForPcm = false
+        }
+        for (packet in prebuffer.packets) {
+            if (!isCurrent()) return false
+            when (packet) {
+                is PlaybackPacket.Audio -> if (!writeAudioPacket(packet)) return false
+                is PlaybackPacket.BlockEnd -> lastEnqueuedBlock = -1
+                PlaybackPacket.ChapterEnd -> Unit
+            }
+        }
+        prebuffer.clear()
+        playbackStarted = true
+        if (recovering) {
+            onBufferingChanged(gen, false)
+        }
+        recovering = false
+        return true
+    }
+
+    fun runLoop() {
+        val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+        try {
+            while (isCurrent()) {
+                while (pausedFlag.get() && isCurrent()) {
+                    if (!awaitUnpaused()) break
+                }
+                if (!isCurrent()) break
+
+                val packet = queue.poll(pollTimeoutMs, TimeUnit.MILLISECONDS)
+                if (packet == null) {
+                    val remaining = remainingAudioTrackFrames()
+                    val triggeredRefill = if (recoverFromStarvation && playbackStarted && holdTrackForRefill()) {
+                        recovering = true
+                        playbackStarted = false
+                        refillPauseCount++
+                        onBufferingChanged(gen, true)
+                        true
+                    } else {
+                        if (playbackStarted && remaining > 0L) {
+                            transientEmptyQueueCount++
+                        }
+                        false
+                    }
+                    onQueueEmptySample(0L, remaining, playbackStarted || triggeredRefill, triggeredRefill)
+                    continue
+                }
+
+                when (packet) {
+                    is PlaybackPacket.Audio -> {
+                        if (!playbackStarted) {
+                            prebuffer.add(packet, packet.samples.size)
+                            if (prebuffer.ready && !flushPrebuffer()) break
+                        } else {
+                            if (!writeAudioPacket(packet)) break
+                        }
+                    }
+                    is PlaybackPacket.BlockEnd -> {
+                        blockSpeechFrames[packet.blockIndex] = packet.speechFrames
+                        if (recovering) {
+                            prebuffer.add(packet)
+                        } else {
+                            lastEnqueuedBlock = -1
+                            if (!playbackStarted && !flushPrebuffer()) break
+                        }
+                    }
+                    is PlaybackPacket.ChapterEnd -> {
+                        if (!playbackStarted && !flushPrebuffer()) break
+                        chapterEndedNaturally = true
+                        break
+                    }
+                }
+            }
+        } catch (_: InterruptedException) {
+            // Cancelled cleanly.
+        } finally {
+            synchronized(trackLock) {
+                if (trackHasPlayed && !isCurrent()) {
+                    try {
+                        sink.pause()
+                        sink.flush()
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+}

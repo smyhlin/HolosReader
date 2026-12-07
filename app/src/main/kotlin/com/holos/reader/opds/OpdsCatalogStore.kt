@@ -1,0 +1,371 @@
+package com.holos.reader.opds
+
+import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.holos.reader.util.BoundedJson
+import java.math.BigDecimal
+import java.net.URI
+import java.security.KeyStore
+import java.util.Base64
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+internal data class OpdsSavedCatalog(
+    val id: String,
+    val name: String,
+    val url: String,
+    val username: String = "",
+    val encryptedPassword: String? = null,
+    val saveCredentials: Boolean = false,
+    val lastOpenedAtMs: Long = 0L,
+) {
+    val hasSavedPassword: Boolean get() = saveCredentials && !encryptedPassword.isNullOrBlank()
+}
+
+internal interface OpdsPrefsBackend {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String)
+    fun getStringSet(key: String): Set<String>
+    fun remove(key: String)
+}
+
+internal class SharedPrefsOpdsBackend(private val prefs: SharedPreferences) : OpdsPrefsBackend {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+    override fun getStringSet(key: String): Set<String> = prefs.getStringSet(key, emptySet()).orEmpty()
+    override fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+}
+
+internal interface OpdsCredentialCipher {
+    fun encrypt(plaintext: String): String?
+    fun decrypt(ciphertext: String): String?
+}
+
+internal class AndroidKeystoreCredentialCipher(
+    private val alias: String = DEFAULT_KEY_ALIAS,
+) : OpdsCredentialCipher {
+    override fun encrypt(plaintext: String): String? = runCatching {
+        val key = getOrCreateKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val encoder = Base64.getEncoder()
+        "${encoder.encodeToString(iv)}:${encoder.encodeToString(encrypted)}"
+    }.getOrNull()
+
+    override fun decrypt(ciphertext: String): String? = runCatching {
+        val sep = ciphertext.indexOf(':')
+        if (sep <= 0 || sep >= ciphertext.lastIndex) return null
+        val decoder = Base64.getDecoder()
+        val iv = decoder.decode(ciphertext.substring(0, sep))
+        val encrypted = decoder.decode(ciphertext.substring(sep + 1))
+        val key = getExistingKey() ?: return null
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        String(cipher.doFinal(encrypted), Charsets.UTF_8)
+    }.getOrNull()
+
+    private fun getExistingKey(): SecretKey? {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        return keyStore.getKey(alias, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        getExistingKey()?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_BITS = 128
+        const val DEFAULT_KEY_ALIAS = "holos_opds_credentials_v1"
+    }
+}
+
+internal class OpdsCredentialSaveException : IllegalStateException("Could not save encrypted OPDS credentials")
+
+internal fun sameOpdsLogin(oldUrl: String, oldUser: String, url: String, user: String): Boolean =
+    oldUser == user && runCatching { isSameOrigin(URI(oldUrl), URI(url)) }.getOrDefault(false)
+
+internal class OpdsCatalogStore(
+    private val backend: OpdsPrefsBackend,
+    private val cipher: OpdsCredentialCipher = AndroidKeystoreCredentialCipher(),
+) {
+    constructor(prefs: SharedPreferences) : this(
+        SharedPrefsOpdsBackend(prefs),
+        AndroidKeystoreCredentialCipher(),
+    )
+
+    fun listCatalogs(): List<OpdsSavedCatalog> {
+        val catalogs = loadInternal()
+        return catalogs.sortedWith(
+            compareByDescending<OpdsSavedCatalog> { it.lastOpenedAtMs }
+                .thenBy { it.name.lowercase() }
+                .thenBy { it.url.lowercase() },
+        )
+    }
+
+    fun findById(id: String): OpdsSavedCatalog? = loadInternal().firstOrNull { it.id == id }
+
+    fun findByUrl(url: String): OpdsSavedCatalog? {
+        val normalized = url.trim()
+        return loadInternal().firstOrNull { it.url.equals(normalized, ignoreCase = false) }
+    }
+
+    fun saveCatalog(
+        id: String? = null,
+        name: String,
+        url: String,
+        username: String = "",
+        password: String? = null,
+        saveCredentials: Boolean = false,
+        preserveExistingPasswordIfBlank: Boolean = true,
+        lastOpenedAtMs: Long = System.currentTimeMillis(),
+    ): OpdsSavedCatalog {
+        val trimmedUrl = url.trim()
+        val trimmedUser = username.trim()
+        val resolvedName = name.trim().ifBlank { defaultCatalogName(trimmedUrl) }
+        val existingList = loadInternal().toMutableList()
+        val matchIndex = existingList.indexOfFirst {
+            (id != null && it.id == id) || (id == null && it.url == trimmedUrl)
+        }
+        val previous = if (matchIndex >= 0) existingList[matchIndex] else null
+        val nextEncryptedPassword: String? = when {
+            !saveCredentials -> null
+            !password.isNullOrEmpty() -> cipher.encrypt(password) ?: throw OpdsCredentialSaveException()
+            preserveExistingPasswordIfBlank && previous != null && previous.saveCredentials &&
+                sameOpdsLogin(previous.url, previous.username, trimmedUrl, trimmedUser) -> previous.encryptedPassword
+            else -> null
+        }
+        val updated = OpdsSavedCatalog(
+            id = previous?.id ?: id ?: UUID.randomUUID().toString(),
+            name = resolvedName,
+            url = trimmedUrl,
+            username = if (saveCredentials) trimmedUser else "",
+            encryptedPassword = nextEncryptedPassword,
+            saveCredentials = saveCredentials,
+            lastOpenedAtMs = lastOpenedAtMs,
+        )
+        if (matchIndex >= 0) {
+            existingList[matchIndex] = updated
+        } else {
+            existingList.add(updated)
+        }
+        persistInternal(existingList)
+        return updated
+    }
+
+    fun markOpened(id: String, nowMs: Long = System.currentTimeMillis()) {
+        val list = loadInternal().toMutableList()
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        list[idx] = list[idx].copy(lastOpenedAtMs = nowMs)
+        persistInternal(list)
+    }
+
+    fun updateCredentials(
+        id: String,
+        username: String,
+        password: String?,
+        saveCredentials: Boolean,
+    ): OpdsSavedCatalog? {
+        val list = loadInternal().toMutableList()
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx < 0) return null
+        val prev = list[idx]
+        val nextEncrypted = when {
+            !saveCredentials -> null
+            !password.isNullOrEmpty() -> cipher.encrypt(password) ?: throw OpdsCredentialSaveException()
+            prev.saveCredentials && prev.username == username.trim() -> prev.encryptedPassword
+            else -> null
+        }
+        val updated = prev.copy(
+            username = if (saveCredentials) username.trim() else "",
+            encryptedPassword = nextEncrypted,
+            saveCredentials = saveCredentials,
+        )
+        list[idx] = updated
+        persistInternal(list)
+        return updated
+    }
+
+    fun deleteCatalog(id: String): Boolean {
+        val list = loadInternal().toMutableList()
+        val removed = list.removeAll { it.id == id }
+        if (removed) persistInternal(list)
+        return removed
+    }
+
+    fun decryptPassword(catalog: OpdsSavedCatalog): String {
+        if (!catalog.saveCredentials) return ""
+        val encrypted = catalog.encryptedPassword?.takeIf { it.isNotBlank() } ?: return ""
+        return cipher.decrypt(encrypted).orEmpty()
+    }
+
+    fun downloadedBookId(key: String): String? = downloadHistory()[key]
+
+    fun rememberDownload(key: String, bookId: String) {
+        val history = downloadHistory().toMutableMap()
+        history.remove(key)
+        history[key] = bookId
+        val encoded = history.entries.toList().takeLast(512).joinToString(",", "{", "}") {
+            jsonString(it.key) + ":" + jsonString(it.value)
+        }
+        backend.putString(KEY_DOWNLOAD_HISTORY, encoded)
+    }
+
+    private fun downloadHistory(): Map<String, String> = runCatching {
+        val raw = backend.getString(KEY_DOWNLOAD_HISTORY) ?: return emptyMap()
+        val parsed = BoundedJson(raw).read() as? Map<*, *> ?: return emptyMap()
+        parsed.entries.mapNotNull { (key, id) ->
+            if (key is String && id is String) key to id else null
+        }.toMap()
+    }.getOrDefault(emptyMap())
+
+    private fun loadInternal(): List<OpdsSavedCatalog> {
+        val raw = backend.getString(KEY_CATALOGS_V1)
+        if (raw != null) {
+            return parseCatalogsJson(raw)
+        }
+        // Seamless one-time migration from legacy single/set "urls" key
+        val legacyUrls = backend.getStringSet(KEY_LEGACY_URLS)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .sorted()
+        if (legacyUrls.isEmpty()) return emptyList()
+        val migrated = legacyUrls.mapIndexed { idx, url ->
+            OpdsSavedCatalog(
+                id = "legacy_$idx",
+                name = defaultCatalogName(url),
+                url = url,
+                username = "",
+                encryptedPassword = null,
+                saveCredentials = false,
+                lastOpenedAtMs = 0L,
+            )
+        }
+        persistInternal(migrated)
+        backend.remove(KEY_LEGACY_URLS)
+        return migrated
+    }
+
+    private fun persistInternal(catalogs: List<OpdsSavedCatalog>) {
+        backend.putString(KEY_CATALOGS_V1, serializeCatalogsJson(catalogs))
+    }
+
+    companion object {
+        const val PREFS_NAME = "opds_catalogs"
+        const val KEY_CATALOGS_V1 = "catalogs_v1"
+        private const val KEY_DOWNLOAD_HISTORY = "acquisitions_v1"
+        const val KEY_LEGACY_URLS = "urls"
+
+        fun defaultCatalogName(url: String): String = try {
+            val uri = URI(url.trim())
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return url.trim()
+            val pathSegment = uri.path?.trim('/')?.substringBefore('/')?.takeIf { it.isNotBlank() }
+            if (pathSegment != null && !pathSegment.equals("opds", ignoreCase = true)) {
+                "$host/$pathSegment"
+            } else {
+                host
+            }
+        } catch (_: Exception) {
+            url.trim()
+        }
+
+        internal fun serializeCatalogsJson(catalogs: List<OpdsSavedCatalog>): String = buildString {
+            append("{\"version\":1,\"catalogs\":[")
+            catalogs.forEachIndexed { index, item ->
+                if (index > 0) append(',')
+                append('{')
+                append("\"id\":").append(jsonString(item.id))
+                append(",\"name\":").append(jsonString(item.name))
+                append(",\"url\":").append(jsonString(item.url))
+                append(",\"username\":").append(jsonString(item.username))
+                if (item.encryptedPassword != null && item.saveCredentials) {
+                    append(",\"encryptedPassword\":").append(jsonString(item.encryptedPassword))
+                } else {
+                    append(",\"encryptedPassword\":null")
+                }
+                append(",\"saveCredentials\":").append(if (item.saveCredentials) "true" else "false")
+                append(",\"lastOpenedAtMs\":").append(item.lastOpenedAtMs)
+                append('}')
+            }
+            append("]}")
+        }
+
+        internal fun parseCatalogsJson(raw: String): List<OpdsSavedCatalog> = runCatching {
+            val root = BoundedJson(raw).read()
+            val items = (root["catalogs"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+            items.mapNotNull { obj ->
+                val id = (obj["id"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val url = (obj["url"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val name = (obj["name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: defaultCatalogName(url)
+                val username = (obj["username"] as? String).orEmpty()
+                val saveCredentials = obj["saveCredentials"] == true
+                val encryptedPassword = if (saveCredentials) {
+                    (obj["encryptedPassword"] as? String)?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val lastOpenedAtMs = when (val ts = obj["lastOpenedAtMs"]) {
+                    is BigDecimal -> runCatching { ts.longValueExact() }.getOrDefault(0L)
+                    is Number -> ts.toLong()
+                    else -> 0L
+                }
+                OpdsSavedCatalog(
+                    id = id,
+                    name = name,
+                    url = url,
+                    username = username,
+                    encryptedPassword = encryptedPassword,
+                    saveCredentials = saveCredentials,
+                    lastOpenedAtMs = lastOpenedAtMs,
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        private fun jsonString(value: String): String = buildString(value.length + 2) {
+            append('"')
+            for (ch in value) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> {
+                        if (ch.code < 0x20) {
+                            append("\\u")
+                            append(ch.code.toString(16).padStart(4, '0'))
+                        } else {
+                            append(ch)
+                        }
+                    }
+                }
+            }
+            append('"')
+        }
+    }
+}

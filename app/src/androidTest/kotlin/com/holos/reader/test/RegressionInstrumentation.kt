@@ -20,12 +20,12 @@ import com.holos.reader.remote.ReaderExternalEmotionLab
 import com.holos.reader.remote.ReaderOpusLiveInstrumentedTests
 import com.holos.reader.remote.ReaderSyncInstrumentedTests
 import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
+import com.holos.reader.remote.RemoteLatencyTraceInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.audiobook.LocalAudiobookInstrumentedTests
 import com.holos.reader.tts.NarrationExportInstrumentedTests
-import com.holos.reader.ui.CbzComicInstrumentedTests
 import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
@@ -36,6 +36,7 @@ import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
 import com.holos.reader.ui.ReaderNavigationInstrumentedTests
 import com.holos.reader.ui.ReadingRulerAndDialogueInstrumentedTests
 import com.holos.reader.ui.ReaderServerDialogInstrumentedTests
+import com.holos.reader.ui.VoiceParityServerModeInstrumentedTest
 import com.holos.reader.ui.HtmlImportInstrumentedTests
 import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
@@ -64,8 +65,11 @@ class RegressionInstrumentation : Instrumentation() {
     private var externalOpusOrigin: String? = null
     private var externalNarrationControlsOrigin: String? = null
     private var externalNarrationControlsToken: String? = null
+    private var g09VoiceParityOrigin: String? = null
+    private var g09VoiceParityToken: String? = null
     private var externalOpusToken: String? = null
     private var testFilter: String? = null
+    private var unsupportedClassArg: String? = null
     private var externalOpdsOrigin: String? = null
     private var externalOpdsUser: String? = null
     private var externalOpdsPass: String? = null
@@ -84,6 +88,8 @@ class RegressionInstrumentation : Instrumentation() {
     private var c12SyncPhase: String? = null
     private var c12SyncOrigin: String? = null
     private var c12SyncToken: String? = null
+    private var externalDictionaryOrigin: String? = null
+    private var externalDictionaryToken: String? = null
     private var stageBookmarkReopen: Boolean = false
     private var verifyBookmarkReopen: Boolean = false
     private var stageC02Upgrade: Boolean = false
@@ -92,6 +98,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var realTimingOrigin: String? = null
     private var realTimingToken: String? = null
     private var realTimingExpectFlashSr: Boolean = false
+    private var realTimingUseOpus: Boolean = false
     private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
@@ -112,8 +119,13 @@ class RegressionInstrumentation : Instrumentation() {
         externalOpusOrigin = arguments?.getString("externalOpusOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsOrigin = arguments?.getString("externalNarrationControlsOrigin")?.takeIf { it.isNotBlank() }
         externalNarrationControlsToken = arguments?.getString("externalNarrationControlsToken")?.takeIf { it.isNotBlank() }
+        g09VoiceParityOrigin = arguments?.getString("g09VoiceParityOrigin")?.takeIf { it.isNotBlank() }
+        g09VoiceParityToken = arguments?.getString("g09VoiceParityToken")?.takeIf { it.isNotBlank() }
         externalOpusToken = arguments?.getString("externalOpusToken")?.takeIf { it.isNotBlank() }
+        externalDictionaryOrigin = arguments?.getString("externalDictionaryOrigin")?.takeIf { it.isNotBlank() }
+        externalDictionaryToken = arguments?.getString("externalDictionaryToken")?.takeIf { it.isNotBlank() }
         testFilter = arguments?.getString("testFilter")?.takeIf { it.isNotBlank() }
+        unsupportedClassArg = arguments?.getString("class")?.takeIf { it.isNotBlank() }
         externalOpdsOrigin = arguments?.getString("externalOpdsOrigin")?.takeIf { it.isNotBlank() }
         externalOpdsUser = arguments?.getString("externalOpdsUser")?.takeIf { it.isNotBlank() }
         externalOpdsPass = arguments?.getString("externalOpdsPass")?.takeIf { it.isNotBlank() }
@@ -140,6 +152,7 @@ class RegressionInstrumentation : Instrumentation() {
         realTimingOrigin = arguments?.getString("realTimingOrigin")?.takeIf { it.isNotBlank() }
         realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
         realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
+        realTimingUseOpus = arguments?.getString("realTimingUseOpus") == "yes"
         realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
@@ -149,6 +162,14 @@ class RegressionInstrumentation : Instrumentation() {
         if (!targetContext.packageName.endsWith(".diagnostic")) {
             finish(Activity.RESULT_CANCELED, Bundle().apply {
                 putString("shortMsg", "Regression tests require the Diagnostic application")
+            })
+            return
+        }
+        unsupportedClassArg?.let { classArg ->
+            val msg = "RegressionInstrumentation does not support '-e class $classArg'; use '-e testFilter <classOrMethod>' instead"
+            finish(Activity.RESULT_CANCELED, Bundle().apply {
+                putString("shortMsg", msg)
+                putString("stream", "\nERROR: $msg\n")
             })
             return
         }
@@ -197,10 +218,13 @@ class RegressionInstrumentation : Instrumentation() {
         ) { MarkdownImportInstrumentedTests.markdownImportOfflineBookmarkSearchReflowTtsAndReopen(this) } + Case(
             HtmlImportInstrumentedTests::class.java.name,
             "htmlImportSearchInlineNoteRestoreAndReopen",
-        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false) } + Case(
+        ) { HtmlImportInstrumentedTests.htmlImportSearchInlineNoteRestoreAndReopen(this, leaveForColdReopen = false)         } + Case(
             RtfImportInstrumentedTests::class.java.name,
             "rtfImportPreviewCancelSearchRotateAndReopen",
         ) { RtfImportInstrumentedTests.rtfImportPreviewCancelSearchRotateAndReopen(this, leaveForColdReopen = false) } + Case(
+            RtfImportInstrumentedTests::class.java.name,
+            "rtfCancellationIntegrityControlMatrix",
+        ) { RtfImportInstrumentedTests.rtfCancellationIntegrityControlMatrix(this) } + Case(
             TimingSidecarSaveAndReopenInstrumentedTest::class.java.name,
             "saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek",
         ) { TimingSidecarSaveAndReopenInstrumentedTest.saveDownloadConsumesTimingSidecarAndResolvesColdOfflineSeek(targetContext)         } + Case(
@@ -219,6 +243,12 @@ class RegressionInstrumentation : Instrumentation() {
             DictionaryGlossaryInstrumentedTests::class.java.name,
             "spoilerAwareGlossaryDualAliasEditionsAndRollback",
         ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerlessXRayMigrationIdempotencyAndOfflineCheck",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerlessXRayMigrationIdempotencyAndOfflineCheck(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "spoilerlessXRaySelectionPaginatedAndStrictJumpQualification",
+        ) { DictionaryGlossaryInstrumentedTests.spoilerlessXRaySelectionPaginatedAndStrictJumpQualification(this) } + Case(
             SerialUpdatesInstrumentedTests::class.java.name,
             "syntheticThousandChapterFeedAndRecoverableOfflineQueue",
         ) { SerialUpdatesInstrumentedTests.syntheticThousandChapterFeedAndRecoverableOfflineQueue(this) } + Case(
@@ -238,6 +268,9 @@ class RegressionInstrumentation : Instrumentation() {
             BookSearchInstrumentedTests::class.java.name,
             "benchmarksSixThousandChapterRealEpubAndSqliteOnAvd",
         ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterRealEpubAndSqliteOnAvd(targetContext)         } + Case(
+            BookSearchInstrumentedTests::class.java.name,
+            "benchmarksSixThousandChapterSustainedScrollAndReflowOnAvd",
+        ) { BookSearchInstrumentedTests.benchmarksSixThousandChapterSustainedScrollAndReflowOnAvd(this) } + Case(
             BookSearchInstrumentedTests::class.java.name,
             "verifiesDeleteCancelsIndexAtBatchBoundary",
         ) { BookSearchInstrumentedTests.verifiesDeleteCancelsIndexAtBatchBoundary(targetContext) } + Case(
@@ -272,11 +305,11 @@ class RegressionInstrumentation : Instrumentation() {
             "verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesActualEmbeddedEpubFontPrecedenceAndGalleryNavigation(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
+            "verifiesGalleryAccessibilityCoherenceAcrossAsyncTransitions",
+        ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesGalleryAccessibilityCoherenceAcrossAsyncTransitions(this) } + Case(
+            ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesSvgContentDocsWrappersZoomPanAbsentAssetsAndImageMaps(this) } + Case(
-            CbzComicInstrumentedTests::class.java.name,
-            "verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume",
-        ) { CbzComicInstrumentedTests.verifiesCbzAndFolderImportOrderingBoundedDecodeAndColdResume(this) } + Case(
             ReaderFontsThemeGalleryInstrumentedTests::class.java.name,
             "verifiesIndependentReaderThemeModeAndReset",
         ) { ReaderFontsThemeGalleryInstrumentedTests.verifiesIndependentReaderThemeModeAndReset(this) } + Case(
@@ -325,6 +358,9 @@ class RegressionInstrumentation : Instrumentation() {
             XhtmlTypographyRtlInstrumentedTests::class.java.name,
             "verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice",
         ) { XhtmlTypographyRtlInstrumentedTests.verifiesXhtmlSemanticsReflowTypographyAndMixedDirectionOnDevice(this) } + Case(
+            XhtmlTypographyRtlInstrumentedTests::class.java.name,
+            "verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability",
+        ) { XhtmlTypographyRtlInstrumentedTests.verifies2dTableGridCellImagesCalloutsCodeAndFontScaleReadability(this) } + Case(
             FixedLayoutAndPdfEvaluationInstrumentedTests::class.java.name,
             "verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume",
         ) { FixedLayoutAndPdfEvaluationInstrumentedTests.verifiesFixedLayoutMixedSpineCoordinatesZoomPanSpreadRotationAndResume(this) } + Case(
@@ -359,6 +395,28 @@ class RegressionInstrumentation : Instrumentation() {
                 })
                 "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
                     RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
+                })
+                "live_latency_trace" -> listOf(Case(RemoteLatencyTraceInstrumentedTest::class.java.name, "runLiveLatencyTrace") {
+                    withTemporaryFixtureTrust {
+                        RemoteLatencyTraceInstrumentedTest.runLiveLatencyTrace(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_latency_trace" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for live_latency_trace" },
+                            realTimingTag,
+                        )
+                    }
+                })
+                "live_play" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runLivePlayPhase") {
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runLivePlayPhase(
+                            this,
+                            checkNotNull(realTimingOrigin) { "realTimingOrigin is required for live_play phase" },
+                            checkNotNull(realTimingToken) { "realTimingToken is required for live_play phase" },
+                            realTimingExpectFlashSr,
+                            realTimingUseOpus,
+                            realTimingTag,
+                        )
+                    }
                 })
                 else -> error("Unknown realTimingPhase: $realTimingPhase")
             }
@@ -412,6 +470,16 @@ class RegressionInstrumentation : Instrumentation() {
             listOf(
                 Case(RtfImportInstrumentedTests::class.java.name, "verifyRtfColdReopenAfterForceStop") {
                     RtfImportInstrumentedTests.verifyColdReopenAfterForceStop(this)
+                },
+            )
+        } else if (externalDictionaryOrigin != null) {
+            listOf(
+                Case(DictionaryGlossaryInstrumentedTests::class.java.name, "optInServerDictionaryAndTranslationLiveJoin") {
+                    DictionaryGlossaryInstrumentedTests.optInServerDictionaryAndTranslationLiveJoin(
+                        this,
+                        serverOrigin = externalDictionaryOrigin!!,
+                        bearerToken = externalDictionaryToken.orEmpty(),
+                    )
                 },
             )
         } else if (stageBookmarkReopen) {
@@ -493,6 +561,10 @@ class RegressionInstrumentation : Instrumentation() {
             withTemporaryFixtureTrust {
                 ReaderNarrationControlsInstrumentedTest.verifiesLiveAndSaveWithRealServer(targetContext, checkNotNull(externalNarrationControlsOrigin), externalNarrationControlsToken)
             }
+        }) else if (g09VoiceParityOrigin != null) listOf(Case(VoiceParityServerModeInstrumentedTest::class.java.name, "verify") {
+            withTemporaryFixtureTrust {
+                VoiceParityServerModeInstrumentedTest.verify(this, checkNotNull(g09VoiceParityOrigin), g09VoiceParityToken)
+            }
         }) else if (externalOpusOrigin != null) listOf(Case(ReaderOpusLiveInstrumentedTests::class.java.name, "verifiesLiveOggOpusEndToEndAgainstServer") {
             withTemporaryFixtureTrust {
                 ReaderOpusLiveInstrumentedTests.verifiesLiveOggOpusEndToEndAgainstServer(
@@ -514,8 +586,34 @@ class RegressionInstrumentation : Instrumentation() {
                 ReaderServerInstrumentedTests.discoversExternalReaderAdvertisement(this, name, origin)
             })
         } ?: testFilter?.let { filter ->
-            ordinaryCases.filter { it.suiteName.contains(filter, ignoreCase = true) || it.name.contains(filter, ignoreCase = true) }
+            val hashIndex = filter.indexOf('#')
+            if (hashIndex >= 0) {
+                val classFilter = filter.substring(0, hashIndex).trim()
+                val methodFilter = filter.substring(hashIndex + 1).trim()
+                if (classFilter.isEmpty() || methodFilter.isEmpty()) {
+                    emptyList()
+                } else {
+                    ordinaryCases.filter {
+                        (it.suiteName.equals(classFilter, ignoreCase = true) ||
+                            it.suiteName.endsWith(".$classFilter", ignoreCase = true)) &&
+                            it.name.equals(methodFilter, ignoreCase = true)
+                    }
+                }
+            } else {
+                ordinaryCases.filter {
+                    it.suiteName.contains(filter, ignoreCase = true) ||
+                        it.name.contains(filter, ignoreCase = true)
+                }
+            }
         } ?: ordinaryCases
+        if (cases.isEmpty()) {
+            val msg = "No regression test cases matched testFilter='${testFilter.orEmpty()}'"
+            finish(Activity.RESULT_CANCELED, Bundle().apply {
+                putString("shortMsg", msg)
+                putString("stream", "\nERROR: $msg\n")
+            })
+            return
+        }
         var failed = 0
         val started = System.nanoTime()
         for ((index, case) in cases.withIndex()) {

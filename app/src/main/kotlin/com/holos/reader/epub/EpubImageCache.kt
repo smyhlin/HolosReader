@@ -64,9 +64,36 @@ class EpubSession(private val epubFile: File) : Closeable {
 
     @Volatile
     private var fontScanned = false
+    @Volatile
+    private var packageMetaScanned = false
     private var embeddedRegularFont: Typeface? = null
     private var embeddedBoldFont: Typeface? = null
     private var cssHintFamily: Typeface? = null
+    @Volatile
+    var embeddedFontFallbackUsed: Boolean = false
+        private set
+    @Volatile
+    private var cachedPageProgressionDirection: TextDirectionHint = TextDirectionHint.AUTO
+    @Volatile
+    private var cachedUniqueIdentifier: String? = null
+
+    fun resolvePageProgressionDirection(): TextDirectionHint {
+        ensurePackageMetaLoaded()
+        return cachedPageProgressionDirection
+    }
+
+    private fun ensurePackageMetaLoaded() {
+        if (packageMetaScanned) return
+        try {
+            val meta = EpubStreamingParser.parsePackage(epubFile)
+            cachedPageProgressionDirection = meta.pageProgressionDirection
+            cachedUniqueIdentifier = meta.uniqueIdentifier ?: meta.identifiers.firstOrNull()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse OPF package metadata for typography/progression", e)
+        } finally {
+            packageMetaScanned = true
+        }
+    }
 
     val isRetired: Boolean
         get() = synchronized(stateLock) { retired }
@@ -214,6 +241,16 @@ class EpubSession(private val epubFile: File) : Closeable {
         }
 
         if (fontEntries.isNotEmpty()) {
+            val encXml = EpubStreamingParser.extractEntryBytes(z, "META-INF/encryption.xml")
+                ?.let { String(it, Charsets.UTF_8) }
+            val obfuscatedMap = EpubFontObfuscation.parseObfuscatedFontMap(encXml)
+            val uniqueId = if (obfuscatedMap.isNotEmpty()) {
+                ensurePackageMetaLoaded()
+                cachedUniqueIdentifier
+            } else {
+                null
+            }
+
             val regularName = fontEntries.firstOrNull { n ->
                 val l = n.lowercase()
                 !l.contains("bold") && !l.contains("italic") && !l.contains("oblique") && !l.contains("mono")
@@ -226,11 +263,15 @@ class EpubSession(private val epubFile: File) : Closeable {
 
             val fontDir = File(cacheDir, "epub_fonts").apply { mkdirs() }
             val bookPrefix = (epubFile.name + "_" + epubFile.length()).hashCode().toUInt().toString(16)
-            embeddedRegularFont = extractAndLoadFont(z, fontDir, bookPrefix, regularName)
+            embeddedRegularFont = extractAndLoadFont(z, fontDir, bookPrefix, regularName, obfuscatedMap, uniqueId)
             if (boldName != null) {
-                embeddedBoldFont = extractAndLoadFont(z, fontDir, bookPrefix, boldName)
+                embeddedBoldFont = extractAndLoadFont(z, fontDir, bookPrefix, boldName, obfuscatedMap, uniqueId)
             }
-            if (embeddedRegularFont != null) return
+            if (embeddedRegularFont != null) {
+                embeddedFontFallbackUsed = false
+                return
+            }
+            embeddedFontFallbackUsed = true
         }
 
         for (cssName in cssEntries.take(4)) {
@@ -248,13 +289,31 @@ class EpubSession(private val epubFile: File) : Closeable {
         }
     }
 
-    private fun extractAndLoadFont(z: ZipFile, fontDir: File, bookPrefix: String, entryName: String): Typeface? {
+    private fun extractAndLoadFont(
+        z: ZipFile,
+        fontDir: File,
+        bookPrefix: String,
+        entryName: String,
+        obfuscatedMap: Map<String, EpubFontObfuscation.Algorithm>,
+        uniqueIdentifier: String?,
+    ): Typeface? {
         return try {
+            val algo = obfuscatedMap[entryName.lowercase()]
             val safeName = entryName.substringAfterLast('/').replace(RE_UNSAFE_FILE_NAME, "_")
-            val target = File(fontDir, "${bookPrefix}_$safeName")
+            val suffix = if (algo != null) "_deobf" else ""
+            val target = File(fontDir, "${bookPrefix}${suffix}_$safeName")
             if (!target.exists() || target.length() == 0L) {
-                val bytes = EpubStreamingParser.extractEntryBytes(z, entryName) ?: return null
-                target.writeBytes(bytes)
+                val rawBytes = EpubStreamingParser.extractEntryBytes(z, entryName) ?: return null
+                val finalBytes = if (algo != null) {
+                    EpubFontObfuscation.transformFontBytes(rawBytes, algo, uniqueIdentifier) ?: return null
+                } else {
+                    rawBytes
+                }
+                if (!EpubFontObfuscation.isValidSfntHeader(finalBytes)) {
+                    Log.w(TAG, "Embedded font $entryName has invalid SFNT header after deobfuscation; falling back")
+                    return null
+                }
+                target.writeBytes(finalBytes)
             }
             Typeface.createFromFile(target)
         } catch (e: Exception) {

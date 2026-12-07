@@ -33,16 +33,26 @@ internal class ReaderContextualStressSession(
     ): List<PreparedStressOutputSegment> {
         cancel.check()
         val snapshot: PreparedStressSnapshot
-        val exchange: ReaderStressExchange?
+        val batches: List<ReaderStressExchange>
         try {
             snapshot = PreparedStressSnapshot.prepare(block, parts, maxPoints, stressifier())
-            exchange = ReaderStressExchange.create(snapshot, profile.name)
+            batches = ReaderStressExchange.createBatches(snapshot, profile.name)
         } catch (_: Exception) {
             cancel.check()
             throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
         }
         // Protected-only blocks do not need an analysis request.
-        if (exchange == null) return snapshot.segments.map { PreparedStressOutputSegment(it.partIndex, it.role, it.text) }
-        return api.resolveStress(exchange, profile, cancel, maySendText)
+        if (batches.isEmpty()) return snapshot.segments.map { PreparedStressOutputSegment(it.partIndex, it.role, it.text) }
+        if (batches.size == 1) {
+            return api.resolveStress(batches.single(), profile, cancel, maySendText)
+        }
+        val allDecisions = ArrayList<PreparedStressBatchChoice>(snapshot.eligibleSlots.size)
+        for (batch in batches) {
+            cancel.check()
+            allDecisions.addAll(api.resolveStressDecisions(batch, profile, cancel, maySendText))
+        }
+        val result = snapshot.validateBatch(snapshot.digest, allDecisions) as? PreparedStressBatchResult.Accepted
+            ?: throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+        return result.segments
     }
 }

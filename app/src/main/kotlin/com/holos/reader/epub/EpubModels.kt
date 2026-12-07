@@ -157,6 +157,7 @@ data class BlockTypographyStyle(
     val marginStartEm: Float? = null,
     val marginEndEm: Float? = null,
     val lineHeightMult: Float? = null,
+    val fontSizeEm: Float? = null,
     val whiteSpace: WhiteSpaceHint = WhiteSpaceHint.NORMAL,
     val writingMode: WritingModeHint = WritingModeHint.HORIZONTAL_TB,
     val hyphensNone: Boolean = false,
@@ -188,6 +189,9 @@ data class TableCellMetadata(
     val colSpan: Int = 1,
     val scope: String? = null,
     val hasImage: Boolean = false,
+    val imageEntryPath: String? = null,
+    val imageAlt: String? = null,
+    val isDecorativeImage: Boolean = false,
 )
 
 data class CssStyleDiagnostics(

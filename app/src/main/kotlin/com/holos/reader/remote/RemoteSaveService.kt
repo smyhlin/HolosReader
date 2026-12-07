@@ -192,6 +192,8 @@ class RemoteSaveService : Service() {
                     ReaderEmotionSave(
                         ReaderEmotionClient(req.endpoint.origin, requireNotNull(req.endpoint.token), req.emotion),
                         contextualSession,
+                        transportPolicy = { settings.liveTransportPolicy() },
+                        networkCost = { api.networkCost() },
                     ) { stressifier }.render(cache, handle.cancellation, ::stillAllowed, progress)
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
@@ -512,6 +514,8 @@ class RemoteSaveService : Service() {
                     else ->
                         tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
                 }
+                ReaderSaveProblem.JOB_LOST ->
+                    tr("Завдання озвучення на сервері втрачено або воно застаріло. Повторіть збереження.", "The server Save Audio job expired or was lost after a restart. Save the chapter again.")
                 ReaderSaveProblem.INVALID_ARTIFACT ->
                     tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
                 ReaderSaveProblem.STORAGE ->
@@ -531,8 +535,15 @@ class RemoteSaveService : Service() {
                             "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
                             "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.",
                         )
+                    ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ->
+                        tr(
+                            "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
+                            "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+                        )
                     ReaderApiProblem.RECIPE_CHANGED ->
                         tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+                    ReaderApiProblem.JOB_SPOOL_UNAVAILABLE ->
+                        tr("Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.", "The server’s temporary job storage is unavailable. Check server storage and permissions.")
                     ReaderApiProblem.BUSY ->
                         tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
                     ReaderApiProblem.DIRECT_LAN_REQUIRED ->

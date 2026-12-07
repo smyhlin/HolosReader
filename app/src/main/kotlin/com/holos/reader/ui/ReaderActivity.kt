@@ -57,6 +57,7 @@ import android.widget.EditText
 import android.content.SharedPreferences
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -157,6 +158,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun syncLayoutModeVisibility() {
         if (!::paginatedController.isInitialized || !::chapterPullLayout.isInitialized) return
+        if (::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive) {
+            chapterPullLayout.visibility = View.GONE
+            paginatedController.rootView.visibility = View.GONE
+            return
+        }
         val paginated = isPaginatedModeActive()
         val wasPaginated = paginatedController.rootView.visibility == View.VISIBLE
         val anchor = currentAnchorBlock()
@@ -435,6 +441,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var footnoteReturnBlockIndex: Int? = null
     @Volatile internal var activeInlineNoteDialog: AlertDialog? = null
     @Volatile internal var activeMeteredPcmConsentDialog: AlertDialog? = null
+    @Volatile internal var galleryImageLoaderForTest: ((entryPath: String, maxWidthPx: Int, defaultLoader: () -> Bitmap?) -> Bitmap?)? = null
+    internal val galleryDecodeCommitCountForTest = java.util.concurrent.atomic.AtomicInteger(0)
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
     private var activeWordStart: Int = -1
@@ -464,6 +472,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var topOverlayBar: LinearLayout
     private lateinit var topBookmarkBtn: ImageView
     private lateinit var subtleHeaderTv: TextView
+    private lateinit var typographyNoticeTv: TextView
+    private var currentChapterWritingMode = com.holos.reader.epub.WritingModeHint.HORIZONTAL_TB
+    private var currentCssDiagnostics = com.holos.reader.epub.CssStyleDiagnostics()
+    private var currentTypographyNotice: com.holos.reader.epub.ReaderTypographyNotice.Notice? = null
+    private var typographyNoticeDismissedForBook: Boolean = false
     private lateinit var blocksListView: ListView
     private lateinit var blocksAdapter: BlocksAdapter
     private lateinit var readingRulerOverlay: ReadingRulerOverlayView
@@ -475,6 +488,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var scrubberPreviewAdapter: BlocksAdapter
     private val scrubberPreview = BookScrubberPreview()
     private var scrubberChapter: Pair<Int, List<ReaderBlock>>? = null
+    private val scrubberChapterTitles = HashMap<Int, String>()
     private var scrubberPreviewLoading = false
     private var scrubberOriginTop = 0
     private val drawScrubberPreview = Runnable { renderScrubberPreview() }
@@ -656,6 +670,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book
         if (drained > 0L && b != null) {
             db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+            com.holos.reader.remote.ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, viewportBlockIndex)
         }
     }
 
@@ -738,6 +753,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun performHardwarePageStep(delta: Int) {
+        if (::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive) {
+            fixedLayoutController.stepSpread(delta)
+            return
+        }
         if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
             paginatedController.turnPage(delta, fromUserGesture = true, announceForA11y = false)
             return
@@ -810,9 +829,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         autoScrollHandler.removeCallbacksAndMessages(null)
         pageMapHandler.removeCallbacks(rebuildPageMap)
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        var ownedAudioService = false
         if (::mediaOverlayController.isInitialized) {
             mediaOverlayController.close()
             if (ReaderAudioService.activeController === mediaOverlayController) {
+                ownedAudioService = true
                 ReaderAudioService.activeController = null
                 ReaderAudioService.onSkipNextAction = null
                 ReaderAudioService.onSkipPrevAction = null
@@ -822,6 +843,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (::controller.isInitialized) {
             controller.close()
             if (ReaderAudioService.activeController === controller) {
+                ownedAudioService = true
                 ReaderAudioService.activeController = null
                 ReaderAudioService.onSkipNextAction = null
                 ReaderAudioService.onSkipPrevAction = null
@@ -831,7 +853,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         activeNarrationExportCancel?.set(true)
         if (::audioSheet.isInitialized) audioSheet.destroy()
         if (::tocSheet.isInitialized) tocSheet.destroy()
-        ReaderAudioService.stop(this)
+        if (ownedAudioService) {
+            ReaderAudioService.stop(this)
+        }
         epubSession?.close()
         bgExecutor.shutdownNow()
         super.onDestroy()
@@ -964,7 +988,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             setPadding(d(16), d(8), d(18), d(10))
             setOnClickListener {
                 prefs.footerTapHidden = !prefs.footerTapHidden
-                alpha = if (prefs.footerTapHidden) 0f else 1f
+                applyFooterPresentationMode()
             }
         }
         footerRow = LinearLayout(this).apply {
@@ -975,8 +999,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(footerCounterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
+        typographyNoticeTv = TextView(this).apply {
+            tag = "reader_typography_notice"
+            textSize = 12f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(d(12), d(6), d(12), d(6))
+            visibility = View.GONE
+            isFocusable = true
+            setOnClickListener {
+                typographyNoticeDismissedForBook = true
+                visibility = View.GONE
+            }
+        }
         readerCanvas.addView(topOverlayBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         readerCanvas.addView(subtleHeaderTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        readerCanvas.addView(typographyNoticeTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(d(12), d(2), d(12), d(4))
+        })
         chapterProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -1040,7 +1080,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             reduceMotionProvider = { prefs.shouldReduceMotion(this@ReaderActivity) }
             bottomInsetProvider = {
                 val progressHeight = if (chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
-                (bottomDock.height - footerRow.height - progressHeight).coerceAtLeast(0).toFloat()
+                val dockedFooterHeight = if (footerRow.parent === readerCanvas && footerRow.visibility == View.VISIBLE) footerRow.height else 0
+                (bottomDock.height - dockedFooterHeight - progressHeight).coerceAtLeast(0).toFloat()
             }
             onPreviousChapter = {
                 edgeChapter(-1)?.let { prevIdx ->
@@ -1125,6 +1166,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             runOnUi = { r -> runOnUiThread { if (!isFinishing && !isDestroyed) r.run() } },
             onNavigateToChapter = { target -> loadChapter(target, scrollToBlock = 0, autoPlay = false) },
             onToggleChrome = { toggleChromeVisibility() },
+            onVisibilityChanged = { active ->
+                if (active) {
+                    if (::paginatedController.isInitialized) {
+                        paginatedController.rootView.visibility = View.GONE
+                    }
+                    chapterPullLayout.visibility = View.GONE
+                } else {
+                    syncLayoutModeVisibility()
+                }
+            },
         ).apply { bindSession(epubSession) }
         paginatedController = PaginatedReaderController(
             context = this,
@@ -1178,7 +1229,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             addView(readerBgDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(chapterPullLayout, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(paginatedController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(fixedLayoutController.pageView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(fixedLayoutController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(readingRulerHandle, FrameLayout.LayoutParams(d(48), d(48), Gravity.TOP or Gravity.END))
             addView(followAudioChip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -1453,6 +1504,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         topOverlayBar.setBackgroundColor(p.canvasBg)
         bottomIconBar.setBackgroundColor(p.canvasBg)
         subtleHeaderTv.setTextColor(p.secondaryText)
+        if (::typographyNoticeTv.isInitialized) {
+            typographyNoticeTv.setTextColor(p.secondaryText)
+            typographyNoticeTv.background = UiTheme.rounded(p.cardBg, d(10).toFloat(), p.accentBlue, d(1))
+            refreshTypographyNoticeUi()
+        }
         fullscreenStatusTv.setTextColor(p.secondaryText)
         footerCounterTv.setTextColor(p.secondaryText)
         followAudioChip.setTextColor(p.primaryText)
@@ -1508,9 +1564,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             warmTintView.visibility = if (prefs.warmNightTint && !prefs.eInkModeEnabled) View.VISIBLE else View.GONE
         }
         subtleHeaderTv.visibility = if (prefs.showHeader) View.VISIBLE else View.GONE
-        footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
-        footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
-        updateFullscreenStatusOverlay()
+        updateFullscreenStatusOverlay(p)
         chapterProgressBar.visibility = if (prefs.showProgressBar) View.VISIBLE else View.GONE
         syncReadingRulerState(p)
         chapterProgressBar.progressTintList = android.content.res.ColorStateList.valueOf(p.accentBlue)
@@ -1756,7 +1810,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentChapterWritingMode = parsedChapter.writingMode
+                currentCssDiagnostics = parsedChapter.cssDiagnostics
                 currentAnchorToBlock = anchorMap
+                refreshTypographyNoticeUi()
                 currentAnchorRanges = parsedChapter.anchorRanges
                 currentChapterOverlay = loadedOverlay
                 currentChapterAnchors = anchorMap
@@ -2025,7 +2082,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         speed = mediaOverlayController.playbackSpeed,
                     )
                 } else if (!controller.isPlaying) {
-                    ReaderAudioService.stop(this@ReaderActivity)
+                    ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                 }
             }
         }
@@ -2123,7 +2180,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (nextLinear != null) {
                     loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true)
                 } else {
-                    ReaderAudioService.stop(this@ReaderActivity)
+                    ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                     miniPlayBtn.setImageResource(R.drawable.ic_play)
                 }
             }
@@ -2353,6 +2410,47 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun currentBlocksForTest(): List<ReaderBlock> = currentBlocks
     internal fun isRtlForTest(): Boolean = isReaderContentRtl()
+    internal fun currentWritingModeForTest(): com.holos.reader.epub.WritingModeHint = currentChapterWritingMode
+    internal fun currentCssDiagnosticsForTest(): com.holos.reader.epub.CssStyleDiagnostics = currentCssDiagnostics
+    internal fun currentTypographyNoticeForTest(): com.holos.reader.epub.ReaderTypographyNotice.Notice? = currentTypographyNotice
+
+    private fun refreshTypographyNoticeUi() {
+        val en = AppStrings.isEnglish(this)
+        val notice = com.holos.reader.epub.ReaderTypographyNotice.build(
+            writingMode = currentChapterWritingMode,
+            diagnostics = currentCssDiagnostics,
+            embeddedFontFallbackUsed = epubSession?.embeddedFontFallbackUsed == true && !prefs.overrideBookFont,
+            respectPublisherStyles = prefs.respectPublisherStyles,
+            en = en,
+        )
+        currentTypographyNotice = notice
+        if (!::typographyNoticeTv.isInitialized) return
+        // Keep routine publisher CSS simplifications (e.g. display: flex/grid) in diagnostics
+        // without cluttering the reading header; only show an inline banner for vertical fallback.
+        val bannerText = if (notice != null && notice.hasVerticalFallback && !typographyNoticeDismissedForBook) {
+            val modeLabel = if (currentChapterWritingMode == com.holos.reader.epub.WritingModeHint.VERTICAL_LR) {
+                "vertical-lr"
+            } else {
+                "vertical-rl"
+            }
+            if (en) {
+                "Vertical writing ($modeLabel) shown in horizontal reflow"
+            } else {
+                "Вертикальне письмо ($modeLabel) показано в горизонтальному режимі"
+            }
+        } else {
+            null
+        }
+        if (bannerText == null) {
+            typographyNoticeTv.visibility = View.GONE
+            typographyNoticeTv.text = ""
+        } else {
+            typographyNoticeTv.text = bannerText
+            val dismissHint = if (en) "Tap to dismiss" else "Торкніться, щоб сховати"
+            typographyNoticeTv.contentDescription = "$bannerText. $dismissHint"
+            typographyNoticeTv.visibility = View.VISIBLE
+        }
+    }
     internal fun capturePaginationDiagnosticSnapshot(): PaginatedDiagnosticSnapshot =
         paginatedController.diagnosticSnapshot()
     internal fun setLayoutModeForTest(mode: ReaderLayoutMode) {
@@ -2370,9 +2468,28 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     internal fun scrollStationaryRedrawSkippedForTest(): Int = scrollStationaryRedrawSkippedCount
     internal fun toggleBookmarkForTest() = toggleCurrentBookmark()
+    private fun applyCommittedFontSize(sizeSp: Float) {
+        writeQuickTypography { prefs.fontSizeSp = sizeSp }
+        if (::quickFontSlider.isInitialized) {
+            quickFontSlider.setCurrentValue(prefs.fontSizeSp)
+        }
+        commitBlocksRelayout()
+    }
+
+    internal fun setFontSizeForTest(sizeSp: Float) = applyCommittedFontSize(sizeSp)
 
     private fun isReaderContentRtl(): Boolean {
+        if (epubMeta?.rendition?.pageProgressionDirection?.isRtl() == true) {
+            return true
+        }
         if (::chapterPullLayout.isInitialized && chapterPullLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+            return true
+        }
+        val opfDir = epubSession?.resolvePageProgressionDirection()
+        if (opfDir == com.holos.reader.epub.TextDirectionHint.RTL) {
+            return true
+        }
+        if (currentChapterWritingMode == com.holos.reader.epub.WritingModeHint.VERTICAL_RL) {
             return true
         }
         val sample = currentBlocks.take(12)
@@ -2469,7 +2586,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     speed = prefs.speechSpeed,
                 )
             } else if (!isPlaying) {
-                ReaderAudioService.stop(this)
+                ReaderAudioService.stopIfOwner(this, controller)
             }
         }
     }
@@ -2915,6 +3032,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             ssb.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             ssb.setSpan(ForegroundColorSpan(p.accentBlue), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
+        val blockLangTag = block.lang?.trim()?.takeIf { it.isNotEmpty() }
+        if (blockLangTag != null && ssb.isNotEmpty()) {
+            ssb.setSpan(
+                android.text.style.LocaleSpan(java.util.Locale.forLanguageTag(blockLangTag)),
+                0,
+                ssb.length,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
         for (ls in block.langSpans) {
             val langTag = ls.lang?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             val s = ls.start.coerceIn(0, ssb.length)
@@ -3145,17 +3271,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
+            val bmSync = runCatching { com.holos.reader.epub.SyncLocalStore.ensureBookmarkSyncId(db.writableDatabase, existingId) }.getOrNull()
             db.deleteBookmark(existingId)
+            if (bmSync != null) {
+                com.holos.reader.remote.ReaderSyncController.onBookmarkDeleted(applicationContext, b, bmSync.first, bmSync.second)
+            }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
             val blk = currentBlocks.getOrNull(idx)
             val excerpt = blk?.text?.take(80) ?: chapterTitle
             val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-            val locJson = if (blk != null) PublicationLocatorResolver.capture(
+            val capturedLoc = if (blk != null) PublicationLocatorResolver.capture(
                 b.id, b.contentSha256, spine, chapterIndex, currentBlocks, blk.index, 0, excerpt.length,
-            ).toJson() else null
-            db.addBookmark(b.id, chapterIndex, idx, excerpt, locJson)
+            ) else null
+            db.addBookmark(b.id, chapterIndex, idx, excerpt, capturedLoc?.toJson())
+            val newBmId = db.findBookmarkId(b.id, chapterIndex, idx)
+            if (newBmId != null) {
+                com.holos.reader.remote.ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
+            }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
         }
@@ -3300,9 +3434,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             listOf(ReaderAccessibilitySemantics.GalleryItem(returnBlockPosition, entryPath, altText.trim(), ""))
         }
 
+        fun decodeGalleryImage(path: String): Bitmap? {
+            val loader = galleryImageLoaderForTest
+            return if (loader != null) {
+                loader(path, zoomDecodeMaxW) { session.loadImage(path, zoomDecodeMaxW) }
+            } else {
+                session.loadImage(path, zoomDecodeMaxW)
+            }
+        }
+
         bgExecutor.execute {
             val initialItem = items[currentIndex]
-            val initialBmp = session.loadImage(initialItem.entryPath, zoomDecodeMaxW)
+            val initialBmp = decodeGalleryImage(initialItem.entryPath)
             runOnUiThread {
                 if (isFinishing || isDestroyed || epubSession !== session || chapterGeneration != chapterLoadGen.get()) {
                     return@runOnUiThread
@@ -3330,8 +3473,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     setPadding(d(16), d(16), d(16), d(16))
                     visibility = View.GONE
                 }
+                val loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyle).apply {
+                    isIndeterminate = true
+                    visibility = View.GONE
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
                 imageFrame.addView(iv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 imageFrame.addView(unavailableTv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                imageFrame.addView(loadingBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
                 container.addView(imageFrame, LinearLayout.LayoutParams(MATCH_PARENT, viewportH))
 
                 fun makeToolBtn(label: String, desc: String): TextView = TextView(this).apply {
@@ -3418,8 +3567,29 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
 
                 var dialogRef: AlertDialog? = null
+                var dialogDismissed = false
                 var loadToken = 0
+                fun applyLoadingState(item: ReaderAccessibilitySemantics.GalleryItem, index: Int) {
+                    iv.setImageDrawable(null)
+                    unavailableTv.visibility = View.GONE
+                    loadingBar.visibility = View.VISIBLE
+                    zoomRow.visibility = View.GONE
+                    iv.contentDescription = ReaderAccessibilitySemantics.imageViewerContentDescription(
+                        altText = item.altText,
+                        en = en,
+                        captionText = item.captionText,
+                        galleryIndex = index,
+                        galleryTotal = items.size,
+                    )
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        iv.stateDescription = tr("Завантаження…", "Loading…")
+                    }
+                }
                 fun applyBitmapState(item: ReaderAccessibilitySemantics.GalleryItem, index: Int, bmp: Bitmap?) {
+                    loadingBar.visibility = View.GONE
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        iv.stateDescription = null
+                    }
                     if (bmp != null) {
                         iv.setImageBitmap(bmp)
                         unavailableTv.visibility = View.GONE
@@ -3442,6 +3612,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             en = en,
                         )
                     }
+                    galleryDecodeCommitCountForTest.incrementAndGet()
                 }
 
                 fun renderItem(index: Int, loadBitmap: Boolean, preloadedBmp: Bitmap? = null) {
@@ -3484,13 +3655,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
 
                     if (!loadBitmap) {
+                        ++loadToken
                         applyBitmapState(item, index, preloadedBmp)
                     } else {
                         val token = ++loadToken
+                        applyLoadingState(item, index)
+                        iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
                         bgExecutor.execute {
-                            val nextBmp = session.loadImage(item.entryPath, zoomDecodeMaxW)
+                            val nextBmp = decodeGalleryImage(item.entryPath)
                             runOnUiThread {
-                                if (token == loadToken && !isFinishing && !isDestroyed && epubSession === session && chapterGeneration == chapterLoadGen.get()) {
+                                if (!dialogDismissed &&
+                                    dialogRef?.isShowing != false &&
+                                    token == loadToken &&
+                                    !isFinishing &&
+                                    !isDestroyed &&
+                                    epubSession === session &&
+                                    chapterGeneration == chapterLoadGen.get()
+                                ) {
                                     applyBitmapState(item, index, nextBmp)
                                     iv.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
                                     iv.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
@@ -3520,6 +3701,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     .showThemed()
                 dialogRef = dialog
                 dialog.setOnDismissListener {
+                    dialogDismissed = true
+                    loadToken++
                     if (isFinishing || isDestroyed || chapterGeneration != chapterLoadGen.get()) return@setOnDismissListener
                     val currentTopOffset = blocksListView.getChildAt(0)?.top ?: 0
                     if (returnFirstVisible >= 0 &&
@@ -3555,10 +3738,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         override fun getCount(): Int = blocks.size + if (preview) 0 else 1
         override fun getItem(position: Int): Any = blocks.getOrNull(position) ?: "NEXT_CHAPTER"
         override fun getItemId(position: Int): Long = position.toLong()
-        override fun getViewTypeCount(): Int = 3
+        override fun getViewTypeCount(): Int = 4
         override fun getItemViewType(position: Int): Int = when {
             position >= blocks.size -> 2
             blocks[position].type == BlockType.IMAGE -> 1
+            blocks[position].type == BlockType.TABLE_ROW && blocks[position].tableCells.isNotEmpty() -> 3
             else -> 0
         }
 
@@ -3641,6 +3825,208 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
             val block = blocks[position]
             val en = AppStrings.isEnglish(this@ReaderActivity)
+
+            if (type == 3) {
+                val hsv = (convertView as? HorizontalScrollView) ?: HorizontalScrollView(this@ReaderActivity).apply {
+                    isFillViewport = true
+                    isHorizontalScrollBarEnabled = true
+                    isScrollbarFadingEnabled = false
+                }
+                val textA11y = ReaderAccessibilitySemantics.textBlockSemantics(block, en = en)
+                val tableA11y = textA11y.tableRowInfo
+                hsv.isAccessibilityHeading = false
+                hsv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    hsv.stateDescription = textA11y.stateDescription
+                }
+                hsv.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        if (tableA11y != null) {
+                            info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                                tableA11y.rowIndex,
+                                tableA11y.maxRowSpan.coerceAtLeast(1),
+                                0,
+                                tableA11y.columnCount.coerceAtLeast(1),
+                                tableA11y.isHeader,
+                            )
+                        }
+                    }
+                }
+                val isActiveTtsRow = !preview && position == activeBlockIndex && prefs.ttsHighlightGranularity != "OFF"
+                val rowBgColor = when {
+                    isActiveTtsRow -> Color.argb(
+                        if (p.isDark) 72 else 54,
+                        Color.red(prefs.ttsHighlightColor),
+                        Color.green(prefs.ttsHighlightColor),
+                        Color.blue(prefs.ttsHighlightColor),
+                    )
+                    block.isTableHeader -> Color.argb(
+                        if (p.isDark) 235 else 255,
+                        (Color.red(p.cardBg) * 0.92f).toInt(),
+                        (Color.green(p.cardBg) * 0.92f).toInt(),
+                        (Color.blue(p.cardBg) * 0.96f).toInt(),
+                    )
+                    else -> p.cardBg
+                }
+                hsv.background = UiTheme.rounded(rowBgColor, d(6).toFloat(), p.divider, d(1).coerceAtLeast(1))
+
+                val rowLayout = (hsv.getChildAt(0) as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    hsv.addView(this, ViewGroup.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                }
+                rowLayout.removeAllViews()
+                rowLayout.layoutDirection = when (block.dir) {
+                    com.holos.reader.epub.TextDirectionHint.RTL -> View.LAYOUT_DIRECTION_RTL
+                    com.holos.reader.epub.TextDirectionHint.LTR -> View.LAYOUT_DIRECTION_LTR
+                    else -> View.LAYOUT_DIRECTION_LOCALE
+                }
+
+                val fontSize = prefs.fontSizeSp
+                val fontScale = resources.configuration.fontScale.coerceAtLeast(1f)
+                val colWidthsDp = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(
+                    blocks = blocks,
+                    tableRowPosition = position,
+                    fontSizeSp = fontSize,
+                    fontScale = fontScale,
+                )
+                val slots = ReaderAccessibilitySemantics.buildTableGridSlots(block)
+                val tf = ReaderSettingsActivity.resolveTypeface(
+                    this@ReaderActivity,
+                    prefs,
+                    epubSession?.resolveBookTypeface(cacheDir, prefs.fontWeight >= 600),
+                )
+                val totalRows = tableA11y?.rowCount ?: block.tableRowCount.coerceAtLeast(1)
+                val totalCols = tableA11y?.columnCount ?: colWidthsDp.size.coerceAtLeast(1)
+
+                for ((slotIdx, slot) in slots.withIndex()) {
+                    if (slotIdx > 0) {
+                        val divider = View(this@ReaderActivity).apply {
+                            setBackgroundColor(p.divider)
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }
+                        rowLayout.addView(divider, LinearLayout.LayoutParams(d(1).coerceAtLeast(1), MATCH_PARENT))
+                    }
+                    when (slot) {
+                        is ReaderAccessibilitySemantics.TableGridSlot.RowSpanSpacer -> {
+                            var widthDp = 0
+                            for (c in slot.colIndex until (slot.colIndex + slot.colSpan)) {
+                                widthDp += colWidthsDp.getOrElse(c) { 96 }
+                            }
+                            val spacer = View(this@ReaderActivity).apply {
+                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                            }
+                            rowLayout.addView(spacer, LinearLayout.LayoutParams(d(widthDp), MATCH_PARENT))
+                        }
+                        is ReaderAccessibilitySemantics.TableGridSlot.Cell -> {
+                            val cell = slot.cell
+                            var widthDp = 0
+                            for (c in cell.colIndex until (cell.colIndex + cell.colSpan.coerceAtLeast(1))) {
+                                widthDp += colWidthsDp.getOrElse(c) { 96 }
+                            }
+                            val cellBox = LinearLayout(this@ReaderActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(d(8), d(6), d(8), d(6))
+                                if (cell.isHeader && !block.isTableHeader) {
+                                    setBackgroundColor(Color.argb(if (p.isDark) 28 else 16, Color.red(p.primaryText), Color.green(p.primaryText), Color.blue(p.primaryText)))
+                                }
+                                contentDescription = ReaderAccessibilitySemantics.tableCellContentDescription(
+                                    cell = cell,
+                                    rowCount = totalRows,
+                                    columnCount = totalCols,
+                                    en = en,
+                                )
+                                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                                        super.onInitializeAccessibilityNodeInfo(host, info)
+                                        info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                                            cell.rowIndex.coerceAtLeast(0),
+                                            cell.rowSpan.coerceAtLeast(1),
+                                            cell.colIndex.coerceAtLeast(0),
+                                            cell.colSpan.coerceAtLeast(1),
+                                            cell.isHeader,
+                                        )
+                                    }
+                                }
+                            }
+                            if (cell.text.isNotBlank()) {
+                                val cellTv = TextView(this@ReaderActivity).apply {
+                                    text = cell.text
+                                    textSize = (fontSize - 1.5f).coerceAtLeast(12f)
+                                    setTextColor(p.primaryText)
+                                    setTypeface(tf, if (cell.isHeader || block.isTableHeader) Typeface.BOLD else Typeface.NORMAL)
+                                    setLineSpacing(0f, prefs.lineSpacingMult)
+                                    textDirection = when (block.dir) {
+                                        com.holos.reader.epub.TextDirectionHint.RTL -> View.TEXT_DIRECTION_RTL
+                                        com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
+                                        else -> View.TEXT_DIRECTION_FIRST_STRONG
+                                    }
+                                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                }
+                                cellBox.addView(cellTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                            }
+                            val cellImgPath = cell.imageEntryPath
+                            if (cellImgPath != null) {
+                                val thumbIv = ImageView(this@ReaderActivity).apply {
+                                    adjustViewBounds = true
+                                    scaleType = ImageView.ScaleType.FIT_CENTER
+                                    minimumHeight = d(48)
+                                    maxHeight = d(140)
+                                    setPadding(0, if (cell.text.isNotBlank()) d(4) else 0, 0, 0)
+                                    tag = cellImgPath
+                                    if (cell.isDecorativeImage) {
+                                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                        isClickable = false
+                                    } else {
+                                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                                        val alt = cell.imageAlt?.trim().orEmpty()
+                                        val openAction = tr("Відкрити ілюстрацію", "Open illustration")
+                                        contentDescription = if (alt.isNotEmpty()) "$alt. $openAction" else openAction
+                                        isClickable = !preview
+                                        isFocusable = !preview
+                                        if (!preview) {
+                                            setOnClickListener { view ->
+                                                showImageZoomDialog(
+                                                    entryPath = cellImgPath,
+                                                    altText = alt,
+                                                    returnBlockPosition = position,
+                                                    returnAnchorView = view,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                cellBox.addView(thumbIv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                                val maxThumbW = d(widthDp).coerceAtLeast(d(96))
+                                bgExecutor.execute {
+                                    val bmp = try {
+                                        epubSession?.loadImage(cellImgPath, maxThumbW)
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (thumbIv.tag == cellImgPath && !isFinishing && !isDestroyed) {
+                                        runOnUiThread {
+                                            if (thumbIv.tag == cellImgPath && !isFinishing && !isDestroyed) {
+                                                if (bmp != null) {
+                                                    thumbIv.setImageBitmap(bmp)
+                                                } else {
+                                                    thumbIv.setBackgroundColor(p.cardBg)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!preview) {
+                                cellBox.setOnClickListener { handleReaderTap() }
+                            }
+                            rowLayout.addView(cellBox, LinearLayout.LayoutParams(d(widthDp), WRAP_CONTENT))
+                        }
+                    }
+                }
+                return hsv
+            }
 
             if (type == 1) {
                 val iv = (convertView as? ImageView) ?: ImageView(this@ReaderActivity).apply {
@@ -3824,6 +4210,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 tv.clearWordHighlight()
             }
             tv.setTextColor(if (block.type == BlockType.CAPTION || block.type == BlockType.FOOTNOTE) p.secondaryText else p.primaryText)
+            tv.textLocale = block.lang?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { java.util.Locale.forLanguageTag(it) }
+                ?: java.util.Locale.getDefault()
             tv.textDirection = when (block.dir) {
                 com.holos.reader.epub.TextDirectionHint.RTL -> View.TEXT_DIRECTION_RTL
                 com.holos.reader.epub.TextDirectionHint.LTR -> View.TEXT_DIRECTION_LTR
@@ -3866,7 +4255,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     tv.setPaddingRelative(d(4) + cssStartPad, d(10), d(4) + cssEndPad, d(6))
                 }
                 BlockType.BLOCKQUOTE -> {
-                    tv.textSize = fontSize - 1f
+                    val bqSize = typo.fontSizeEm?.let { (fontSize * it).coerceIn(11f, 44f) } ?: (fontSize - 1f)
+                    tv.textSize = bqSize
                     tv.setTypeface(tf, Typeface.ITALIC)
                     tv.setPaddingRelative(d(20) + cssStartPad, d(6), d(8) + cssEndPad, d(6))
                 }
@@ -3887,7 +4277,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     tv.setPaddingRelative(d(8) + cssStartPad, d(4), d(8) + cssEndPad, d(8))
                 }
                 else -> {
-                    tv.textSize = fontSize
+                    val bodySize = typo.fontSizeEm?.let { (fontSize * it).coerceIn(11f, 44f) } ?: fontSize
+                    tv.textSize = bodySize
                     val baseTf = if (typo.isMonospace) Typeface.MONOSPACE else tf
                     val styleBits = when {
                         typo.isBold && typo.isItalic -> Typeface.BOLD_ITALIC
@@ -3936,42 +4327,74 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (b == null || block.text.isBlank()) {
                         startPlaybackAt(position)
                     } else {
-                        val opts = arrayOf(
-                            tr("Слухати з цього абзацу", "Play from here"),
-                            tr("Словник / Переклад", "Dictionary / Translate"),
-                            tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
-                            tr("Виділити / додати нотатку", "Highlight / add note"),
-                        )
-                        AlertDialog.Builder(this@ReaderActivity)
-                            .setItems(opts) { _, which ->
-                                when (which) {
-                                    0 -> startPlaybackAt(position)
-                                    1 -> openDictionaryForBlock(block, initialWord = "")
-                                    2 -> openGlossaryDialog(initialQuery = com.holos.reader.dictionary.UkrainianMorphology.extractWords(block.text, 1).firstOrNull()?.raw.orEmpty())
-                                    else -> {
-                                        val quote = block.text.take(200)
-                                        AnnotationsDialog.showEditor(
-                                            activity = this@ReaderActivity,
-                                            prefs = prefs,
-                                            quote = quote,
-                                            onSave = { hex, note ->
-                                                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-                                                val loc = PublicationLocatorResolver.capture(
-                                                    b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
+                        UiTheme.showIconMenuDialog(
+                            activity = this@ReaderActivity,
+                            p = UiTheme.readerPalette(prefs),
+                            title = tr("Дії з абзацом", "Paragraph actions"),
+                            items = listOf(
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_play,
+                                    title = tr("Слухати з цього абзацу", "Play from here"),
+                                    subtitle = tr("Запустити озвучення з обраного абзацу", "Start narration at this paragraph"),
+                                ) {
+                                    startPlaybackAt(position)
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_translate,
+                                    title = tr("Словник / Переклад", "Dictionary / Translate"),
+                                    subtitle = tr("Значення або переклад слова", "Look up a word or translate"),
+                                ) {
+                                    openDictionaryForBlock(block, initialWord = "")
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_book,
+                                    title = tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
+                                    subtitle = tr("Персонажі й терміни до цього розділу", "Characters and terms up to this chapter"),
+                                ) {
+                                    openParagraphGlossary(block)
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_search,
+                                    title = tr("Знайти виділений текст", "Look up selected text"),
+                                    subtitle = tr("Вибрати слово або фразу для глосарія", "Select a word or phrase for the glossary"),
+                                ) {
+                                    showGlossarySelection(block)
+                                },
+                                IconMenuItem(
+                                    iconRes = R.drawable.ic_highlight_note,
+                                    title = tr("Виділити / додати нотатку", "Highlight / add note"),
+                                    subtitle = tr("Зберегти цитату або власну примітку", "Save a highlight or personal note"),
+                                ) {
+                                    val quote = block.text.take(200)
+                                    AnnotationsDialog.showEditor(
+                                        activity = this@ReaderActivity,
+                                        prefs = prefs,
+                                        quote = quote,
+                                        onSave = { hex, note ->
+                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+                                            val loc = PublicationLocatorResolver.capture(
+                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
+                                            )
+                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                                            val created = BookAnnotation(
+                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
+                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
+                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
+                                            )
+                                            val insertedId = db.addAnnotation(created)
+                                            if (insertedId > 0L) {
+                                                com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(
+                                                    this@ReaderActivity, b, created.copy(id = insertedId),
                                                 )
-                                                val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                                db.addAnnotation(BookAnnotation(
-                                                    bookId = b.id, kind = kind, colorHex = hex, noteText = note,
-                                                    quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
-                                                    startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                                ))
-                                                refreshChapterAnnotations()
-                                                blocksAdapter.notifyDataSetChanged()
-                                            },
-                                        )
-                                    }
-                                }
-                            }.show()
+                                            }
+                                            refreshChapterAnnotations()
+                                            blocksAdapter.notifyDataSetChanged()
+                                        },
+                                    )
+                                },
+                            ),
+                            cancelLabel = tr("Скасувати", "Cancel"),
+                        )
                     }
                     true
                 }
@@ -4116,10 +4539,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 writeQuickTypography { prefs.fontSizeSp = v }
                 scheduleBlocksRelayout()
             }
-            onValueCommitted = { v ->
-                writeQuickTypography { prefs.fontSizeSp = v }
-                commitBlocksRelayout()
-            }
+            onValueCommitted = { v -> applyCommittedFontSize(v) }
         }
 
         quickMarginSlider = PillSliderView(this).apply {
@@ -4377,16 +4797,78 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 .groupBy { it.spineIndex }
                 .mapValues { (_, entries) -> entries.first().title }
             val totalChapters = b.chapterCount.coerceAtLeast(1)
+            val remoteSettings = com.holos.reader.remote.ReaderServerSettings(this)
+            val remoteEndpoint = remoteSettings.forNarration()
             val snapshot = TtsPlaybackController.resolveOfflineSnapshot(this, prefs)
-            val profile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
+            val baseProfile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
+            val sourceDisplayLabel = if (remoteEndpoint != null) {
+                tr("Сервер (${remoteEndpoint.origin.address})", "Server (${remoteEndpoint.origin.address})")
+            } else {
+                tr("На пристрої (${baseProfile.engineMode})", "On-device (${baseProfile.engineMode})")
+            }
+            val profile = if (remoteEndpoint != null) {
+                baseProfile.copy(
+                    engineMode = "remote-server",
+                    modelId = remoteEndpoint.origin.address,
+                    recipeSummary = "server:${remoteEndpoint.origin.address}",
+                )
+            } else {
+                baseProfile
+            }
+            val remotePronRev = if (remoteEndpoint != null) {
+                runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
+            } else null
+            val remotePrivateCache = remoteEndpoint?.let(remoteSettings::privateCacheSelection)
+            val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
+            val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
+            val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
+            val remoteStress = remotePrivateCache?.stress ?: remoteEndpoint?.let(remoteSettings::contextualStressFor)
+            val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
+            } else null
+            val remoteNarrationControl = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.narrationControlFor(remoteEndpoint)
+            } else null
+            val offlineDir = TtsPlaybackController.offlineDir(this)
 
             fun chapterTitle(idx: Int): String =
                 tocBySpine[idx]?.takeIf { it.isNotBlank() } ?: tr("Розділ ${idx + 1}", "Chapter ${idx + 1}")
 
             val allSpecs = (0 until totalChapters).map { idx ->
-                val wav = TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
-                val expectedIds = if (idx == currentChIdx) {
-                    com.holos.reader.tts.NarrationPlan.spokenBlockIds(currentChBlocks).takeIf { it.isNotEmpty() }
+                val chBlocks = if (idx == currentChIdx) currentChBlocks else runCatching {
+                    val file = db.getBookFile(b)
+                    val href = db.getAllSpineHrefs(b.id).getOrNull(idx)
+                    if (href != null && file.exists()) {
+                        java.util.zip.ZipFile(file).use { z ->
+                            com.holos.reader.epub.EpubStreamingParser.parseChapterBlocks(
+                                z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
+                            )
+                        }
+                    } else emptyList()
+                }.getOrDefault(emptyList())
+                val wav = if (remoteEndpoint != null) {
+                    com.holos.reader.tts.resolveRemoteOfflineChapterFile(
+                        offlineDir = offlineDir,
+                        bookId = b.id,
+                        chapterIndex = idx,
+                        origin = remoteEndpoint.origin,
+                        speed = prefs.speechSpeed,
+                        blocks = chBlocks,
+                        adaptivePlan = remoteAdaptivePlan,
+                        flashSr = remoteFlashSr,
+                        emotion = remoteEmotion,
+                        contextualStress = remoteStress,
+                        primaryVoice = remotePrimaryVoice,
+                        pronunciationRevision = remotePronRev,
+                        legacyAdaptiveFingerprint = remoteLegacyFp,
+                        narrationControl = remoteNarrationControl,
+                    ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
+                } else {
+                    TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
+                }
+                val expectedIds = if (chBlocks.isNotEmpty()) {
+                    com.holos.reader.tts.NarrationPlan.spokenBlockIds(chBlocks).takeIf { it.isNotEmpty() }
                 } else null
                 com.holos.reader.tts.NarrationExporter.ExportChapterSpec(
                     chapterIndex = idx,
@@ -4406,6 +4888,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val info = buildString {
                     append(tr("Формат: M4B (AAC-LC) із мітками розділів, профілем і голосами (згенероване TTS).", "Format: M4B (AAC-LC) with chapter markers, profile, and effective voices (generated TTS)."))
+                    append("\n")
+                    append(tr("Джерело: ", "Source: "))
+                    append(sourceDisplayLabel)
                     append("\n\n")
                     append(tr("Поточний розділ (${currentChIdx + 1}): ", "Current chapter (${currentChIdx + 1}): "))
                     append(if (currentReady) tr("готовий", "ready") else tr("ще не збережений", "not saved yet"))
@@ -4644,20 +5129,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    private fun resolveDialogueTextColor(savedColor: Int, p: UiPalette): Int {
-        if (savedColor == 0) return 0
-        val r = (savedColor shr 16) and 0xFF
-        val g = (savedColor shr 8) and 0xFF
-        val b = savedColor and 0xFF
-        return if (p.isDark) {
-            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        } else {
-            val dr = (r * 0.62f).toInt().coerceIn(0, 255)
-            val dg = (g * 0.62f).toInt().coerceIn(0, 255)
-            val db = (b * 0.62f).toInt().coerceIn(0, 255)
-            (0xFF shl 24) or (dr shl 16) or (dg shl 8) or db
-        }
-    }
+    private fun resolveDialogueTextColor(savedColor: Int, p: UiPalette): Int =
+        ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(savedColor, p.canvasBg, p.isDark)
 
     private class DialogueWeightSpan(private val weight: Int) : android.text.style.MetricAffectingSpan() {
         override fun updateDrawState(tp: android.text.TextPaint) {
@@ -4703,7 +5176,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val topInset = d(4).toFloat()
         val bottomInset = if (::bottomDock.isInitialized && bottomDock.visibility == View.VISIBLE) {
             val progressH = if (::chapterProgressBar.isInitialized && chapterProgressBar.visibility == View.VISIBLE) chapterProgressBar.height else 0
-            val footerH = if (::footerRow.isInitialized) footerRow.height else 0
+            val footerH = if (::footerRow.isInitialized && footerRow.parent === readerCanvas && footerRow.visibility == View.VISIBLE) footerRow.height else 0
             (bottomDock.height - footerH - progressH).coerceAtLeast(0).toFloat()
         } else {
             d(4).toFloat()
@@ -4810,7 +5283,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (prefs.highlightDialogues && prefs.dialogueBackgroundEnabled && blk != null && blk.type == BlockType.PARAGRAPH) {
             val detected = UkrainianDialogueSpanDetector.detectSpokenSpans(blk.text)
             if (detected.isNotEmpty()) {
-                val baseRgb = (if (prefs.dialogueBackgroundColor != 0) prefs.dialogueBackgroundColor else p.accentBlue) and 0x00FFFFFF
+                val rawBg = if (prefs.dialogueBackgroundColor != 0) prefs.dialogueBackgroundColor else p.accentBlue
+                val baseRgb = ReaderCustomPalettePolicy.resolveDialogueHighlightBaseRgb(rawBg, p.isDark)
                 val alpha = if (p.isDark) 0x24 else 0x1D
                 val fill = (alpha shl 24) or baseRgb
                 for (sp in detected) {
@@ -4876,6 +5350,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else if (controller.isPlaying || controller.isPaused) {
             miniPlayerPill.visibility = View.VISIBLE
         }
+        if (::fixedLayoutController.isInitialized) {
+            fixedLayoutController.setChromeVisible(chromeVisible)
+        }
         updateFullscreenStatusOverlay()
         refreshQuickPanelsUi()
     }
@@ -4923,7 +5400,67 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    private fun updateFullscreenStatusOverlay() {
+    private fun isScrollFooterBlobMode(): Boolean =
+        !prefs.readerLayoutModeEnum.isPaginated &&
+            !(::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive)
+
+    private fun applyFooterPresentationMode(p: UiPalette = UiTheme.readerPalette(prefs)) {
+        if (!::footerRow.isInitialized || !::chapterPullAreaView.isInitialized || !::readerCanvas.isInitialized) return
+        val scrollBlob = isScrollFooterBlobMode()
+        val overlayVisible = ::fullscreenStatusTv.isInitialized && fullscreenStatusTv.visibility == View.VISIBLE
+        val counterVisible = prefs.showFooter && !prefs.footerTapHidden
+
+        if (scrollBlob) {
+            if (footerRow.parent !== chapterPullAreaView) {
+                (footerRow.parent as? ViewGroup)?.removeView(footerRow)
+                val lp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                    marginEnd = d(10)
+                    bottomMargin = d(8)
+                }
+                val insertIdx = if (::scrubberPreviewList.isInitialized) {
+                    chapterPullAreaView.indexOfChild(scrubberPreviewList).takeIf { it >= 0 }
+                        ?: chapterPullAreaView.childCount
+                } else {
+                    chapterPullAreaView.childCount
+                }
+                chapterPullAreaView.addView(footerRow, insertIdx, lp)
+            }
+            fullscreenStatusTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            fullscreenStatusTv.setPadding(d(6), d(3), d(6), d(3))
+            footerCounterTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            footerCounterTv.setPadding(d(6), d(3), d(6), d(3))
+            footerRow.setPadding(d(4), d(2), d(4), d(2))
+            if (counterVisible || overlayVisible) {
+                val blobBg = ReaderCustomPalettePolicy.withAlpha(p.canvasBg, if (p.isDark) 0xCC else 0xD8)
+                footerRow.background = UiTheme.rounded(blobBg, d(10).toFloat())
+            } else {
+                footerRow.background = null
+            }
+        } else {
+            if (footerRow.parent !== readerCanvas) {
+                (footerRow.parent as? ViewGroup)?.removeView(footerRow)
+                val progressIdx = if (::chapterProgressBar.isInitialized) {
+                    readerCanvas.indexOfChild(chapterProgressBar).takeIf { it >= 0 }
+                        ?: readerCanvas.childCount
+                } else {
+                    readerCanvas.childCount
+                }
+                readerCanvas.addView(footerRow, progressIdx, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            fullscreenStatusTv.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            fullscreenStatusTv.setPadding(d(18), d(8), d(10), d(10))
+            footerCounterTv.layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            footerCounterTv.setPadding(d(16), d(8), d(18), d(10))
+            footerRow.setPadding(0, 0, 0, 0)
+            footerRow.background = null
+        }
+
+        footerCounterTv.visibility = if (prefs.showFooter) View.VISIBLE else View.GONE
+        footerCounterTv.alpha = if (prefs.footerTapHidden) 0f else 1f
+        footerRow.visibility = if (prefs.showFooter || overlayVisible) View.VISIBLE else View.GONE
+    }
+
+    private fun updateFullscreenStatusOverlay(p: UiPalette = UiTheme.readerPalette(prefs)) {
         if (!::fullscreenStatusTv.isInitialized || !::footerRow.isInitialized) return
         val showOverlay = FullscreenStatusOverlayPolicy.shouldShow(
             fullscreenMode = prefs.fullscreenMode,
@@ -4948,7 +5485,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else {
             fullscreenStatusTv.visibility = View.GONE
         }
-        footerRow.visibility = if (prefs.showFooter || showOverlay) View.VISIBLE else View.GONE
+        applyFooterPresentationMode(p)
     }
 
     private fun cancelDelayedChapterPlayback() {
@@ -5256,9 +5793,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun resolveScrubberChapterTitle(targetChapter: Int): String {
+        if (targetChapter == chapterIndex) return chapterTitle
+        scrubberChapterTitles[targetChapter]?.let { return it }
+        val b = book ?: return chapterTitle
+        val clamped = targetChapter.coerceIn(0, (b.chapterCount - 1).coerceAtLeast(0))
+        val rawTitle = db.getChapterTitle(b.id, clamped)
+        val label = chapterTitleLabel(rawTitle, clamped, b.chapterCount)
+        scrubberChapterTitles[clamped] = label
+        return label
+    }
+
     private fun requestScrubberPreview(page: Int) {
         val drag = scrubberPreview.active ?: return
-        drag.target = bookScrubberTarget(page, totalBookPages, chapterStartPages)
+        val target = bookScrubberTarget(page, totalBookPages, chapterStartPages)
+        drag.target = target
+        if (target != null && ::subtleHeaderTv.isInitialized) {
+            subtleHeaderTv.text = resolveScrubberChapterTitle(target.chapter)
+        }
         scheduleScrubberPreview()
     }
 
@@ -5338,11 +5890,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val origin = scrubberPreview.finish() ?: return null
         readerUiHandler.removeCallbacks(drawScrubberPreview)
         scrubberChapter = null
+        scrubberChapterTitles.clear()
         scrubberPreviewList.visibility = View.GONE
         scrubberPreviewStatus.visibility = View.GONE
         scrubberPreviewAdapter.previewBlocks = emptyList()
         scrubberPreviewAdapter.notifyDataSetChanged()
         if (::bookScrubberView.isInitialized) bookScrubberView.abortDrag()
+        if (restoreViewport && ::subtleHeaderTv.isInitialized) {
+            subtleHeaderTv.text = chapterTitle
+        }
         if (restoreViewport && origin.first == chapterIndex && origin.second in currentBlocks.indices) {
             suppressViewportScroll = true
             blocksListView.setSelectionFromTop(origin.second, scrubberOriginTop)
@@ -5746,10 +6302,233 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         )
     }
 
-    private fun openGlossaryDialog(initialQuery: String = ""): AlertDialog? {
+    private fun loadXRayChapterBlocksTyped(targetSpineIndex: Int): XRayChapterLoadResult {
+        val b = book ?: return XRayChapterLoadResult.Unavailable
+        if (targetSpineIndex == chapterIndex && currentBlocks.isNotEmpty()) {
+            return XRayChapterLoadResult.Loaded(
+                currentBlocks.map { blk ->
+                    com.holos.reader.glossary.XRayBlockText(
+                        spineIndex = targetSpineIndex,
+                        blockIndex = blk.index,
+                        text = blk.text,
+                    )
+                },
+            )
+        }
+        val session = epubSession ?: return XRayChapterLoadResult.Unavailable
+        val spineItem = db.getSpineItem(b.id, targetSpineIndex) ?: return XRayChapterLoadResult.Unavailable
+        return runCatching {
+            session.borrowZip { z ->
+                val parsed = EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
+                if (parsed.missingResource) XRayChapterLoadResult.Unavailable
+                else XRayChapterLoadResult.Loaded(
+                    parsed.blocks.map { blk ->
+                        com.holos.reader.glossary.XRayBlockText(
+                            spineIndex = targetSpineIndex,
+                            blockIndex = blk.index,
+                            text = blk.text,
+                        )
+                    },
+                )
+            } ?: XRayChapterLoadResult.Unavailable
+        }.getOrDefault(XRayChapterLoadResult.Unavailable)
+    }
+
+    private fun loadXRayChapterBlocks(targetSpineIndex: Int): List<com.holos.reader.glossary.XRayBlockText> =
+        when (val res = loadXRayChapterBlocksTyped(targetSpineIndex)) {
+            is XRayChapterLoadResult.Loaded -> res.blocks
+            is XRayChapterLoadResult.Unavailable -> emptyList()
+        }
+
+    private val glossarySelectionActionId = 0x7010
+
+    private fun showGlossarySelection(block: ReaderBlock) {
+        val openingSpine = chapterIndex
+        val palette = UiTheme.readerPalette(prefs)
+        val source = TextView(this).apply {
+            text = block.text
+            textSize = 18f
+            setTextColor(palette.primaryText)
+            setPadding(d(20), d(12), d(20), d(12))
+            setTextIsSelectable(true)
+        }
+        val dialog = UiTheme.dialogBuilder(this, palette)
+            .setTitle(tr("Виділіть слово або фразу", "Select a word or phrase"))
+            .setView(ScrollView(this).apply { addView(source) })
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .create()
+        source.customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
+            override fun onCreateActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean {
+                menu.add(0, glossarySelectionActionId, 0, tr("Глосарій", "Glossary"))
+                    .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
+                if (item.itemId != glossarySelectionActionId) return false
+                val low = minOf(source.selectionStart, source.selectionEnd)
+                val high = maxOf(source.selectionStart, source.selectionEnd)
+                mode.finish()
+                if (low >= 0 && high > low && chapterIndex == openingSpine && currentBlocks.any { it === block }) {
+                    dialog.dismiss()
+                    openGlossaryForSelection(block, low, high)
+                }
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: android.view.ActionMode) = Unit
+        }
+        UiTheme.showThemedDialog(dialog, palette)
+    }
+
+    private fun openGlossaryForSelection(block: ReaderBlock, startOffset: Int, endOffset: Int): AlertDialog? {
         val b = book ?: return null
-        val curBlock = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition.coerceAtLeast(0) else 0
-        val currentLoc = com.holos.reader.glossary.BookLocation(chapterIndex, curBlock)
+        if (currentBlocks.none { it === block }) return null
+        val safeStart = PublicationLocatorResolver.clampToSafeUtf16Boundary(block.text, startOffset)
+        val safeEnd = PublicationLocatorResolver.clampToSafeUtf16Boundary(block.text, endOffset)
+        if (safeEnd <= safeStart) return null
+        val selectedText = block.text.substring(safeStart, safeEnd).trim()
+        if (selectedText.isEmpty()) return null
+        val cutoff = com.holos.reader.glossary.XRayCutoff.exactSelection(chapterIndex, block.index, safeEnd)
+        val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+        val captured = PublicationLocatorResolver.capture(
+            b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, safeStart, safeEnd,
+        )
+        val safeLocatorJson = com.holos.reader.glossary.SafeXRayEngine.sanitizeLocatorJsonAtCutoff(
+            captured.toJson(), cutoff, chapterIndex, block.index,
+        )
+        return openGlossaryDialog(
+            initialQuery = selectedText,
+            explicitCutoff = cutoff,
+            selectionExcerpt = selectedText,
+            selectionLocatorJson = safeLocatorJson,
+        )
+    }
+
+    internal fun openGlossaryForSelectionForTest(blockIndex: Int, startOffset: Int, endOffset: Int): AlertDialog? {
+        val blk = currentBlocks.firstOrNull { it.index == blockIndex } ?: return null
+        return openGlossaryForSelection(blk, startOffset, endOffset)
+    }
+
+    internal fun tryJumpXRayCitationForTest(loc: com.holos.reader.glossary.BookLocation, locJson: String?): Boolean =
+        jumpToXRayCitationStrictly(loc, locJson)
+
+    private fun jumpToXRayCitationStrictly(loc: com.holos.reader.glossary.BookLocation, locJson: String?): Boolean {
+        val b = book ?: return false
+        val spineHrefs = db.getAllSpineHrefs(b.id)
+        val targetBlocks = if (loc.spineIndex in spineHrefs.indices) loadXRayChapterBlocks(loc.spineIndex) else emptyList()
+        val targetPosition = targetBlocks.indexOfFirst { it.blockIndex == loc.blockIndex }
+        val target = targetBlocks.getOrNull(targetPosition)
+        val isValid = target != null && com.holos.reader.glossary.isExactXRayCitation(
+            location = loc,
+            locatorJson = locJson,
+            bookId = b.id,
+            contentSha256 = b.contentSha256,
+            spineHrefs = spineHrefs,
+            blockText = target.text,
+        )
+        if (!isValid) {
+            Toast.makeText(
+                this,
+                tr("Цитата недоступна в цій редакції книги.", "This citation is unavailable in the current edition."),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return false
+        }
+        val parsed = PublicationLocator.fromJson(locJson)
+        if (parsed != null && parsed.endOffset > parsed.startOffset) {
+            activeSearchHit = Triple(loc.spineIndex, targetPosition, parsed.startOffset until parsed.endOffset)
+        }
+        navigateWithHistory(loc.spineIndex, targetBlock = targetPosition, offerReturnChip = true)
+        return true
+    }
+
+    private fun openParagraphGlossary(block: ReaderBlock) {
+        val b = book ?: return
+        val editionKey = com.holos.reader.glossary.GlossaryStore.editionKeyFor(b.id, b.contentSha256)
+        val isUk = !AppStrings.isEnglish(this)
+        val openingSpine = chapterIndex
+        bgExecutor.execute {
+            val candidates = com.holos.reader.glossary.XRayTextScanner.extractParagraphCandidatesPerOffset(
+                block = com.holos.reader.glossary.XRayBlockText(openingSpine, block.index, block.text),
+                entries = db.listGlossaryEntries(b.id, editionKey),
+                factsByEntryId = db.listGlossaryFacts(b.id, editionKey),
+                aliasEvidenceByEntryId = db.listGlossaryAliasEvidence(b.id, editionKey),
+                metadataEvidenceByEntryId = db.listGlossaryMetadataEvidence(b.id, editionKey),
+                mentions = emptyList(),
+                isUkrainian = isUk,
+            )
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && book?.id == b.id &&
+                    chapterIndex == openingSpine && currentBlocks.any { it === block }
+                ) showParagraphGlossaryCandidates(block, candidates)
+            }
+        }
+    }
+
+    private fun showParagraphGlossaryCandidates(
+        block: ReaderBlock,
+        candidates: List<com.holos.reader.glossary.ParagraphTermCandidate>,
+    ) {
+        if (candidates.isEmpty()) {
+            openGlossaryDialog(
+                initialQuery = "",
+                explicitCutoff = com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, block.index),
+            )
+            return
+        }
+        val menuItems = candidates.map { cand ->
+            IconMenuItem(
+                iconRes = R.drawable.ic_book,
+                title = cand.surfaceText,
+                subtitle = cand.subtitle.ifBlank { tr("Пошук згадок до цього місця", "Find occurrences up to here") },
+            ) {
+                openGlossaryForSelection(block, cand.startOffset, cand.endOffset)
+            }
+        } + IconMenuItem(
+            iconRes = R.drawable.ic_search,
+            title = tr("Відкрити весь глосарій розділу", "Browse chapter glossary"),
+            subtitle = tr("До попереднього абзацу без спойлерів", "Spoiler-free through previous paragraph"),
+        ) {
+            openGlossaryDialog(
+                initialQuery = "",
+                explicitCutoff = com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, block.index),
+            )
+        }
+        UiTheme.showIconMenuDialog(
+            activity = this,
+            p = UiTheme.readerPalette(prefs),
+            title = tr("Імена й терміни в абзаці", "Names & terms in this paragraph"),
+            items = menuItems,
+            cancelLabel = tr("Скасувати", "Cancel"),
+        )
+    }
+
+    private fun openGlossaryDialog(
+        initialQuery: String = "",
+        explicitCutoff: com.holos.reader.glossary.XRayCutoff? = null,
+        selectionExcerpt: String = "",
+        selectionLocatorJson: String? = null,
+    ): AlertDialog? {
+        val b = book ?: return null
+        val cutoff = explicitCutoff ?: run {
+            if (!contentCommitted || chapterLoadPending || currentBlocks.isEmpty()) {
+                com.holos.reader.glossary.XRayCutoff.UNRESOLVED
+            } else if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                val pagedAnchor = paginatedController.currentAnchorBlockIndex()
+                currentBlocks.getOrNull(pagedAnchor)?.let {
+                    com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, it.index)
+                } ?: com.holos.reader.glossary.XRayCutoff.UNRESOLVED
+            } else {
+                val adapterPos = if (::blocksListView.isInitialized) blocksListView.firstVisiblePosition.coerceAtLeast(0) else 0
+                val realBlockIdx = currentBlocks.getOrNull(adapterPos)?.index ?: currentBlocks.first().index
+                com.holos.reader.glossary.XRayCutoff.blockStart(chapterIndex, realBlockIdx)
+            }
+        }
+        val currentLoc = cutoff.toBookLocation()
+        val spineHrefs = db.getAllSpineHrefs(b.id)
         return GlossaryDialog.showList(
             activity = this,
             db = db,
@@ -5758,9 +6537,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             currentLocation = currentLoc,
             initialQuery = initialQuery,
             onJumpToLocation = { loc, locJson ->
-                navigateWithLocator(locJson, loc.spineIndex, loc.blockIndex, "")
+                jumpToXRayCitationStrictly(loc, locJson)
             },
             onDismissed = { restoreReaderFocusAfterModal() },
+            cutoff = cutoff,
+            loadChapterBlocks = { si -> loadXRayChapterBlocks(si) },
+            loadChapterBlocksTyped = { si -> loadXRayChapterBlocksTyped(si) },
+            spineHrefs = spineHrefs,
+            selectionExcerpt = selectionExcerpt,
+            selectionLocatorJson = selectionLocatorJson,
         )
     }
 

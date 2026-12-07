@@ -1,7 +1,10 @@
 package com.holos.reader.epub
 
+import com.holos.reader.g2p.UkrainianTextNormalizer
+import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.NarrationPlan
+import com.holos.reader.tts.RemoteLiveBlockRunner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -323,6 +326,322 @@ class XhtmlTypographyAndRtlTest {
         } finally {
             epub.delete()
         }
+    }
+
+    @Test
+    fun issue185_idpfAndAdobeFontObfuscationRoundTripAndCorruptFallback() {
+        val encXml = """
+            <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+                        xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+              <!-- comment ignored -->
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+                <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/BookRegular.ttf"/></enc:CipherData>
+              </enc:EncryptedData>
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>
+                <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/BookDisplay.otf"/></enc:CipherData>
+              </enc:EncryptedData>
+            </encryption>
+        """.trimIndent()
+
+        val map = EpubFontObfuscation.parseObfuscatedFontMap(encXml)
+        assertEquals(EpubFontObfuscation.Algorithm.IDPF, map["oebps/fonts/bookregular.ttf"])
+        assertEquals(EpubFontObfuscation.Algorithm.ADOBE, map["oebps/fonts/bookdisplay.otf"])
+
+        // Synthetic TrueType (0x00010000) payload > 1040 bytes
+        val ttfPayload = ByteArray(1200) { i -> ((i * 31) and 0xFF).toByte() }
+        ttfPayload[0] = 0x00; ttfPayload[1] = 0x01; ttfPayload[2] = 0x00; ttfPayload[3] = 0x00
+        assertTrue(EpubFontObfuscation.isValidSfntHeader(ttfPayload))
+
+        val idpfUid = "  urn:uuid: 550e8400-e29b-41d4-a716-446655440000 \n"
+        val idpfObf = EpubFontObfuscation.transformFontBytes(ttfPayload, EpubFontObfuscation.Algorithm.IDPF, idpfUid)!!
+        assertFalse("IDPF obfuscated header must differ from raw SFNT", EpubFontObfuscation.isValidSfntHeader(idpfObf))
+        // Bytes past 1040 must remain untouched
+        assertEquals(ttfPayload[1040], idpfObf[1040])
+        assertEquals(ttfPayload[1199], idpfObf[1199])
+        val idpfRestored = EpubFontObfuscation.transformFontBytes(
+            idpfObf,
+            EpubFontObfuscation.Algorithm.IDPF,
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        )!!
+        assertTrue("IDPF deobfuscated bytes must match original verbatim", ttfPayload.contentEquals(idpfRestored))
+
+        // Synthetic OpenType ('OTTO') payload > 1024 bytes for Adobe algorithm
+        val otfPayload = ByteArray(1100) { i -> ((i * 17) and 0xFF).toByte() }
+        otfPayload[0] = 'O'.code.toByte(); otfPayload[1] = 'T'.code.toByte()
+        otfPayload[2] = 'T'.code.toByte(); otfPayload[3] = 'O'.code.toByte()
+        assertTrue(EpubFontObfuscation.isValidSfntHeader(otfPayload))
+
+        val adobeUid = "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
+        val adobeObf = EpubFontObfuscation.transformFontBytes(otfPayload, EpubFontObfuscation.Algorithm.ADOBE, adobeUid)!!
+        assertFalse(EpubFontObfuscation.isValidSfntHeader(adobeObf))
+        assertEquals(otfPayload[1024], adobeObf[1024])
+        val adobeRestored = EpubFontObfuscation.transformFontBytes(adobeObf, EpubFontObfuscation.Algorithm.ADOBE, adobeUid)!!
+        assertTrue("Adobe deobfuscated bytes must match original verbatim", otfPayload.contentEquals(adobeRestored))
+
+        // Corrupt / wrong key must fail SFNT header check so reader falls back safely
+        val wrongKey = EpubFontObfuscation.transformFontBytes(idpfObf, EpubFontObfuscation.Algorithm.IDPF, "urn:uuid:wrong")!!
+        assertFalse(EpubFontObfuscation.isValidSfntHeader(wrongKey))
+    }
+
+    @Test
+    fun issue185_nestedThreeLevelCssSelectorsRelativeFontSizeAndTypographyNotice() {
+        val css = """
+            section.poetry div.stanza p { font-size: 0.9em; margin-left: 2em; font-style: italic; }
+            .oversized { font-size: 3.5em; }
+            .grid-box { display: grid; }
+        """.trimIndent()
+        val xhtml = """
+            <html xml:lang="uk">
+            <head><link rel="stylesheet" href="styles.css"/></head>
+            <body>
+              <section class="poetry">
+                <div class="stanza">
+                  <p>Вкладений віршовий рядок.</p>
+                </div>
+              </section>
+              <p class="oversized">Завеликий текст має обмежуватись.</p>
+            </body></html>
+        """.trimIndent()
+
+        val ch = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml, externalCss = listOf(css))
+        val verse = ch.blocks.first { it.text.contains("Вкладений віршовий") }
+        assertEquals(0.9f, verse.typography.fontSizeEm!!, 0.01f)
+        assertEquals(2.0f, verse.typography.marginStartEm!!, 0.01f)
+        assertTrue(verse.typography.isItalic)
+
+        val clamped = ch.blocks.first { it.text.contains("Завеликий текст") }
+        assertEquals(1.4f, clamped.typography.fontSizeEm!!, 0.01f)
+
+        // Typography notice surfaces vertical fallback, complex CSS, and font fallback truthfully
+        val noticeFull = ReaderTypographyNotice.build(
+            writingMode = WritingModeHint.VERTICAL_RL,
+            diagnostics = ch.cssDiagnostics.copy(hasVerticalWritingMode = true),
+            embeddedFontFallbackUsed = true,
+            respectPublisherStyles = true,
+            en = true,
+        )
+        assertNotNull(noticeFull)
+        assertTrue(noticeFull!!.hasVerticalFallback)
+        assertTrue(noticeFull.hasComplexCssFallback)
+        assertTrue(noticeFull.hasFontFallback)
+        assertTrue(noticeFull.summary.contains("vertical-rl"))
+        assertTrue(noticeFull.summary.contains("display: grid"))
+        assertTrue(noticeFull.summary.contains("Embedded font unavailable"))
+
+        // When user overrides publisher styles, complex CSS/font notices clear while vertical fallback still explains layout
+        val noticeOverride = ReaderTypographyNotice.build(
+            writingMode = WritingModeHint.HORIZONTAL_TB,
+            diagnostics = ch.cssDiagnostics,
+            embeddedFontFallbackUsed = true,
+            respectPublisherStyles = false,
+            en = true,
+        )
+        assertEquals(null, noticeOverride)
+    }
+
+    @Test
+    fun issue200_hebrewArabicUkrainianMixedBidiParagraphLangSwitchAndCjkPunctuation() {
+        val xhtml = """
+            <html xml:lang="uk" dir="ltr"><body>
+              <p id="p-uk" lang="uk" dir="ltr">Український абзац із переходом мови.</p>
+              <p id="p-he" lang="he" dir="rtl">שלום 2026: <span lang="uk" dir="ltr">Київ 42</span> וגם <span lang="en" dir="ltr">API v3.5</span> בעברית.</p>
+              <p id="p-ar" lang="ar" dir="rtl">العدد 2026 مع <span lang="he" dir="rtl">עברית</span> و <span lang="en" dir="ltr">LTR</span>.</p>
+              <p id="p-ja" lang="ja" dir="ltr">「<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>」から『<ruby>京都<rp>(</rp><rt>きょうと</rt><rp>)</rp></ruby>』へ、静かに。</p>
+            </body></html>
+        """.trimIndent()
+
+        val ch = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml)
+        val pUk = ch.blocks[ch.anchorToBlock["p-uk"]!!]
+        val pHe = ch.blocks[ch.anchorToBlock["p-he"]!!]
+        val pAr = ch.blocks[ch.anchorToBlock["p-ar"]!!]
+        val pJa = ch.blocks[ch.anchorToBlock["p-ja"]!!]
+
+        assertEquals("uk", pUk.lang)
+        assertEquals(TextDirectionHint.LTR, pUk.dir)
+
+        assertEquals("he", pHe.lang)
+        assertEquals(TextDirectionHint.RTL, pHe.dir)
+        val heUkSpan = pHe.langSpans.first { it.lang == "uk" }
+        val heEnSpan = pHe.langSpans.first { it.lang == "en" }
+        assertEquals("Київ 42", pHe.text.substring(heUkSpan.start, heUkSpan.end))
+        assertEquals("API v3.5", pHe.text.substring(heEnSpan.start, heEnSpan.end))
+
+        assertEquals("ar", pAr.lang)
+        assertEquals(TextDirectionHint.RTL, pAr.dir)
+        assertTrue(pAr.langSpans.any { it.lang == "he" && pAr.text.substring(it.start, it.end) == "עברית" })
+
+        // CJK corner brackets, ideographic comma/full stop preserved verbatim around ruby spans
+        assertEquals("ja", pJa.lang)
+        assertEquals("「東京」から『京都』へ、静かに。", pJa.text)
+        assertEquals(2, pJa.rubySpans.size)
+        assertEquals("東京", pJa.text.substring(pJa.rubySpans[0].start, pJa.rubySpans[0].end))
+        assertEquals("京都", pJa.text.substring(pJa.rubySpans[1].start, pJa.rubySpans[1].end))
+
+        // Narration order matches visual paragraph order strictly
+        assertEquals(listOf(pUk.index, pHe.index, pAr.index, pJa.index), NarrationPlan.spokenBlockIds(ch.blocks))
+    }
+
+    @Test
+    fun issue181_tableGridSlotsColumnWidthsCellImagesAndTtsPauseClarity() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <table>
+                <caption>Порівняльна таблиця</caption>
+                <thead>
+                  <tr><th>Місто</th><th>Схема</th><th colspan="2">Показники 2026–2027</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" rowspan="2">Київ</th>
+                    <td><img src="img/mid.png" alt="Схема у середній клітинці"/></td>
+                    <td>120</td>
+                    <td>145</td>
+                  </tr>
+                  <tr>
+                    <td>Опис без фото</td>
+                    <td>130</td>
+                    <td>155</td>
+                  </tr>
+                </tbody>
+              </table>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml, chapterDir = "OEBPS")
+        val tableRows = chapter.blocks.filter { it.type == BlockType.TABLE_ROW }
+        assertEquals("Middle-cell image preserves #55 document order (before/img/after) + header + row 2", 4, tableRows.size)
+
+        val r0 = tableRows[0]
+        val r1 = tableRows[1]
+        val r1After = tableRows[2]
+        val r2 = tableRows[3]
+
+        // Row 1 fragment retains the middle cell illustration metadata; continuation holds cols 2..3 after IMAGE (#55)
+        assertEquals(2, r1.tableCells.size)
+        assertEquals(2, r1After.tableCells.size)
+        assertEquals(2, r1After.tableCells[0].colIndex)
+        val imgCell = r1.tableCells[1]
+        assertEquals(1, imgCell.colIndex)
+        assertTrue(imgCell.hasImage)
+        assertEquals("OEBPS/img/mid.png", imgCell.imageEntryPath)
+        assertEquals("Схема у середній клітинці", imgCell.imageAlt)
+        assertFalse(imgCell.isDecorativeImage)
+
+        val r1Semantics = ReaderAccessibilitySemantics.textBlockSemantics(r1, en = true)
+        assertTrue(r1Semantics.tableRowInfo!!.hasImageInRow)
+
+        // Cell image is also emitted as BlockType.IMAGE right after row 1 and before row 2
+        val imgIdx = chapter.blocks.indexOfFirst { it.type == BlockType.IMAGE }
+        assertTrue(imgIdx > r1.index && imgIdx < r2.index)
+
+        // Row 2 slots insert a RowSpanSpacer at col 0 for Kyiv's rowspan=2
+        val r2Slots = ReaderAccessibilitySemantics.buildTableGridSlots(r2)
+        assertEquals(4, r2Slots.size)
+        assertTrue(r2Slots[0] is ReaderAccessibilitySemantics.TableGridSlot.RowSpanSpacer)
+        val spacer = r2Slots[0] as ReaderAccessibilitySemantics.TableGridSlot.RowSpanSpacer
+        assertEquals(0, spacer.colIndex)
+        assertEquals(1, spacer.colSpan)
+        assertEquals("Опис без фото", (r2Slots[1] as ReaderAccessibilitySemantics.TableGridSlot.Cell).cell.text)
+
+        // Column widths scale cleanly for 200% font scale (2D scroll prevents clipping)
+        val w1x = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(chapter.blocks, r0.index, fontSizeSp = 18f, fontScale = 1.0f)
+        val w2x = ReaderAccessibilitySemantics.computeTableColumnWidthsDp(chapter.blocks, r0.index, fontSizeSp = 18f, fontScale = 2.0f)
+        assertEquals(4, w1x.size)
+        assertEquals(4, w2x.size)
+        assertTrue("200% font scale total grid width must exceed 1.0x width", w2x.sum() > w1x.sum())
+        assertTrue("Image column must reserve >= 96dp", w1x[1] >= 96)
+
+        // Per-cell TalkBack description exposes header/row/col/span and image alt
+        val cellDescEn = ReaderAccessibilitySemantics.tableCellContentDescription(imgCell, rowCount = 3, columnCount = 4, en = true)
+        assertTrue(cellDescEn.contains("Row 2 of 3, column 2 of 4"))
+        assertTrue(cellDescEn.contains("Illustration: Схема у середній клітинці"))
+        val headerCellDescUk = ReaderAccessibilitySemantics.tableCellContentDescription(r0.tableCells[2], rowCount = 3, columnCount = 4, en = false)
+        assertTrue(headerCellDescUk.contains("Заголовок"))
+        assertTrue(headerCellDescUk.contains("об'єднує 2 стовпці"))
+
+        // TTS normalization replaces table pipe delimiters with prosodic pauses
+        val spokenHeader = UkrainianTextNormalizer.normalize(r0.text)
+        assertFalse("Raw pipe delimiter must not leak into TTS text: '$spokenHeader'", spokenHeader.contains('|'))
+        assertTrue("TTS text should pause cleanly between cells: '$spokenHeader'", spokenHeader.contains(";"))
+    }
+
+    @Test
+    fun issue181_calloutsAndSidebarAsidesStayInReadingOrderWhileFootnotesStayExcluded() {
+        val xhtml = """
+            <html xml:lang="uk"><body>
+              <h1>Структурований розділ</h1>
+              <p>Основний абзац із приміткою<a epub:type="noteref" href="#fn1">[1]</a>.</p>
+              <aside epub:type="sidebar"><p>Врізка для уважного читача.</p></aside>
+              <div class="callout warning"><p>Увага: перевірте налаштування.</p></div>
+              <pre><code>val x = 42</code></pre>
+              <aside id="fn1" epub:type="footnote"><p>Примітка, що не має дублюватися.</p></aside>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = EpubStreamingParser.parseHtmlToRichBlocksWithAnchors(xhtml)
+        val sidebar = chapter.blocks.first { it.text.contains("Врізка для уважного") }
+        val callout = chapter.blocks.first { it.text.contains("Увага: перевірте") }
+        val code = chapter.blocks.first { it.text.contains("val x = 42") }
+        val footnote = chapter.blocks.first { it.text.contains("Примітка, що не має") }
+
+        assertEquals(BlockType.BLOCKQUOTE, sidebar.type)
+        assertEquals(BlockType.BLOCKQUOTE, callout.type)
+        assertTrue(code.typography.isMonospace)
+        assertEquals(WhiteSpaceHint.PRE, code.typography.whiteSpace)
+        assertEquals(BlockType.FOOTNOTE, footnote.type)
+
+        val spokenIds = NarrationPlan.spokenBlockIds(chapter.blocks)
+        assertTrue(sidebar.index in spokenIds)
+        assertTrue(callout.index in spokenIds)
+        assertTrue(code.index in spokenIds)
+        assertFalse(footnote.index in spokenIds)
+
+        // Live runner also skips inline footnotes during continuous reading in mixed chapters
+        val liveSpoken = ArrayList<Int>()
+        RemoteLiveBlockRunner.run(
+            generation = 1L,
+            isCurrent = { true },
+            consentStillCurrent = { true },
+            cancel = ReaderRequestCancellation(),
+            blocks = chapter.blocks,
+            startIdx = 0,
+            sampleRate = 24000,
+            abLoopBounds = { -1 to -1 },
+            streamBlock = { idx, _, feed, _ ->
+                liveSpoken.add(idx)
+                feed(FloatArray(16))
+                true
+            },
+            onAudio = { _, _ -> },
+            onBlockComplete = { _, _, _ -> },
+            onChapterEnd = {},
+        )
+        assertEquals(spokenIds, liveSpoken)
+        assertFalse(footnote.index in liveSpoken)
+
+        // Starting directly on the footnote block explicitly speaks that footnote
+        val explicitFnSpoken = ArrayList<Int>()
+        RemoteLiveBlockRunner.run(
+            generation = 1L,
+            isCurrent = { true },
+            consentStillCurrent = { true },
+            cancel = ReaderRequestCancellation(),
+            blocks = chapter.blocks,
+            startIdx = footnote.index,
+            sampleRate = 24000,
+            abLoopBounds = { -1 to -1 },
+            streamBlock = { idx, _, feed, _ ->
+                explicitFnSpoken.add(idx)
+                feed(FloatArray(16))
+                true
+            },
+            onAudio = { _, _ -> },
+            onBlockComplete = { _, _, _ -> },
+            onChapterEnd = {},
+        )
+        assertEquals(listOf(footnote.index), explicitFnSpoken)
     }
 
     private fun buildCustomEpub(

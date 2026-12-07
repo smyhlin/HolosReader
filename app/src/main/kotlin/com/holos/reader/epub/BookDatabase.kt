@@ -241,6 +241,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // Purely additive opt-in cross-device sync tables (#195)
             SyncLocalStore.createTables(db)
         }
+        if (oldVersion < 16) {
+            // Purely additive spoilerless X-Ray evidence & derived mention cache tables
+            com.holos.reader.glossary.GlossaryStore.createTables(db)
+        }
     }
 
     internal fun booksDirectory(): File = booksDir
@@ -1668,6 +1672,64 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun listGlossaryFacts(bookId: String, editionKey: String): Map<Long, List<com.holos.reader.glossary.GlossaryFact>> =
         com.holos.reader.glossary.GlossaryStore.listFactsForEdition(readableDatabase, bookId, editionKey)
 
+    fun addGlossaryEntryAtomic(
+        entry: com.holos.reader.glossary.GlossaryEntry,
+        initialFact: com.holos.reader.glossary.GlossaryFact? = null,
+        aliasEvidences: List<com.holos.reader.glossary.GlossaryAliasEvidence> = emptyList(),
+        metadataEvidences: List<com.holos.reader.glossary.GlossaryMetadataEvidence> = emptyList(),
+    ): Long = com.holos.reader.glossary.GlossaryStore.insertEntryAtomic(
+        writableDatabase, entry, initialFact, aliasEvidences, metadataEvidences,
+    )
+
+    fun linkGlossaryAliasEvidence(evidence: com.holos.reader.glossary.GlossaryAliasEvidence): Long =
+        com.holos.reader.glossary.GlossaryStore.linkAliasEvidence(writableDatabase, evidence)
+
+    fun deleteGlossaryAliasEvidence(evidenceId: Long): Int =
+        com.holos.reader.glossary.GlossaryStore.deleteAliasEvidence(writableDatabase, evidenceId)
+
+    fun listGlossaryAliasEvidence(
+        bookId: String,
+        editionKey: String,
+    ): Map<Long, List<com.holos.reader.glossary.GlossaryAliasEvidence>> =
+        com.holos.reader.glossary.GlossaryStore.listAliasEvidenceForEdition(readableDatabase, bookId, editionKey)
+
+    fun addGlossaryMetadataEvidence(evidence: com.holos.reader.glossary.GlossaryMetadataEvidence): Long =
+        com.holos.reader.glossary.GlossaryStore.insertMetadataEvidence(writableDatabase, evidence)
+
+    fun listGlossaryMetadataEvidence(
+        bookId: String,
+        editionKey: String,
+    ): Map<Long, List<com.holos.reader.glossary.GlossaryMetadataEvidence>> =
+        com.holos.reader.glossary.GlossaryStore.listMetadataEvidenceForEdition(readableDatabase, bookId, editionKey)
+
+    fun isXRayChapterIndexed(bookId: String, editionKey: String, parserVersion: Int, spineIndex: Int): Boolean =
+        com.holos.reader.glossary.GlossaryStore.isChapterIndexed(readableDatabase, bookId, editionKey, parserVersion, spineIndex)
+
+    fun indexXRayChapter(
+        bookId: String,
+        editionKey: String,
+        parserVersion: Int,
+        spineIndex: Int,
+        blocks: List<com.holos.reader.glossary.XRayBlockText>,
+        spineHref: String = "",
+        hrefOccurrence: Int = 0,
+        contentSha256: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean = com.holos.reader.glossary.GlossaryStore.indexChapterMentions(
+        writableDatabase, bookId, editionKey, parserVersion, spineIndex, blocks, spineHref, hrefOccurrence, contentSha256, isCancelled,
+    )
+
+    fun listXRayMentionsUpToSpine(
+        bookId: String,
+        editionKey: String,
+        parserVersion: Int,
+        maxSpineIndex: Int,
+    ): List<com.holos.reader.glossary.XRayMention> =
+        com.holos.reader.glossary.GlossaryStore.listMentionsUpToSpine(readableDatabase, bookId, editionKey, parserVersion, maxSpineIndex)
+
+    fun invalidateXRayCache(bookId: String, editionKey: String? = null) =
+        com.holos.reader.glossary.GlossaryStore.invalidateDerivedIndex(writableDatabase, bookId, editionKey)
+
     // --- Collections, Series, User Metadata & Saved Views (#191) ---
 
     fun createCollection(name: String): LibraryCollection =
@@ -1750,7 +1812,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 15
+        private const val DB_VERSION = 16
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

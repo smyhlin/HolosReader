@@ -69,11 +69,33 @@ object VocabularyStore {
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vocab_lemma ON vocabulary_entries(book_id, lemma)")
     }
 
+    /**
+     * Stable sense identity within a book and language pair (#395).
+     * Distinguishes stressed homographs (e.g. за́мок vs замо́к) and distinct definitions under the same stress,
+     * while matching re-saves of the same sense or manual entry so review history is preserved.
+     */
+    fun senseKey(entry: VocabularyEntry): String =
+        "${entry.bookId}\u0000${entry.lemma}\u0000${entry.sourceLang}\u0000${entry.targetLang}" +
+            "\u0000${entry.stressedForm}\u0000${entry.definition}\u0000${entry.translation}"
+
     fun saveOrUpdate(db: SQLiteDatabase, entry: VocabularyEntry): Long {
         val now = System.currentTimeMillis()
         val existingId = db.rawQuery(
-            "SELECT id FROM vocabulary_entries WHERE book_id = ? AND lemma = ? AND source_lang = ? AND target_lang = ? LIMIT 1",
-            arrayOf(entry.bookId, entry.lemma, entry.sourceLang, entry.targetLang),
+            """
+            SELECT id FROM vocabulary_entries
+            WHERE book_id = ? AND lemma = ? AND source_lang = ? AND target_lang = ?
+              AND stressed_form = ? AND definition = ? AND translation = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(
+                entry.bookId,
+                entry.lemma,
+                entry.sourceLang,
+                entry.targetLang,
+                entry.stressedForm,
+                entry.definition,
+                entry.translation,
+            ),
         ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
 
         val cv = ContentValues().apply {

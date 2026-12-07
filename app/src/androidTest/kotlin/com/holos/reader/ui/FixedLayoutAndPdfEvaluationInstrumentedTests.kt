@@ -171,8 +171,16 @@ object FixedLayoutAndPdfEvaluationInstrumentedTests {
                 ok
             }
 
-            // 3. Step to spine 2 (positioned XHTML fixed page) -> verify known coordinates, zoom/pan, spread, rotation
-            onMain(instrumentation) { activity1!!.fixedLayoutController.stepSpread(+1) }
+            // Verify visible hit/focus target & accessible Next action on SVG fixed page 1 before stepping to spine 2
+            onMain(instrumentation) {
+                val fxl = activity1!!.fixedLayoutController
+                check(fxl.nextPageButton.isShown && fxl.nextPageButton.isFocusable) {
+                    "Expected visible focusable Next button on fixed SVG page 1"
+                }
+                check(fxl.pageView.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)) {
+                    "Expected accessible ACTION_SCROLL_FORWARD to advance from SVG page 1 to XHTML page 2"
+                }
+            }
             waitUntil(8_000L, { "waiting for positioned XHTML fixed page 2" }) {
                 var ok = false
                 onMain(instrumentation) {

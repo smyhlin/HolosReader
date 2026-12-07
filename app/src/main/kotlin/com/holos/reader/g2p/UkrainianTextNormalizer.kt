@@ -181,7 +181,7 @@ object UkrainianTextNormalizer {
     private val RE_RANGE = Regex("(?<!\\d)(\\d+)\\s*[–—-]\\s*(\\d+)(?!\\d)")
     private val RE_HASH_NUM = Regex("#(\\d+)")
     private val RE_INT = Regex("\\d+")
-    private val RE_LATIN_WORD = Regex("[A-Za-z]+")
+    private val RE_LATIN_WORD = Regex("[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+")
     private val RE_ALL_DASHES = Regex("[\\u1806\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015\\u207B\\u208B\\u2212\\u2E3A\\u2E3B]")
 
     private data class CountedUnit(
@@ -410,6 +410,20 @@ object UkrainianTextNormalizer {
 
         // 2. NFKC normalization (matches spaces/patriotyk/HolosTTS/app.py), preserving combining acute
         text = Normalizer.normalize(text, Normalizer.Form.NFKC)
+        // R358: Convert Unicode decimal digits (e.g. Arabic-Indic ١٢, Eastern Arabic-Indic ۱۲) to ASCII digits
+        // so all numeric, decimal, date, and unit rules apply identically before prepared-text validation.
+        if (text.any { ch -> ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt() }) {
+            val sb = StringBuilder(text.length)
+            for (ch in text) {
+                if (ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt()) {
+                    val d = Character.digit(ch, 10)
+                    sb.append(if (d in 0..9) ('0'.code + d).toChar() else ch)
+                } else {
+                    sb.append(ch)
+                }
+            }
+            text = sb.toString()
+        }
         text = text.replace("...", "…")
 
         // Resolve separators before amounts, units, and plain numbers take different paths.
@@ -569,6 +583,7 @@ object UkrainianTextNormalizer {
 
         // 15. Upstream patriotyk Space prosody rules: unify dashes & convert ` - ` to `: `
         text = RE_ALL_DASHES.replace(text, "-")
+        text = Regex("""\s*\|\s*""").replace(text, "; ")
         text = RE_SPACES.replace(text, " ").trim()
         text = text.replace(" - ", ": ")
         text = Regex("\\s+([,.;:!?…])").replace(text, "$1").replace(",.", ".").replace(";.", ".").trim()
@@ -707,7 +722,31 @@ object UkrainianTextNormalizer {
         Quantity.MANY -> many
     }
 
-    private fun transliterateLatin(word: String): String {
+    private fun foldLatinDiacritics(word: String): String {
+        val special = buildString(word.length + 4) {
+            for (ch in word) {
+                when (ch) {
+                    'Ł', 'ł' -> append('l')
+                    'Đ', 'đ', 'Ð', 'ð' -> append('d')
+                    'Ø', 'ø' -> append('o')
+                    'ß' -> append("ss")
+                    'Æ', 'æ' -> append("ae")
+                    'Œ', 'œ' -> append("oe")
+                    'Þ', 'þ' -> append("th")
+                    else -> append(ch)
+                }
+            }
+        }
+        val nfd = Normalizer.normalize(special, Normalizer.Form.NFD)
+        return buildString(nfd.length) {
+            for (ch in nfd) {
+                if (Character.getType(ch) != Character.NON_SPACING_MARK.toInt()) append(ch)
+            }
+        }
+    }
+
+    private fun transliterateLatin(rawWord: String): String {
+        val word = foldLatinDiacritics(rawWord)
         val lower = word.lowercase()
         val sb = StringBuilder(lower.length * 2)
         var i = 0

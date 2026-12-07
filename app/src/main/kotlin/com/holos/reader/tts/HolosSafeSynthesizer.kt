@@ -6,7 +6,6 @@ import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.epub.InlineLanguageSpan
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.tts.FlashSrOnnx
-import com.holos.tts.SupertonicOnnx
 import com.holos.tts.UkrainianEmotion
 import com.holos.tts.UkrainianEmotionOnnx
 import java.io.File
@@ -158,7 +157,7 @@ object HolosSafeSynthesizer {
                 onChunk = onChunk,
             )
             is HolosTtsEngine.Supertonic -> synthesizeSupertonic(
-                engine = engine.onnx,
+                engine = engine.runtime,
                 rawParagraph = rawParagraph,
                 voice = voice,
                 speed = effectiveSpeed,
@@ -175,7 +174,7 @@ object HolosSafeSynthesizer {
     }
 
     private fun synthesizeSupertonic(
-        engine: SupertonicOnnx,
+        engine: SupertonicSpeechRuntime,
         rawParagraph: String,
         voice: String?,
         speed: Float,

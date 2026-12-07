@@ -3,7 +3,10 @@ package com.holos.reader.tts
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UkrainianTextNormalizer
 import com.holos.reader.util.BoundedJson
+import java.io.EOFException
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.math.BigDecimal
 
 /**
@@ -60,13 +63,24 @@ data class TimingCapability(
     val coordinateSpace: String = COORDINATE_SPACE_PRESENTATION_FRAMES,
     val textUnits: String = TEXT_UNITS_UTF16_ORIGINAL,
     val sidecar: String? = null,
+    val wireFormat: String? = null,
 ) {
+    val supportsLiveFramedTiming: Boolean
+        get() = version >= CURRENT_VERSION &&
+            wireFormat == LIVE_WIRE_FORMAT_FRAMED_V1 &&
+            granularity != TimingGranularity.BLOCK
+
     companion object {
         const val CURRENT_VERSION = 1
         const val COORDINATE_SPACE_PRESENTATION_FRAMES = "decoded_presentation_frames"
         const val TEXT_UNITS_UTF16_ORIGINAL = "utf16_original"
         const val TEXT_UNITS_UTF16_PREPARED = "utf16_prepared"
         const val DEFAULT_SIDECAR_NAME = "chapter.wav.timing.v1.json"
+        const val LIVE_WIRE_FORMAT_FRAMED_V1 = "framed-v1"
+        const val LIVE_TIMED_MEDIA_TYPE = "application/vnd.holos.timed-audio.v1"
+        const val LIVE_FRAME_AUDIO = 0x01
+        const val LIVE_FRAME_TIMING_SPAN = 0x02
+        const val LIVE_FRAME_TIMING_END = 0x03
 
         val BLOCK_LEGACY = TimingCapability(
             version = 0,
@@ -85,13 +99,188 @@ data class TimingCapability(
             val units = (raw["textUnits"] as? String)?.takeIf { it.isNotBlank() }
                 ?: TEXT_UNITS_UTF16_ORIGINAL
             val sidecar = (raw["sidecar"] as? String)?.takeIf { it.isNotBlank() }
+            val wireFormat = (raw["wireFormat"] as? String)?.takeIf { it.isNotBlank() }
             return TimingCapability(
                 version = version,
                 granularity = granularity,
                 coordinateSpace = coord,
                 textUnits = units,
                 sidecar = sidecar,
+                wireFormat = wireFormat,
             )
+        }
+    }
+}
+
+data class LiveTimingSpanEvent(
+    val version: Int,
+    val granularity: TimingGranularity,
+    val textUnits: String,
+    val sampleRate: Int,
+    val utf16Start: Int,
+    val utf16End: Int,
+    val startFrame: Long,
+    val endFrame: Long,
+)
+
+data class LiveTimingEndEvent(
+    val version: Int,
+    val granularity: TimingGranularity,
+    val textUnits: String,
+    val sampleRate: Int,
+    val speechFrames: Long,
+    val breakFrames: Long,
+    val totalFrames: Long,
+    val spanCount: Int,
+    val preSkip48k: Int? = null,
+    val opusOutputSampleRate: Int? = null,
+)
+
+object LiveTimingFrameParser {
+    private fun Map<*, *>.exactInt(key: String): Int? =
+        runCatching { (this[key] as? BigDecimal)?.intValueExact() }.getOrNull()
+
+    private fun Map<*, *>.exactLong(key: String): Long? =
+        runCatching { (this[key] as? BigDecimal)?.longValueExact() }.getOrNull()
+
+    fun parseSpan(json: String): LiveTimingSpanEvent? {
+        val root = runCatching { BoundedJson(json).read() }.getOrNull() ?: return null
+        val version = root.exactInt("version") ?: return null
+        val gran = TimingGranularity.fromWire(root["granularity"] as? String) ?: return null
+        val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val sampleRate = root.exactInt("sampleRate") ?: return null
+        val utf16Start = root.exactInt("utf16Start") ?: return null
+        val utf16End = root.exactInt("utf16End") ?: return null
+        val startFrame = root.exactLong("startFrame") ?: return null
+        val endFrame = root.exactLong("endFrame") ?: return null
+        if (version != TimingCapability.CURRENT_VERSION || sampleRate <= 0) return null
+        if (utf16Start < 0 || utf16End <= utf16Start) return null
+        if (startFrame < 0L || endFrame <= startFrame) return null
+        return LiveTimingSpanEvent(version, gran, textUnits, sampleRate, utf16Start, utf16End, startFrame, endFrame)
+    }
+
+    fun parseEnd(json: String): LiveTimingEndEvent? {
+        val root = runCatching { BoundedJson(json).read() }.getOrNull() ?: return null
+        val version = root.exactInt("version") ?: return null
+        val gran = TimingGranularity.fromWire(root["granularity"] as? String) ?: return null
+        val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val sampleRate = root.exactInt("sampleRate") ?: return null
+        val speechFrames = root.exactLong("speechFrames") ?: return null
+        val breakFrames = root.exactLong("breakFrames") ?: return null
+        val totalFrames = root.exactLong("totalFrames") ?: return null
+        val spanCount = root.exactInt("spanCount") ?: return null
+        val preSkip48k = if (root.containsKey("preSkip48k")) root.exactInt("preSkip48k") ?: return null else null
+        val opusOut = if (root.containsKey("opusOutputSampleRate")) root.exactInt("opusOutputSampleRate") ?: return null else null
+        if (version != TimingCapability.CURRENT_VERSION || sampleRate <= 0) return null
+        if (speechFrames < 0L || breakFrames < 0L || totalFrames != speechFrames + breakFrames || spanCount < 0) return null
+        if (preSkip48k != null && preSkip48k < 0) return null
+        return LiveTimingEndEvent(version, gran, textUnits, sampleRate, speechFrames, breakFrames, totalFrames, spanCount, preSkip48k, opusOut)
+    }
+}
+
+/**
+ * Demultiplexes a `framed-v1` live narration stream (`[u8 type][u32be len][payload]`):
+ * exposes `0x01` audio payloads directly as an [InputStream] (transparent to both PCM16LE and
+ * [com.holos.reader.remote.OggOpusLiveDecoder]), while dispatching `0x02` span and `0x03` end
+ * JSON metadata frames in real time.
+ */
+class LiveTimedFrameDemuxInputStream(
+    private val raw: InputStream,
+    private val checkCancelled: () -> Unit = {},
+    private val onSpanFrame: (String) -> Unit,
+    private val onEndFrame: (String) -> Unit,
+) : InputStream() {
+    companion object {
+        private const val MAX_METADATA_FRAME_BYTES = 65_536
+    }
+
+    private var audioRemaining = 0L
+    private var eof = false
+    var sawTimingEndFrame: Boolean = false
+        private set
+    private val hdr = ByteArray(5)
+    private val singleByte = ByteArray(1)
+
+    override fun read(): Int {
+        val n = read(singleByte, 0, 1)
+        return if (n < 0) -1 else (singleByte[0].toInt() and 0xFF)
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        while (audioRemaining == 0L) {
+            if (eof) return -1
+            checkCancelled()
+            if (!readNextFrameHeader()) {
+                eof = true
+                return -1
+            }
+        }
+        val toRead = minOf(len.toLong(), audioRemaining).toInt()
+        checkCancelled()
+        val n = raw.read(b, off, toRead)
+        if (n < 0) throw EOFException("Truncated live audio frame payload")
+        audioRemaining -= n.toLong()
+        return n
+    }
+
+    fun drainTrailingMetadata() {
+        while (!eof) {
+            checkCancelled()
+            if (!readNextFrameHeader()) {
+                eof = true
+                return
+            }
+            if (audioRemaining > 0L) {
+                throw IOException("Unexpected audio frame while draining trailing metadata")
+            }
+        }
+    }
+
+    private fun readNextFrameHeader(): Boolean {
+        val first = raw.read()
+        if (first < 0) return false
+        hdr[0] = first.toByte()
+        readFully(hdr, 1, 4)
+        val type = hdr[0].toInt() and 0xFF
+        val len = ((hdr[1].toLong() and 0xFFL) shl 24) or
+            ((hdr[2].toLong() and 0xFFL) shl 16) or
+            ((hdr[3].toLong() and 0xFFL) shl 8) or
+            (hdr[4].toLong() and 0xFFL)
+        return when (type) {
+            TimingCapability.LIVE_FRAME_AUDIO -> {
+                audioRemaining = len
+                true
+            }
+            TimingCapability.LIVE_FRAME_TIMING_SPAN,
+            TimingCapability.LIVE_FRAME_TIMING_END -> {
+                if (len > MAX_METADATA_FRAME_BYTES) {
+                    throw IOException("Live timing metadata frame too large: $len")
+                }
+                val buf = ByteArray(len.toInt())
+                readFully(buf, 0, buf.size)
+                val text = String(buf, Charsets.UTF_8)
+                if (type == TimingCapability.LIVE_FRAME_TIMING_SPAN) {
+                    onSpanFrame(text)
+                } else {
+                    sawTimingEndFrame = true
+                    onEndFrame(text)
+                }
+                true
+            }
+            else -> throw IOException("Unknown live frame type: $type")
+        }
+    }
+
+    private fun readFully(dst: ByteArray, off: Int, len: Int) {
+        var pos = off
+        var rem = len
+        while (rem > 0) {
+            checkCancelled()
+            val n = raw.read(dst, pos, rem)
+            if (n < 0) throw EOFException("Truncated live frame")
+            pos += n
+            rem -= n
         }
     }
 }
@@ -148,14 +337,14 @@ object UkrainianTextSpanMapper {
     // −12,5 °C, -12,50₴, -$100, +€50, +2%, +50, ranks like S+/F0/B2, star ratings 5★,
     // inline stress Му+дрого, combining acute/grave accents Му́дрого / Вѐликого).
     private val RE_SOURCE_TOKEN = Regex(
-        """\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}\.\d{4}|\d{1,2}:\d{2}(?::\d{2})?|""" +
-            """\d+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
-            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])?(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?(?:\s*(?:[$€₴£¥₩₿%‰]|°\s*[CcFfСс]?))(?![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])|""" +
-            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
-            """[$€₴£¥₩₿]\s*\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
-            """\d{1,3}(?:[\u00A0\u202F ]\d{3})+(?:[.,]\d+)?|""" +
-            """\d+[.,]\d+|""" +
-            """[A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+(?:['’ʼ`+\-][A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+)*[+-]?"""
+        """\p{Nd}{1,2}\.\p{Nd}{1,2}\.\p{Nd}{2,4}|\p{Nd}{1,2}\.\p{Nd}{4}|\p{Nd}{1,2}:\p{Nd}{2}(?::\p{Nd}{2})?|""" +
+            """\p{Nd}+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
+            """(?:(?<![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])[+±\-−])?(?:[$€₴£¥₩₿]\s*)?\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?(?:\s*(?:[$€₴£¥₩₿%‰]|°\s*[CcFfСс]?))(?![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])|""" +
+            """(?:(?<![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])[+±\-−])(?:[$€₴£¥₩₿]\s*)?\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?|""" +
+            """[$€₴£¥₩₿]\s*\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?|""" +
+            """\p{Nd}{1,3}(?:[\u00A0\u202F ]\p{Nd}{3})+(?:[.,]\p{Nd}+)?|""" +
+            """\p{Nd}+[.,]\p{Nd}+|""" +
+            """[A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+(?:['’ʼ`+\-][A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+)*[+-]?"""
     )
 
     private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ`-][\p{L}\p{N}\p{M}]+)*""")
@@ -553,7 +742,7 @@ object OfflineTimingSidecar {
         preparedBlockTexts: Map<Int, String>,
         expectedGeneration: String? = null,
     ): ValidatedChapterTiming? {
-        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val root = runCatching { BoundedJson(rawJson, maxValues = 200_000).read() }.getOrNull() ?: return null
         val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() }
             ?: TimingCapability.TEXT_UNITS_UTF16_ORIGINAL
         if (textUnits != TimingCapability.TEXT_UNITS_UTF16_ORIGINAL &&
@@ -601,7 +790,7 @@ object OfflineTimingSidecar {
         blockTextLengths: Map<Int, Int>,
         expectedGeneration: String? = null,
     ): ValidatedChapterTiming? {
-        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val root = runCatching { BoundedJson(rawJson, maxValues = 200_000).read() }.getOrNull() ?: return null
         val version = root.exactInt("version") ?: return null
         if (version != TimingCapability.CURRENT_VERSION) return null
 

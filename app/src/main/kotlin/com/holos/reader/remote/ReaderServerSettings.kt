@@ -4,8 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /** Credentials are separate from the displayed origin and excluded from system backup. */
-internal class ReaderServerSettings(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
+internal class ReaderServerSettings internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE))
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
     data class VerifiedVoice(val name: String, val sampleRate: Int)
@@ -91,14 +91,19 @@ internal class ReaderServerSettings(context: Context) {
             catalog.voices.filter { entry ->
                 val sample = catalog.plan(List(3) { entry.id })
                 sample != null && runCatching {
-                    sample.verify(capabilities, offline = false); sample.verify(capabilities, offline = true)
+                    sample.verify(capabilities, offline = false)
+                    if (sample.supportsOffline) sample.verify(capabilities, offline = true)
                 }.isSuccess
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
         val combined = capabilities.adaptiveFlashSr?.choices()?.let { catalog ->
             catalog.voices.filter { entry ->
                 adaptive?.plan(List(3) { entry.id }) != null && catalog.plan(List(3) { entry.id })?.let { plan ->
-                    runCatching { ReaderFlashSrProfile.fromCombined(plan).verify(capabilities) }.isSuccess
+                    runCatching {
+                        val profile = ReaderFlashSrProfile.fromCombined(plan)
+                        profile.verify(capabilities, offline = false)
+                        if (profile.supportsOffline) profile.verify(capabilities, offline = true)
+                    }.isSuccess
                 } == true
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
@@ -118,7 +123,10 @@ internal class ReaderServerSettings(context: Context) {
         )
         val perVoiceControls = collectVoiceNarrationControls(capabilities)
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
-            runCatching { it.verify(capabilities) }.isSuccess
+            runCatching {
+                it.verify(capabilities, offline = false)
+                if (it.supportsOffline) it.verify(capabilities, offline = true)
+            }.isSuccess
         }, combined, emotion, emotionPrimary, capabilities.contextualStress,
             capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
             capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null },
@@ -342,10 +350,17 @@ internal class ReaderServerSettings(context: Context) {
     }
 
     fun canChooseVoiceWithEmotion(expected: Endpoint, candidate: ReaderAdaptivePlan): Boolean {
+        if (!isAllowed(expected)) return false
         if (!emotionWasRequested(expected)) return true
+        if (expected.origin.isPrivateLanHttp || expected.token.isNullOrBlank()) return false
         val current = overview() ?: return false
-        return emotionFor(expected) != null &&
-            current.emotion?.acceptsSelection(candidate, current.voice?.name.orEmpty()) == true
+        val profile = current.emotion ?: return false
+        val approved = prefs.getString("emotion_remote_approved", null) ?: return false
+        // Evaluate against the candidate plan rather than the potentially stale saved plan so
+        // refreshing an adaptive role recipe does not deadlock re-approval while Emotion is unchanged.
+        if (profile.approvalIdentity() != approved) return false
+        if (!profile.paragraphPacing && flashSrWasRequested(expected)) return false
+        return profile.acceptsSelection(candidate, current.voice?.name.orEmpty())
     }
 
     private fun profileFor(current: Overview?, selected: ReaderAdaptivePlan?): ReaderFlashSrProfile? {
@@ -367,7 +382,9 @@ internal class ReaderServerSettings(context: Context) {
 
     fun flashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
         val approved = approvedFlashSr() ?: return null
-        return availableFlashSrFor(expected)?.takeIf { it == approved }
+        // R365: Preserve mixed FlashSR approval on aggregate-only catalog refresh when selected
+        // role IDs, per-voice live/offline recipes, rates and addon mode are unchanged.
+        return availableFlashSrFor(expected)?.takeIf { it.sameEffectiveSelection(approved) }
     }
 
     fun setFlashSr(expected: Endpoint, profile: ReaderFlashSrProfile?): Boolean {

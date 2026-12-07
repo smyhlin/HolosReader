@@ -44,10 +44,11 @@ internal class ReaderStressExchange private constructor(
     private val profile: String,
     private val projection: String,
     private val request: ByteArray,
+    private val slots: List<PreparedStressSlot>,
 ) {
     fun body(): ByteArray = request.copyOf()
 
-    fun accept(bytes: ByteArray): List<PreparedStressOutputSegment> {
+    fun acceptDecisions(bytes: ByteArray): List<PreparedStressBatchChoice> {
         require(bytes.size <= MAX_STRESS_RESPONSE_BYTES)
         val response = BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()
         require(response.keys == setOf("version", "profile", "textMode", "snapshotSha256", "projectionSha256",
@@ -56,8 +57,8 @@ internal class ReaderStressExchange private constructor(
             response["textMode"] == READER_PREPARED_TEXT_MODE && response["snapshotSha256"] == snapshot.digest &&
             response["projectionSha256"] == projection && response["requestSha256"] == request.digest())
         val rows = response["decisions"] as? List<*> ?: throw IllegalArgumentException("Missing decisions")
-        require(rows.size == snapshot.eligibleSlots.size)
-        val decisions = rows.zip(snapshot.eligibleSlots).map { (raw, slot) ->
+        require(rows.size == slots.size)
+        val decisions = rows.zip(slots).map { (raw, slot) ->
             val row = raw as? Map<*, *> ?: throw IllegalArgumentException("Invalid decision")
             require(row.keys == setOf("segmentIndex", "byteStart", "byteEnd", "replacement"))
             require(row["segmentIndex"] == slot.segment.toBigDecimal() &&
@@ -79,17 +80,79 @@ internal class ReaderStressExchange private constructor(
             }
         }
         require(response["decisionsSha256"] == decisionsSha)
+        return decisions
+    }
+
+    fun accept(bytes: ByteArray): List<PreparedStressOutputSegment> {
+        val decisions = acceptDecisions(bytes)
         val result = snapshot.validateBatch(snapshot.digest, decisions) as? PreparedStressBatchResult.Accepted
             ?: throw IllegalArgumentException("Unauthorized stress decision")
         return result.segments
     }
 
     companion object {
+        internal const val MAX_SLOTS_PER_REQUEST = 32
+        internal const val MAX_SEGMENTS_PER_REQUEST = 16
+        internal const val MAX_REQUEST_BYTES = 64 * 1024
+
         fun create(snapshot: PreparedStressSnapshot, profile: String): ReaderStressExchange? {
             val slots = snapshot.eligibleSlots
             if (slots.isEmpty()) return null
+            return buildBatch(snapshot, profile, slots)
+        }
+
+        /**
+         * R349: Partition eligible stress slots into bounded server requests respecting
+         * per-request slot (<=32), distinct segment (<=16), and serialized body (<=64 KiB) limits
+         * while retaining the same frozen snapshot digest across all batches.
+         */
+        fun createBatches(snapshot: PreparedStressSnapshot, profile: String): List<ReaderStressExchange> {
+            val allSlots = snapshot.eligibleSlots
+            if (allSlots.isEmpty()) return emptyList()
+            val batches = ArrayList<ReaderStressExchange>()
+            var cursor = 0
+            while (cursor < allSlots.size) {
+                val current = ArrayList<PreparedStressSlot>()
+                val distinctSegments = LinkedHashSet<Int>()
+                var acceptedBatch: ReaderStressExchange? = null
+                while (cursor < allSlots.size && current.size < MAX_SLOTS_PER_REQUEST) {
+                    val candidateSlot = allSlots[cursor]
+                    val addsSegment = candidateSlot.segment !in distinctSegments
+                    if (addsSegment && distinctSegments.size >= MAX_SEGMENTS_PER_REQUEST) break
+                    current.add(candidateSlot)
+                    val built = tryBuildBatch(snapshot, profile, current)
+                    if (built != null) {
+                        distinctSegments.add(candidateSlot.segment)
+                        acceptedBatch = built
+                        cursor++
+                    } else {
+                        current.removeAt(current.lastIndex)
+                        break
+                    }
+                }
+                val batch = acceptedBatch ?: buildBatch(snapshot, profile, listOf(allSlots[cursor++]))
+                batches.add(batch)
+            }
+            return batches
+        }
+
+        private fun tryBuildBatch(
+            snapshot: PreparedStressSnapshot,
+            profile: String,
+            slots: List<PreparedStressSlot>,
+        ): ReaderStressExchange? = try {
+            buildBatch(snapshot, profile, slots)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
+        private fun buildBatch(
+            snapshot: PreparedStressSnapshot,
+            profile: String,
+            slots: List<PreparedStressSlot>,
+        ): ReaderStressExchange {
             val indices = slots.map { it.segment }.distinct()
-            require(indices.size <= 16 && slots.size <= 32)
+            require(indices.size <= MAX_SEGMENTS_PER_REQUEST && slots.size <= MAX_SLOTS_PER_REQUEST)
             val segments = indices.map { index ->
                 snapshot.segments[index].text.also {
                     require(it.encodeToByteArray().size <= 4096 && it.codePointCount(0, it.length) <= 2000)
@@ -125,8 +188,8 @@ internal class ReaderStressExchange private constructor(
                 """{"segmentIndex":${slot.segment},"byteStart":${slot.byteStart},"byteEnd":${slot.byteEnd},"allowed":[$words]}"""
             }
             val body = """{"version":1,"profile":${readerJsonQuote(profile)},"textMode":"$READER_PREPARED_TEXT_MODE","snapshotSha256":"${snapshot.digest}","projectionSha256":"$projection","segments":[$segmentsJson],"slots":[$slotsJson]}""".encodeToByteArray()
-            require(body.size <= 64 * 1024)
-            return ReaderStressExchange(snapshot, profile, projection, body)
+            require(body.size <= MAX_REQUEST_BYTES)
+            return ReaderStressExchange(snapshot, profile, projection, body, slots)
         }
     }
 }

@@ -1,6 +1,6 @@
 package com.holos.reader.audiobook
 
-import com.holos.reader.epub.CbzComicImporter
+import com.holos.reader.epub.NaturalOrderComparator
 import com.holos.reader.tts.Mp4M4bMetadata
 import java.io.BufferedOutputStream
 import java.io.File
@@ -542,7 +542,7 @@ object LocalAudiobookImporter {
                 sourceFormat = AudiobookSourceFormat.ZIP_AUDIOBOOK
                 val audioNames = allEntries.keys
                     .filter(::isSupportedAudioEntryName)
-                    .sortedWith(CbzComicImporter::naturalCompare)
+                    .sortedWith(NaturalOrderComparator::compare)
                     .take(MAX_TRACKS)
                 if (audioNames.isEmpty()) {
                     throw AudiobookImportException("ZIP archive contains no supported audio tracks.")

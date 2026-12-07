@@ -18,6 +18,7 @@ private const val OPENSEARCH = "http://a9.com/-/spec/opensearch/1.1/"
 private const val OPDS_NS = "http://opds-spec.org/2010/catalog"
 private const val THR_NS = "http://purl.org/syndication/thread/1.0"
 private const val DCTERMS_NS = "http://purl.org/dc/terms/"
+private const val DC_ELEMENTS_NS = "http://purl.org/dc/elements/1.1/"
 private const val ACQUISITION = "http://opds-spec.org/acquisition"
 private const val FACET = "http://opds-spec.org/facet"
 private const val IMAGE = "http://opds-spec.org/image"
@@ -29,6 +30,13 @@ internal data class OpdsFacet(
     val href: URI,
     val active: Boolean = false,
     val count: Long? = null,
+)
+
+internal data class OpdsLink(
+    val title: String,
+    val href: URI,
+    val rel: String = "subsection",
+    val type: String? = null,
 )
 
 internal enum class OpdsUnsupportedReason {
@@ -54,8 +62,15 @@ internal data class OpdsEntry(
     val series: String? = null,
     val seriesPosition: String? = null,
     val epubAlternates: List<URI> = emptyList(),
+    val id: String? = null,
+    val language: String? = null,
+    val updated: String? = null,
+    val acquisitionTitle: String? = null,
+    val fullCover: URI? = null,
+    val epubLength: Long? = null,
 ) {
     val allEpubLinks: List<URI> get() = if (epub == null) emptyList() else (listOf(epub) + epubAlternates).distinct()
+    val detailCover: URI? get() = fullCover ?: cover
 }
 
 internal data class OpdsFeed(
@@ -67,6 +82,9 @@ internal data class OpdsFeed(
     val total: Long? = null,
     val facets: List<OpdsFacet> = emptyList(),
     val unsupported: List<OpdsUnsupportedEntry> = emptyList(),
+    val subsections: List<OpdsLink> = emptyList(),
+    val start: URI? = null,
+    val self: URI? = null,
 )
 
 internal sealed interface OpdsSearch {
@@ -90,12 +108,17 @@ internal object OpdsCatalog {
         val unsupported = mutableListOf<OpdsUnsupportedEntry>()
         val entries = publications.mapNotNull { entry ->
             val links = entry.links()
-            val directEpubs = links.filter { link ->
+            val directEpubNodes = links.filter { link ->
                 mime(link["type"]) in listOf("application/epub+zip", "application/x-epub+zip") &&
                     (link.rel(ACQUISITION) || link.rel("$ACQUISITION/open-access")) &&
                     !link.hasIndirectOrPrice()
-            }.sortedByDescending { it.rel("$ACQUISITION/open-access") }.mapNotNull { it.href() }.distinct()
+            }.sortedByDescending { it.rel("$ACQUISITION/open-access") }
+            val directEpubPairs = directEpubNodes.mapNotNull { link ->
+                link.href()?.let { href -> href to link["title"]?.trim()?.takeIf(String::isNotBlank) }
+            }.distinctBy { it.first }
+            val directEpubs = directEpubPairs.map { it.first }
             val epub = directEpubs.firstOrNull()
+            val acquisitionTitle = directEpubPairs.firstOrNull()?.second
             val catalog = links.firstNotNullOfOrNull { link ->
                 link.href().takeIf {
                     mime(link["type"]) in listOf("application/atom+xml", "application/opds+json") && !link.rel("self")
@@ -116,17 +139,24 @@ internal object OpdsCatalog {
                 if (reason != null) unsupported += OpdsUnsupportedEntry(title, authors, reason)
                 return@mapNotNull null
             }
-            val cover = links.firstNotNullOfOrNull { link ->
-                link.href().takeIf { link.rel(THUMBNAIL) && mime(link["type"])?.startsWith("image/") == true }
-            } ?: links.firstNotNullOfOrNull { link ->
+            val fullImage = links.firstNotNullOfOrNull { link ->
                 link.href().takeIf { link.rel(IMAGE) && mime(link["type"])?.startsWith("image/") == true }
             }
+            val thumbnailImage = links.firstNotNullOfOrNull { link ->
+                link.href().takeIf { link.rel(THUMBNAIL) && mime(link["type"])?.startsWith("image/") == true }
+            }
+            val cover = thumbnailImage ?: fullImage
             val series = entry.children.firstOrNull { it.namespace == DCTERMS_NS && it.name == "isPartOf" }
                 ?.value()?.takeIf(String::isNotBlank)
                 ?: entry.children.firstOrNull {
                     it.namespace == ATOM && it.name == "category" &&
                         it["scheme"]?.lowercase(Locale.ROOT)?.contains("series") == true
                 }?.let { (it["label"] ?: it["term"])?.trim()?.takeIf(String::isNotBlank) }
+            val language = entry.children.firstOrNull {
+                (it.namespace == DC_ELEMENTS_NS || it.namespace == DCTERMS_NS) && it.name == "language"
+            }?.value()?.takeIf(String::isNotBlank)
+            val updated = entry.atom("updated")?.value()?.takeIf(String::isNotBlank)
+            val entryId = entry.atom("id")?.value()?.takeIf(String::isNotBlank)
             OpdsEntry(
                 title = title,
                 authors = authors,
@@ -136,9 +166,17 @@ internal object OpdsCatalog {
                 cover = cover,
                 series = series,
                 epubAlternates = directEpubs.drop(1),
+                id = entryId,
+                language = language,
+                updated = updated,
+                acquisitionTitle = acquisitionTitle,
+                fullCover = fullImage,
             )
         }
-        val facets = root.links().mapNotNull { link ->
+        val rootLinks = root.links()
+        val selfLink = rootLinks.firstNotNullOfOrNull { if (it.rel("self")) it.href() else null }
+        val startLink = rootLinks.firstNotNullOfOrNull { if (it.rel("start")) it.href() else null }
+        val facets = rootLinks.mapNotNull { link ->
             if (!link.rel(FACET)) return@mapNotNull null
             val href = link.href() ?: return@mapNotNull null
             val facetTitle = link["title"]?.trim()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
@@ -147,11 +185,23 @@ internal object OpdsCatalog {
             val count = link.nsAttr(THR_NS, "count")?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
             OpdsFacet(group, facetTitle, href, active, count)
         }
+        val subsections = rootLinks.mapNotNull { link ->
+            if (!link.rel("subsection")) return@mapNotNull null
+            val type = mime(link["type"])
+            if (type != null && type !in listOf("application/atom+xml", "application/opds+json", "application/xml", "text/xml")) {
+                return@mapNotNull null
+            }
+            val href = link.href() ?: return@mapNotNull null
+            val linkTitle = link["title"]?.trim()?.takeIf(String::isNotBlank)
+                ?: href.path?.trim('/')?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+                ?: return@mapNotNull null
+            OpdsLink(title = linkTitle, href = href, rel = "subsection", type = type)
+        }.distinctBy { it.href }
         return OpdsFeed(
             title = root.atom("title")?.value().orEmpty(),
             entries = entries,
-            next = root.links().firstNotNullOfOrNull { if (it.rel("next")) it.href() else null },
-            search = root.links().firstNotNullOfOrNull { link ->
+            next = rootLinks.firstNotNullOfOrNull { if (it.rel("next")) it.href() else null },
+            search = rootLinks.firstNotNullOfOrNull { link ->
                 if (!link.rel("search")) return@firstNotNullOfOrNull null
                 when (mime(link["type"])) {
                     "application/opensearchdescription+xml" -> link.href()?.let(OpdsSearch::Description)
@@ -163,9 +213,12 @@ internal object OpdsCatalog {
                     else -> null
                 }
             },
-            previous = root.links().firstNotNullOfOrNull { if (it.rel("previous") || it.rel("prev")) it.href() else null },
+            previous = rootLinks.firstNotNullOfOrNull { if (it.rel("previous") || it.rel("prev")) it.href() else null },
             facets = facets,
             unsupported = unsupported,
+            subsections = subsections,
+            start = startLink,
+            self = selfLink,
         )
     }
 
@@ -309,4 +362,27 @@ internal fun resolveWebUri(base: URI?, href: String, allowLoopbackHttp: Boolean 
     null
 } catch (_: java.net.URISyntaxException) {
     null
+}
+
+internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<OpdsEntry> {
+    val tokens = query.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return entries
+    return entries.filter { entry ->
+        val haystack = buildString {
+            append(entry.title).append(' ')
+            entry.authors.forEach { append(it).append(' ') }
+            entry.summary?.let { append(it).append(' ') }
+            entry.series?.let { append(it).append(' ') }
+            entry.section?.let { append(it).append(' ') }
+            entry.language?.let { append(it).append(' ') }
+            entry.acquisitionTitle?.let { append(it).append(' ') }
+        }.lowercase(Locale.ROOT)
+        tokens.all { it in haystack }
+    }
+}
+
+internal fun formatOpdsUpdatedDate(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val match = Regex("^(\\d{4}-\\d{2}-\\d{2})").find(trimmed)
+    return match?.groupValues?.getOrNull(1)
 }

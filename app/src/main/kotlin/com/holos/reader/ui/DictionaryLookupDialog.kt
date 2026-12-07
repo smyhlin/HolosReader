@@ -3,6 +3,9 @@ package com.holos.reader.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
@@ -10,12 +13,14 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.EditText
+import android.widget.CheckBox
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.dictionary.DictionaryEntry
+import com.holos.reader.dictionary.DictionaryLookupMode
 import com.holos.reader.dictionary.DictionaryLookupRequest
 import com.holos.reader.dictionary.DictionaryLookupResult
 import com.holos.reader.dictionary.DictionaryLookupStatus
@@ -30,11 +35,53 @@ import com.holos.reader.epub.BookRecord
 import com.holos.reader.glossary.GlossaryStore
 import com.holos.reader.tts.ReaderPreferences
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Offline-first dictionary lookup & translation dialog (#194) with optional opt-in server
  * disclosure (HolosReaderServer #28) and zero reading-position or narration disruption.
  */
+/**
+ * Pure-JVM state guards for [DictionaryLookupDialog] (#363, #378).
+ */
+internal object DictionaryLookupGuard {
+    fun isSnapshotCoherent(
+        result: DictionaryLookupResult?,
+        liveQuery: String,
+        liveTargetLang: String,
+    ): Boolean {
+        if (result == null) return false
+        return result.query.trim() == liveQuery.trim() &&
+            result.targetLang.equals(liveTargetLang, ignoreCase = true)
+    }
+
+    fun shouldAcceptServerCallback(
+        requestSeq: Long,
+        activeSeq: Long,
+        requestQuery: String,
+        liveQuery: String,
+        requestTargetLang: String,
+        liveTargetLang: String,
+    ): Boolean =
+        requestSeq == activeSeq &&
+            requestQuery.trim() == liveQuery.trim() &&
+            requestTargetLang.equals(liveTargetLang, ignoreCase = true)
+
+    fun chooseDisplayResultAfterServerSuccess(
+        serverResult: DictionaryLookupResult,
+        existingLocal: DictionaryLookupResult?,
+    ): Pair<DictionaryLookupResult, Boolean> {
+        val serverMissed = serverResult.entries.isEmpty() || serverResult.status == DictionaryLookupStatus.NOT_FOUND
+        if (serverMissed && existingLocal != null && existingLocal.isOfflineLocal && existingLocal.entries.isNotEmpty() &&
+            existingLocal.query.trim() == serverResult.query.trim() &&
+            existingLocal.targetLang.equals(serverResult.targetLang, ignoreCase = true)
+        ) {
+            return existingLocal to true // preserved local entry after server no-match
+        }
+        return serverResult to false
+    }
+}
+
 object DictionaryLookupDialog {
 
     private val lookupExecutor = Executors.newSingleThreadExecutor()
@@ -208,22 +255,48 @@ object DictionaryLookupDialog {
         actionsRow.addView(reviewVocabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(4) })
         root.addView(actionsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Optional server lookup button (strictly opt-in with explicit disclosure)
-        val serverBtn = Button(activity).apply {
-            text = tr("Онлайн-пошук на сервері (за бажанням)...", "Optional server lookup...")
+        // Optional server lookup & translation buttons (strictly opt-in, separate from narration)
+        val serverActionsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             visibility = if (prefs.dictionaryServerLookupEnabled) View.VISIBLE else View.GONE
+            setPadding(0, d(4), 0, 0)
+        }
+        val serverLookupBtn = Button(activity).apply {
+            text = tr("Сервер: Словник...", "Server lookup...")
             tag = "dict_server_lookup_btn"
         }
-        root.addView(serverBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
+        val serverTranslateBtn = Button(activity).apply {
+            text = tr("Сервер: Переклад...", "Server translate...")
+            tag = "dict_server_translate_btn"
+        }
+        serverActionsRow.addView(serverLookupBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        serverActionsRow.addView(serverTranslateBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = d(4) })
+        root.addView(serverActionsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // R336: Discoverable opt-in settings path for optional server dictionary & translation (independent of narration).
+        val serverSettingsBtn = Button(activity).apply {
+            text = tr("Налаштування серверного словника...", "Server dictionary settings...")
+            textSize = 12f
+            tag = "dict_server_settings_btn"
+        }
+        root.addView(serverSettingsBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
 
         var currentResult: DictionaryLookupResult? = null
+        var lastLocalResult: DictionaryLookupResult? = null
         var selectedEntryIndex = 0
+        var activeServerCancel: AtomicBoolean? = null
+        var lookupSeq = 0L
 
-        fun renderSelectedEntry(res: DictionaryLookupResult, idx: Int) {
+        fun renderSelectedEntry(
+            res: DictionaryLookupResult,
+            idx: Int,
+            modeBadge: String? = null,
+        ) {
             currentResult = res
             selectedEntryIndex = idx.coerceIn(0, (res.entries.size - 1).coerceAtLeast(0))
-            val dirText = "${res.resolvedSourceLang.uppercase()} → ${res.targetLang.uppercase()} · " +
-                if (res.isOfflineLocal) tr("Офлайн", "Offline") else tr("Сервер", "Server")
+            val sourceTag = modeBadge ?: if (res.isOfflineLocal) tr("Офлайн", "Offline") else tr("Сервер", "Server")
+            val dirText = "${res.resolvedSourceLang.uppercase()} → ${res.targetLang.uppercase()} · $sourceTag"
             dirLabel.text = dirText
             toggleDirBtn.text = tr("Ціль: ${selectedTargetLang.uppercase()}", "Target: ${selectedTargetLang.uppercase()}")
 
@@ -276,7 +349,11 @@ object DictionaryLookupDialog {
                 saveVocabBtn.isEnabled = false
             } else {
                 headwordTv.text = res.query.ifBlank { tr("Немає запиту", "No query") }
-                metaTv.text = tr("Збігів у локальних словниках не знайдено", "No local dictionary entry found")
+                metaTv.text = if (res.isOfflineLocal) {
+                    tr("Збігів у локальних словниках не знайдено", "No local dictionary entry found")
+                } else {
+                    tr("Збігів на сервері та в локальних словниках не знайдено", "No match on server or local dictionary")
+                }
                 translationTv.visibility = View.GONE
                 definitionTv.text = tr(
                     "Ви все одно можете зберегти слово для повторення або додати його в глосарій.",
@@ -285,9 +362,12 @@ object DictionaryLookupDialog {
                 exampleTv.visibility = View.GONE
                 saveVocabBtn.isEnabled = res.normalizedQuery.isNotEmpty()
             }
+            addGlossaryBtn.isEnabled = res.query.isNotBlank()
         }
 
         fun runOfflineLookup(rawWord: String) {
+            activeServerCancel?.set(true)
+            lookupSeq++
             val req = DictionaryLookupRequest(
                 selectedText = rawWord,
                 sourceLang = prefs.dictionarySourceLang,
@@ -295,7 +375,81 @@ object DictionaryLookupDialog {
                 preferBilingual = prefs.dictionaryPreferBilingual,
             )
             val res = engine.lookup(req)
+            lastLocalResult = res
             renderSelectedEntry(res, 0)
+        }
+
+        // R363: Fence Save/Glossary actions whenever query input diverges from displayed result snapshot.
+        queryEt.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val liveText = s?.toString().orEmpty()
+                val coherent = DictionaryLookupGuard.isSnapshotCoherent(currentResult, liveText, selectedTargetLang)
+                if (!coherent) {
+                    activeServerCancel?.set(true)
+                    lookupSeq++
+                    saveVocabBtn.isEnabled = false
+                    addGlossaryBtn.isEnabled = false
+                } else {
+                    val res = currentResult
+                    saveVocabBtn.isEnabled = res != null && (res.entries.isNotEmpty() || res.normalizedQuery.isNotEmpty())
+                    addGlossaryBtn.isEnabled = res != null && res.query.isNotBlank()
+                }
+            }
+        })
+
+        serverSettingsBtn.setOnClickListener {
+            val sLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(d(20), d(10), d(20), d(4))
+            }
+            val enableCb = CheckBox(activity).apply {
+                text = tr(
+                    "Увімкнути опційний серверний словник і переклад (окремо від озвучення)",
+                    "Enable optional server dictionary & translation (separate from narration)",
+                )
+                isChecked = prefs.dictionaryServerLookupEnabled
+                tag = "dict_settings_enable_cb"
+            }
+            val originEt = EditText(activity).apply {
+                hint = tr("Адреса сервера (https://...)", "Server origin (https://...)")
+                setText(prefs.dictionaryServerOrigin)
+                isSingleLine = true
+                tag = "dict_settings_origin_et"
+            }
+            val tokenEt = EditText(activity).apply {
+                hint = tr("Токен доступу (опційно)", "Bearer token (optional)")
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setText(prefs.dictionaryServerToken)
+                isSingleLine = true
+                tag = "dict_settings_token_et"
+            }
+            val externalCb = CheckBox(activity).apply {
+                text = tr(
+                    "Дозволити зовнішні провайдери перекладу (якщо налаштовано на сервері)",
+                    "Allow external translation providers (if configured on server)",
+                )
+                isChecked = prefs.dictionaryServerAllowExternal
+                tag = "dict_settings_external_cb"
+            }
+            sLayout.addView(enableCb)
+            sLayout.addView(originEt)
+            sLayout.addView(tokenEt)
+            sLayout.addView(externalCb)
+
+            AlertDialog.Builder(activity)
+                .setTitle(tr("Серверний словник", "Server Dictionary"))
+                .setView(sLayout)
+                .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                    prefs.dictionaryServerLookupEnabled = enableCb.isChecked
+                    prefs.dictionaryServerOrigin = originEt.text.toString().trim()
+                    prefs.dictionaryServerToken = tokenEt.text.toString().trim()
+                    prefs.dictionaryServerAllowExternal = externalCb.isChecked
+                    serverActionsRow.visibility = if (prefs.dictionaryServerLookupEnabled) View.VISIBLE else View.GONE
+                }
+                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                .show()
         }
 
         for (w in wordsInBlock) {
@@ -335,8 +489,13 @@ object DictionaryLookupDialog {
 
         saveVocabBtn.setOnClickListener {
             val res = currentResult ?: return@setOnClickListener
+            // R363: Never mix an un-looked-up query edit with a previous result snapshot.
+            if (!DictionaryLookupGuard.isSnapshotCoherent(res, queryEt.text.toString(), selectedTargetLang)) {
+                Toast.makeText(activity, tr("Натисніть «Пошук» для оновлення", "Tap Lookup to refresh"), Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             val entry = res.entries.getOrNull(selectedEntryIndex)
-            val surface = queryEt.text.toString().trim().ifBlank { res.query }
+            val surface = res.query.trim()
             val lemma = entry?.lemma ?: res.normalizedQuery
             if (lemma.isBlank()) return@setOnClickListener
             val editionKey = GlossaryStore.editionKeyFor(book.id, book.contentSha256)
@@ -362,9 +521,13 @@ object DictionaryLookupDialog {
         }
 
         addGlossaryBtn.setOnClickListener {
-            val res = currentResult
-            val entry = res?.entries?.getOrNull(selectedEntryIndex)
-            val word = queryEt.text.toString().trim().ifBlank { entry?.headword.orEmpty() }
+            val res = currentResult ?: return@setOnClickListener
+            if (!DictionaryLookupGuard.isSnapshotCoherent(res, queryEt.text.toString(), selectedTargetLang)) {
+                Toast.makeText(activity, tr("Натисніть «Пошук» для оновлення", "Tap Lookup to refresh"), Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val entry = res.entries.getOrNull(selectedEntryIndex)
+            val word = res.query.trim().ifBlank { entry?.headword.orEmpty() }
             dialog.dismiss()
             onAddToGlossary(word, entry?.definition.orEmpty())
         }
@@ -374,9 +537,9 @@ object DictionaryLookupDialog {
             onOpenVocabulary()
         }
 
-        serverBtn.setOnClickListener {
+        fun launchOptionalServerRequest(mode: DictionaryLookupMode) {
             val rawWord = queryEt.text.toString().trim()
-            if (rawWord.isEmpty()) return@setOnClickListener
+            if (rawWord.isEmpty()) return
             val cfg = OptionalServerLookupConfig(
                 enabled = prefs.dictionaryServerLookupEnabled,
                 baseOrigin = prefs.dictionaryServerOrigin,
@@ -389,21 +552,96 @@ object DictionaryLookupDialog {
                 targetLang = selectedTargetLang,
                 preferBilingual = prefs.dictionaryPreferBilingual,
             )
-            val disclosure = OptionalServerDictionaryClient.buildDisclosure(cfg, req, approvedContext = null)
+            val boundedContext = paragraphText.trim().take(180).takeIf { it.isNotEmpty() }
+            val discLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(d(20), d(10), d(20), d(4))
+            }
+            val discText = TextView(activity).apply {
+                text = OptionalServerDictionaryClient.buildDisclosure(cfg, req, approvedContext = null, mode = mode).summaryText()
+                textSize = 13f
+            }
+            discLayout.addView(discText)
+            val includeContextCb = CheckBox(activity).apply {
+                text = tr("Також надіслати фрагмент контексту (окрема згода)", "Also send bounded context snippet (separate consent)")
+                isChecked = false
+                tag = "dict_disclosure_context_cb"
+                visibility = if (boundedContext != null) View.VISIBLE else View.GONE
+            }
+            includeContextCb.setOnCheckedChangeListener { _, checked ->
+                val ctx = if (checked) boundedContext else null
+                discText.text = OptionalServerDictionaryClient.buildDisclosure(cfg, req, approvedContext = ctx, mode = mode).summaryText()
+            }
+            discLayout.addView(includeContextCb)
+
+            val title = if (mode == DictionaryLookupMode.TRANSLATE) {
+                tr("Підтвердити переклад на сервері", "Confirm optional server translation")
+            } else {
+                tr("Підтвердити пошук на сервері", "Confirm optional server lookup")
+            }
             AlertDialog.Builder(activity)
-                .setTitle(tr("Підтвердити запит на сервер", "Confirm optional server lookup"))
-                .setMessage(disclosure.summaryText())
-                .setPositiveButton(tr("Надіслати слово", "Send word")) { _, _ ->
+                .setTitle(title)
+                .setView(discLayout)
+                .setPositiveButton(tr("Надіслати", "Send")) { _, _ ->
+                    activeServerCancel?.set(true)
+                    val cancelToken = AtomicBoolean(false)
+                    activeServerCancel = cancelToken
+                    val requestSeq = ++lookupSeq
+                    val reqQuery = rawWord
+                    val reqTarget = selectedTargetLang
+                    val approvedCtx = if (includeContextCb.isChecked) boundedContext else null
                     lookupExecutor.execute {
                         val outcome = OptionalServerDictionaryClient.lookupWithFallback(
-                            config = cfg,
+                            config = cfg.copy(allowApprovedContext = approvedCtx != null),
                             request = req,
                             localEngine = engine,
                             userConfirmedDisclosure = true,
+                            approvedContext = approvedCtx,
+                            cancelled = cancelToken,
+                            mode = mode,
                         )
                         activity.runOnUiThread {
+                            if (!dialog.isShowing) return@runOnUiThread
+                            // R363: Discard stale/late async server callbacks if query, target, or request sequence changed.
+                            if (!DictionaryLookupGuard.shouldAcceptServerCallback(
+                                    requestSeq = requestSeq,
+                                    activeSeq = lookupSeq,
+                                    requestQuery = reqQuery,
+                                    liveQuery = queryEt.text.toString(),
+                                    requestTargetLang = reqTarget,
+                                    liveTargetLang = selectedTargetLang,
+                                )
+                            ) {
+                                return@runOnUiThread
+                            }
                             when (outcome) {
-                                is ServerLookupOutcome.Success -> renderSelectedEntry(outcome.result, 0)
+                                is ServerLookupOutcome.Success -> {
+                                    // R378: Preserve a matching local definition when the server finds no match (fresh or cached).
+                                    val (chosen, preservedLocal) = DictionaryLookupGuard.chooseDisplayResultAfterServerSuccess(
+                                        serverResult = outcome.result,
+                                        existingLocal = lastLocalResult,
+                                    )
+                                    if (preservedLocal) {
+                                        Toast.makeText(
+                                            activity,
+                                            tr("На сервері не знайдено — показано локальний словник", "No server match — showing local dictionary"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        renderSelectedEntry(
+                                            chosen,
+                                            0,
+                                            modeBadge = tr("Офлайн · на сервері не знайдено", "Offline · no server match"),
+                                        )
+                                    } else {
+                                        val baseBadge = if (outcome.mode == DictionaryLookupMode.TRANSLATE) {
+                                            tr("Сервер · Переклад", "Server · Translate")
+                                        } else {
+                                            tr("Сервер · Словник", "Server · Lookup")
+                                        }
+                                        val badge = if (outcome.fromCache) "$baseBadge (${tr("кеш", "cached")})" else baseBadge
+                                        renderSelectedEntry(chosen, 0, modeBadge = badge)
+                                    }
+                                }
                                 is ServerLookupOutcome.Disabled -> renderSelectedEntry(outcome.fallback, 0)
                                 is ServerLookupOutcome.Unsupported -> {
                                     Toast.makeText(activity, outcome.reason, Toast.LENGTH_SHORT).show()
@@ -426,7 +664,13 @@ object DictionaryLookupDialog {
                 .show()
         }
 
-        dialog.setOnDismissListener { onDismissed?.invoke() }
+        serverLookupBtn.setOnClickListener { launchOptionalServerRequest(DictionaryLookupMode.LOOKUP) }
+        serverTranslateBtn.setOnClickListener { launchOptionalServerRequest(DictionaryLookupMode.TRANSLATE) }
+
+        dialog.setOnDismissListener {
+            activeServerCancel?.set(true)
+            onDismissed?.invoke()
+        }
         runOfflineLookup(initialQuery)
         dialog.show()
         return dialog

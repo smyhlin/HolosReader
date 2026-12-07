@@ -179,4 +179,53 @@ object ReaderCustomPalettePolicy {
         }
         return sample
     }
+
+    /**
+     * Resolves a saved dialogue text color against the active reader canvas so it never renders
+     * unreadable dark-on-dark or washed-out light-on-light text (targets WCAG AA >= 4.5:1).
+     */
+    fun resolveReadableDialogueTextColor(savedColor: Int, canvasBgArgb: Int, isDark: Boolean): Int {
+        if (savedColor == 0) return 0
+        val bg = opaque(canvasBgArgb)
+        val raw = opaque(savedColor)
+        val candidate = if (isDark) {
+            raw
+        } else if (relativeLuminance(raw) > 0.25) {
+            val r = (((raw ushr 16) and 0xFF) * 0.62f).toInt().coerceIn(0, 255)
+            val g = (((raw ushr 8) and 0xFF) * 0.62f).toInt().coerceIn(0, 255)
+            val b = ((raw and 0xFF) * 0.62f).toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        } else {
+            raw
+        }
+        if (contrastRatio(candidate, bg) >= 4.5) return candidate
+        val target = if (isDark) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+        var lo = 0f
+        var hi = 1f
+        var best = target
+        repeat(12) {
+            val mid = (lo + hi) * 0.5f
+            val blended = blendArgb(candidate, target, mid)
+            if (contrastRatio(blended, bg) >= 4.5) {
+                best = blended
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        return best
+    }
+
+    /**
+     * Prevents very dark custom dialogue background tints from appearing muddy on dark canvases.
+     */
+    fun resolveDialogueHighlightBaseRgb(rawBgArgb: Int, isDark: Boolean): Int {
+        val op = opaque(rawBgArgb)
+        val adjusted = if (isDark && relativeLuminance(op) < 0.15) {
+            blendArgb(op, 0xFFFFFFFF.toInt(), 0.45f)
+        } else {
+            op
+        }
+        return adjusted and 0x00FFFFFF
+    }
 }

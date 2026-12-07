@@ -70,49 +70,55 @@ internal object RealServerTimingE2eInstrumentedTest {
         tag: String,
     ) {
         val target = instrumentation.targetContext
-        val prefs = ReaderPreferences(target)
-        prefs.appLanguage = AppStrings.LANG_EN
-        prefs.speechSpeed = FIXTURE_SPEED
-        prefs.ttsHighlightGranularity = "WORD"
-        prefs.ttsHighlightStyle = "BACKGROUND"
-        prefs.fontSizeSp = 17f
-
-        val origin = ReaderOrigin.parse(originUrl)
-        val settings = ReaderServerSettings(target)
-        val api = ReaderApiV1(origin, token, target)
-        val caps = api.discover()
-        val endpoint = ReaderServerSettings.Endpoint(origin, token, confirmedPlainLan = false)
-        check(settings.saveTested(endpoint, caps, settings.configured())) { "saveTested failed" }
-        check(settings.enableNarration(endpoint)) { "enableNarration failed" }
-        val chosenFlash = if (expectFlashSr) {
-            val flash = checkNotNull(caps.flashSr) { "Server did not advertise FlashSR 48 kHz profile" }
-            check(settings.setFlashSr(endpoint, flash)) { "setFlashSr failed" }
-            flash
-        } else {
-            settings.setFlashSr(endpoint, null)
-            null
-        }
-
-        // Start with a fresh offline audio cache for this fixture.
-        val offlineDir = TtsPlaybackController.offlineDir(target)
-        offlineDir.listFiles()?.forEach { it.delete() }
-
+        val savedReaderPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "holos_reader_prefs")
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "reader_server")
         val db = BookDatabase(target)
         val epubFile = File(target.filesDir, "c14_fixture_$tag.epub")
-        writeUkrainianFixtureEpub(epubFile, "C14 Timing Fixture ($tag)")
-        val book = checkNotNull(db.importFromUri(Uri.fromFile(epubFile), epubFile.name)) {
-            "Failed to import synthetic Ukrainian EPUB"
-        }
-
-        val intent = Intent(target, ReaderActivity::class.java)
-            .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val activity = instrumentation.startActivitySync(intent) as ReaderActivity
+        var importedBookId: String? = null
+        var activity: ReaderActivity? = null
         try {
+            val prefs = ReaderPreferences(target)
+            prefs.appLanguage = AppStrings.LANG_EN
+            prefs.speechSpeed = FIXTURE_SPEED
+            prefs.ttsHighlightGranularity = "WORD"
+            prefs.ttsHighlightStyle = "BACKGROUND"
+            prefs.fontSizeSp = 17f
+
+            val origin = ReaderOrigin.parse(originUrl)
+            val settings = ReaderServerSettings(target)
+            val api = ReaderApiV1(origin, token, target)
+            val caps = api.discover()
+            val endpoint = ReaderServerSettings.Endpoint(origin, token, confirmedPlainLan = false)
+            check(settings.saveTested(endpoint, caps, settings.configured())) { "saveTested failed" }
+            check(settings.enableNarration(endpoint)) { "enableNarration failed" }
+            val chosenFlash = if (expectFlashSr) {
+                val flash = checkNotNull(caps.flashSr) { "Server did not advertise FlashSR 48 kHz profile" }
+                check(settings.setFlashSr(endpoint, flash)) { "setFlashSr failed" }
+                flash
+            } else {
+                settings.setFlashSr(endpoint, null)
+                null
+            }
+
+            writeUkrainianFixtureEpub(epubFile, "C14 Timing Fixture ($tag)")
+            val book = checkNotNull(db.importFromUri(Uri.fromFile(epubFile), epubFile.name)) {
+                "Failed to import synthetic Ukrainian EPUB"
+            }
+            importedBookId = book.id
+
+            // Clear only this fixture book's offline cache files; never touch unrelated saved downloads.
+            val offlineDir = TtsPlaybackController.offlineDir(target)
+            offlineDir.listFiles { f -> f.name.startsWith("${book.id}_") }?.forEach { it.delete() }
+
+            val intent = Intent(target, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val startedActivity = instrumentation.startActivitySync(intent) as ReaderActivity
+            activity = startedActivity
             waitUntil(12_000L, { "waiting for ReaderActivity blocks" }) {
                 var ready = false
                 onMain(instrumentation) {
-                    val list = activity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                    val list = startedActivity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
                     ready = (list?.adapter?.count ?: 0) >= 3 && list?.childCount ?: 0 >= 2
                 }
                 ready
@@ -122,14 +128,14 @@ internal object RealServerTimingE2eInstrumentedTest {
             onMain(instrumentation) {
                 val openMethod = ReaderActivity::class.java.getDeclaredMethod("openAudioSheet")
                 openMethod.isAccessible = true
-                openMethod.invoke(activity)
+                openMethod.invoke(startedActivity)
             }
             waitUntil(8_000L, { "waiting for AudioSheet offline row" }) {
                 var clicked = false
                 onMain(instrumentation) {
                     val audioSheetField = ReaderActivity::class.java.getDeclaredField("audioSheet")
                     audioSheetField.isAccessible = true
-                    val audioSheet = audioSheetField.get(activity)
+                    val audioSheet = audioSheetField.get(startedActivity)
                     val subTvField = audioSheet.javaClass.getDeclaredField("offlineSubTv")
                     subTvField.isAccessible = true
                     val subTv = subTvField.get(audioSheet) as? TextView
@@ -254,8 +260,227 @@ internal object RealServerTimingE2eInstrumentedTest {
             val outFile = File(target.filesDir, "c14_save_receipt_$tag.json")
             outFile.writeText(receipt.toString(2), Charsets.UTF_8)
             Log.i(TAG, "SAVE_OK tag=$tag wav=${publishedWav.name} sha=$wavSha rate=${validated.sampleRate} gen=$generation")
+        } catch (t: Throwable) {
+            // Roll back all staged mutations if save fails; on success, leave staged state for offline_reopen.
+            runCatching { savedServerPrefs.restore() }
+            runCatching { savedReaderPrefs.restore() }
+            importedBookId?.let { id -> runCatching { db.deleteBooks(listOf(id)) } }
+            runCatching { epubFile.delete() }
+            throw t
         } finally {
-            onMain(instrumentation) { activity.finish() }
+            activity?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
+            runCatching { db.close() }
+        }
+    }
+
+    /**
+     * Live Play end-to-end verification against a real `HolosReaderServer` (Atomic V D10):
+     * - Verifies `/v1/capabilities` advertises `live.timing.granularity == sentence` and `wireFormat == "framed-v1"`.
+     * - Starts Live Play (no offline cache) directly at Block 1 (late seek, skipping Block 0),
+     *   using either PCM16 (`HIGH_QUALITY`) or Ogg Opus (`DATA_SAVER`), at 24 kHz or 48 kHz FlashSR.
+     * - Verifies monotonic `AudioTrack` head progression, `TimingSource.VALIDATED_SENTENCE`, and exact
+     *   visible `HighlightTextView` sentence transitions in order across Block 1 and Block 2.
+     */
+    fun runLivePlayPhase(
+        instrumentation: Instrumentation,
+        originUrl: String,
+        token: String,
+        expectFlashSr: Boolean,
+        useOpus: Boolean,
+        tag: String,
+    ) {
+        val target = instrumentation.targetContext
+        val savedReaderPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "holos_reader_prefs")
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "reader_server")
+        val db = BookDatabase(target)
+        val epubFile = File(target.filesDir, "d10_live_fixture_$tag.epub")
+        var importedBookId: String? = null
+        var activity: ReaderActivity? = null
+        try {
+            val prefs = ReaderPreferences(target)
+            prefs.appLanguage = AppStrings.LANG_EN
+            prefs.speechSpeed = FIXTURE_SPEED
+            prefs.ttsHighlightGranularity = "WORD"
+            prefs.ttsHighlightStyle = "BACKGROUND"
+            prefs.fontSizeSp = 17f
+
+            val origin = ReaderOrigin.parse(originUrl)
+            val settings = ReaderServerSettings(target)
+            val api = ReaderApiV1(origin, token, target)
+            val caps = api.discover()
+            val liveVoice = if (expectFlashSr) checkNotNull(caps.flashSrLiveVoice) { "Server did not advertise FlashSR live voice" } else caps.live
+            check(liveVoice.timing.granularity == TimingGranularity.SENTENCE) {
+                "Expected live.timing.granularity == sentence, got ${liveVoice.timing.granularity}"
+            }
+            check(liveVoice.timing.wireFormat == TimingCapability.LIVE_WIRE_FORMAT_FRAMED_V1) {
+                "Expected live.timing.wireFormat == framed-v1, got ${liveVoice.timing.wireFormat}"
+            }
+
+            val endpoint = ReaderServerSettings.Endpoint(origin, token, confirmedPlainLan = false)
+            check(settings.saveTested(endpoint, caps, settings.configured())) { "saveTested failed" }
+            check(settings.enableNarration(endpoint)) { "enableNarration failed" }
+            settings.setLiveTransportPolicy(if (useOpus) LiveTransportPolicy.DATA_SAVER else LiveTransportPolicy.HIGH_QUALITY)
+            if (expectFlashSr) {
+                val flash = checkNotNull(caps.flashSr) { "Server did not advertise FlashSR 48 kHz profile" }
+                check(settings.setFlashSr(endpoint, flash)) { "setFlashSr failed" }
+            } else {
+                settings.setFlashSr(endpoint, null)
+            }
+
+            writeUkrainianFixtureEpub(epubFile, "D10 Live Timing Fixture ($tag)")
+            val book = checkNotNull(db.importFromUri(Uri.fromFile(epubFile), epubFile.name)) {
+                "Failed to import synthetic Ukrainian EPUB"
+            }
+            importedBookId = book.id
+
+            // Clear only this fixture book's offline cache files so Live Play streams directly from the server
+            // without touching any unrelated pre-existing saved downloads.
+            val offlineDir = TtsPlaybackController.offlineDir(target)
+            offlineDir.listFiles { f -> f.name.startsWith("${book.id}_") }?.forEach { it.delete() }
+
+            val intent = Intent(target, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val startedActivity = instrumentation.startActivitySync(intent) as ReaderActivity
+            activity = startedActivity
+            waitUntil(12_000L, { "waiting for ReaderActivity blocks" }) {
+                var ready = false
+                onMain(instrumentation) {
+                    val list = startedActivity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                    ready = (list?.adapter?.count ?: 0) >= 3 && (list?.childCount ?: 0) >= 3
+                }
+                ready
+            }
+
+            val controllerField = ReaderActivity::class.java.getDeclaredField("controller").apply { isAccessible = true }
+            val controller = controllerField.get(startedActivity) as TtsPlaybackController
+
+            // Late seek directly to Block 1 (skipping Block 0).
+            onMain(instrumentation) {
+                val startMethod = ReaderActivity::class.java.getDeclaredMethod(
+                    "startPlaybackAt",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+                startMethod.isAccessible = true
+                startMethod.invoke(startedActivity, 1, false)
+            }
+
+            val samples = JSONArray()
+            val observedHighlights = ArrayList<String>()
+            val observedBlocks = LinkedHashSet<Int>()
+            val observedSources = LinkedHashSet<String>()
+            var maxHeadFrames = 0L
+            var prevHeadFrames = 0L
+            var monotonicIncreases = 0
+            var lastKey = ""
+
+            val deadline = SystemClock.uptimeMillis() + 45_000L
+            while (SystemClock.uptimeMillis() < deadline) {
+                var snapshot: JSONObject? = null
+                var finished = false
+                onMain(instrumentation) {
+                    val head = controller.consumedFrames
+                    val blk = controller.currentBlockIndex
+                    val src = controller.activeTimingSource.wireName
+                    val list = startedActivity.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                    val first = list?.firstVisiblePosition ?: 0
+                    var visibleRange: IntRange? = null
+                    var visibleText: String? = null
+                    var paraHighlighted = false
+                    if (list != null && blk >= first && blk < first + list.childCount) {
+                        val tv = list.getChildAt(blk - first) as? HighlightTextView
+                        if (tv != null) {
+                            paraHighlighted = tv.isParagraphHighlighted()
+                            visibleRange = tv.currentWordHighlightRange()
+                            val full = tv.text?.toString().orEmpty()
+                            if (visibleRange != null && visibleRange.last < full.length) {
+                                visibleText = full.substring(visibleRange.first, visibleRange.last + 1)
+                            }
+                        }
+                    }
+                    if (head > maxHeadFrames) maxHeadFrames = head
+                    if (head > prevHeadFrames) {
+                        monotonicIncreases++
+                        prevHeadFrames = head
+                    }
+                    if (blk >= 0) observedBlocks.add(blk)
+                    if (head > 0L) observedSources.add(src)
+                    if (visibleText != null) {
+                        val entry = "$blk:$visibleText"
+                        if (observedHighlights.lastOrNull() != entry) observedHighlights.add(entry)
+                    }
+
+                    val key = "$blk|${visibleRange?.first ?: -1}..${visibleRange?.last ?: -1}|$src|$paraHighlighted"
+                    if (key != lastKey && (head > 0L || visibleText != null)) {
+                        lastKey = key
+                        snapshot = JSONObject().apply {
+                            put("uptimeMs", SystemClock.uptimeMillis())
+                            put("audioTrackHeadFrames", head)
+                            put("blockIndex", blk)
+                            put("timingSource", src)
+                            put("paragraphHighlighted", paraHighlighted)
+                            put("wordStart", visibleRange?.first ?: -1)
+                            put("wordEnd", visibleRange?.let { it.last + 1 } ?: -1)
+                            put("visibleHighlightedText", visibleText ?: JSONObject.NULL)
+                        }
+                    }
+                    if (!controller.isPlaying && maxHeadFrames > 0L && observedBlocks.contains(2)) {
+                        finished = true
+                    }
+                }
+                snapshot?.let { samples.put(it) }
+                if (finished) break
+                SystemClock.sleep(25L)
+            }
+
+            check(maxHeadFrames > 0L && monotonicIncreases >= 10) {
+                "Expected monotonic AudioTrack head progression during Live Play, got max=$maxHeadFrames inc=$monotonicIncreases"
+            }
+            check(observedSources.contains(TimingSource.VALIDATED_SENTENCE.wireName)) {
+                "Expected TimingSource.VALIDATED_SENTENCE during Live Play, observed=$observedSources"
+            }
+            check(observedBlocks.contains(1) && observedBlocks.contains(2) && !observedBlocks.contains(0)) {
+                "Expected late seek to skip Block 0 and play Blocks 1 & 2, observed=$observedBlocks"
+            }
+            val expectedOrder = listOf(
+                "1:$BLOCK1_S1",
+                "1:$BLOCK1_S2",
+                "2:$BLOCK2_S1",
+                "2:$BLOCK2_S2",
+            )
+            var cursor = 0
+            for (h in observedHighlights) {
+                if (cursor < expectedOrder.size && h == expectedOrder[cursor]) cursor++
+            }
+            check(cursor == expectedOrder.size) {
+                "Expected ordered live sentence highlights $expectedOrder, observed=$observedHighlights"
+            }
+
+            val trace = JSONObject().apply {
+                put("tag", tag)
+                put("mode", "live_play")
+                put("expectFlashSr", expectFlashSr)
+                put("useOpus", useOpus)
+                put("sampleRate", liveVoice.sampleRate)
+                put("advertisedGranularity", liveVoice.timing.granularity.wireName)
+                put("advertisedWireFormat", liveVoice.timing.wireFormat)
+                put("maxAudioTrackHeadFrames", maxHeadFrames)
+                put("monotonicIncreases", monotonicIncreases)
+                put("observedBlocks", JSONArray(observedBlocks.toList()))
+                put("observedTimingSources", JSONArray(observedSources.toList()))
+                put("observedHighlights", JSONArray(observedHighlights))
+                put("transitions", samples)
+            }
+            File(target.filesDir, "d10_live_trace_$tag.json").writeText(trace.toString(2), Charsets.UTF_8)
+            Log.i(TAG, "LIVE_PLAY_OK tag=$tag maxHead=$maxHeadFrames inc=$monotonicIncreases highlights=${observedHighlights.size}")
+        } finally {
+            activity?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
+            runCatching { savedServerPrefs.restore() }
+            runCatching { savedReaderPrefs.restore() }
+            importedBookId?.let { id -> runCatching { db.deleteBooks(listOf(id)) } }
+            runCatching { epubFile.delete() }
+            runCatching { db.close() }
         }
     }
 
@@ -569,7 +794,8 @@ internal object RealServerTimingE2eInstrumentedTest {
             outFile.writeText(results.toString(2), Charsets.UTF_8)
             Log.i(TAG, "FALLBACK_CANCEL_OK")
         } finally {
-            workDir.deleteRecursively()
+            runCatching { workDir.deleteRecursively() }
+            runCatching { target.deleteSharedPreferences("c14_empty_remote_prefs") }
         }
     }
 

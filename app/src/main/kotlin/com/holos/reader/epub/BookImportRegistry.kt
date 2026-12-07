@@ -18,7 +18,6 @@ object BookImportRegistry {
         FB2,
         FB2_ZIP,
         TXT,
-        CBZ,
         MARKDOWN,
         HTML,
         RTF,
@@ -52,8 +51,6 @@ object BookImportRegistry {
         "text/richtext",
         "text/xml",
         "application/xml",
-        "application/vnd.comicbook+zip",
-        "application/x-cbz",
         "application/zip",
         "application/x-zip-compressed",
         "audio/mp4",
@@ -78,7 +75,6 @@ object BookImportRegistry {
             lower.endsWith(".fb2.zip") ||
             lower.endsWith(".txt") ||
             lower.endsWith(".text") ||
-            lower.endsWith(".cbz") ||
             lower.endsWith(".md") ||
             lower.endsWith(".markdown") ||
             lower.endsWith(".html") ||
@@ -99,8 +95,6 @@ object BookImportRegistry {
             mime == "application/x-fictionbook+xml" ||
             mime == "application/fb2+xml" ||
             mime == "text/plain" ||
-            mime == "application/vnd.comicbook+zip" ||
-            mime == "application/x-cbz" ||
             mime == "text/markdown" ||
             mime == "text/x-markdown" ||
             mime == "text/html" ||
@@ -126,7 +120,6 @@ object BookImportRegistry {
             lower.endsWith(".epub") -> displayName.dropLast(5)
             lower.endsWith(".text") -> displayName.dropLast(5)
             lower.endsWith(".txt") -> displayName.dropLast(4)
-            lower.endsWith(".cbz") -> displayName.dropLast(4)
             lower.endsWith(".markdown") -> displayName.dropLast(9)
             lower.endsWith(".md") -> displayName.dropLast(3)
             lower.endsWith(".xhtml") -> displayName.dropLast(6)
@@ -263,16 +256,6 @@ object BookImportRegistry {
                     ownsEpubFile = true,
                 )
             }
-            Format.CBZ -> {
-                val packaged = CbzComicImporter.packageCbzToEpub(stagedRawFile, displayName, packagedEpubTarget)
-                PreparedImport(
-                    format = Format.CBZ,
-                    epubFile = packagedEpubTarget,
-                    contentSha256 = packaged.sourceSha256,
-                    displayTitleFallback = packaged.title,
-                    ownsEpubFile = true,
-                )
-            }
             Format.M4B -> {
                 val packaged = com.holos.reader.audiobook.LocalAudiobookImporter.packageM4bToEpub(
                     sourceFile = stagedRawFile,
@@ -325,6 +308,16 @@ object BookImportRegistry {
     }
 
     fun detectFormat(file: File, displayName: String?, mimeType: String? = null): Format {
+        val lowerNameInitial = displayName?.lowercase(Locale.ROOT).orEmpty()
+        val normalizedMime = normalizeMime(mimeType)
+        if (
+            lowerNameInitial.endsWith(".cbz") ||
+            normalizedMime == "application/vnd.comicbook+zip" ||
+            normalizedMime == "application/x-cbz"
+        ) {
+            throw IllegalArgumentException("Comic archive format (.cbz) is not supported.")
+        }
+
         val header = readHeaderBytes(file, 512)
         val isZip = header.size >= 4 &&
             header[0] == 0x50.toByte() &&
@@ -337,12 +330,8 @@ object BookImportRegistry {
 
         if (isZip) {
             if (looksLikeEpubZip(file)) return Format.EPUB
-            val lowerName = displayName?.lowercase(Locale.ROOT).orEmpty()
-            if (lowerName.endsWith(".epub")) return Format.EPUB
-            if (lowerName.endsWith(".cbz") || CbzComicImporter.looksLikeCbzZip(file)) {
-                return Format.CBZ
-            }
-            if (lowerName.endsWith(".audiobook") || lowerName.endsWith(".lpf") ||
+            if (lowerNameInitial.endsWith(".epub")) return Format.EPUB
+            if (lowerNameInitial.endsWith(".audiobook") || lowerNameInitial.endsWith(".lpf") ||
                 com.holos.reader.audiobook.LocalAudiobookImporter.looksLikeAudiobookZip(file)
             ) {
                 return Format.AUDIOBOOK_ZIP
@@ -366,9 +355,6 @@ object BookImportRegistry {
         }
         if (lowerName.endsWith(".html") || lowerName.endsWith(".htm") || lowerName.endsWith(".xhtml")) return Format.HTML
         if (lowerName.endsWith(".txt") || lowerName.endsWith(".text")) return Format.TXT
-        if (lowerName.endsWith(".cbz")) {
-            throw CbzImportException("File is not a valid CBZ/ZIP archive.")
-        }
         if (looksLikeHtmlDocument(header)) return Format.HTML
         if (lowerName.endsWith(".fb2.zip") || lowerName.endsWith(".zip")) {
             throw Fb2ImportException("File is not a valid ZIP archive.")

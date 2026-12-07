@@ -414,10 +414,15 @@ class LocalDictionaryEngine(
             }
         }
 
-        val stressedNormalizedInput = UkrainianMorphology.normalizeApostrophes(raw.trim()).lowercase(Locale.ROOT)
+        // R396: Strip surrounding quotes/punctuation while keeping combining acute accent (U+0301) for stressed homograph ranking.
+        val stressedNormalizedInput = UkrainianMorphology.normalizeApostrophes(raw.trim())
+            .trim { ch -> !ch.isLetterOrDigit() && ch != '\u0301' && ch != '\'' && ch != '-' }
+            .lowercase(Locale.ROOT)
         val orderedEntries = if ('\u0301' in stressedNormalizedInput) {
             matchedEntries.sortedByDescending { entry ->
-                UkrainianMorphology.normalizeApostrophes(entry.stressedHeadword).lowercase(Locale.ROOT) == stressedNormalizedInput
+                UkrainianMorphology.normalizeApostrophes(entry.stressedHeadword)
+                    .trim { ch -> !ch.isLetterOrDigit() && ch != '\u0301' && ch != '\'' && ch != '-' }
+                    .lowercase(Locale.ROOT) == stressedNormalizedInput
             }
         } else {
             matchedEntries

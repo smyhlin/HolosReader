@@ -52,6 +52,7 @@ object NarrationExporter {
         CHAPTER_NOT_READY,
         CACHE_IN_USE,
         INSUFFICIENT_STORAGE,
+        TOO_MANY_CHAPTERS,
         ENCODER_UNAVAILABLE,
         ENCODE_FAILED,
         OUTPUT_OPEN_FAILED,
@@ -215,6 +216,16 @@ object NarrationExporter {
         if (request.chapters.isEmpty()) {
             destination.cleanupIncomplete()
             return ExportResult.Failed(ExportProblem.NO_CHAPTERS, "No chapters selected for export")
+        }
+        // R397: Nero chpl v1 stores chapter count in 1 byte (max 255). Fail cleanly at preflight
+        // instead of silently truncating chapter markers while advertising 256+ completed chapters.
+        if (request.chapters.size > Mp4M4bMetadata.MAX_CHPL_CHAPTERS) {
+            val cleaned = destination.cleanupIncomplete()
+            return ExportResult.Failed(
+                problem = ExportProblem.TOO_MANY_CHAPTERS,
+                message = "M4B export supports at most ${Mp4M4bMetadata.MAX_CHPL_CHAPTERS} chapters per file (requested ${request.chapters.size})",
+                incompleteOutputCleanedUp = cleaned,
+            )
         }
         if (cancelled.get()) {
             val cleaned = destination.cleanupIncomplete()

@@ -437,6 +437,34 @@ class UkrainianPronunciationCorpusTest {
         }
     }
 
+    @Test
+    fun stressifierNormalizesAllFourApostropheVariantsAndProtectsBacktickWrappers() {
+        val dict = StressDictionaryLookup { word ->
+            when (word) {
+                "м'ятних" -> StressLookupResult.Unambiguous(intArrayOf(3))
+                "слово" -> StressLookupResult.Unambiguous(intArrayOf(3))
+                else -> null
+            }
+        }
+        val overrides = UserStressOverrides().apply {
+            loadFromText("об'єктів=об'є+ктів")
+        }
+        val stressifier = UkrainianStressifier(dict = dict, overrides = overrides)
+
+        assertEquals("м'я́тних", stressifier.stressify("м'ятних"))
+        assertEquals("м’я́тних", stressifier.stressify("м’ятних"))
+        assertEquals("мʼя́тних", stressifier.stressify("мʼятних"))
+        assertEquals("м`я́тних", stressifier.stressify("м`ятних"))
+
+        assertEquals("об'є́ктів", stressifier.stressify("об'єктів"))
+        assertEquals("об'є́ктів", stressifier.stressify("об’єктів"))
+        assertEquals("об'є́ктів", stressifier.stressify("обʼєктів"))
+        assertEquals("об'є́ктів", stressifier.stressify("об`єктів"))
+
+        // Leading/trailing markdown backticks must remain outside the matched word
+        assertEquals("`сло́во`", stressifier.stressify("`слово`"))
+    }
+
     private fun checkBoth(input: String, expected: String) {
         val local = UkrainianTextNormalizer.normalize(input)
         assertEquals("local: $input", expected, local)

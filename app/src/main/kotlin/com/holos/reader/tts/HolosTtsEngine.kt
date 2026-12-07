@@ -25,11 +25,13 @@ sealed class HolosTtsEngine : AutoCloseable {
     }
 
     class Supertonic(
-        val onnx: SupertonicOnnx,
+        val runtime: SupertonicSpeechRuntime,
     ) : HolosTtsEngine() {
+        constructor(onnx: SupertonicOnnx) : this(OnnxSupertonicRuntime(onnx))
+
         override val modelId: TtsModelId = TtsModelId.SUPERTONIC_3
-        override val sampleRate: Int get() = onnx.sampleRate
-        override val voices: List<String> get() = onnx.voices
-        override fun close() = onnx.close()
+        override val sampleRate: Int get() = runtime.sampleRate
+        override val voices: List<String> get() = runtime.voices
+        override fun close() = runtime.close()
     }
 }

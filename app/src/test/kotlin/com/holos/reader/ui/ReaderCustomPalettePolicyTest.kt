@@ -101,4 +101,29 @@ class ReaderCustomPalettePolicyTest {
         assertFalse(ReaderBackgroundMode.LOCAL_IMAGE.isTexture)
         assertNotNull(ReaderBackgroundMode.TEXTURE_PARCHMENT)
     }
+
+    @Test
+    fun dialogueTextColorLiftsDarkSwatchOnDarkCanvasAndPreservesReadableSwatches() {
+        val darkCanvas = 0xFF1A1B1E.toInt()
+        val lightCanvas = 0xFFFFFFFF.toInt()
+
+        // Default 0 stays 0
+        assertEquals(0, ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(0, darkCanvas, isDark = true))
+
+        // Dark-on-dark swatch (#112233) must be lifted to >= 4.5:1 contrast on dark canvas
+        val lifted = ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(0xFF112233.toInt(), darkCanvas, isDark = true)
+        assertTrue(ReaderCustomPalettePolicy.contrastRatio(lifted, darkCanvas) >= 4.5)
+
+        // Already-readable blue swatch on dark canvas stays unchanged
+        val readableDark = ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(0xFF60A5FA.toInt(), darkCanvas, isDark = true)
+        assertEquals(0xFF60A5FA.toInt(), readableDark)
+
+        // Bright yellow swatch on light canvas is darkened to >= 4.5:1 contrast
+        val darkenedLight = ReaderCustomPalettePolicy.resolveReadableDialogueTextColor(0xFFFACC15.toInt(), lightCanvas, isDark = false)
+        assertTrue(ReaderCustomPalettePolicy.contrastRatio(darkenedLight, lightCanvas) >= 4.5)
+
+        // Dark dialogue background tint is lifted on dark canvas
+        val bgRgb = ReaderCustomPalettePolicy.resolveDialogueHighlightBaseRgb(0xFF334455.toInt(), isDark = true)
+        assertTrue(ReaderCustomPalettePolicy.relativeLuminance((0xFF shl 24) or bgRgb) > 0.15)
+    }
 }

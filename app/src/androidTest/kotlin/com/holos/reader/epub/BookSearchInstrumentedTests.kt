@@ -3,11 +3,35 @@ package com.holos.reader.epub
 import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
+import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.FrameMetrics
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.ListView
+import android.widget.TextView
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.tts.AudioPlaybackMode
+import com.holos.reader.tts.NarrationPlan
+import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.TtsPlaybackController
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.PI
+import kotlin.math.ceil
+import kotlin.math.sin
 import com.holos.reader.ui.BookSearchDialog
 import com.holos.reader.ui.ReaderActivity
 import com.holos.reader.ui.ReaderSettingsActivity
@@ -17,6 +41,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -816,6 +841,565 @@ object BookSearchInstrumentedTests {
             }
         } finally {
             db.close()
+        }
+    }
+
+    /**
+     * F10 (HolosReader #188): 6,000-chapter sustained scroll, FrameMetrics p50/p95 without & with
+     * active narration, memory (Dalvik/Native/PSS), and scroll/reflow (font size + rotation) anchor survival.
+     */
+    fun benchmarksSixThousandChapterSustainedScrollAndReflowOnAvd(instrumentation: Instrumentation) {
+        val context = instrumentation.targetContext
+        val prefs = ReaderPreferences(context)
+        val savedFontSize = prefs.fontSizeSp
+        val savedAudioMode = prefs.audioPlaybackMode
+        val serverSettings = ReaderServerSettings(context)
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(context, "reader_server")
+        val db = BookDatabase(context)
+        val bookIdTag = "f10-6k-${System.nanoTime()}"
+        val epubFile = File(context.cacheDir, "$bookIdTag.epub")
+        val chapterCount = 6000
+        val startedAtEpochMs = System.currentTimeMillis()
+        val timestampUtc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(startedAtEpochMs))
+        var activity: ReaderActivity? = null
+        var warmActivity: ReaderActivity? = null
+        var savedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        var importedBook: BookRecord? = null
+        var tmpWavFile: File? = null
+        val seededWavs = mutableListOf<File>()
+        val frameThread = HandlerThread("F10FrameMetrics").apply { start() }
+        val frameHandler = Handler(frameThread.looper)
+
+        fun descendants(root: View): Sequence<View> = sequence {
+            yield(root)
+            if (root is ViewGroup) {
+                for (i in 0 until root.childCount) yieldAll(descendants(root.getChildAt(i)))
+            }
+        }
+
+        fun visibleAnchor(act: ReaderActivity): Pair<Int, String> {
+            var pos = -1
+            var text = ""
+            instrumentation.runOnMainSync {
+                val list = act.getBlocksListViewForTest()
+                val firstPos = list.firstVisiblePosition
+                val childCount = list.childCount
+                var pickedChildIndex = 0
+                for (i in 0 until childCount) {
+                    val c = list.getChildAt(i)
+                    if (c != null && c.bottom > list.paddingTop) {
+                        pickedChildIndex = i
+                        break
+                    }
+                }
+                pos = if (childCount > 0) firstPos + pickedChildIndex else firstPos
+                val child = list.getChildAt(pickedChildIndex)
+                if (child != null) {
+                    text = descendants(child)
+                        .filterIsInstance<TextView>()
+                        .joinToString(" ") { it.text.toString() }
+                        .trim()
+                }
+            }
+            return pos to text
+        }
+
+        fun queryDisplayRefreshRateHz(act: ReaderActivity): Float {
+            var rate = 0f
+            instrumentation.runOnMainSync {
+                val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    act.display
+                } else {
+                    @Suppress("DEPRECATION")
+                    act.windowManager.defaultDisplay
+                }
+                rate = display?.refreshRate ?: 0f
+            }
+            check(rate > 0f && rate.isFinite()) { "Unable to read valid Display.refreshRate: $rate" }
+            return rate
+        }
+
+        fun sampleMemory(): Triple<Double, Double, Double> {
+            val rt = Runtime.getRuntime()
+            val dalvikMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
+            val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+            val mi = Debug.MemoryInfo()
+            Debug.getMemoryInfo(mi)
+            val pssMb = mi.totalPss / 1024.0
+            return Triple(dalvikMb, nativeMb, pssMb)
+        }
+
+        fun percentileMs(sortedNs: List<Long>, pct: Double): Double {
+            require(sortedNs.isNotEmpty()) { "Cannot compute percentile on empty FrameMetrics sample set" }
+            val rank = ceil(pct * sortedNs.size).toInt().coerceIn(1, sortedNs.size) - 1
+            return sortedNs[rank] / 1_000_000.0
+        }
+
+        fun measureSustainedScroll(
+            act: ReaderActivity,
+            label: String,
+            displayRefreshRateHz: Float,
+            steps: Int = 48,
+            warmupSteps: Int = 6,
+        ): Map<String, Any> {
+            // Warm up ListView recycling, text layout, and RenderThread before attaching FrameMetrics capture.
+            instrumentation.runOnMainSync {
+                val lv = act.getBlocksListViewForTest()
+                lv.setSelectionFromTop(0, -lv.paddingTop)
+            }
+            instrumentation.waitForIdleSync()
+            for (w in 0 until warmupSteps) {
+                instrumentation.runOnMainSync {
+                    val lv = act.getBlocksListViewForTest()
+                    val delta = (lv.height * 0.30f).toInt().coerceAtLeast(160) * (if (w < warmupSteps / 2) 1 else -1)
+                    lv.smoothScrollBy(delta, 90)
+                }
+                SystemClock.sleep(105L)
+            }
+            instrumentation.runOnMainSync {
+                val lv = act.getBlocksListViewForTest()
+                lv.setSelectionFromTop(0, -lv.paddingTop)
+            }
+            instrumentation.waitForIdleSync()
+
+            val durationsNs = java.util.Collections.synchronizedList(ArrayList<Long>(512))
+            val droppedReports = AtomicInteger(0)
+            val listener = Window.OnFrameMetricsAvailableListener { _, frameMetrics, dropCountSinceLastInvocation ->
+                if (dropCountSinceLastInvocation > 0) {
+                    droppedReports.addAndGet(dropCountSinceLastInvocation)
+                }
+                val totalNs = frameMetrics.getMetric(FrameMetrics.TOTAL_DURATION)
+                if (totalNs > 0L) durationsNs.add(totalNs)
+            }
+
+            var listenerAttached = false
+            val captureStartEpochMs: Long
+            val captureEndEpochMs: Long
+            val intervalMs: Long
+            try {
+                instrumentation.runOnMainSync {
+                    act.window.addOnFrameMetricsAvailableListener(listener, frameHandler)
+                    listenerAttached = true
+                }
+                instrumentation.waitForIdleSync()
+                durationsNs.clear()
+                droppedReports.set(0)
+
+                captureStartEpochMs = System.currentTimeMillis()
+                val t0 = SystemClock.elapsedRealtime()
+                for (step in 0 until steps) {
+                    val down = (step / 12) % 2 == 0
+                    instrumentation.runOnMainSync {
+                        val lv = act.getBlocksListViewForTest()
+                        val delta = (lv.height * 0.35f).toInt().coerceAtLeast(180) * (if (down) 1 else -1)
+                        lv.smoothScrollBy(delta, 110)
+                    }
+                    SystemClock.sleep(125L)
+                }
+                instrumentation.waitForIdleSync()
+                intervalMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                captureEndEpochMs = System.currentTimeMillis()
+            } finally {
+                if (listenerAttached) {
+                    runCatching {
+                        instrumentation.runOnMainSync {
+                            act.window.removeOnFrameMetricsAvailableListener(listener)
+                        }
+                    }
+                }
+            }
+
+            // Flush any already-queued FrameMetrics callbacks on frameHandler before snapshotting.
+            val drainLatch = CountDownLatch(1)
+            if (frameHandler.post { drainLatch.countDown() }) {
+                drainLatch.await(1_000L, TimeUnit.MILLISECONDS)
+            }
+
+            val snapshot = synchronized(durationsNs) { durationsNs.toList() }.sorted()
+            check(snapshot.isNotEmpty()) {
+                "Expected non-empty FrameMetrics sample set during sustained scroll ($label)"
+            }
+            val displayFrameBudgetMs = 1000.0 / displayRefreshRateHz.toDouble()
+            val displayFrameBudgetNs = (1_000_000_000.0 / displayRefreshRateHz.toDouble()).toLong()
+            val framesOverDisplayBudget = snapshot.count { it > displayFrameBudgetNs }
+            val framesOver16_67msBucket = snapshot.count { it > 16_666_667L }
+            val p50 = percentileMs(snapshot, 0.50)
+            val p95 = percentileMs(snapshot, 0.95)
+            val max = snapshot.last() / 1_000_000.0
+            return mapOf(
+                "sampleCount" to snapshot.size,
+                "droppedReports" to droppedReports.get(),
+                "warmupSteps" to warmupSteps,
+                "samplingIntervalMs" to intervalMs,
+                "captureStartEpochMs" to captureStartEpochMs,
+                "captureEndEpochMs" to captureEndEpochMs,
+                "displayRefreshRateHz" to displayRefreshRateHz.toDouble(),
+                "displayFrameBudgetMs" to displayFrameBudgetMs,
+                "p50Ms" to p50,
+                "p95Ms" to p95,
+                "maxMs" to max,
+                "framesOverDisplayBudget" to framesOverDisplayBudget,
+                "framesOver16_67msBucket" to framesOver16_67msBucket,
+            )
+        }
+
+        try {
+            prefs.fontSizeSp = 18f
+            prefs.audioPlaybackMode = AudioPlaybackMode.SYNTHESIZED_TTS
+            serverSettings.disableNarration()
+
+            // Build deterministic 6,000-chapter EPUB with 60-paragraph scroll bodies at ch0, ch2999, ch5999
+            val tBuild0 = System.nanoTime()
+            ZipOutputStream(FileOutputStream(epubFile)).use { zos ->
+                val mimeBytes = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+                zos.putNextEntry(ZipEntry("mimetype").apply {
+                    method = ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    crc = CRC32().apply { update(mimeBytes) }.value
+                })
+                zos.write(mimeBytes)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("META-INF/container.xml"))
+                zos.write("""<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray())
+                zos.closeEntry()
+
+                val manifest = StringBuilder(chapterCount * 76)
+                val spineXml = StringBuilder(chapterCount * 28)
+                for (i in 0 until chapterCount) {
+                    manifest.append("""<item id="c$i" href="c$i.xhtml" media-type="application/xhtml+xml"/>""")
+                    spineXml.append("""<itemref idref="c$i"/>""")
+                }
+                zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
+                zos.write("""<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>F10 6000-Chapter Scroll Bench</dc:title><dc:creator>HolosScale</dc:creator></metadata><manifest>$manifest</manifest><spine>$spineXml</spine></package>""".toByteArray())
+                zos.closeEntry()
+
+                for (i in 0 until chapterCount) {
+                    zos.putNextEntry(ZipEntry("OEBPS/c$i.xhtml"))
+                    val body = if (i == 0 || i == 2999 || i == 5999) {
+                        val sb = StringBuilder("<h1>Розділ ${i + 1}</h1>")
+                        for (p in 1..60) {
+                            sb.append("<p>Розділ ${i + 1} абзац $p: довгий рядок українського тексту для перевірки плавного прокручування, збереження позиції та перерахунку верстки на шість тисяч розділів.</p>")
+                        }
+                        sb.toString()
+                    } else {
+                        "<p>Розділ ${i + 1}: короткий абзац для масштабу шість тисяч розділів.</p>"
+                    }
+                    zos.write("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body>$body</body></html>".toByteArray())
+                    zos.closeEntry()
+                }
+            }
+            val fixtureBuildMs = (System.nanoTime() - tBuild0) / 1_000_000L
+            val datasetBytes = epubFile.length()
+            val digest = MessageDigest.getInstance("SHA-256")
+            epubFile.inputStream().use { ins ->
+                val buf = ByteArray(16384)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            val datasetSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+
+            // Cold import
+            System.gc()
+            val tImp0 = System.nanoTime()
+            val book = db.importAcquiredEpub(epubFile.inputStream(), epubFile.name)
+            importedBook = book
+            val coldImportMs = (System.nanoTime() - tImp0) / 1_000_000L
+            check(book.chapterCount == chapterCount) { "Expected $chapterCount chapters, got ${book.chapterCount}" }
+
+            // Cold open ReaderActivity
+            val tOpen0 = System.nanoTime()
+            val intent = Intent(context, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val act = instrumentation.startActivitySync(intent) as ReaderActivity
+            activity = act
+            instrumentation.runOnMainSync { savedOrientation = act.requestedOrientation }
+            check(waitUntil(15_000L) {
+                var ok = false
+                instrumentation.runOnMainSync { ok = act.isChapterCommittedForTest(0) }
+                ok
+            }) { "ReaderActivity did not commit ch0 on cold open" }
+            val coldOpenMs = (System.nanoTime() - tOpen0) / 1_000_000L
+            val displayRefreshRateHz = queryDisplayRefreshRateHz(act)
+            val displayFrameBudgetMs = 1000.0 / displayRefreshRateHz.toDouble()
+
+            // Jump to ch5999
+            val tJump0 = System.nanoTime()
+            instrumentation.runOnMainSync { act.jumpToChapterForTesting(5999) }
+            check(waitUntil(10_000L) {
+                var ok = false
+                instrumentation.runOnMainSync { ok = act.isChapterCommittedForTest(5999) }
+                ok
+            }) { "ReaderActivity did not commit ch5999" }
+            val jumpCh5999Ms = (System.nanoTime() - tJump0) / 1_000_000L
+
+            // 1) Sustained scroll WITHOUT narration
+            val noNarration = measureSustainedScroll(act, "withoutNarration", displayRefreshRateHz, steps = 48)
+            val (noNarDalvikMb, noNarNativeMb, noNarPssMb) = sampleMemory()
+
+            // 2) Seed offline WAV for ch5999 and run sustained scroll WITH active narration
+            lateinit var speakableIds: List<Int>
+            instrumentation.runOnMainSync {
+                speakableIds = NarrationPlan.spokenBlockIds(act.currentBlocksForTest())
+            }
+            check(speakableIds.size >= 10) { "Expected >=10 speakable blocks in ch5999, got ${speakableIds.size}" }
+            val sampleRate = 16_000
+            val samplesPerBlock = 8_000 // 0.5s per block -> ~30s total audio
+            val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, 5999, prefs)
+            targetWav.parentFile?.mkdirs()
+            val tmpWav = File(targetWav.path + ".part")
+            tmpWavFile = tmpWav
+            val dataBytes = speakableIds.size.toLong() * samplesPerBlock.toLong() * 2L
+            val entries = mutableListOf<OfflineAudioCache.BlockEntry>()
+            FileOutputStream(tmpWav).use { fos ->
+                val hdr = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put("RIFF".toByteArray(Charsets.US_ASCII))
+                    putInt((36L + dataBytes).toInt())
+                    put("WAVE".toByteArray(Charsets.US_ASCII))
+                    put("fmt ".toByteArray(Charsets.US_ASCII))
+                    putInt(16); putShort(1); putShort(1); putInt(sampleRate); putInt(sampleRate * 2); putShort(2); putShort(16)
+                    put("data".toByteArray(Charsets.US_ASCII)); putInt(dataBytes.toInt())
+                }
+                fos.write(hdr.array())
+                val blkBytes = ByteArray(samplesPerBlock * 2)
+                val bb = ByteBuffer.wrap(blkBytes).order(ByteOrder.LITTLE_ENDIAN)
+                for (s in 0 until samplesPerBlock) {
+                    bb.putShort((sin(2.0 * PI * 220.0 * s / sampleRate) * 1800.0).toInt().toShort())
+                }
+                var offset = 0L
+                for (blkId in speakableIds) {
+                    entries.add(OfflineAudioCache.BlockEntry(blkId, offset, samplesPerBlock.toLong()))
+                    fos.write(blkBytes)
+                    offset += samplesPerBlock.toLong()
+                }
+            }
+            OfflineAudioCache.publishAtomically(tmpWav, entries, sampleRate, dataBytes, targetWav)
+            tmpWavFile = null
+            seededWavs.add(targetWav)
+
+            instrumentation.runOnMainSync { act.startPlaybackForTest(0) }
+            var lastDiagSnap: ReaderActivity.GestureDiagnosticSnapshot? = null
+            check(waitUntil(10_000L) {
+                var ok = false
+                instrumentation.runOnMainSync {
+                    val s = act.captureGestureDiagnosticSnapshot()
+                    lastDiagSnap = s
+                    ok = s.isPlaying && !s.isPaused && s.consumedFrames >= 1_600L
+                }
+                ok
+            }) { "Active narration did not start in ch5999: $lastDiagSnap" }
+
+            var framesBeforeScroll = 0L
+            var activeBlockBeforeScroll = -1
+            instrumentation.runOnMainSync {
+                val s = act.captureGestureDiagnosticSnapshot()
+                framesBeforeScroll = s.consumedFrames
+                activeBlockBeforeScroll = s.activeBlockIndex
+            }
+            val withNarration = measureSustainedScroll(act, "withNarration", displayRefreshRateHz, steps = 48)
+            var framesAfterScroll = 0L
+            var activeBlockAfterScroll = -1
+            var stillPlaying = false
+            instrumentation.runOnMainSync {
+                val s = act.captureGestureDiagnosticSnapshot()
+                framesAfterScroll = s.consumedFrames
+                activeBlockAfterScroll = s.activeBlockIndex
+                stillPlaying = s.isPlaying && !s.isPaused
+                act.stopPlaybackForTest()
+            }
+            val narrationHeadDeltaFrames = framesAfterScroll - framesBeforeScroll
+            check(stillPlaying && narrationHeadDeltaFrames > 0L) {
+                "Narration head did not advance across sustained scroll (stillPlaying=$stillPlaying, " +
+                    "frames=$framesBeforeScroll->$framesAfterScroll, delta=$narrationHeadDeltaFrames, " +
+                    "activeBlock=$activeBlockBeforeScroll->$activeBlockAfterScroll)"
+            }
+            val (narDalvikMb, narNativeMb, narPssMb) = sampleMemory()
+
+            // 3) Scroll / reflow anchor survival round trip (font size 18 -> 26 -> 18 + landscape -> portrait)
+            val targetAnchorBlock = 20
+            val expectedAnchorMarker = "Розділ 6000 абзац $targetAnchorBlock:"
+            instrumentation.runOnMainSync {
+                val lv = act.getBlocksListViewForTest()
+                lv.setSelectionFromTop(targetAnchorBlock, -lv.paddingTop)
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(150L)
+            val (anchorPosInitial, anchorTextInitial) = visibleAnchor(act)
+            check(anchorPosInitial == targetAnchorBlock && anchorTextInitial.contains(expectedAnchorMarker)) {
+                "Initial anchor mismatch: pos=$anchorPosInitial (expected $targetAnchorBlock), text='${anchorTextInitial.take(60)}'"
+            }
+
+            // Font size reflow round trip via user-facing committed font-size path
+            instrumentation.runOnMainSync { act.setFontSizeForTest(26f) }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(200L)
+            val (anchorPosFontUp, anchorTextFontUp) = visibleAnchor(act)
+            check(anchorPosFontUp == anchorPosInitial && anchorTextFontUp == anchorTextInitial) {
+                "Content anchor drifted after font-size 18->26 reflow: pos $anchorPosInitial->$anchorPosFontUp, " +
+                    "text '${anchorTextInitial.take(40)}'->'${anchorTextFontUp.take(40)}'"
+            }
+            instrumentation.runOnMainSync { act.setFontSizeForTest(18f) }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(200L)
+            val (anchorPosFontBack, anchorTextFontBack) = visibleAnchor(act)
+            check(anchorPosFontBack == anchorPosInitial && anchorTextFontBack == anchorTextInitial) {
+                "Content anchor drifted after font-size 26->18 round trip: pos $anchorPosInitial->$anchorPosFontBack, " +
+                    "text '${anchorTextInitial.take(40)}'->'${anchorTextFontBack.take(40)}'"
+            }
+
+            // Orientation rotation round trip
+            instrumentation.runOnMainSync { act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            check(waitUntil(8_000L) {
+                var landscape = false
+                instrumentation.runOnMainSync {
+                    val lv = act.getBlocksListViewForTest()
+                    landscape = lv.width > lv.height && lv.width > 400
+                }
+                landscape
+            }) { "Activity did not rotate to landscape" }
+            SystemClock.sleep(200L)
+            val (anchorPosLandscape, anchorTextLandscape) = visibleAnchor(act)
+            check(anchorPosLandscape == anchorPosInitial && anchorTextLandscape == anchorTextInitial) {
+                "Content anchor drifted after portrait->landscape rotation: pos $anchorPosInitial->$anchorPosLandscape, " +
+                    "text '${anchorTextInitial.take(40)}'->'${anchorTextLandscape.take(40)}'"
+            }
+
+            instrumentation.runOnMainSync { act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            check(waitUntil(8_000L) {
+                var portrait = false
+                instrumentation.runOnMainSync {
+                    val lv = act.getBlocksListViewForTest()
+                    portrait = lv.height > lv.width && lv.height > 400
+                }
+                portrait
+            }) { "Activity did not rotate back to portrait" }
+            SystemClock.sleep(200L)
+            val (anchorPosPortraitBack, anchorTextFinal) = visibleAnchor(act)
+            check(anchorPosPortraitBack == anchorPosInitial && anchorTextFinal == anchorTextInitial) {
+                "Content anchor drifted after landscape->portrait round trip: pos $anchorPosInitial->$anchorPosPortraitBack, " +
+                    "text '${anchorTextInitial.take(40)}'->'${anchorTextFinal.take(40)}'"
+            }
+
+            // 4) Warm reopen: require ch5999 and the same content anchor after reopen
+            instrumentation.runOnMainSync { act.finish() }
+            check(waitUntil(8_000L) {
+                val saved = db.getBookForReader(book.id)
+                act.isDestroyed && saved?.lastChapterIndex == 5999 && saved.lastBlockIndex == anchorPosInitial
+            }) {
+                val saved = db.getBookForReader(book.id)
+                "ReaderActivity did not finish & persist ch5999 block $anchorPosInitial before reopen: " +
+                    "destroyed=${act.isDestroyed}, savedCh=${saved?.lastChapterIndex}, savedBlock=${saved?.lastBlockIndex}"
+            }
+            activity = null
+
+            val tWarm0 = System.nanoTime()
+            val warmIntent = Intent(context, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val wAct = instrumentation.startActivitySync(warmIntent) as ReaderActivity
+            warmActivity = wAct
+            check(waitUntil(15_000L) {
+                var ok = false
+                instrumentation.runOnMainSync { ok = wAct.isChapterCommittedForTest(5999) }
+                ok
+            }) { "Warm reopen did not restore ch5999" }
+            check(waitUntil(5_000L) {
+                val (pos, txt) = visibleAnchor(wAct)
+                pos == anchorPosInitial && txt == anchorTextInitial
+            }) {
+                val (pos, txt) = visibleAnchor(wAct)
+                "Warm reopen did not restore content anchor: pos $anchorPosInitial->$pos, " +
+                    "text '${anchorTextInitial.take(40)}'->'${txt.take(40)}'"
+            }
+            val warmOpenMs = (System.nanoTime() - tWarm0) / 1_000_000L
+            val (warmPos, warmAnchorText) = visibleAnchor(wAct)
+            val finishedAtEpochMs = System.currentTimeMillis()
+
+            val fmt = Locale.US
+            Log.i(
+                TAG,
+                "F10_6K_BENCH_JSON: {" +
+                    "\"timestampUtc\":\"$timestampUtc\",\"startedAtEpochMs\":$startedAtEpochMs,\"finishedAtEpochMs\":$finishedAtEpochMs," +
+                    "\"chapters\":$chapterCount,\"datasetBytes\":$datasetBytes,\"datasetSha256\":\"$datasetSha256\"," +
+                    "\"displayRefreshRateHz\":${"%.2f".format(fmt, displayRefreshRateHz)}," +
+                    "\"displayFrameBudgetMs\":${"%.2f".format(fmt, displayFrameBudgetMs)}," +
+                    "\"fixtureBuildMs\":$fixtureBuildMs,\"coldImportMs\":$coldImportMs,\"coldOpenMs\":$coldOpenMs," +
+                    "\"jumpCh5999Ms\":$jumpCh5999Ms,\"warmOpenMs\":$warmOpenMs,\"warmRestoredPos\":$warmPos," +
+                    "\"withoutNarration\":{" +
+                    "\"sampleCount\":${noNarration["sampleCount"]},\"droppedReports\":${noNarration["droppedReports"]}," +
+                    "\"warmupSteps\":${noNarration["warmupSteps"]},\"samplingIntervalMs\":${noNarration["samplingIntervalMs"]}," +
+                    "\"captureStartEpochMs\":${noNarration["captureStartEpochMs"]},\"captureEndEpochMs\":${noNarration["captureEndEpochMs"]}," +
+                    "\"displayRefreshRateHz\":${"%.2f".format(fmt, noNarration["displayRefreshRateHz"])}," +
+                    "\"displayFrameBudgetMs\":${"%.2f".format(fmt, noNarration["displayFrameBudgetMs"])}," +
+                    "\"p50Ms\":${"%.2f".format(fmt, noNarration["p50Ms"])},\"p95Ms\":${"%.2f".format(fmt, noNarration["p95Ms"])}," +
+                    "\"maxMs\":${"%.2f".format(fmt, noNarration["maxMs"])}," +
+                    "\"framesOverDisplayBudget\":${noNarration["framesOverDisplayBudget"]}," +
+                    "\"framesOver16_67msBucket\":${noNarration["framesOver16_67msBucket"]}," +
+                    "\"dalvikHeapMb\":${"%.2f".format(fmt, noNarDalvikMb)},\"nativeHeapMb\":${"%.2f".format(fmt, noNarNativeMb)},\"totalPssMb\":${"%.2f".format(fmt, noNarPssMb)}}," +
+                    "\"withNarration\":{" +
+                    "\"sampleCount\":${withNarration["sampleCount"]},\"droppedReports\":${withNarration["droppedReports"]}," +
+                    "\"warmupSteps\":${withNarration["warmupSteps"]},\"samplingIntervalMs\":${withNarration["samplingIntervalMs"]}," +
+                    "\"captureStartEpochMs\":${withNarration["captureStartEpochMs"]},\"captureEndEpochMs\":${withNarration["captureEndEpochMs"]}," +
+                    "\"displayRefreshRateHz\":${"%.2f".format(fmt, withNarration["displayRefreshRateHz"])}," +
+                    "\"displayFrameBudgetMs\":${"%.2f".format(fmt, withNarration["displayFrameBudgetMs"])}," +
+                    "\"p50Ms\":${"%.2f".format(fmt, withNarration["p50Ms"])},\"p95Ms\":${"%.2f".format(fmt, withNarration["p95Ms"])}," +
+                    "\"maxMs\":${"%.2f".format(fmt, withNarration["maxMs"])}," +
+                    "\"framesOverDisplayBudget\":${withNarration["framesOverDisplayBudget"]}," +
+                    "\"framesOver16_67msBucket\":${withNarration["framesOver16_67msBucket"]}," +
+                    "\"consumedFramesBefore\":$framesBeforeScroll,\"consumedFramesAfter\":$framesAfterScroll," +
+                    "\"narrationHeadDeltaFrames\":$narrationHeadDeltaFrames," +
+                    "\"activeBlockBefore\":$activeBlockBeforeScroll,\"activeBlockAfter\":$activeBlockAfterScroll," +
+                    "\"dalvikHeapMb\":${"%.2f".format(fmt, narDalvikMb)},\"nativeHeapMb\":${"%.2f".format(fmt, narNativeMb)},\"totalPssMb\":${"%.2f".format(fmt, narPssMb)}}," +
+                    "\"anchorSurvival\":{" +
+                    "\"initialPos\":$anchorPosInitial,\"fontUpPos\":$anchorPosFontUp,\"fontBackPos\":$anchorPosFontBack," +
+                    "\"landscapePos\":$anchorPosLandscape,\"portraitBackPos\":$anchorPosPortraitBack,\"warmReopenPos\":$warmPos," +
+                    "\"allContentAnchorsMatched\":true," +
+                    "\"initialTextSample\":\"${anchorTextInitial.take(40).replace("\"", "'")}\"," +
+                    "\"finalTextSample\":\"${anchorTextFinal.take(40).replace("\"", "'")}\"," +
+                    "\"warmReopenTextSample\":\"${warmAnchorText.take(40).replace("\"", "'")}\"}" +
+                    "}",
+            )
+        } finally {
+            activity?.let { a ->
+                runCatching {
+                    instrumentation.runOnMainSync {
+                        runCatching { a.stopPlaybackForTest() }
+                        runCatching { a.requestedOrientation = savedOrientation }
+                        if (!a.isFinishing && !a.isDestroyed) a.finish()
+                    }
+                }
+            }
+            warmActivity?.let { a ->
+                runCatching {
+                    instrumentation.runOnMainSync {
+                        runCatching { a.requestedOrientation = savedOrientation }
+                        if (!a.isFinishing && !a.isDestroyed) a.finish()
+                    }
+                }
+            }
+            runCatching {
+                frameThread.quitSafely()
+                frameThread.join(2_000L)
+            }
+            runCatching { prefs.fontSizeSp = savedFontSize }
+            runCatching { prefs.audioPlaybackMode = savedAudioMode }
+            runCatching { savedServerPrefs.restore() }
+            runCatching { tmpWavFile?.delete() }
+            seededWavs.forEach { w ->
+                runCatching { w.delete() }
+                runCatching { OfflineAudioCache.indexFileFor(w).delete() }
+                runCatching { OfflineAudioCache.readyFileFor(w).delete() }
+                runCatching { OfflineAudioCache.timingSidecarFileFor(w).delete() }
+            }
+            importedBook?.let { runCatching { db.deleteBooks(listOf(it.id)) } }
+            runCatching { epubFile.delete() }
+            runCatching { db.close() }
         }
     }
 }

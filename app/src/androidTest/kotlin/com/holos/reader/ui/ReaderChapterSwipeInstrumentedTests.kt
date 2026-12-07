@@ -141,6 +141,186 @@ object ReaderChapterSwipeInstrumentedTests {
         }
     }
 
+    /**
+     * Dispatches a touch drag through the activity window's `decorView` using window coordinates
+     * translated from [pullLayout]-local `(startX, startY) -> (endX, endY)`.
+     */
+    private fun dispatchWindowDrag(
+        instrumentation: Instrumentation,
+        activity: ReaderActivity,
+        pullLayout: ChapterPullLayout,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        steps: Int = 12,
+        stepDurationMs: Long = 14L,
+        cancelAtEnd: Boolean = false,
+    ) {
+        var offsetX = 0f
+        var offsetY = 0f
+        onMain(instrumentation) {
+            val decorLoc = IntArray(2)
+            val pullLoc = IntArray(2)
+            activity.window.decorView.getLocationInWindow(decorLoc)
+            pullLayout.getLocationInWindow(pullLoc)
+            offsetX = (pullLoc[0] - decorLoc[0]).toFloat()
+            offsetY = (pullLoc[1] - decorLoc[1]).toFloat()
+        }
+        dispatchDrag(
+            instrumentation = instrumentation,
+            target = activity.window.decorView,
+            startX = offsetX + startX,
+            startY = offsetY + startY,
+            endX = offsetX + endX,
+            endY = offsetY + endY,
+            steps = steps,
+            stepDurationMs = stepDurationMs,
+            cancelAtEnd = cancelAtEnd,
+        )
+    }
+
+    /**
+     * Isolates `reader_server` SharedPreferences so running immediately after
+     * `ReaderServerInstrumentedTests` (or any remote server test) without `pm clear`
+     * never leaks a stale remote endpoint into offline chapter playback.
+     */
+    private fun withIsolatedReaderServerPrefs(context: Context, block: () -> Unit) {
+        val rawPrefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
+        val savedSnapshot = HashMap<String, Any?>(rawPrefs.all)
+        check(rawPrefs.edit().clear().commit()) { "Failed to clear reader_server SharedPreferences for isolation" }
+        try {
+            block()
+        } finally {
+            val editor = rawPrefs.edit().clear()
+            for ((key, value) in savedSnapshot) {
+                when (value) {
+                    is Boolean -> editor.putBoolean(key, value)
+                    is Int -> editor.putInt(key, value)
+                    is Long -> editor.putLong(key, value)
+                    is Float -> editor.putFloat(key, value)
+                    is String -> editor.putString(key, value)
+                    is Set<*> -> @Suppress("UNCHECKED_CAST") editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+                }
+            }
+            editor.commit()
+        }
+    }
+
+    private fun hasHorizontallyScrollableDescendant(view: View): Boolean =
+        descendants(view).any { v ->
+            v.visibility == View.VISIBLE &&
+                (v is HorizontalScrollView || v.canScrollHorizontally(1) || v.canScrollHorizontally(-1))
+        }
+
+    /**
+     * Diagnostic helper: returns a description of the deepest visible view at [pullLayout]-local `(x, y)`
+     * and whether any view along the hit chain can scroll horizontally.
+     */
+    private fun describeHitViewAt(pullLayout: ChapterPullLayout, listView: ListView, x: Float, y: Float): String {
+        val pullLoc = IntArray(2)
+        val listLoc = IntArray(2)
+        pullLayout.getLocationInWindow(pullLoc)
+        listView.getLocationInWindow(listLoc)
+        val chain = mutableListOf<String>()
+        var current: View = listView
+        var cx = x - (listLoc[0] - pullLoc[0])
+        var cy = y - (listLoc[1] - pullLoc[1])
+        while (true) {
+            val canRight = current.canScrollHorizontally(1)
+            val canLeft = current.canScrollHorizontally(-1)
+            chain.add("${current.javaClass.simpleName}(w=${current.width},h=${current.height},canH+=$canRight,canH-=$canLeft)")
+            if (current !is ViewGroup) break
+            var next: View? = null
+            var nextX = 0f
+            var nextY = 0f
+            for (i in current.childCount - 1 downTo 0) {
+                val child = current.getChildAt(i)
+                if (child.visibility != View.VISIBLE) continue
+                val tx = cx + current.scrollX - child.left
+                val ty = cy + current.scrollY - child.top
+                if (tx >= 0f && tx < child.width && ty >= 0f && ty < child.height) {
+                    next = child
+                    nextX = tx
+                    nextY = ty
+                    break
+                }
+            }
+            if (next == null) break
+            current = next
+            cx = nextX
+            cy = nextY
+        }
+        return chain.joinToString(" -> ")
+    }
+
+    /**
+     * Finds the vertical center (in [pullLayout]-local coordinates) of a visible, non-horizontally-scrollable
+     * prose row inside [listView], ensuring horizontal chapter swipe gestures are not sent over a wide
+     * 2D `HorizontalScrollView` table row (HolosReader #313).
+     */
+    private fun findProseRowCenterY(pullLayout: ChapterPullLayout, listView: ListView): Float {
+        val pullLoc = IntArray(2)
+        pullLayout.getLocationInWindow(pullLoc)
+        val pullTop = pullLoc[1]
+        val pullBottom = pullTop + pullLayout.height
+        val marginPx = (pullLayout.height * 0.08f).coerceAtLeast(16f)
+
+        var bestY: Float? = null
+        var bestSpan = -1f
+        for (i in 0 until listView.childCount) {
+            val child = listView.getChildAt(i) ?: continue
+            if (child.visibility != View.VISIBLE || child.height <= 0) continue
+            if (hasHorizontallyScrollableDescendant(child)) continue
+            val hasProseText = descendants(child)
+                .filterIsInstance<TextView>()
+                .any { it.visibility == View.VISIBLE && it.text.isNotBlank() }
+            if (!hasProseText) continue
+
+            val childLoc = IntArray(2)
+            child.getLocationInWindow(childLoc)
+            val visTop = maxOf(childLoc[1], pullTop)
+            val visBottom = minOf(childLoc[1] + child.height, pullBottom)
+            val visHeight = (visBottom - visTop).toFloat()
+            if (visHeight < 20f) continue
+            val localCenterY = ((visTop + visBottom) * 0.5f) - pullTop
+            if (localCenterY < marginPx || localCenterY > pullLayout.height - marginPx) continue
+            if (visHeight > bestSpan) {
+                bestSpan = visHeight
+                bestY = localCenterY
+            }
+        }
+        return checkNotNull(bestY) {
+            "No visible non-horizontally-scrollable prose row found in ListView (children=${listView.childCount}, pullH=${pullLayout.height})"
+        }
+    }
+
+    private fun findVisibleHorizontallyScrollableTable(
+        pullLayout: ChapterPullLayout,
+        listView: ListView,
+    ): Pair<HorizontalScrollView, Float>? {
+        val pullLoc = IntArray(2)
+        pullLayout.getLocationInWindow(pullLoc)
+        val pullTop = pullLoc[1]
+        val pullBottom = pullTop + pullLayout.height
+        for (i in 0 until listView.childCount) {
+            val child = listView.getChildAt(i) ?: continue
+            if (child.visibility != View.VISIBLE) continue
+            val hsv = descendants(child)
+                .filterIsInstance<HorizontalScrollView>()
+                .firstOrNull { it.visibility == View.VISIBLE && it.width > 0 && it.height > 0 && it.canScrollHorizontally(1) }
+                ?: continue
+            val hsvLoc = IntArray(2)
+            hsv.getLocationInWindow(hsvLoc)
+            val visTop = maxOf(hsvLoc[1], pullTop)
+            val visBottom = minOf(hsvLoc[1] + hsv.height, pullBottom)
+            if (visBottom - visTop < 20) continue
+            val localCenterY = ((visTop + visBottom) * 0.5f) - pullTop
+            return hsv to localCenterY
+        }
+        return null
+    }
+
     private fun assertAccessibleSwitchToggle(view: View, density: Float, expectedChecked: Boolean, screenWidth: Int) {
         val min48Px = (48f * density).toInt()
         check(view.visibility == View.VISIBLE) { "Toggle ${view.tag} should be VISIBLE" }
@@ -254,7 +434,8 @@ object ReaderChapterSwipeInstrumentedTests {
      * exercises horizontal chapter swipe, boundary guards, edge-back exclusion, vertical scroll
      * coexistence, canceled gesture safety, disabled-mode guard, and fullscreen status overlay layout.
      */
-    fun verifyPersistedControlsAndSwipeCoexistence(instrumentation: Instrumentation) {
+    fun verifyPersistedControlsAndSwipeCoexistence(instrumentation: Instrumentation) =
+        withIsolatedReaderServerPrefs(instrumentation.targetContext) {
         val target = instrumentation.targetContext
         val prefs = ReaderPreferences(target)
         val db = BookDatabase(target)
@@ -514,7 +695,7 @@ object ReaderChapterSwipeInstrumentedTests {
             prefs.footerTapHidden = origFooterHidden
             prefs.reduceMotionEnabled = origReduceMotion
         }
-    }
+        }
 
     private fun writeSyntheticEpubBytes(file: File, entries: Map<String, ByteArray>) {
         file.parentFile?.mkdirs()
@@ -661,7 +842,8 @@ object ReaderChapterSwipeInstrumentedTests {
      *   - Active TalkBack alternative actions (`ACTION_NEXT_CHAPTER_ID` / `ACTION_PREVIOUS_CHAPTER_ID`)
      *   - RTL reading order (left-to-right = NEXT, right-to-left = PREVIOUS)
      */
-    fun verifyLandscapeNarrationAndGestureMatrix(instrumentation: Instrumentation) {
+    fun verifyLandscapeNarrationAndGestureMatrix(instrumentation: Instrumentation) =
+        withIsolatedReaderServerPrefs(instrumentation.targetContext) {
         val target = instrumentation.targetContext
         val prefs = ReaderPreferences(target)
         val db = BookDatabase(target)
@@ -855,15 +1037,136 @@ object ReaderChapterSwipeInstrumentedTests {
                 verifyOverlayLayout(orientationLabel)
 
                 val (pullLayout, w, h) = pullLayoutMetrics()
-                val midY = h * 0.50f
+
+                fun currentProseY(): Float {
+                    var y = h * 0.50f
+                    onMain(instrumentation) {
+                        val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                        y = findProseRowCenterY(pullLayout, listView)
+                    }
+                    return y
+                }
 
                 // Ensure we start at Ch 0 for deterministic forward/backward transitions
                 if (captureSnap().chapterIndex != 0) {
                     onMain(instrumentation) { reader.stopPlaybackForTest() }
                     while (captureSnap().chapterIndex > 0) {
                         val targetCh = captureSnap().chapterIndex - 1
-                        dispatchDrag(instrumentation, pullLayout, w * 0.22f, midY, w * 0.78f, midY)
+                        val resetY = currentProseY()
+                        dispatchDrag(instrumentation, pullLayout, w * 0.22f, resetY, w * 0.78f, resetY)
                         waitUntil { captureSnap().chapterIndex == targetCh }
+                    }
+                }
+
+                // Log exact hit-test at (w*0.78, h*0.50) and explicitly verify that swiping over the wide
+                // 2D HorizontalScrollView table does NOT accidentally flip the chapter (HolosReader #313).
+                var wideTablePair: Pair<HorizontalScrollView, Float>? = null
+                var fontScaleNow = 1f
+                onMain(instrumentation) {
+                    fontScaleNow = reader.resources.configuration.fontScale
+                    val listView = checkNotNull(reader.window.decorView.findViewWithTag<ListView>("reader_blocks_list"))
+                    val midHit = describeHitViewAt(pullLayout, listView, w * 0.78f, h * 0.50f)
+                    Log.i("B03_TELEMETRY", "$orientationLabel/MID_HIT(fontScale=$fontScaleNow,w=$w,h=$h) | $midHit")
+                    wideTablePair = findVisibleHorizontallyScrollableTable(pullLayout, listView)
+                }
+                if (!expectLandscape && fontScaleNow >= 1.9f) {
+                    check(wideTablePair != null) {
+                        "$orientationLabel at font_scale=$fontScaleNow expected 3-column richChapterHtml table to be horizontally scrollable"
+                    }
+                }
+                wideTablePair?.let { (tableHsv, tableY) ->
+                    fun resetTableHorizontalScroll(hsv: HorizontalScrollView) {
+                        // Abort any active OverScroller fling/springback before resetting scrollX;
+                        // HorizontalScrollView.scrollTo() alone leaves mScroller running across frames.
+                        onMain(instrumentation) {
+                            val t = SystemClock.uptimeMillis()
+                            val cx = (hsv.width * 0.5f).coerceAtLeast(1f)
+                            val cy = (hsv.height * 0.5f).coerceAtLeast(1f)
+                            val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                            val cancel = MotionEvent.obtain(t, t + 1L, MotionEvent.ACTION_CANCEL, cx, cy, 0)
+                            hsv.dispatchTouchEvent(down)
+                            hsv.dispatchTouchEvent(cancel)
+                            down.recycle()
+                            cancel.recycle()
+                            hsv.scrollTo(0, 0)
+                        }
+                        waitUntil(timeoutMs = 2_000L, diag = { "hsv.scrollX=${hsv.scrollX}" }) {
+                            var settledAtZero = false
+                            onMain(instrumentation) {
+                                if (hsv.scrollX != 0) hsv.scrollTo(0, 0)
+                                settledAtZero = hsv.scrollX == 0 && hsv.canScrollHorizontally(1)
+                            }
+                            settledAtZero
+                        }
+                        SystemClock.sleep(40L)
+                        var stillZero = false
+                        onMain(instrumentation) {
+                            stillZero = hsv.scrollX == 0 && hsv.canScrollHorizontally(1)
+                        }
+                        check(stillZero) { "HorizontalScrollView did not remain settled at scrollX=0 before drag" }
+                    }
+
+                    resetTableHorizontalScroll(tableHsv)
+                    val beforeDirect = captureSnap()
+                    dispatchDrag(instrumentation, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
+                    SystemClock.sleep(200L)
+                    val afterDirect = captureSnap()
+                    var directScrollX = 0
+                    onMain(instrumentation) { directScrollX = tableHsv.scrollX }
+                    logSnapshot("$orientationLabel/WIDE_TABLE_DIRECT_YIELD", beforeDirect, afterDirect)
+                    check(directScrollX > 0) {
+                        "$orientationLabel direct drag over wide table did not scroll HorizontalScrollView (scrollX=$directScrollX)"
+                    }
+                    check(afterDirect.chapterIndex == beforeDirect.chapterIndex &&
+                        afterDirect.savedChapterIndex == beforeDirect.savedChapterIndex &&
+                        afterDirect.savedBlockIndex == beforeDirect.savedBlockIndex &&
+                        afterDirect.chapterCommitCount == beforeDirect.chapterCommitCount) {
+                        "$orientationLabel direct drag over wide table accidentally flipped chapter: $beforeDirect -> $afterDirect"
+                    }
+
+                    resetTableHorizontalScroll(tableHsv)
+                    val beforeWindow = captureSnap()
+                    dispatchWindowDrag(instrumentation, reader, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
+                    SystemClock.sleep(200L)
+                    val afterWindow = captureSnap()
+                    var windowScrollX = 0
+                    onMain(instrumentation) { windowScrollX = tableHsv.scrollX }
+                    logSnapshot("$orientationLabel/WIDE_TABLE_WINDOW_YIELD", beforeWindow, afterWindow)
+                    check(windowScrollX > 0) {
+                        "$orientationLabel window drag over wide table did not scroll HorizontalScrollView (scrollX=$windowScrollX)"
+                    }
+                    check(afterWindow.chapterIndex == beforeWindow.chapterIndex &&
+                        afterWindow.savedChapterIndex == beforeWindow.savedChapterIndex &&
+                        afterWindow.savedBlockIndex == beforeWindow.savedBlockIndex &&
+                        afterWindow.chapterCommitCount == beforeWindow.chapterCommitCount) {
+                        "$orientationLabel window drag over wide table accidentally flipped chapter: $beforeWindow -> $afterWindow"
+                    }
+
+                    // Table boundary negative control: once scrolled to the right edge (no horizontal scroll left),
+                    // dragging past the boundary commits the next chapter (1 commit), then returns to Ch 0.
+                    waitUntil(timeoutMs = 2_000L) {
+                        var atBoundary = false
+                        onMain(instrumentation) {
+                            val maxScroll = ((tableHsv.getChildAt(0)?.width ?: 0) - tableHsv.width).coerceAtLeast(0)
+                            if (tableHsv.scrollX < maxScroll) tableHsv.scrollTo(maxScroll, 0)
+                            atBoundary = !tableHsv.canScrollHorizontally(1)
+                        }
+                        atBoundary
+                    }
+                    val beforeBoundary = captureSnap()
+                    dispatchWindowDrag(instrumentation, reader, pullLayout, w * 0.78f, tableY, w * 0.22f, tableY)
+                    waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                        captureSnap().chapterIndex == beforeBoundary.chapterIndex + 1
+                    }
+                    val afterBoundary = captureSnap()
+                    logSnapshot("$orientationLabel/WIDE_TABLE_BOUNDARY_COMMIT", beforeBoundary, afterBoundary)
+                    check(afterBoundary.chapterCommitCount == beforeBoundary.chapterCommitCount + 1) {
+                        "$orientationLabel table boundary swipe expected 1 chapter commit: $beforeBoundary -> $afterBoundary"
+                    }
+                    val resetY = currentProseY()
+                    dispatchDrag(instrumentation, pullLayout, w * 0.22f, resetY, w * 0.78f, resetY)
+                    waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
+                        captureSnap().chapterIndex == 0
                     }
                 }
 
@@ -880,8 +1183,9 @@ object ReaderChapterSwipeInstrumentedTests {
                     "$orientationLabel paused-cancel: expected positive consumedFrames before pause, got $pausedBeforeCancel"
                 }
 
-                // 1a) Cancelled swipe while TTS paused
-                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY, cancelAtEnd = true)
+                // 1a) Cancelled swipe while TTS paused (over prose row)
+                val proseY0 = currentProseY()
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, proseY0, w * 0.22f, proseY0, cancelAtEnd = true)
                 SystemClock.sleep(260L)
                 val pausedAfterCancel = captureSnap()
                 logSnapshot("$orientationLabel/TTS_PAUSED/CANCEL", pausedBeforeCancel, pausedAfterCancel)
@@ -912,15 +1216,15 @@ object ReaderChapterSwipeInstrumentedTests {
                     "$orientationLabel paused-cancel triggered unexpected commit/start"
                 }
 
-                // 1b) Committed swipe while TTS paused: Ch 0 -> Ch 1, stays paused/stopped (no auto-play)
+                // 1b) Committed real window-level swipe while TTS paused: Ch 0 -> Ch 1, stays paused/stopped (no auto-play)
                 val pausedBeforeCommit = captureSnap()
-                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                dispatchWindowDrag(instrumentation, reader, pullLayout, w * 0.78f, proseY0, w * 0.22f, proseY0)
                 waitUntil(timeoutMs = 8_000L, diag = { captureSnap().toString() }) {
                     captureSnap().chapterIndex == 1
                 }
                 SystemClock.sleep(250L)
                 val pausedAfterCommit = captureSnap()
-                logSnapshot("$orientationLabel/TTS_PAUSED/COMMIT", pausedBeforeCommit, pausedAfterCommit)
+                logSnapshot("$orientationLabel/TTS_PAUSED/WINDOW_COMMIT", pausedBeforeCommit, pausedAfterCommit)
                 check(pausedAfterCommit.chapterIndex == 1 && pausedAfterCommit.savedChapterIndex == 1 && pausedAfterCommit.savedBlockIndex == 0) {
                     "$orientationLabel paused-commit did not update chapter/saved locator: $pausedAfterCommit"
                 }
@@ -937,8 +1241,9 @@ object ReaderChapterSwipeInstrumentedTests {
                     "$orientationLabel active-cancel precondition failed: $activeBeforeCancel"
                 }
 
-                // 2a) Cancelled swipe while TTS actively playing
-                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY, cancelAtEnd = true)
+                // 2a) Cancelled swipe while TTS actively playing (over prose row)
+                val proseY1 = currentProseY()
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, proseY1, w * 0.22f, proseY1, cancelAtEnd = true)
                 SystemClock.sleep(300L)
                 val activeAfterCancel = captureSnap()
                 logSnapshot("$orientationLabel/TTS_ACTIVE/CANCEL", activeBeforeCancel, activeAfterCancel)
@@ -962,7 +1267,7 @@ object ReaderChapterSwipeInstrumentedTests {
 
                 // 2b) Committed swipe while TTS actively playing: Ch 1 -> Ch 2, resumes narration exactly once with positive frames
                 val activeBeforeCommit = captureSnap()
-                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, proseY1, w * 0.22f, proseY1)
                 waitUntil(timeoutMs = 10_000L, diag = { captureSnap().toString() }) {
                     val s = captureSnap()
                     s.chapterIndex == 2 && s.isPlaying && !s.isPaused && s.consumedFrames >= 2_000L
@@ -986,8 +1291,9 @@ object ReaderChapterSwipeInstrumentedTests {
                 }
 
                 // 2c) Edge-back exclusion while TTS is active: drag from left edge x=10px must NOT navigate back to Ch 1
+                val proseY2 = currentProseY()
                 val edgeBefore = captureSnap()
-                dispatchDrag(instrumentation, pullLayout, 10f, midY, w * 0.78f, midY)
+                dispatchDrag(instrumentation, pullLayout, 10f, proseY2, w * 0.78f, proseY2)
                 SystemClock.sleep(250L)
                 val edgeAfter = captureSnap()
                 logSnapshot("$orientationLabel/TTS_ACTIVE/EDGE_BACK", edgeBefore, edgeAfter)
@@ -999,7 +1305,7 @@ object ReaderChapterSwipeInstrumentedTests {
 
                 // 2d) Last-chapter boundary guard while TTS active: swipe NEXT on Ch 2 stays on Ch 2
                 val lastBefore = captureSnap()
-                dispatchDrag(instrumentation, pullLayout, w * 0.78f, midY, w * 0.22f, midY)
+                dispatchDrag(instrumentation, pullLayout, w * 0.78f, proseY2, w * 0.22f, proseY2)
                 SystemClock.sleep(250L)
                 val lastAfter = captureSnap()
                 check(lastAfter.chapterIndex == 2 && lastAfter.narrationGeneration == lastBefore.narrationGeneration) {
@@ -1296,5 +1602,5 @@ object ReaderChapterSwipeInstrumentedTests {
             prefs.reduceMotionEnabled = origReduceMotion
             prefs.screenOrientation = origOrientation
         }
-    }
+        }
 }
