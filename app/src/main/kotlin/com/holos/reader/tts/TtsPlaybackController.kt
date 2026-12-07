@@ -816,6 +816,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
                         "Could not verify Contextual Stress. Retry or turn it off in settings.")
                     ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
+                    ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE -> AppStrings.t(
+                        appContext,
+                        "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
+                        "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+                    )
                     ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED -> AppStrings.t(
                         appContext,
                         "Економія трафіку блокує стиснення без Opus у лімітованій мережі. Увімкніть Wi-Fi або оновіть сервер.",

@@ -134,7 +134,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, JOB_SPOOL_UNAVAILABLE, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
     NARRATION_CONTROLS_UNAVAILABLE,
@@ -1435,6 +1435,7 @@ internal class ReaderApiV1(
                             when (code) {
                                 "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
                                 "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                                "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
                                 "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
                                 else -> ReaderApiProblem.SERVER
                             }

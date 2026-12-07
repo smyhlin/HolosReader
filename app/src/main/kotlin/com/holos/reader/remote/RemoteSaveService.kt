@@ -535,6 +535,11 @@ class RemoteSaveService : Service() {
                             "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
                             "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.",
                         )
+                    ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ->
+                        tr(
+                            "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
+                            "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+                        )
                     ReaderApiProblem.RECIPE_CHANGED ->
                         tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
                     ReaderApiProblem.JOB_SPOOL_UNAVAILABLE ->
