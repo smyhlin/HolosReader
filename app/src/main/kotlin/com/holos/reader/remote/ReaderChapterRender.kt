@@ -42,7 +42,7 @@ internal enum class ReaderSaveOutcome { START, READY, CANCELLED, FAILED }
 
 internal enum class ReaderSaveProblem {
     NOT_ADVERTISED, EMPTY, BLOCK_LIMIT, SEGMENT_LIMIT, BYTE_LIMIT, CONSENT, TIMED_OUT,
-    JOB_STOPPED, INVALID_ARTIFACT, STORAGE, API, INVALID_CHAPTER,
+    JOB_STOPPED, JOB_LOST, INVALID_ARTIFACT, STORAGE, API, INVALID_CHAPTER,
 }
 
 internal class ReaderSaveException(
@@ -381,8 +381,13 @@ internal class ReaderChapterCache(
                 )
             }
             if (projected != null) {
-                stagedSidecar.writeText(OfflineTimingSidecar.serialize(projected), Charsets.UTF_8)
-                hasValidSidecar = true
+                hasValidSidecar = runCatching {
+                    stagedSidecar.writeText(OfflineTimingSidecar.serialize(projected), Charsets.UTF_8)
+                    true
+                }.getOrElse {
+                    runCatching { stagedSidecar.delete() }
+                    false
+                }
             }
         }
         onValidated()
@@ -399,7 +404,10 @@ internal class ReaderChapterCache(
                 check(stagedWav.renameTo(target))
                 check(OfflineAudioCache.indexFileFor(stagedWav).renameTo(targetIndex))
                 if (hasValidSidecar) {
-                    check(stagedSidecar.renameTo(targetSidecar))
+                    if (!stagedSidecar.renameTo(targetSidecar)) {
+                        runCatching { targetSidecar.delete() }
+                        runCatching { stagedSidecar.delete() }
+                    }
                 }
                 checkActive()
                 check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
@@ -505,10 +513,27 @@ internal class ReaderChapterRender(
             enter(ReaderSaveStage.POLL)
             val deadline = System.nanoTime() + 30L * 60L * 1_000_000_000L
             var completed = 0
+            var consecutivePollErrors = 0
+            val maxPollReconnectAttempts = 5
             while (true) {
                 checkActive()
                 if (System.nanoTime() - deadline >= 0) throw ReaderSaveException(stage, ReaderSaveProblem.TIMED_OUT)
-                val state = retryTransient(cancel) { api.chapterProgress(job, cancel) }
+                val state = try {
+                    val s = api.chapterProgress(job, cancel)
+                    consecutivePollErrors = 0
+                    s
+                } catch (e: ReaderApiException) {
+                    // R356: 404 after job acceptance means server restarted or job expired.
+                    if (e.httpStatus == 404) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = e)
+                    // R362: Give acknowledged jobs a bounded reconnect window through brief disconnects.
+                    val retryable = e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY
+                    if (!retryable || ++consecutivePollErrors > maxPollReconnectAttempts) throw e
+                    val waitMs = ((e.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
+                    cancel.check()
+                    Thread.sleep(waitMs)
+                    cancel.check()
+                    continue
+                }
                 check(state.completed >= completed)
                 completed = state.completed
                 progress(Phase.RENDERING, completed, job.blockIds.size)
@@ -516,16 +541,63 @@ internal class ReaderChapterRender(
                 if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
                 Thread.sleep(700)
             }
-            for ((i, artifact) in ReaderChapterArtifact.entries.withIndex()) {
+            // R380: Recheck Data Saver before downloading a pending uncompressed PCM Save Audio job.
+            if (job.audioFormat == LiveAudioFormat.PCM_S16LE) {
+                val dlCost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+                    ?: networkCost()
+                val dlDecision = ReaderOpusNegotiator.chooseLiveFormat(
+                    policy = transportPolicy(),
+                    serverSupportsOpus = false,
+                    deviceHasOpusDecoder = deviceHasOpusDecoder(),
+                    networkCost = dlCost,
+                )
+                if (dlDecision is LiveFormatDecision.Blocked) {
+                    throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+                }
+            }
+            // R390: Fetch required small metadata (INDEX, READY) before the large chapter audio file (WAV/OGG).
+            val orderedArtifacts = listOf(
+                ReaderChapterArtifact.INDEX,
+                ReaderChapterArtifact.READY,
+                ReaderChapterArtifact.WAV,
+            )
+            for ((i, artifact) in orderedArtifacts.withIndex()) {
                 enter(when (artifact) {
                     ReaderChapterArtifact.WAV -> ReaderSaveStage.WAV
                     ReaderChapterArtifact.INDEX -> ReaderSaveStage.INDEX
                     ReaderChapterArtifact.READY -> ReaderSaveStage.READY
                 })
                 checkActive()
-                progress(Phase.DOWNLOADING, i, ReaderChapterArtifact.entries.size)
-                retryTransient(cancel) {
-                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
+                progress(Phase.DOWNLOADING, i, orderedArtifacts.size)
+                val maxBusyRetries = 6
+                val maxNetworkRetries = 2
+                var busyAttempts = 0
+                var netAttempts = 0
+                while (true) {
+                    try {
+                        api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
+                        break
+                    } catch (e: ReaderLocalStorageException) {
+                        // R361: Local destination open/write/sync failure is a device storage error; do not retry transfer.
+                        throw ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
+                    } catch (e: ReaderApiException) {
+                        if (e.httpStatus == 404) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = e)
+                        // R392: Honor server Retry-After for 503 downloads_busy without releasing ready job.
+                        if (e.problem == ReaderApiProblem.BUSY && ++busyAttempts <= maxBusyRetries) {
+                            val waitMs = ((e.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
+                            cancel.check()
+                            Thread.sleep(waitMs)
+                            checkActive()
+                            continue
+                        }
+                        if (e.problem == ReaderApiProblem.NETWORK && ++netAttempts <= maxNetworkRetries) {
+                            cancel.check()
+                            Thread.sleep(1000L)
+                            checkActive()
+                            continue
+                        }
+                        throw e
+                    }
                 }
             }
             // Optional timing sidecar: fetch if advertised; 404 or sidecar error never fails Save Audio.
@@ -555,7 +627,11 @@ internal class ReaderChapterRender(
                 val stagedReady = File(directory, ReaderChapterArtifact.READY.nameOnServer)
                 verifyCompressedSaveManifest(stagedReady, stagedOgg, stagedIdx)
                 checkActive()
-                decodeOggToWav(stagedOgg, stagedWav, job.outputSampleRate, cancel)
+                try {
+                    decodeOggToWav(stagedOgg, stagedWav, job.outputSampleRate, cancel)
+                } catch (e: ReaderLocalStorageException) {
+                    throw ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
+                }
             }
             return cache.publish(
                 stagedWav, job,
@@ -572,6 +648,7 @@ internal class ReaderChapterRender(
         } catch (error: Exception) {
             val failure = when {
                 error is ReaderSaveException -> error
+                error is ReaderLocalStorageException -> ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
                 !maySendText() -> ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
                 error is ReaderApiException -> ReaderSaveException(stage, ReaderSaveProblem.API, api = error)
                 stage == ReaderSaveStage.VALIDATE -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_ARTIFACT)

@@ -512,6 +512,8 @@ class RemoteSaveService : Service() {
                     else ->
                         tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
                 }
+                ReaderSaveProblem.JOB_LOST ->
+                    tr("Завдання озвучення на сервері втрачено або воно застаріло. Повторіть збереження.", "The server Save Audio job expired or was lost after a restart. Save the chapter again.")
                 ReaderSaveProblem.INVALID_ARTIFACT ->
                     tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
                 ReaderSaveProblem.STORAGE ->
@@ -533,6 +535,8 @@ class RemoteSaveService : Service() {
                         )
                     ReaderApiProblem.RECIPE_CHANGED ->
                         tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+                    ReaderApiProblem.JOB_SPOOL_UNAVAILABLE ->
+                        tr("Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.", "The server’s temporary job storage is unavailable. Check server storage and permissions.")
                     ReaderApiProblem.BUSY ->
                         tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
                     ReaderApiProblem.DIRECT_LAN_REQUIRED ->
