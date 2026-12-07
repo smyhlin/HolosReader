@@ -133,7 +133,7 @@ internal data class ReaderCapabilities(
 )
 
 internal enum class ReaderApiProblem {
-    AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, RECIPE_CHANGED, SERVER, NETWORK,
+    AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, JOB_SPOOL_UNAVAILABLE, RECIPE_CHANGED, SERVER, NETWORK,
     PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
@@ -141,7 +141,14 @@ internal enum class ReaderApiProblem {
     NARRATION_CONTROLS_INVALID,
 }
 
-internal class ReaderApiException(val problem: ReaderApiProblem, val httpStatus: Int = 0) : IOException(problem.name)
+internal class ReaderApiException(
+    val problem: ReaderApiProblem,
+    val httpStatus: Int = 0,
+    val retryAfterSeconds: Int? = null,
+) : IOException(problem.name)
+
+/** R361: Local filesystem open/write/sync error during Save Audio download (distinct from network I/O). */
+internal class ReaderLocalStorageException(cause: IOException) : IOException("local_storage_error", cause)
 
 internal fun validReaderToken(token: String?): Boolean =
     token == null || token.length in 1..2048 && token.all { it in '!'..'~' }
@@ -929,7 +936,12 @@ internal class ReaderApiV1(
             val buffer = ByteArray(64 * 1024)
             val deadline = System.nanoTime() + 10L * 60L * 1_000_000_000L
             var received = 0L
-            FileOutputStream(target).use { output ->
+            val output = try {
+                FileOutputStream(target)
+            } catch (e: IOException) {
+                throw ReaderLocalStorageException(e)
+            }
+            output.use { out ->
                 while (true) {
                     cancel.check()
                     if (System.nanoTime() - deadline >= 0) throw ReaderApiException(ReaderApiProblem.NETWORK)
@@ -937,13 +949,21 @@ internal class ReaderApiV1(
                     if (count < 0) break
                     received += count
                     validJob(received <= checkNotNull(length))
-                    output.write(buffer, 0, count)
+                    try {
+                        out.write(buffer, 0, count)
+                    } catch (e: IOException) {
+                        throw ReaderLocalStorageException(e)
+                    }
                     digest.update(buffer, 0, count)
                 }
                 if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
                 validJob(digest.digest().readerHex() == expectedHash)
                 cancel.check()
-                output.fd.sync()
+                try {
+                    out.fd.sync()
+                } catch (e: IOException) {
+                    throw ReaderLocalStorageException(e)
+                }
             }
         }
     }
@@ -1232,7 +1252,25 @@ internal class ReaderApiV1(
                         } else ReaderApiProblem.SERVER
                         throw ReaderApiException(problem, status)
                     }
-                    503 -> throw ReaderApiException(ReaderApiProblem.BUSY, status)
+                    503 -> {
+                        val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                        val code = if (connection.hasMime("application/json")) {
+                            try {
+                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] as? String }
+                            } catch (_: IOException) {
+                                cancel.check()
+                                null
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                        } else null
+                        val problem = if (code == "job_spool_unavailable") {
+                            ReaderApiProblem.JOB_SPOOL_UNAVAILABLE
+                        } else {
+                            ReaderApiProblem.BUSY
+                        }
+                        throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter)
+                    }
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }
                 cancel.check()
@@ -1241,6 +1279,8 @@ internal class ReaderApiV1(
                 if (cancel.detach(connection)) connection.disconnect()
             }
         } catch (error: ReaderApiException) {
+            throw error
+        } catch (error: ReaderLocalStorageException) {
             throw error
         } catch (error: InterruptedIOException) {
             cancel.check()
