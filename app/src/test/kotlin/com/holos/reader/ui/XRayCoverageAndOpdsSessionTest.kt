@@ -80,4 +80,55 @@ class XRayCoverageAndOpdsSessionTest {
         assertEquals("", session.currentUsername)
         assertTrue(session.generation.get() > genBefore)
     }
+
+    @Test
+    fun r427_resolveExpiredOpdsStartUrlEnforcesSameOriginAndPrefersFeedStart() {
+        val origin = URI("https://opds.example.test:8443")
+        val sameOriginStart = URI("https://opds.example.test:8443/opds")
+        val crossOriginStart = URI("https://evil.example.test:8443/opds")
+
+        assertEquals(sameOriginStart, resolveExpiredOpdsStartUrl(origin, sameOriginStart, "https://opds.example.test:8443/root"))
+        // Cross-origin feed.start is rejected, falling back to verified same-origin saved catalog URL
+        assertEquals(
+            URI("https://opds.example.test:8443/root"),
+            resolveExpiredOpdsStartUrl(origin, crossOriginStart, "https://opds.example.test:8443/root"),
+        )
+        // Cross-origin everywhere returns null
+        assertNull(resolveExpiredOpdsStartUrl(origin, crossOriginStart, "https://other.example.test/opds"))
+    }
+
+    @Test
+    fun r428_retainedSessionBuffersDownloadOutcomesAcrossDetachReattachAndBlocksSupersededSession() {
+        val session = OpdsRetainedSession()
+        val client = OpdsClient(URI("https://opds.example.test"))
+        val entry = com.holos.reader.opds.OpdsEntry(
+            id = "urn:book:1",
+            title = "Test Book",
+            authors = emptyList(),
+            summary = null,
+            updated = null,
+            epub = URI("https://opds.example.test/book1.epub"),
+            epubLength = null,
+            acquisitionTitle = null,
+            cover = null,
+            catalog = null,
+        )
+        val gen = session.generation.get()
+
+        // Detach (no listener attached): outcome is buffered during rotation window
+        session.detachDownloadOutcomeListener()
+        val errOutcome = OpdsDownloadOutcome("acq-1", client, entry, null, Result.failure(java.io.IOException("net")))
+        session.deliverDownloadOutcome(gen, errOutcome)
+
+        // New dialog attaches after recreation: buffered outcome is delivered immediately
+        val delivered = mutableListOf<OpdsDownloadOutcome>()
+        session.attachDownloadOutcomeListener { delivered.add(it) }
+        assertEquals(1, delivered.size)
+        assertEquals("acq-1", delivered.single().acquisition)
+
+        // Explicit close increments generation; stale outcome from superseded generation is ignored
+        session.cancelAndClear()
+        session.deliverDownloadOutcome(gen, errOutcome)
+        assertEquals(1, delivered.size)
+    }
 }

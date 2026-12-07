@@ -163,8 +163,11 @@ object SyncLocalStore {
         db.insertWithOnConflict("sync_outbox", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun markOutboxSubmitted(db: SQLiteDatabase, eventId: String) {
-        val cv = ContentValues().apply { put("submitted", 1) }
+    fun markOutboxSubmitted(db: SQLiteDatabase, eventId: String, baseRevision: Long? = null) {
+        val cv = ContentValues().apply {
+            put("submitted", 1)
+            if (baseRevision != null) put("base_revision", baseRevision)
+        }
         db.update("sync_outbox", cv, "event_id = ?", arrayOf(eventId))
     }
 

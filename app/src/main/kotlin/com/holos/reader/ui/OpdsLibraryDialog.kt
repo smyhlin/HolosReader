@@ -105,6 +105,37 @@ internal data class OpdsRetainedPage(
  * Keeps navigation history, filter, scroll offsets, in-memory credentials (never persisted to Bundle),
  * and in-flight download handles alive across config changes, while explicit close cancels everything.
  */
+internal data class OpdsDownloadOutcome(
+    val acquisition: String,
+    val client: OpdsClient,
+    val entry: OpdsEntry,
+    val originatingPage: OpdsRetainedPage?,
+    val result: Result<BookDatabase.ImportedBook>,
+)
+
+/**
+ * R427: Resolve a verified same-origin fresh catalog start URL when an OPDS pagination link
+ * returns HTTP 410 (expired snapshot revision after server restart or TTL expiry).
+ */
+internal fun resolveExpiredOpdsStartUrl(
+    clientOrigin: URI,
+    feedStart: URI?,
+    catalogUrl: String?,
+): URI? {
+    val candidates = buildList {
+        if (feedStart != null) add(feedStart)
+        if (!catalogUrl.isNullOrBlank()) {
+            runCatching { URI(catalogUrl.trim()) }.getOrNull()?.let { add(it) }
+        }
+    }
+    return candidates.firstOrNull { candidate ->
+        candidate.scheme.equals(clientOrigin.scheme, ignoreCase = true) &&
+            candidate.host.equals(clientOrigin.host, ignoreCase = true) &&
+            (if (candidate.port > 0) candidate.port else if (candidate.scheme.equals("https", true)) 443 else 80) ==
+            (if (clientOrigin.port > 0) clientOrigin.port else if (clientOrigin.scheme.equals("https", true)) 443 else 80)
+    }
+}
+
 internal class OpdsRetainedSession {
     var showingCatalogs: Boolean = false
     var activeCatalog: OpdsSavedCatalog? = null
@@ -115,11 +146,55 @@ internal class OpdsRetainedSession {
     val generation = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile var closed: Boolean = false
 
+    private val outcomeLock = Any()
+    private val pendingOutcomes = ArrayDeque<OpdsDownloadOutcome>()
+    private var downloadOutcomeListener: ((OpdsDownloadOutcome) -> Unit)? = null
+
     fun isRestorable(): Boolean = !closed && (showingCatalogs || (activeClient != null && history.isNotEmpty()))
+
+    /**
+     * R428: Deliver a completed or failed OPDS download outcome to the currently attached dialog,
+     * or buffer it across the detach/reattach window during Activity recreation.
+     */
+    fun deliverDownloadOutcome(sessionGen: Long, outcome: OpdsDownloadOutcome) {
+        val listener = synchronized(outcomeLock) {
+            if (closed || generation.get() != sessionGen) return
+            val current = downloadOutcomeListener
+            if (current == null) {
+                pendingOutcomes.addLast(outcome)
+                return
+            }
+            current
+        }
+        listener.invoke(outcome)
+    }
+
+    fun attachDownloadOutcomeListener(listener: (OpdsDownloadOutcome) -> Unit) {
+        val buffered = synchronized(outcomeLock) {
+            if (closed) return
+            downloadOutcomeListener = listener
+            val drained = pendingOutcomes.toList()
+            pendingOutcomes.clear()
+            drained
+        }
+        for (outcome in buffered) {
+            listener.invoke(outcome)
+        }
+    }
+
+    fun detachDownloadOutcomeListener() {
+        synchronized(outcomeLock) {
+            downloadOutcomeListener = null
+        }
+    }
 
     fun cancelAndClear() {
         closed = true
         generation.incrementAndGet()
+        synchronized(outcomeLock) {
+            downloadOutcomeListener = null
+            pendingOutcomes.clear()
+        }
         downloadRequests.values.forEach { it.cancel() }
         downloadRequests.clear()
         history.clear()
@@ -173,9 +248,19 @@ internal class OpdsLibraryDialog(
     // Persistent root container inside the full-screen browser Dialog
     private var rootContainer: FrameLayout? = null
 
+    init {
+        retainedSession.attachDownloadOutcomeListener { outcome ->
+            activity.runOnUiThread {
+                if (!available()) return@runOnUiThread
+                handleDownloadOutcomeOnUi(outcome)
+            }
+        }
+    }
+
     /** Detaches UI views on configuration change without cancelling in-flight downloads or history. */
     fun detachForConfigChange(): OpdsRetainedSession? {
         closed = true
+        retainedSession.detachDownloadOutcomeListener()
         coverLoader.shutdown()
         subDialog?.dismiss()
         subDialog = null
@@ -963,6 +1048,13 @@ internal class OpdsLibraryDialog(
                 setBackgroundColor(palette.sheetBg)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
             }
+            val freshStart = resolveExpiredOpdsStartUrl(client.origin, feed.start, activeCatalog?.url)
+            val refreshExpiredCatalog: (() -> Unit)? = freshStart?.let { startUri ->
+                {
+                    history.clear()
+                    loadFeedIntoBrowser(client, startUri, pushToHistory = false) { renderCatalogManagerScreen() }
+                }
+            }
             val prevBtn = pillButton(
                 text = "← " + tr("Попередня", "Previous"),
                 bgColor = if (feed.previous != null) palette.cardBg else Color.TRANSPARENT,
@@ -970,7 +1062,9 @@ internal class OpdsLibraryDialog(
                 strokeColor = if (feed.previous != null) palette.divider else null,
             ) {
                 feed.previous?.let { prevUrl ->
-                    loadFeedIntoBrowser(client, prevUrl, pushToHistory = true) { renderFeedScreen(client, page) }
+                    loadFeedIntoBrowser(client, prevUrl, pushToHistory = true, onExpiredRefresh = refreshExpiredCatalog) {
+                        renderFeedScreen(client, page)
+                    }
                 }
             }.apply { isEnabled = feed.previous != null }
 
@@ -980,7 +1074,9 @@ internal class OpdsLibraryDialog(
                 fgColor = if (feed.next != null) Color.WHITE else palette.mutedText,
             ) {
                 feed.next?.let { nextUrl ->
-                    loadFeedIntoBrowser(client, nextUrl, pushToHistory = true) { renderFeedScreen(client, page) }
+                    loadFeedIntoBrowser(client, nextUrl, pushToHistory = true, onExpiredRefresh = refreshExpiredCatalog) {
+                        renderFeedScreen(client, page)
+                    }
                 }
             }.apply { isEnabled = feed.next != null }
 
@@ -1488,6 +1584,10 @@ internal class OpdsLibraryDialog(
             ?: entry.summary?.trim()?.takeIf { it.endsWith(".epub", ignoreCase = true) }
             ?: entry.title
 
+        val sessionGen = retainedSession.generation.get()
+        val appStore = OpdsCatalogStore(
+            activity.applicationContext.getSharedPreferences(OpdsCatalogStore.PREFS_NAME, Context.MODE_PRIVATE),
+        )
         val job = OpdsTask(
             action = { client.acquireAny(epubLinks, request) { input -> importEpub(input, displayName) } },
             settled = {
@@ -1496,62 +1596,19 @@ internal class OpdsLibraryDialog(
                 }
             },
         ) { result ->
+            // R428: Persist acquisition link and route terminal outcome through retainedSession so
+            // downloads completing during or after Activity recreation update the restored dialog.
+            retainedSession.downloadRequests.remove(acquisition, request)
+            if (retainedSession.generation.get() != sessionGen || retainedSession.closed) return@OpdsTask
+            result.onSuccess { imported ->
+                appStore.rememberDownload(acquisition, imported.book.id)
+            }
+            retainedSession.deliverDownloadOutcome(
+                sessionGen,
+                OpdsDownloadOutcome(acquisition, client, entry, originatingPage, result),
+            )
             activity.runOnUiThread {
-                downloadRequests.remove(acquisition, request)
-                if (!available()) return@runOnUiThread
-                result.fold(
-                    onSuccess = { imported ->
-                        val toast = when (imported.status) {
-                            BookDatabase.ImportStatus.DUPLICATE -> tr(
-                                "Книга вже в бібліотеці — прогрес і закладки збережено",
-                                "Already in library — reading progress and bookmarks preserved",
-                            )
-                            BookDatabase.ImportStatus.REATTACHED -> tr(
-                                "Файл книги відновлено в бібліотеці",
-                                "Book file restored in the library",
-                            )
-                            BookDatabase.ImportStatus.CREATED -> tr(
-                                "Додано до бібліотеки: ${entry.title.take(60)}",
-                                "Added to library: ${entry.title.take(60)}",
-                            )
-                        }
-                        store.rememberDownload(acquisition, imported.book.id)
-                        libraryBooksCache = (libraryBooksCache.filterNot { it.id == imported.book.id } + imported.book)
-                        invalidateVisibleRows?.invoke()
-                        Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
-                        refreshLibraryCacheAsync { onStateChanged() }
-                    },
-                    onFailure = { error ->
-                        onStateChanged()
-                        invalidateVisibleRows?.invoke()
-                        if (history.lastOrNull() !== originatingPage || activeClient !== client) {
-                            return@fold
-                        }
-                        val authError = error as? OpdsHttpException
-                        val canSignIn = authError?.let { error ->
-                            (error.status == 401 || error.status == 403) &&
-                                error.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
-                                (error.authDocument == null || error.authDocument.supportsBasic)
-                        } == true
-                        dialogBuilder(tr("Помилка завантаження", "Download failed"))
-                            .setMessage(errorMessage(error))
-                            .apply {
-                                if (canSignIn) {
-                                    setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
-                                        promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
-                                            downloadEntryInline(updatedClient, entry, onStateChanged)
-                                        }
-                                    }
-                                } else {
-                                    setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
-                                        downloadEntryInline(client, entry, onStateChanged)
-                                    }
-                                }
-                            }
-                            .setNegativeButton(tr("Закрити", "Close"), null)
-                            .showSubDialog()
-                    },
-                )
+                if (available()) onStateChanged()
             }
         }
         try {
@@ -1579,10 +1636,68 @@ internal class OpdsLibraryDialog(
     // 7. Feed Loading, Sign-in Retry & Cancellation
     // =========================================================================
 
+    private fun handleDownloadOutcomeOnUi(outcome: OpdsDownloadOutcome) {
+        val (acquisition, client, entry, originatingPage, result) = outcome
+        result.fold(
+            onSuccess = { imported ->
+                val toast = when (imported.status) {
+                    BookDatabase.ImportStatus.DUPLICATE -> tr(
+                        "Книга вже в бібліотеці — прогрес і закладки збережено",
+                        "Already in library — reading progress and bookmarks preserved",
+                    )
+                    BookDatabase.ImportStatus.REATTACHED -> tr(
+                        "Файл книги відновлено в бібліотеці",
+                        "Book file restored in the library",
+                    )
+                    BookDatabase.ImportStatus.CREATED -> tr(
+                        "Додано до бібліотеки: ${entry.title.take(60)}",
+                        "Added to library: ${entry.title.take(60)}",
+                    )
+                }
+                store.rememberDownload(acquisition, imported.book.id)
+                libraryBooksCache = (libraryBooksCache.filterNot { it.id == imported.book.id } + imported.book)
+                invalidateVisibleRows?.invoke()
+                Toast.makeText(activity, toast, Toast.LENGTH_SHORT).show()
+                refreshLibrary()
+                refreshLibraryCacheAsync()
+            },
+            onFailure = { error ->
+                invalidateVisibleRows?.invoke()
+                if (history.lastOrNull() !== originatingPage || activeClient !== client) {
+                    return@fold
+                }
+                val authError = error as? OpdsHttpException
+                val canSignIn = authError?.let { err ->
+                    (err.status == 401 || err.status == 403) &&
+                        err.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
+                        (err.authDocument == null || err.authDocument.supportsBasic)
+                } == true
+                dialogBuilder(tr("Помилка завантаження", "Download failed"))
+                    .setMessage(errorMessage(error))
+                    .apply {
+                        if (canSignIn) {
+                            setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
+                                promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
+                                    downloadEntryInline(updatedClient, entry) {}
+                                }
+                            }
+                        } else {
+                            setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
+                                downloadEntryInline(client, entry) {}
+                            }
+                        }
+                    }
+                    .setNegativeButton(tr("Закрити", "Close"), null)
+                    .showSubDialog()
+            },
+        )
+    }
+
     private fun loadFeedIntoBrowser(
         client: OpdsClient,
         url: URI,
         pushToHistory: Boolean,
+        onExpiredRefresh: (() -> Unit)? = null,
         onBackOnError: () -> Unit,
     ) {
         val feedRequest: (OpdsClient, OpdsRequest) -> OpdsFeed = { c, req -> c.feed(url, req) }
@@ -1591,6 +1706,7 @@ internal class OpdsLibraryDialog(
             title = tr("Завантаження каталогу…", "Loading catalog…"),
             action = feedRequest,
             onBack = onBackOnError,
+            onExpiredRefresh = onExpiredRefresh,
         ) { activeClient, feed ->
             this.activeClient = activeClient
             val page = Page(feed.self ?: url, feed, feedRequest)
@@ -1622,6 +1738,7 @@ internal class OpdsLibraryDialog(
         title: String,
         action: (OpdsClient, OpdsRequest) -> T,
         onBack: () -> Unit,
+        onExpiredRefresh: (() -> Unit)? = null,
         onSuccess: (OpdsClient, T) -> Unit,
     ) {
         if (!available()) return
@@ -1678,21 +1795,39 @@ internal class OpdsLibraryDialog(
                                 error.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
                                 (error.authDocument == null || error.authDocument.supportsBasic)
                         } == true
+                        // R427: On HTTP 410 (expired OPDS snapshot revision), offer refreshing from
+                        // the verified same-origin catalog start instead of looping on the stale URL.
+                        if (authError?.status == 410 && onExpiredRefresh != null) {
+                            dialogBuilder(tr("Сторінка каталогу застаріла", "Catalog page expired"))
+                                .setMessage(
+                                    tr(
+                                        "Знімок каталогу застарів або сервер перезапустився. Оновити каталог із початку?",
+                                        "This catalog snapshot has expired or the server restarted. Refresh the catalog from the start?",
+                                    ),
+                                )
+                                .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
+                                    onExpiredRefresh()
+                                }
+                                .setNegativeButton(tr("Назад", "Back")) { _, _ -> onBack() }
+                                .setOnCancelListener { onBack() }
+                                .showSubDialog()
+                            return@fold
+                        }
                         dialogBuilder(tr("Не вдалося завантажити", "Couldn’t load this item"))
                             .setMessage(errorMessage(error))
                             .apply {
                                 if (canSignIn) {
                                     setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
                                         promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
-                                            loadGeneric(updatedClient, title, action, onBack, onSuccess)
+                                            loadGeneric(updatedClient, title, action, onBack, onExpiredRefresh, onSuccess)
                                         }
                                     }
                                     setNeutralButton(tr("Повторити", "Retry")) { _, _ ->
-                                        loadGeneric(client, title, action, onBack, onSuccess)
+                                        loadGeneric(client, title, action, onBack, onExpiredRefresh, onSuccess)
                                     }
                                 } else {
                                     setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
-                                        loadGeneric(client, title, action, onBack, onSuccess)
+                                        loadGeneric(client, title, action, onBack, onExpiredRefresh, onSuccess)
                                     }
                                 }
                             }
