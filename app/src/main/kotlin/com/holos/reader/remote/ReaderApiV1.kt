@@ -1584,9 +1584,11 @@ internal class ReaderApiV1(
                 val version = fields.int("version", 1..1)
                 val endpoint = fields.text("endpoint")
                 val ownerScope = fields.text("ownerScope")
+                val ownerId = (fields["ownerId"] as? String)?.trim()?.takeIf { it.isNotEmpty() && '|' !in it }
+                if (ownerScope == "multi-owner-v1") require(ownerId != null)
                 val maxEvents = fields.int("maxEventsPerBatch", 1..256)
                 val maxBytes = fields.int("maxRequestBytes", 1024..(4 * 1024 * 1024))
-                ReaderSyncCapability(version, endpoint, ownerScope, maxEvents, maxBytes)
+                ReaderSyncCapability(version, endpoint, ownerScope, maxEvents, maxBytes, ownerId)
             }.getOrNull()
             return ReaderCapabilities(data.int("maxTextCodePoints", 1..2000), live, offline, adaptive, flash?.first,
                 combined, paragraph ?: legacyEmotion, stress, mixed("mixedVoiceCatalog"), mixed("mixedFlashVoiceCatalog"), enrollment,

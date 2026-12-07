@@ -4376,11 +4376,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                                 b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
                                             )
                                             val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                            db.addAnnotation(BookAnnotation(
+                                            val created = BookAnnotation(
                                                 bookId = b.id, kind = kind, colorHex = hex, noteText = note,
                                                 quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
                                                 startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                            ))
+                                            )
+                                            val insertedId = db.addAnnotation(created)
+                                            if (insertedId > 0L) {
+                                                com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(
+                                                    this@ReaderActivity, b, created.copy(id = insertedId),
+                                                )
+                                            }
                                             refreshChapterAnnotations()
                                             blocksAdapter.notifyDataSetChanged()
                                         },
@@ -4812,6 +4818,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remotePronRev = if (remoteEndpoint != null) {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
+            val remotePrivateCache = remoteEndpoint?.let(remoteSettings::privateCacheSelection)
+            val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
+            val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
+            val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
+            val remoteStress = remotePrivateCache?.stress ?: remoteEndpoint?.let(remoteSettings::contextualStressFor)
+            val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
+            } else null
+            val remoteNarrationControl = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.narrationControlFor(remoteEndpoint)
+            } else null
             val offlineDir = TtsPlaybackController.offlineDir(this)
 
             fun chapterTitle(idx: Int): String =
@@ -4830,15 +4848,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     } else emptyList()
                 }.getOrDefault(emptyList())
                 val wav = if (remoteEndpoint != null) {
-                    com.holos.reader.remote.ReaderChapterCache(
-                        directory = offlineDir,
+                    com.holos.reader.tts.resolveRemoteOfflineChapterFile(
+                        offlineDir = offlineDir,
                         bookId = b.id,
                         chapterIndex = idx,
                         origin = remoteEndpoint.origin,
                         speed = prefs.speechSpeed,
                         blocks = chBlocks,
+                        adaptivePlan = remoteAdaptivePlan,
+                        flashSr = remoteFlashSr,
+                        emotion = remoteEmotion,
+                        contextualStress = remoteStress,
+                        primaryVoice = remotePrimaryVoice,
                         pronunciationRevision = remotePronRev,
-                    ).find() ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
+                        legacyAdaptiveFingerprint = remoteLegacyFp,
+                        narrationControl = remoteNarrationControl,
+                    ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
                 }

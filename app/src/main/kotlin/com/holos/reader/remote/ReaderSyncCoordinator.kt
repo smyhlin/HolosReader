@@ -46,6 +46,7 @@ interface SyncBookStore {
     fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
         listOutbox(limit).filter { it.destinationScope == destinationScope }
     fun removeOutbox(eventId: String)
+    fun markOutboxSubmitted(eventId: String) = Unit
     fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean
     fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
         hasPendingOutboxFor(entityType, syncId)
@@ -167,7 +168,11 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
     override fun listOutbox(limit: Int): List<SyncOutboxEvent> = SyncLocalStore.listOutbox(bookDb.readableDatabase, limit)
     override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
         SyncLocalStore.listOutbox(bookDb.readableDatabase, limit, destinationScope)
-    override fun removeOutbox(eventId: String) = SyncLocalStore.removeOutbox(bookDb.writableDatabase, eventId)
+        override fun removeOutbox(eventId: String) =
+        SyncLocalStore.removeOutbox(bookDb.writableDatabase, eventId)
+
+    override fun markOutboxSubmitted(eventId: String) =
+        SyncLocalStore.markOutboxSubmitted(bookDb.writableDatabase, eventId)
     override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
         SyncLocalStore.hasPendingOutboxFor(bookDb.readableDatabase, entityType, syncId)
     override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
@@ -314,9 +319,11 @@ class ReaderSyncCoordinator(
         val syncId = SyncWireCodec.positionSyncId(group)
         val baseRev = store.getPositionRevisionForSyncId(book.bookId, syncId)
         val payload = SyncWireCodec.encodePositionPayload(spineIndex, blockIndex, locator?.toJson())
-        // R369: Coalesce prior unacknowledged local position updates for the same syncId & destination scope.
+        // R369 / R414: Coalesce only unsubmitted local position updates for the same syncId &
+        // destination scope; preserve already-submitted events so lost-response retries can recover
+        // their server revision via duplicate eventId before the newer checkpoint is pushed.
         val existingPending = store.listOutbox(256, scope)
-            .filter { it.entityType == SyncEntityType.POSITION && it.syncId == syncId }
+            .filter { it.entityType == SyncEntityType.POSITION && it.syncId == syncId && !it.submitted }
         for (stale in existingPending) {
             store.removeOutbox(stale.eventId)
         }
@@ -487,7 +494,18 @@ class ReaderSyncCoordinator(
                 val candidates = store.listOutbox(64, activeScope)
                 if (candidates.isEmpty()) break
                 val batch = ArrayList<SyncOutboxEvent>(candidates.size)
-                for (ev in candidates) {
+                val seenPositionSyncIds = HashSet<String>()
+                for (rawEv in candidates) {
+                    // R414: If an earlier POSITION for the same syncId is already in this batch
+                    // (e.g. a submitted retry awaiting duplicate recovery), flush it first so its
+                    // acknowledged revision updates before the successor checkpoint is pushed.
+                    if (rawEv.entityType == SyncEntityType.POSITION && !seenPositionSyncIds.add(rawEv.syncId)) {
+                        break
+                    }
+                    val ev = if (rawEv.entityType == SyncEntityType.POSITION && !rawEv.submitted) {
+                        val latestRev = store.getPositionRevisionForSyncId(rawEv.bookId, rawEv.syncId)
+                        if (latestRev > rawEv.baseRevision) rawEv.copy(baseRevision = latestRev) else rawEv
+                    } else rawEv
                     val trial = batch + ev
                     val trialBytes = SyncWireCodec.encodePushBatch(deviceId, deviceLabel, trial)
                         .toByteArray(Charsets.UTF_8).size
@@ -497,6 +515,9 @@ class ReaderSyncCoordinator(
                     batch.add(ev)
                 }
                 val batchById = batch.associateBy { it.eventId }
+                for (ev in batch) {
+                    if (!ev.submitted) store.markOutboxSubmitted(ev.eventId)
+                }
                 val body = SyncWireCodec.encodePushBatch(deviceId, deviceLabel, batch)
                 val resp = transport.pushEvents(body)
                 pushed += batch.size
@@ -944,8 +965,16 @@ class ReaderSyncCoordinator(
     }
 
     companion object {
-        fun computeLogScope(origin: String, ownerScope: String): String {
-            val raw = "${origin.trim().lowercase()}|${ownerScope.trim()}"
+        fun computeLogScope(origin: String, ownerScope: String, ownerId: String? = null): String {
+            val scopeTrimmed = ownerScope.trim()
+            val ownerPart = ownerId?.trim()?.takeIf { it.isNotEmpty() }
+            // R419: Include authenticated ownerId in multi-owner scope keys so accounts on the
+            // same origin maintain completely separate checkpoints, outboxes, and deferred logs.
+            val raw = when {
+                ownerPart != null -> "${origin.trim().lowercase()}|$scopeTrimmed|$ownerPart"
+                scopeTrimmed == "multi-owner-v1" -> "${origin.trim().lowercase()}|$scopeTrimmed|unverified-owner"
+                else -> "${origin.trim().lowercase()}|$scopeTrimmed"
+            }
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
             val hex = "0123456789abcdef"
             return buildString(32) {
@@ -967,7 +996,12 @@ class ReaderSyncCoordinator(
                 store = SqliteSyncBookStore(bookDb),
                 logScopeProvider = {
                     val ep = settings.forSync() ?: return@ReaderSyncCoordinator "default"
-                    computeLogScope(ep.origin.address, settings.overview()?.sync?.ownerScope ?: "default")
+                    val syncCap = settings.overview()?.sync
+                    computeLogScope(
+                        ep.origin.address,
+                        syncCap?.ownerScope ?: "default",
+                        syncCap?.ownerId,
+                    )
                 },
                 transportProvider = {
                     val endpoint = settings.forSync() ?: return@ReaderSyncCoordinator null

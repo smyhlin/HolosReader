@@ -9,18 +9,24 @@ internal data class ReaderSyncCapability(
     val ownerScope: String = "deployment-owner-v1",
     val maxEventsPerBatch: Int = 64,
     val maxRequestBytes: Int = 262144,
+    val ownerId: String? = null,
 ) {
-    fun encode(): String = "$version|$endpoint|$ownerScope|$maxEventsPerBatch|$maxRequestBytes"
+    fun encode(): String = if (ownerId.isNullOrBlank()) {
+        "$version|$endpoint|$ownerScope|$maxEventsPerBatch|$maxRequestBytes"
+    } else {
+        "$version|$endpoint|$ownerScope|$maxEventsPerBatch|$maxRequestBytes|$ownerId"
+    }
 
     companion object {
         fun decode(raw: String?): ReaderSyncCapability? {
             val parts = raw?.split('|') ?: return null
-            if (parts.size != 5) return null
+            if (parts.size != 5 && parts.size != 6) return null
             val v = parts[0].toIntOrNull() ?: return null
             val maxEv = parts[3].toIntOrNull() ?: return null
             val maxBytes = parts[4].toIntOrNull() ?: return null
             if (v != 1 || parts[1].isBlank() || parts[2].isBlank() || maxEv !in 1..256 || maxBytes < 1024) return null
-            return ReaderSyncCapability(v, parts[1], parts[2], maxEv, maxBytes)
+            val ownerId = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
+            return ReaderSyncCapability(v, parts[1], parts[2], maxEv, maxBytes, ownerId)
         }
     }
 }
@@ -63,6 +69,7 @@ data class SyncOutboxEvent(
     val clientUpdatedAtMs: Long,
     val createdAtMs: Long = clientUpdatedAtMs,
     val destinationScope: String = "default",
+    val submitted: Boolean = false,
 )
 
 data class SyncPushResultItem(

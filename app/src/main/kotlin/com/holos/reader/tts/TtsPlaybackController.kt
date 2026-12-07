@@ -397,26 +397,24 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 return@Thread
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
-            val remoteFile = if (remote != null && remoteCacheBook != null) runCatching {
-                val cachePlan = privateCache?.plan ?: adaptivePlan
-                val cacheFlash = privateCache?.flash ?: remoteFlashSr
-                val cacheEmotion = privateCache?.emotion ?: emotion
-                val cacheStress = privateCache?.stress ?: contextualStress
-                if (cacheEmotion != null && !cacheEmotion.paragraphPacing) ReaderEmotionCache(
-                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin,
-                    emotionSpeedMilli(speed), blocks, cacheEmotion, cachePlan, checkNotNull(primary),
-                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
-                ).find() else ReaderChapterCache(
-                    offlineDir(appContext), remoteCacheBook.first, remoteCacheBook.second, remote.origin, speed, blocks,
-                    cachePlan.takeIf { cacheFlash == null }, cacheFlash,
-                    contextualPronunciationRevision(pronunciations?.revision, cacheStress),
-                    emotionPacing = cacheEmotion?.takeIf { it.paragraphPacing },
-                    legacyAdaptiveFingerprint = if (privateCache == null && cacheFlash == null) {
-                        remoteSettings.legacyAdaptiveFingerprint(remote)
-                    } else null,
+            val remoteFile = if (remote != null && remoteCacheBook != null) {
+                resolveRemoteOfflineChapterFile(
+                    offlineDir = offlineDir(appContext),
+                    bookId = remoteCacheBook.first,
+                    chapterIndex = remoteCacheBook.second,
+                    origin = remote.origin,
+                    speed = speed,
+                    blocks = blocks,
+                    adaptivePlan = privateCache?.plan ?: adaptivePlan,
+                    flashSr = privateCache?.flash ?: remoteFlashSr,
+                    emotion = privateCache?.emotion ?: emotion,
+                    contextualStress = privateCache?.stress ?: contextualStress,
+                    primaryVoice = primary,
+                    pronunciationRevision = pronunciations?.revision,
+                    legacyAdaptiveFingerprint = if (privateCache == null) remoteSettings.legacyAdaptiveFingerprint(remote) else null,
                     narrationControl = if (privateCache == null) remoteNarrationControl else null,
-                ).find()
-            }.getOrNull() else null
+                )
+            } else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
                 val readLease = OfflineStorageManager.acquireRead(cachedFile)
                 if (readLease != null) {
@@ -2054,6 +2052,59 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }
     }
 }
+
+/**
+ * R417: Shared offline remote chapter cache resolver used by both offline Play and M4B export so
+ * adaptive plans, FlashSR, Emotion (prepared-block and paragraph-pacing), contextual stress, and
+ * narration controls always select the exact same validated WAV generation.
+ */
+internal fun resolveRemoteOfflineChapterFile(
+    offlineDir: File,
+    bookId: String,
+    chapterIndex: Int,
+    origin: com.holos.reader.remote.ReaderOrigin,
+    speed: Float,
+    blocks: List<ReaderBlock>,
+    adaptivePlan: ReaderAdaptivePlan?,
+    flashSr: ReaderFlashSrProfile?,
+    emotion: ReaderEmotionProfile?,
+    contextualStress: ReaderContextualStressProfile?,
+    primaryVoice: String?,
+    pronunciationRevision: String?,
+    legacyAdaptiveFingerprint: String? = null,
+    narrationControl: ReaderNarrationControl? = null,
+): File? = runCatching {
+    val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
+    if (emotion != null && !emotion.paragraphPacing) {
+        ReaderEmotionCache(
+            offlineDir,
+            bookId,
+            chapterIndex,
+            origin,
+            emotionSpeedMilli(speed),
+            blocks,
+            emotion,
+            adaptivePlan,
+            checkNotNull(primaryVoice),
+            effectivePronRev,
+        ).find()
+    } else {
+        ReaderChapterCache(
+            offlineDir,
+            bookId,
+            chapterIndex,
+            origin,
+            speed,
+            blocks,
+            adaptivePlan.takeIf { flashSr == null },
+            flashSr,
+            effectivePronRev,
+            emotionPacing = emotion?.takeIf { it.paragraphPacing },
+            legacyAdaptiveFingerprint = legacyAdaptiveFingerprint.takeIf { flashSr == null },
+            narrationControl = narrationControl,
+        ).find()
+    }
+}.getOrNull()
 
 internal fun resolveEmotionPcmLiveTransport(
     policy: LiveTransportPolicy,
