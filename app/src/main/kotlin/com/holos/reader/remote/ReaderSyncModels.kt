@@ -142,16 +142,61 @@ sealed class SyncRunResult {
 
 object SyncWireCodec {
 
+    private const val MAX_EDITION_GROUP_UTF8_BYTES = 256
+    private val SAFE_ASCII_ID_RE = Regex("^[a-zA-Z0-9._:-]{1,110}$")
+
+    private fun sha256Hex(value: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        return buildString(digest.size * 2) {
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                append(hex[v ushr 4])
+                append(hex[v and 0x0F])
+            }
+        }
+    }
+
+    /**
+     * Builds a stable edition group ID strictly within the 256-byte UTF-8 sync wire limit (#370).
+     * Short ASCII/Unicode titles keep the exact legacy `work:<title>|<author>` format; longer
+     * multibyte/supplementary strings truncate on a valid UTF-16 boundary with a SHA-256 suffix.
+     */
     fun editionGroupId(title: String, author: String): String {
         val normTitle = title.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         val normAuthor = author.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
-        val combined = "$normTitle|$normAuthor".take(240)
-        return "work:$combined"
+        val full = "work:$normTitle|$normAuthor"
+        if (full.toByteArray(Charsets.UTF_8).size <= MAX_EDITION_GROUP_UTF8_BYTES) {
+            return full
+        }
+        val hashSuffix = "#" + sha256Hex(full).take(16)
+        val budget = MAX_EDITION_GROUP_UTF8_BYTES - hashSuffix.length
+        val sb = StringBuilder()
+        var usedBytes = 0
+        var i = 0
+        while (i < full.length) {
+            val cp = Character.codePointAt(full, i)
+            val charLen = Character.charCount(cp)
+            val piece = full.substring(i, i + charLen)
+            val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
+            if (usedBytes + pieceBytes > budget) break
+            sb.append(piece)
+            usedBytes += pieceBytes
+            i += charLen
+        }
+        return sb.toString() + hashSuffix
     }
 
+    /**
+     * Builds a collision-resistant position sync ID (#368).
+     * Pure-ASCII legacy IDs keep the exact `pos:<editionGroupId>` format; non-ASCII (e.g. Ukrainian)
+     * or oversized IDs use `pos:sha256:<32-hex>` so distinct Cyrillic titles never collide.
+     */
     fun positionSyncId(editionGroupId: String): String {
-        val safe = editionGroupId.replace(Regex("[^a-zA-Z0-9._:-]"), "_").take(110)
-        return "pos:$safe"
+        if (SAFE_ASCII_ID_RE.matches(editionGroupId)) {
+            return "pos:$editionGroupId"
+        }
+        return "pos:sha256:${sha256Hex(editionGroupId).take(32)}"
     }
 
     fun jsonStr(value: String): String = buildString(value.length + 2) {

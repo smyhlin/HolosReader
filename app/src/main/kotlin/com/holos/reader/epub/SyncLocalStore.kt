@@ -235,6 +235,15 @@ object SyncLocalStore {
         }
     }
 
+    fun getBookmarkSyncRevision(db: SQLiteDatabase, syncId: String): Long {
+        db.rawQuery(
+            "SELECT sync_revision FROM bookmarks WHERE sync_id = ? LIMIT 1",
+            arrayOf(syncId),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
     fun updateBookmarkSyncRevision(db: SQLiteDatabase, syncId: String, revision: Long) {
         val cv = ContentValues().apply { put("sync_revision", revision) }
         db.update("bookmarks", cv, "sync_id = ?", arrayOf(syncId))
@@ -298,6 +307,14 @@ object SyncLocalStore {
         }
     }
 
+    fun getAnnotationSyncRevision(db: SQLiteDatabase, syncId: String): Long {
+        db.rawQuery(
+            "SELECT sync_revision FROM annotations WHERE sync_id = ? LIMIT 1",
+            arrayOf(syncId),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
     fun updateAnnotationSyncRevision(db: SQLiteDatabase, syncId: String, revision: Long) {
         val cv = ContentValues().apply { put("sync_revision", revision) }
         db.update("annotations", cv, "sync_id = ?", arrayOf(syncId))
