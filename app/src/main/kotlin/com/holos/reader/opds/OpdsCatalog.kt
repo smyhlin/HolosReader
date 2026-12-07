@@ -67,6 +67,7 @@ internal data class OpdsEntry(
     val updated: String? = null,
     val acquisitionTitle: String? = null,
     val fullCover: URI? = null,
+    val epubLength: Long? = null,
 ) {
     val allEpubLinks: List<URI> get() = if (epub == null) emptyList() else (listOf(epub) + epubAlternates).distinct()
     val detailCover: URI? get() = fullCover ?: cover
