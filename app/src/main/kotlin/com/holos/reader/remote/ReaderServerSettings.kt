@@ -91,14 +91,19 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             catalog.voices.filter { entry ->
                 val sample = catalog.plan(List(3) { entry.id })
                 sample != null && runCatching {
-                    sample.verify(capabilities, offline = false); sample.verify(capabilities, offline = true)
+                    sample.verify(capabilities, offline = false)
+                    if (sample.supportsOffline) sample.verify(capabilities, offline = true)
                 }.isSuccess
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
         val combined = capabilities.adaptiveFlashSr?.choices()?.let { catalog ->
             catalog.voices.filter { entry ->
                 adaptive?.plan(List(3) { entry.id }) != null && catalog.plan(List(3) { entry.id })?.let { plan ->
-                    runCatching { ReaderFlashSrProfile.fromCombined(plan).verify(capabilities) }.isSuccess
+                    runCatching {
+                        val profile = ReaderFlashSrProfile.fromCombined(plan)
+                        profile.verify(capabilities, offline = false)
+                        if (profile.supportsOffline) profile.verify(capabilities, offline = true)
+                    }.isSuccess
                 } == true
             }.takeIf { it.isNotEmpty() }?.let { ReaderVerifiedVoiceCatalog(it, catalog.offlineRecipe) }
         }
@@ -118,7 +123,10 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         )
         val perVoiceControls = collectVoiceNarrationControls(capabilities)
         save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
-            runCatching { it.verify(capabilities) }.isSuccess
+            runCatching {
+                it.verify(capabilities, offline = false)
+                if (it.supportsOffline) it.verify(capabilities, offline = true)
+            }.isSuccess
         }, combined, emotion, emotionPrimary, capabilities.contextualStress,
             capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
             capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null },
@@ -374,7 +382,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     fun flashSrFor(expected: Endpoint): ReaderFlashSrProfile? {
         val approved = approvedFlashSr() ?: return null
-        return availableFlashSrFor(expected)?.takeIf { it == approved }
+        // R365: Preserve mixed FlashSR approval on aggregate-only catalog refresh when selected
+        // role IDs, per-voice live/offline recipes, rates and addon mode are unchanged.
+        return availableFlashSrFor(expected)?.takeIf { it.sameEffectiveSelection(approved) }
     }
 
     fun setFlashSr(expected: Endpoint, profile: ReaderFlashSrProfile?): Boolean {

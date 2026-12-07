@@ -1506,9 +1506,11 @@ internal class ReaderApiV1(
             val adaptive = listOf("preparedVoiceCatalog", "adaptiveVoices").firstNotNullOfOrNull { key ->
                 data[key]?.let { runCatching { readAdaptiveCatalog(data.obj(key)) }.getOrNull() }
             }
-            val flash = data["audioAddons"]?.takeIf { offline != null && offline.voice.voice == live.voice && offline.voice.acceptsPreparedText }
-                ?.let { runCatching { readFlashProfile(data.obj("audioAddons"), live.voice) }.getOrNull() }
-            val combined = if (offline != null && adaptive != null && live.acceptsPreparedText && offline.voice.acceptsPreparedText) {
+            // R388: Allow live-only FlashSR discovery even when Save Audio (offline) is disabled.
+            val hasMatchingOffline = offline != null && offline.voice.voice == live.voice && offline.voice.acceptsPreparedText
+            val flash = data["audioAddons"]?.takeIf { live.acceptsPreparedText }
+                ?.let { runCatching { readFlashProfile(data.obj("audioAddons"), live.voice, hasMatchingOffline) }.getOrNull() }
+            val combined = if (adaptive != null && live.acceptsPreparedText) {
                 runCatching {
                     val addons = data.obj("adaptiveVoices")["audioAddons"] as? List<*> ?: return@runCatching null
                     require(addons.size <= 32)
@@ -1660,7 +1662,11 @@ internal class ReaderApiV1(
         return ReaderAdaptiveCatalog(live, offline, recipe)
     }
 
-    private fun readFlashProfile(value: Map<*, *>, primary: String): Triple<ReaderFlashSrProfile, ReaderVoice, ReaderVoice>? {
+    private fun readFlashProfile(
+        value: Map<*, *>,
+        primary: String,
+        allowOffline: Boolean = true,
+    ): Triple<ReaderFlashSrProfile, ReaderVoice, ReaderVoice?>? {
         require(value.int("version", 1..1) == READER_AUDIO_ADDON_VERSION)
         fun find(key: String): ReaderVoice? {
             val array = value[key] as? List<*> ?: return null
@@ -1673,8 +1679,9 @@ internal class ReaderApiV1(
             }.singleOrNull()
         }
         val live = find("live") ?: return null
-        val offline = find("offline") ?: return null
-        return Triple(ReaderFlashSrProfile(primary, live.recipe, offline.recipe), live, offline)
+        val offline = if (allowOffline) find("offline") else null
+        val offlineRecipe = offline?.recipe ?: READER_LIVE_ONLY_OFFLINE_RECIPE
+        return Triple(ReaderFlashSrProfile(primary, live.recipe, offlineRecipe), live, offline)
     }
 
     private fun Map<*, *>.obj(key: String): Map<*, *> =
