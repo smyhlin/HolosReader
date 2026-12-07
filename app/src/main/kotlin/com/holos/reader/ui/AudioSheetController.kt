@@ -2041,14 +2041,14 @@ class AudioSheetController(
                     val cancel = ReaderRequestCancellation { request.cancelled.get() }
                     previewTransport.set(cancel)
                     val caps = api.discover(cancel)
-                    val plan = caps.adaptive?.choices()?.plan(List(3) { voice })
-                    val flash = if (server.flashSrWasRequested(endpoint)) {
-                        (caps.adaptiveFlashSr?.choices()?.plan(List(3) { voice })
-                            ?: caps.mixedFlashVoices?.choices()?.plan(List(3) { voice }))?.let(ReaderFlashSrProfile::fromCombined)
-                            ?: caps.flashSr?.takeIf { it.voice == voice }
-                            ?: throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-                    } else null
-                    if (plan == null && caps.live.voice != voice) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    val previewPolicy = server.liveTransportPolicy()
+                    val (plan, flash) = resolveRemotePreviewPlan(
+                        caps = caps,
+                        voice = voice,
+                        flashRequested = server.flashSrWasRequested(endpoint),
+                        liveTransportPolicy = previewPolicy,
+                        activePlan = server.remoteVoicePlan(endpoint),
+                    )
                     val selectedRate = if (flash != null) 48000 else plan?.liveRate ?: caps.live.sampleRate
                     selectedRateForConsent = selectedRate
                     val stressifier = HolosEngineHolder.getRemoteStressifier(activity, HolosEngineHolder.getRemotePronunciations(activity))
@@ -2694,4 +2694,39 @@ class AudioSheetController(
             return super.onTouchEvent(event)
         }
     }
+}
+
+internal fun resolveRemotePreviewPlan(
+    caps: com.holos.reader.remote.ReaderCapabilities,
+    voice: String,
+    flashRequested: Boolean,
+    liveTransportPolicy: com.holos.reader.remote.LiveTransportPolicy,
+    activePlan: com.holos.reader.remote.ReaderAdaptivePlan? = null,
+): Pair<com.holos.reader.remote.ReaderAdaptivePlan?, ReaderFlashSrProfile?> {
+    if (flashRequested) {
+        val flash = (caps.adaptiveFlashSr?.choices()?.plan(List(3) { voice })
+            ?: caps.mixedFlashVoices?.choices()?.plan(List(3) { voice }))?.let(ReaderFlashSrProfile::fromCombined)
+            ?: caps.flashSr?.takeIf { it.voice == voice }
+            ?: throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+        return null to flash
+    }
+    val ordinaryPlan = caps.adaptive?.choices()?.plan(List(3) { voice })
+    val mixedPlan = caps.mixedVoices?.choices()?.plan(List(3) { voice })
+    val ordinaryVoice = caps.adaptive?.live?.get(voice)
+    val mixedVoice = caps.mixedVoices?.live?.get(voice)
+    val ordinarySupportsOpus = ordinaryVoice?.supportsOggOpus == true &&
+        (ordinaryVoice.sampleRate == 24000 || ordinaryVoice.sampleRate == 48000)
+    val mixedSupportsOpus = mixedVoice?.supportsOggOpus == true &&
+        (mixedVoice.sampleRate == 24000 || mixedVoice.sampleRate == 48000)
+    val useMixed = mixedPlan != null && (
+        ordinaryPlan == null ||
+            activePlan?.liveRate == 48000 ||
+            (liveTransportPolicy == com.holos.reader.remote.LiveTransportPolicy.DATA_SAVER &&
+                !ordinarySupportsOpus && mixedSupportsOpus)
+        )
+    val plan = if (useMixed) mixedPlan else ordinaryPlan
+    if (plan == null && caps.live.voice != voice) {
+        throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+    }
+    return plan to null
 }

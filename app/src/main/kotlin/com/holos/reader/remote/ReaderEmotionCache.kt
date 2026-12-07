@@ -129,8 +129,21 @@ internal class ReaderEmotionCache(
 internal class ReaderEmotionSave(
     private val client: ReaderEmotionClient,
     private val contextualStress: ReaderContextualStressSession? = null,
+    private val transportPolicy: () -> LiveTransportPolicy = { LiveTransportPolicy.AUTOMATIC },
+    private val networkCost: () -> NetworkCost = { NetworkCost.UNMETERED_WIFI },
     private val stressifier: () -> UkrainianStressifier,
 ) {
+    private fun checkDataSaverForPcm() {
+        val decision = ReaderOpusNegotiator.chooseLiveFormat(
+            policy = transportPolicy(),
+            serverSupportsOpus = false,
+            deviceHasOpusDecoder = false,
+            networkCost = networkCost(),
+        )
+        if (decision is LiveFormatDecision.Blocked) {
+            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+        }
+    }
     fun render(
         cache: ReaderEmotionCache,
         cancel: ReaderRequestCancellation,
@@ -156,6 +169,8 @@ internal class ReaderEmotionSave(
                 caps.live.recipe != cache.profile.voices[cache.primary] || offline.voice.recipe != cache.profile.voices[cache.primary])) {
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
             }
+            // R381: Enforce Data Saver before preparing or submitting PCM-only emotion Save Audio jobs.
+            checkDataSaverForPcm()
             stage = ReaderSaveStage.PREPARE
             val size = cache.spoken.size
             if (size == 0) stop(ReaderSaveProblem.EMPTY)
@@ -194,6 +209,8 @@ internal class ReaderEmotionSave(
                 }
                 @Suppress("UNREACHABLE_CODE") error("Unreachable")
             }
+            // R381: Recheck Data Saver before downloading uncompressed PCM WAV artifacts.
+            checkDataSaverForPcm()
             stage = ReaderSaveStage.WAV
             progress(ReaderChapterRender.Phase.DOWNLOADING, 0, ReaderChapterArtifact.entries.size)
             val temporary = cache.stage()

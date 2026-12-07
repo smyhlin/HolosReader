@@ -192,6 +192,8 @@ class RemoteSaveService : Service() {
                     ReaderEmotionSave(
                         ReaderEmotionClient(req.endpoint.origin, requireNotNull(req.endpoint.token), req.emotion),
                         contextualSession,
+                        transportPolicy = { settings.liveTransportPolicy() },
+                        networkCost = { api.networkCost() },
                     ) { stressifier }.render(cache, handle.cancellation, ::stillAllowed, progress)
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
