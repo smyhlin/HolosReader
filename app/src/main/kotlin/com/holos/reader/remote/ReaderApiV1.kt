@@ -167,6 +167,10 @@ internal class ReaderApiV1(
         internal const val MAX_OPUS_POST_START_RETRIES = 1
         internal const val MAX_OPUS_POST_START_BUSY_RETRIES = 2
         internal const val MAX_OPUS_POST_START_RETRY_AFTER_S = 10
+        internal const val MAX_PREFLIGHT_BUSY_RETRIES = 2
+        internal const val MAX_PREFLIGHT_RETRY_AFTER_S = 5
+        internal const val MAX_PACING_SEGMENTS = 16
+        internal const val MAX_PACING_REQUEST_BYTES = 256 * 1024
         internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
@@ -267,7 +271,10 @@ internal class ReaderApiV1(
             if (!awaitPlayback()) return false
             if (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing)
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-            val (speedMilli, pauseMs) = resolvePacing(controlledSegments.map { it.first }, speed, emotionPacing, cancel, maySendText)
+            val resolved = resolvePacing(
+                controlledSegments.map { it.first }, speed, emotionPacing, cancel, awaitPlayback, maySendText,
+            ) ?: return false
+            val (speedMilli, pauseMs) = resolved
             onPacedPause(pauseMs)
             speedMilli / 1000f
         }
@@ -451,25 +458,135 @@ internal class ReaderApiV1(
         return true
     }
 
+    private fun buildPacingBody(segments: List<String>, speed: Float, profile: ReaderEmotionProfile): ByteArray {
+        val text = segments.joinToString(",", "[", "]", transform = ::readerJsonQuote)
+        return """{"recipe":${readerJsonQuote(profile.recipe)},"textMode":"$READER_PREPARED_TEXT_MODE","speed":$speed,"segments":$text}"""
+            .encodeToByteArray()
+    }
+
+    /**
+     * R351: Partition prepared segments into bounded pacing estimator requests respecting
+     * the server's 16-segment and 256 KiB per-request limits without dropping any segment.
+     */
+    internal fun partitionPacingRequests(
+        segments: List<String>,
+        speed: Float,
+        profile: ReaderEmotionProfile,
+        maxSegments: Int = MAX_PACING_SEGMENTS,
+        maxBytes: Int = MAX_PACING_REQUEST_BYTES,
+    ): List<ByteArray> {
+        if (segments.isEmpty()) return emptyList()
+        val bodies = ArrayList<ByteArray>()
+        var cursor = 0
+        while (cursor < segments.size) {
+            val group = ArrayList<String>()
+            var acceptedBody: ByteArray? = null
+            while (cursor < segments.size && group.size < maxSegments) {
+                group.add(segments[cursor])
+                val candidate = buildPacingBody(group, speed, profile)
+                if (candidate.size <= maxBytes) {
+                    acceptedBody = candidate
+                    cursor++
+                } else {
+                    group.removeAt(group.lastIndex)
+                    break
+                }
+            }
+            if (acceptedBody == null) {
+                // Single segment alone exceeds maxBytes: fail cleanly as incompatible rather than sending oversized body.
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
+            bodies.add(acceptedBody)
+        }
+        return bodies
+    }
+
     private fun resolvePacing(
         segments: List<String>,
         speed: Float,
         profile: ReaderEmotionProfile,
         cancel: ReaderRequestCancellation,
+        awaitPlayback: () -> Boolean,
         maySendText: () -> Boolean,
-    ): Pair<Int, Int> {
-        val text = segments.joinToString(",", "[", "]", transform = ::readerJsonQuote)
-        val body = """{"recipe":${readerJsonQuote(profile.recipe)},"textMode":"$READER_PREPARED_TEXT_MODE","speed":$speed,"segments":$text}"""
-            .encodeToByteArray()
-        return request("/v1/emotion-pacing-prepared", "application/json", body, cancel, maySendText) { connection, input ->
-            val response = readJobJson(connection, input)
+    ): Pair<Int, Int>? {
+        val bodies = partitionPacingRequests(segments, speed, profile)
+        if (bodies.isEmpty()) return null
+        var speedMilliSum = 0L
+        var lastPauseMs = 0
+        for (body in bodies) {
+            var busyRetries = 0
+            while (true) {
+                cancel.check()
+                if (!awaitPlayback()) return null
+                try {
+                    val (groupSpeed, groupPause) = request(
+                        "/v1/emotion-pacing-prepared", "application/json", body, cancel, maySendText,
+                    ) { connection, input ->
+                        val response = readJobJson(connection, input)
+                        try {
+                            require(response["recipe"] == profile.recipe)
+                            val pause = response.int("pauseMs", 120..250)
+                            require(pause in READER_PACING_PAUSES_MS)
+                            response.int("speedMilli", 500..2500) to pause
+                        } catch (_: IllegalArgumentException) {
+                            throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+                        }
+                    }
+                    speedMilliSum += groupSpeed
+                    lastPauseMs = groupPause
+                    break
+                } catch (e: ReaderApiException) {
+                    cancel.check()
+                    // R376: Retry transient 503 emotion_busy within a bounded budget honoring Retry-After.
+                    if (e.problem == ReaderApiProblem.BUSY && busyRetries < MAX_PREFLIGHT_BUSY_RETRIES && maySendText()) {
+                        busyRetries++
+                        val waitSec = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PREFLIGHT_RETRY_AFTER_S)
+                        sleepCancellable(waitSec * 1000L, cancel)
+                        continue
+                    }
+                    throw e
+                }
+            }
+        }
+        val avgSpeedMilli = ((speedMilliSum + bodies.size / 2L) / bodies.size).toInt().coerceIn(500, 2500)
+        return avgSpeedMilli to lastPauseMs
+    }
+
+    fun resolveStressDecisions(
+        exchange: ReaderStressExchange,
+        profile: ReaderContextualStressProfile,
+        cancel: ReaderRequestCancellation,
+        maySendText: () -> Boolean,
+    ): List<PreparedStressBatchChoice> {
+        val payload = exchange.body()
+        var busyRetries = 0
+        while (true) {
+            cancel.check()
             try {
-                require(response["recipe"] == profile.recipe)
-                val pause = response.int("pauseMs", 120..250)
-                require(pause in READER_PACING_PAUSES_MS)
-                response.int("speedMilli", 500..2500) to pause
-            } catch (_: IllegalArgumentException) {
-                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+                return request(
+                    "/v1/contextual-stress-prepared", "application/json", payload, cancel, maySendText,
+                ) { connection, input ->
+                    try {
+                        require(connection.hasMime("application/json") &&
+                            connection.contentLengthLong <= MAX_STRESS_RESPONSE_BYTES &&
+                            connection.getHeaderField("X-Holos-Stress-Recipe") == profile.recipe)
+                        exchange.acceptDecisions(input.readLimited(MAX_STRESS_RESPONSE_BYTES))
+                    } catch (error: Exception) {
+                        cancel.check()
+                        if (error is ReaderApiException) throw error
+                        throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+                    }
+                }
+            } catch (e: ReaderApiException) {
+                cancel.check()
+                // R350: Retry transient 503 contextual_busy within a bounded budget using the same immutable projection.
+                if (e.problem == ReaderApiProblem.BUSY && busyRetries < MAX_PREFLIGHT_BUSY_RETRIES && maySendText()) {
+                    busyRetries++
+                    val waitSec = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PREFLIGHT_RETRY_AFTER_S)
+                    sleepCancellable(waitSec * 1000L, cancel)
+                    continue
+                }
+                throw e
             }
         }
     }
@@ -479,19 +596,39 @@ internal class ReaderApiV1(
         profile: ReaderContextualStressProfile,
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
-    ): List<PreparedStressOutputSegment> =
-        request("/v1/contextual-stress-prepared", "application/json", exchange.body(), cancel, maySendText) { connection, input ->
+    ): List<PreparedStressOutputSegment> {
+        val payload = exchange.body()
+        var busyRetries = 0
+        while (true) {
+            cancel.check()
             try {
-                require(connection.hasMime("application/json") &&
-                    connection.contentLengthLong <= MAX_STRESS_RESPONSE_BYTES &&
-                    connection.getHeaderField("X-Holos-Stress-Recipe") == profile.recipe)
-                exchange.accept(input.readLimited(MAX_STRESS_RESPONSE_BYTES))
-            } catch (error: Exception) {
+                return request(
+                    "/v1/contextual-stress-prepared", "application/json", payload, cancel, maySendText,
+                ) { connection, input ->
+                    try {
+                        require(connection.hasMime("application/json") &&
+                            connection.contentLengthLong <= MAX_STRESS_RESPONSE_BYTES &&
+                            connection.getHeaderField("X-Holos-Stress-Recipe") == profile.recipe)
+                        exchange.accept(input.readLimited(MAX_STRESS_RESPONSE_BYTES))
+                    } catch (error: Exception) {
+                        cancel.check()
+                        if (error is ReaderApiException) throw error
+                        throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+                    }
+                }
+            } catch (e: ReaderApiException) {
                 cancel.check()
-                if (error is ReaderApiException) throw error
-                throw ReaderApiException(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED)
+                // R350: Retry transient 503 contextual_busy within a bounded budget using the same immutable projection.
+                if (e.problem == ReaderApiProblem.BUSY && busyRetries < MAX_PREFLIGHT_BUSY_RETRIES && maySendText()) {
+                    busyRetries++
+                    val waitSec = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PREFLIGHT_RETRY_AFTER_S)
+                    sleepCancellable(waitSec * 1000L, cancel)
+                    continue
+                }
+                throw e
             }
         }
+    }
 
     private fun stream(
         capabilities: ReaderCapabilities,
