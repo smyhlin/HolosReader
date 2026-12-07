@@ -13,6 +13,8 @@ import java.util.Locale
 object BookSearchNormalizer {
 
     private const val COMBINING_ACUTE = '\u0301'
+    private const val COMBINING_BREVE = '\u0306'
+    private const val COMBINING_DIAERESIS = '\u0308'
 
     data class NormalizedText(
         val text: String,
@@ -21,10 +23,22 @@ object BookSearchNormalizer {
         val rawLength: Int,
     )
 
+    private fun composeUkrainianPair(base: Char, combining: Char): Char? = when {
+        (base == 'і' || base == 'І') && combining == COMBINING_DIAERESIS -> 'ї'
+        (base == 'и' || base == 'И') && combining == COMBINING_BREVE -> 'й'
+        else -> null
+    }
+
     fun normalizeWithMapping(raw: String, ignoreCombiningAcute: Boolean = true): NormalizedText {
         val sb = StringBuilder(raw.length)
-        val map = IntArray(raw.length + 1)
+        var map = IntArray((raw.length + 1).coerceAtLeast(8))
         var outLen = 0
+        fun emit(ch: Char, srcIdx: Int) {
+            if (outLen == map.size) map = map.copyOf(map.size * 2)
+            sb.append(ch)
+            map[outLen] = srcIdx
+            outLen++
+        }
         var i = 0
         while (i < raw.length) {
             val ch = raw[i]
@@ -32,20 +46,25 @@ object BookSearchNormalizer {
                 i++
                 continue
             }
+            // Canonical composition for decomposed Ukrainian ї (і + U+0308) and й (и + U+0306) (#385)
+            if (i + 1 < raw.length) {
+                val composed = composeUkrainianPair(ch, raw[i + 1])
+                if (composed != null) {
+                    emit(composed, i)
+                    i += 2
+                    continue
+                }
+            }
             val normalizedChar = when (ch) {
                 '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018' -> '\''
                 else -> ch
             }
             if (normalizedChar != '\u0130') {
-                sb.append(normalizedChar.lowercaseChar())
-                if (outLen < map.size) map[outLen] = i
-                outLen++
+                emit(normalizedChar.lowercaseChar(), i)
             } else {
                 val lowered = normalizedChar.toString().lowercase(Locale.ROOT)
                 for (k in 0 until lowered.length) {
-                    sb.append(lowered[k])
-                    if (outLen < map.size) map[outLen] = i
-                    outLen++
+                    emit(lowered[k], i)
                 }
             }
             i++
@@ -66,6 +85,14 @@ object BookSearchNormalizer {
             if (ignoreCombiningAcute && ch == COMBINING_ACUTE) {
                 i++
                 continue
+            }
+            if (i + 1 < raw.length) {
+                val composed = composeUkrainianPair(ch, raw[i + 1])
+                if (composed != null) {
+                    sb.append(composed)
+                    i += 2
+                    continue
+                }
             }
             val normalizedChar = when (ch) {
                 '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018' -> '\''
