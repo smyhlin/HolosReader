@@ -160,12 +160,31 @@ internal class ReaderApiV1(
     private val allowPrivateLanHttp: Boolean = false,
     private val createOpusDecoder: () -> MediaCodec = OggOpusLiveDecoder::createDecoder,
     private val createOpusPacketDecoder: (() -> OpusPacketDecoder)? = null,
+    private val sleepMillis: (Long) -> Unit = { Thread.sleep(it) },
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
     companion object {
         internal const val MAX_OPUS_POST_START_RETRIES = 1
+        internal const val MAX_OPUS_POST_START_BUSY_RETRIES = 2
+        internal const val MAX_OPUS_POST_START_RETRY_AFTER_S = 10
         internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
+    }
+
+    private fun sleepCancellable(totalMs: Long, cancel: ReaderRequestCancellation) {
+        var remaining = totalMs.coerceAtLeast(0L)
+        while (remaining > 0L) {
+            cancel.check()
+            val step = minOf(remaining, 200L)
+            try {
+                sleepMillis(step)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException()
+            }
+            remaining -= step
+        }
+        cancel.check()
     }
     init {
         require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
@@ -521,6 +540,7 @@ internal class ReaderApiV1(
         if (selected.format == LiveAudioFormat.OGG_OPUS) {
             var emittedFrames = 0L
             var postStartRetries = 0
+            var postStartBusyRetries = 0
             var reportedOpusTransport = false
             val opusTransport = EffectiveLiveTransport(
                 format = LiveAudioFormat.OGG_OPUS,
@@ -577,8 +597,17 @@ internal class ReaderApiV1(
                     if (isPostStart) {
                         // Post-start fault: never fall back to uncompressed PCM (guarantees zero PCM
                         // retries on metered DATA_SAVER and prevents mid-block codec mixing).
-                        // Perform at most one bounded Opus-only retry, skipping already-emitted frames
-                        // so speech is neither duplicated nor skipped.
+                        // Perform bounded Opus-only retries, honoring Retry-After on 503 synthesis_busy,
+                        // and skipping already-emitted frames so speech is neither duplicated nor skipped.
+                        if (e.problem == ReaderApiProblem.BUSY) {
+                            if (postStartBusyRetries < MAX_OPUS_POST_START_BUSY_RETRIES && maySendText()) {
+                                postStartBusyRetries++
+                                val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
+                                sleepCancellable(waitSeconds * 1000L, cancel)
+                                continue
+                            }
+                            throw e
+                        }
                         val retryable = e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED ||
                             e.problem == ReaderApiProblem.NETWORK
                         if (retryable && postStartRetries < MAX_OPUS_POST_START_RETRIES && maySendText()) {
@@ -612,14 +641,26 @@ internal class ReaderApiV1(
                 }
             }
         }
+        // R393: Recheck fresh network cost immediately before opening any new PCM POST.
+        val pcmNetworkCost = liveNetworkCost()
+        if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+            pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
+            !allowMeteredPcmFallback
+        ) {
+            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+        }
+        val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
+            (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+                pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
+                allowMeteredPcmFallback)
         val pcmTransport = EffectiveLiveTransport(
             format = LiveAudioFormat.PCM_S16LE,
             sampleRate = voice.sampleRate,
             bitrateBps = null,
             policy = liveTransportPolicy,
-            networkCost = blockNetworkCost,
+            networkCost = pcmNetworkCost,
             fellBackToPcm = pcmFellBack,
-            userApprovedMeteredFallback = pcmApprovedMeteredFallback,
+            userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
         )
         var reportedPcmTransport = false
         if (requestLiveTiming) onLiveAttemptStart?.invoke()
@@ -759,6 +800,13 @@ internal class ReaderApiV1(
                     onLiveTimingInvalid?.invoke()
                 }
             }
+            // R353: Validate response timing granularity against negotiated capability; downgrade
+            // honestly to coarse block highlighting on mismatch while keeping audio playing.
+            if (requestLiveTiming &&
+                (timingGranHeader != voice.timing.granularity || timingGranHeader == TimingGranularity.BLOCK)
+            ) {
+                markTimingInvalid()
+            }
             val demuxStream: LiveTimedFrameDemuxInputStream? = if (requestLiveTiming) {
                 LiveTimedFrameDemuxInputStream(
                     raw = input,
@@ -768,6 +816,8 @@ internal class ReaderApiV1(
                             val ev = LiveTimingFrameParser.parseSpan(rawJson)
                             if (ev == null ||
                                 ev.sampleRate != voice.sampleRate ||
+                                ev.textUnits != TimingCapability.TEXT_UNITS_UTF16_PREPARED ||
+                                ev.granularity != timingGranHeader ||
                                 ev.utf16End > text.length ||
                                 ev.startFrame < segLastSpanEnd
                             ) {
@@ -785,6 +835,8 @@ internal class ReaderApiV1(
                             if (ev == null ||
                                 segEndEvent != null ||
                                 ev.sampleRate != voice.sampleRate ||
+                                ev.textUnits != TimingCapability.TEXT_UNITS_UTF16_PREPARED ||
+                                ev.granularity != timingGranHeader ||
                                 ev.spanCount != segSpanCount ||
                                 ev.speechFrames < segLastSpanEnd
                             ) {

@@ -12,7 +12,12 @@ import android.util.Log
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.remote.EffectiveLiveTransport
+import com.holos.reader.remote.LiveAudioFormat
+import com.holos.reader.remote.LiveFormatDecision
+import com.holos.reader.remote.LiveTransportPolicy
+import com.holos.reader.remote.NetworkCost
 import com.holos.reader.remote.ReaderApiException
+import com.holos.reader.remote.ReaderOpusNegotiator
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.PreparedStressPart
 import com.holos.reader.remote.ReaderApiV1
@@ -891,6 +896,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         activeStreamBlockIndex.set(blockIdx)
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@block false
+                            // R348: Enforce Data Saver before preparing or streaming PCM-only emotionPreparedBlock Play.
+                            val pcmTransport = resolveEmotionPcmLiveTransport(
+                                policy = settings.liveTransportPolicy(),
+                                networkCost = api.networkCost(),
+                                allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+                            )
                             val resolve = contextualSession?.let { session ->
                                 { parts: List<PreparedStressPart> ->
                                     session.resolveParts(block.index, parts, capabilities.maxTextCodePoints, request, ::consentStillCurrent)
@@ -900,7 +911,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
                                 adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
                             )
+                            var reportedTransport = false
                             paced.play(prepared, request, ::consentStillCurrent) { bytes ->
+                                if (!reportedTransport && isCurrent(gen, sessionCancel)) {
+                                    reportedTransport = true
+                                    lastEffectiveTransport = pcmTransport
+                                    listener?.onEffectiveTransportChanged(pcmTransport)
+                                }
                                 feed(FloatArray(bytes.size / 2) { frame ->
                                     ((bytes[2 * frame + 1].toInt() shl 8) or (bytes[2 * frame].toInt() and 0xff)) / 32768f
                                 })
@@ -2031,4 +2048,31 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             }
         }
     }
+}
+
+internal fun resolveEmotionPcmLiveTransport(
+    policy: LiveTransportPolicy,
+    networkCost: NetworkCost,
+    allowMeteredPcmFallback: Boolean,
+): EffectiveLiveTransport {
+    val decision = ReaderOpusNegotiator.chooseLiveFormat(
+        policy = policy,
+        serverSupportsOpus = false,
+        deviceHasOpusDecoder = false,
+        networkCost = networkCost,
+        allowMeteredPcmFallback = allowMeteredPcmFallback,
+    )
+    val selected = when (decision) {
+        is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+        is LiveFormatDecision.Selected -> decision
+    }
+    return EffectiveLiveTransport(
+        format = LiveAudioFormat.PCM_S16LE,
+        sampleRate = EMOTION_LAB_RATE,
+        bitrateBps = null,
+        policy = policy,
+        networkCost = networkCost,
+        fellBackToPcm = selected.fellBackToPcm,
+        userApprovedMeteredFallback = selected.userApprovedMeteredFallback,
+    )
 }

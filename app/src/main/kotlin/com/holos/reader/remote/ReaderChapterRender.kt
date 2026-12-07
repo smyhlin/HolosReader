@@ -438,6 +438,10 @@ internal class ReaderChapterRender(
     private val decodeOggToWav: (File, File, Int, ReaderRequestCancellation) -> Unit = { ogg, wav, rate, cancel ->
         OggOpusLiveDecoder.decodeToWavFile(ogg, wav, rate, cancel, api::createOpusDecoderInstance)
     },
+    private val deferredReleaseLauncher: (() -> Unit) -> Unit = { task ->
+        Thread(task, "ReaderChapterDeferredRelease").apply { isDaemon = true }.start()
+    },
+    private val deferredReleaseSleepMs: (Long) -> Unit = { Thread.sleep(it) },
     private val stressify: (String) -> String,
 ) {
     enum class Phase { RENDERING, DOWNLOADING }
@@ -667,6 +671,7 @@ internal class ReaderChapterRender(
         // Finishing and stopped jobs share DELETE. If the worker was rendering, it can
         // acknowledge asynchronously and a terminal job may still need releasing.
         val interrupted = Thread.interrupted()
+        var needsDeferredRelease = false
         try {
             runCatching {
                 api.release(job)
@@ -677,12 +682,42 @@ internal class ReaderChapterRender(
                             api.release(job)
                             return@runCatching
                         }
-                        Thread.sleep(200)
+                        deferredReleaseSleepMs(200L)
                     }
+                    needsDeferredRelease = true
                 }
             }
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
+        }
+        // R341: If a slow-cancelling job is still active after the brief foreground poll window,
+        // continue bounded background cleanup so the server job is released once terminal.
+        if (needsDeferredRelease) {
+            runCatching {
+                deferredReleaseLauncher {
+                    runCatching {
+                        var delayMs = 500L
+                        repeat(20) {
+                            deferredReleaseSleepMs(delayMs)
+                            val progress = try {
+                                api.chapterProgress(job, ReaderRequestCancellation())
+                            } catch (e: ReaderApiException) {
+                                if (e.httpStatus == 404) return@runCatching
+                                if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
+                                    delayMs = (delayMs * 2L).coerceAtMost(2_000L)
+                                    return@repeat
+                                }
+                                return@runCatching
+                            }
+                            if (progress.terminal) {
+                                runCatching { api.release(job) }
+                                return@runCatching
+                            }
+                            delayMs = (delayMs * 2L).coerceAtMost(2_000L)
+                        }
+                    }
+                }
+            }
         }
     }
 
