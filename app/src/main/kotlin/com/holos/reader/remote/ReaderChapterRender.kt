@@ -96,12 +96,53 @@ internal class ReaderChapterJob(
         val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
         val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
         val defaultOfflineVoice = (if (flashSr != null) capabilities.flashSrOfflineVoice else null) ?: offline.voice
+        val maxSegCp = capabilities.maxTextCodePoints
+        fun packPlainSegments(raw: List<String>): List<String> {
+            if (raw.size <= 1) return raw
+            val out = ArrayList<String>(raw.size)
+            for (seg in raw) {
+                if (out.isEmpty()) {
+                    out.add(seg)
+                } else {
+                    val prev = out[out.lastIndex]
+                    val combined = "$prev $seg"
+                    if (combined.codePointCount(0, combined.length) <= maxSegCp) {
+                        out[out.lastIndex] = combined
+                    } else {
+                        out.add(seg)
+                    }
+                }
+            }
+            return out
+        }
+        fun packAdaptiveSegments(raw: List<ReaderAdaptiveSegment>): List<ReaderAdaptiveSegment> {
+            if (raw.size <= 1) return raw
+            val out = ArrayList<ReaderAdaptiveSegment>(raw.size)
+            for (seg in raw) {
+                if (out.isEmpty()) {
+                    out.add(seg)
+                } else {
+                    val prev = out[out.lastIndex]
+                    val combined = "${prev.text} ${seg.text}"
+                    if (prev.voice == seg.voice && prev.recipe == seg.recipe &&
+                        combined.codePointCount(0, combined.length) <= maxSegCp
+                    ) {
+                        out[out.lastIndex] = prev.copy(text = combined)
+                    } else {
+                        out.add(seg)
+                    }
+                }
+            }
+            return out
+        }
+
         val adaptiveBlocks = effectivePlan?.let { plan ->
             blocks.map { block ->
-                val segments = contextualBlocks?.getValue(block.index)?.map { segment ->
+                val rawSegs = contextualBlocks?.getValue(block.index)?.map { segment ->
                     val role = segment.role.ordinal
                     ReaderAdaptiveSegment(segment.text, plan.voiceIds[role], plan.offlineRecipes[role])
-                } ?: plan.segments(block.text, capabilities.maxTextCodePoints, offline = true, stressify)
+                } ?: plan.segments(block.text, maxSegCp, offline = true, stressify)
+                val segments = packAdaptiveSegments(rawSegs)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                 if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                 block.index to segments
@@ -109,8 +150,9 @@ internal class ReaderChapterJob(
         }
         val plainBlocks = if (adaptiveBlocks == null) {
             blocks.map { block ->
-                val segments = contextualBlocks?.getValue(block.index)?.map { it.text }
-                    ?: readerNarrationSegments(block.text, capabilities.maxTextCodePoints, stressify)
+                val rawSegs = contextualBlocks?.getValue(block.index)?.map { it.text }
+                    ?: readerNarrationSegments(block.text, maxSegCp, stressify)
+                val segments = packPlainSegments(rawSegs)
                 if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
                 if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
                 block.index to segments

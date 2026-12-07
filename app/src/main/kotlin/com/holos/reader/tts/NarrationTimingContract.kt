@@ -337,14 +337,14 @@ object UkrainianTextSpanMapper {
     // −12,5 °C, -12,50₴, -$100, +€50, +2%, +50, ranks like S+/F0/B2, star ratings 5★,
     // inline stress Му+дрого, combining acute/grave accents Му́дрого / Вѐликого).
     private val RE_SOURCE_TOKEN = Regex(
-        """\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}\.\d{4}|\d{1,2}:\d{2}(?::\d{2})?|""" +
-            """\d+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
-            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])?(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?(?:\s*(?:[$€₴£¥₩₿%‰]|°\s*[CcFfСс]?))(?![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])|""" +
-            """(?:(?<![A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9])[+±\-−])(?:[$€₴£¥₩₿]\s*)?\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
-            """[$€₴£¥₩₿]\s*\d+(?:[\u00A0\u202F ]\d{3})*(?:[.,]\d+)?|""" +
-            """\d{1,3}(?:[\u00A0\u202F ]\d{3})+(?:[.,]\d+)?|""" +
-            """\d+[.,]\d+|""" +
-            """[A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+(?:['’ʼ`+\-][A-Za-zА-ЩЬЮЯҐЄІЇа-щьюяґєії0-9\u0300\u0301]+)*[+-]?"""
+        """\p{Nd}{1,2}\.\p{Nd}{1,2}\.\p{Nd}{2,4}|\p{Nd}{1,2}\.\p{Nd}{4}|\p{Nd}{1,2}:\p{Nd}{2}(?::\p{Nd}{2})?|""" +
+            """\p{Nd}+\s*[★⭐✪✦]|[★⭐✪✦]+[☆✧]*|""" +
+            """(?:(?<![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])[+±\-−])?(?:[$€₴£¥₩₿]\s*)?\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?(?:\s*(?:[$€₴£¥₩₿%‰]|°\s*[CcFfСс]?))(?![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])|""" +
+            """(?:(?<![A-Za-z\u00C0-\u024FА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}])[+±\-−])(?:[$€₴£¥₩₿]\s*)?\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?|""" +
+            """[$€₴£¥₩₿]\s*\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?|""" +
+            """\p{Nd}{1,3}(?:[\u00A0\u202F ]\p{Nd}{3})+(?:[.,]\p{Nd}+)?|""" +
+            """\p{Nd}+[.,]\p{Nd}+|""" +
+            """[A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+(?:['’ʼ`+\-][A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+)*[+-]?"""
     )
 
     private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ`-][\p{L}\p{N}\p{M}]+)*""")
@@ -742,7 +742,7 @@ object OfflineTimingSidecar {
         preparedBlockTexts: Map<Int, String>,
         expectedGeneration: String? = null,
     ): ValidatedChapterTiming? {
-        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val root = runCatching { BoundedJson(rawJson, maxValues = 200_000).read() }.getOrNull() ?: return null
         val textUnits = (root["textUnits"] as? String)?.takeIf { it.isNotBlank() }
             ?: TimingCapability.TEXT_UNITS_UTF16_ORIGINAL
         if (textUnits != TimingCapability.TEXT_UNITS_UTF16_ORIGINAL &&
@@ -790,7 +790,7 @@ object OfflineTimingSidecar {
         blockTextLengths: Map<Int, Int>,
         expectedGeneration: String? = null,
     ): ValidatedChapterTiming? {
-        val root = runCatching { BoundedJson(rawJson).read() }.getOrNull() ?: return null
+        val root = runCatching { BoundedJson(rawJson, maxValues = 200_000).read() }.getOrNull() ?: return null
         val version = root.exactInt("version") ?: return null
         if (version != TimingCapability.CURRENT_VERSION) return null
 
