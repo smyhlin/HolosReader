@@ -1093,11 +1093,14 @@ internal class ReaderApiV1(
     ): SyncPushResponse {
         check(maySync()) { "Sync opt-in consent is required" }
         val payload = bodyJson.toByteArray(Charsets.UTF_8)
+        // R372: Bound push receipts at 4 MiB so batches of up to 64 large (32 KiB) conflict snapshots succeed
+        // while genuinely over-budget or abusive responses are still rejected.
+        val maxReceiptBytes = 4 * 1024 * 1024
         return request("/v1/sync/events", "application/json", payload, cancel, maySync, method = "POST") { connection, input ->
-            if (connection.contentLengthLong > 256 * 1024 || !connection.hasMime("application/json")) {
+            if (connection.contentLengthLong > maxReceiptBytes || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
-            SyncWireCodec.parsePushResponse(input.readLimited(256 * 1024).toString(Charsets.UTF_8))
+            SyncWireCodec.parsePushResponse(input.readLimited(maxReceiptBytes).toString(Charsets.UTF_8))
         }
     }
 

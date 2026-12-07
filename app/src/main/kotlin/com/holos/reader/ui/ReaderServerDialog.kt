@@ -349,6 +349,7 @@ internal class ReaderServerDialog(
                 settings.disableSync()
             } else {
                 settings.enableSync(saved.endpoint)
+                com.holos.reader.remote.ReaderSyncController.syncAsync(activity.applicationContext)
             }
             render()
         }
