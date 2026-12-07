@@ -859,6 +859,11 @@ internal class ReaderApiV1(
             if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
+            // R383: A framed-v1 PCM stream MUST emit a TIMING_END (0x03) terminal frame before EOF.
+            // Clean EOF without TIMING_END is an abnormal stream ending, not normal block completion.
+            if (demuxStream != null && !demuxStream.sawTimingEndFrame) {
+                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            }
             if (demuxStream != null && !segTimingInvalid) {
                 val endEv = segEndEvent
                 if (endEv == null || endEv.totalFrames != frames) {
