@@ -185,7 +185,14 @@ class ReaderApiV1Test {
         val descriptor = checkNotNull(ReaderFlashSrProfile.decode(flash.encode())).liveDescriptor(caps)
         assertTrue(descriptor.supportsOggOpus)
         assertEquals(48000, descriptor.opusProfile?.inputSampleRate)
-        assertNull(ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover().flashSr)
+        // R388: Live-only FlashSR (empty offline array) is accepted for Play and rejected for offline Save.
+        val liveOnlyCaps = ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover()
+        val liveOnlyFlash = checkNotNull(liveOnlyCaps.flashSr)
+        assertFalse(liveOnlyFlash.supportsOffline)
+        liveOnlyFlash.verify(liveOnlyCaps, offline = false)
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            liveOnlyFlash.verify(liveOnlyCaps, offline = true)
+        }.problem)
         val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
         assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),

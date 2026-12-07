@@ -17,21 +17,65 @@ internal data class ReaderFlashSrProfile(val voice: String, val liveRecipe: Stri
         }
     }
 
+    val supportsOffline: Boolean
+        get() = offlineRecipe != READER_LIVE_ONLY_OFFLINE_RECIPE &&
+            (combinedPlan == null || combinedPlan.supportsOffline)
+
+    /**
+     * R365: True when two FlashSR profiles represent the exact same selected roles, per-voice
+     * live/offline recipes, sample rates and addon mode, independent of aggregate catalog digest.
+     */
+    fun sameEffectiveSelection(other: ReaderFlashSrProfile): Boolean {
+        if (voice != other.voice || liveRecipe != other.liveRecipe) return false
+        val a = combinedPlan
+        val b = other.combinedPlan
+        if (a == null && b == null) return offlineRecipe == other.offlineRecipe
+        if (a == null || b == null) return false
+        return a.voiceIds == b.voiceIds &&
+            a.liveRecipes == b.liveRecipes &&
+            a.offlineRecipes == b.offlineRecipes &&
+            a.liveRate == b.liveRate &&
+            a.offlineRate == b.offlineRate
+    }
+
     fun encode(): String = combinedPlan?.let { "combined-v1\t" + it.encode() } ?: listOf(voice, liveRecipe, offlineRecipe).joinToString("\t")
     fun liveDescriptor(capabilities: ReaderCapabilities): ReaderVoice {
         val advertised = if (combinedPlan == null) capabilities.flashSrLiveVoice
-            else combinedPlan.catalog(capabilities, flash = true)?.live?.get(voice)
+            else combinedPlan.catalog(capabilities, flash = true, offline = false)?.live?.get(voice)
         return advertised?.takeIf { it.voice == voice && it.recipe == liveRecipe && it.sampleRate == READER_FLASH_SR_RATE }
             ?: ReaderVoice(voice, liveRecipe, "remote", READER_FLASH_SR_RATE, true)
     }
 
-    fun verify(capabilities: ReaderCapabilities) {
+    fun verify(capabilities: ReaderCapabilities, offline: Boolean = false) {
         if (combinedPlan != null) {
-            if (capabilities.offline == null) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
             combinedPlan.verify(capabilities, offline = false, flash = true)
-            combinedPlan.verify(capabilities, offline = true, flash = true)
-        } else if (capabilities.flashSr != this || capabilities.live.voice != voice || capabilities.offline == null) {
-            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            if (offline) {
+                if (capabilities.offline == null || !supportsOffline) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
+                combinedPlan.verify(capabilities, offline = true, flash = true)
+            }
+        } else {
+            val advertised = capabilities.flashSr ?: throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            val liveVoice = capabilities.flashSrLiveVoice
+            if (capabilities.live.voice != voice ||
+                advertised.voice != voice ||
+                advertised.liveRecipe != liveRecipe ||
+                (liveVoice != null && (!liveVoice.acceptsPreparedText || liveVoice.sampleRate != READER_FLASH_SR_RATE))
+            ) {
+                throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            }
+            if (offline) {
+                val offlineVoice = capabilities.flashSrOfflineVoice
+                if (capabilities.offline == null ||
+                    !supportsOffline ||
+                    !advertised.supportsOffline ||
+                    advertised.offlineRecipe != offlineRecipe ||
+                    (offlineVoice != null && (!offlineVoice.acceptsPreparedText || offlineVoice.sampleRate != READER_FLASH_SR_RATE))
+                ) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
+            }
         }
     }
 

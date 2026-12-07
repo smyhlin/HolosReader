@@ -115,7 +115,7 @@ class ReaderAdaptiveVoiceTest {
         assertNotEquals(profile.encode(), alternate.encode())
         assertThrows(ReaderApiException::class.java) { profile.verify(caps) }
         assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
-            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")))
+            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")), offline = true)
         }.problem)
     }
     @Test fun mixedFlashSaveBindsEachRoleAndTheParagraphPacingRecipe() {

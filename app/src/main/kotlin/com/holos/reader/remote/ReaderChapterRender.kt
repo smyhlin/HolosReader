@@ -90,7 +90,7 @@ internal class ReaderChapterJob(
         requirePreparedText(offline.voice)
         require(adaptivePlan == null || flashSr == null)
         adaptivePlan?.verify(capabilities, offline = true)
-        flashSr?.verify(capabilities)
+        flashSr?.verify(capabilities, offline = true)
         if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
             throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
         val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
@@ -484,7 +484,7 @@ internal class ReaderChapterRender(
                 if (cache.spoken.size > offline.maxBlocksPerChapter) throw ReaderSaveException(
                     stage, ReaderSaveProblem.BLOCK_LIMIT, limit = offline.maxBlocksPerChapter,
                 )
-                cache.flashSr?.verify(capabilities)
+                cache.flashSr?.verify(capabilities, offline = true)
                 cache.adaptivePlan?.verify(capabilities, offline = true)
                 cache.spoken.associate { block ->
                     checkActive()
