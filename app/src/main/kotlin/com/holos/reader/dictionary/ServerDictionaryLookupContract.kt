@@ -57,6 +57,8 @@ data class ServerDictionaryCapability(
     val languagePairs: List<ServerDictionaryLanguagePair>,
     val externalTransfer: Boolean,
     val privacyPolicy: String,
+    val maxTextCodePoints: Int = 128,
+    val maxContextCodePoints: Int = 256,
 ) {
     fun supports(sourceLang: String, targetLang: String, mode: DictionaryLookupMode): Boolean {
         val src = sourceLang.lowercase(Locale.ROOT)
@@ -225,6 +227,25 @@ object OptionalServerDictionaryClient {
             )
         }
 
+        // R379: Enforce advertised Unicode code-point limits before issuing POST.
+        val textCodePoints = disclosure.selectedTextToSend.codePointCount(0, disclosure.selectedTextToSend.length)
+        if (textCodePoints > capability.maxTextCodePoints) {
+            return ServerLookupOutcome.Unsupported(
+                "Selected text exceeds server dictionary limit ($textCodePoints/${capability.maxTextCodePoints} characters); shorten the selection.",
+                localFallback,
+            )
+        }
+        val ctxText = disclosure.approvedContextToSend
+        if (!ctxText.isNullOrEmpty()) {
+            val ctxCodePoints = ctxText.codePointCount(0, ctxText.length)
+            if (ctxCodePoints > capability.maxContextCodePoints) {
+                return ServerLookupOutcome.Unsupported(
+                    "Context exceeds server dictionary limit ($ctxCodePoints/${capability.maxContextCodePoints} characters); omit or shorten context.",
+                    localFallback,
+                )
+            }
+        }
+
         // 2. Check cache scoped by origin, sourceId, sourceVersion, mode, direction, and privacy setting
         val cacheKey = buildCacheKey(origin, capability, disclosure)
         if (cache != null) {
@@ -282,19 +303,52 @@ object OptionalServerDictionaryClient {
                     val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                     val parsed = parseServerResponse(body, disclosure, config.providerLabel)
                     if (parsed != null) {
-                        cache?.put(cacheKey, parsed.result)
+                        // R367: Validate returned sourceId/sourceVersion against discovery before caching under discovery key.
+                        val returnedSourceId = parsed.sourceId
+                        val returnedSourceVersion = parsed.sourceVersion
+                        val sourceIdMismatch = returnedSourceId.isNotBlank() &&
+                            capability.sourceId.isNotBlank() &&
+                            returnedSourceId != capability.sourceId
+                        val sourceVersionMismatch = returnedSourceVersion.isNotBlank() &&
+                            capability.sourceVersion.isNotBlank() &&
+                            returnedSourceVersion != capability.sourceVersion
+                        if (cache != null) {
+                            if (!sourceIdMismatch && !sourceVersionMismatch) {
+                                cache.put(cacheKey, parsed.result)
+                            } else {
+                                val actualKey = cacheKey.copy(
+                                    sourceId = returnedSourceId.ifBlank { capability.sourceId },
+                                    sourceVersion = returnedSourceVersion.ifBlank { capability.sourceVersion },
+                                )
+                                cache.put(actualKey, parsed.result)
+                            }
+                        }
                         ServerLookupOutcome.Success(
                             result = parsed.result,
                             providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
                             mode = mode,
                             fromCache = false,
-                            sourceId = parsed.sourceId.ifBlank { capability.sourceId },
-                            sourceVersion = parsed.sourceVersion.ifBlank { capability.sourceVersion },
+                            sourceId = returnedSourceId.ifBlank { capability.sourceId },
+                            sourceVersion = returnedSourceVersion.ifBlank { capability.sourceVersion },
                             translationText = parsed.translationText,
                         )
                     } else {
                         ServerLookupOutcome.Unavailable("Invalid server dictionary payload", localFallback)
                     }
+                }
+                413 -> {
+                    val errBody = runCatching {
+                        conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                    }.getOrNull().orEmpty()
+                    val reason = when {
+                        errBody.contains("context_too_long") ->
+                            "Context exceeds server dictionary limit (${capability.maxContextCodePoints} characters); omit or shorten context."
+                        errBody.contains("text_too_long") ->
+                            "Selected text exceeds server dictionary limit (${capability.maxTextCodePoints} characters); shorten the selection."
+                        else ->
+                            "Request exceeds server dictionary size limit (${capability.maxTextCodePoints} text / ${capability.maxContextCodePoints} context characters)."
+                    }
+                    ServerLookupOutcome.Unsupported(reason, localFallback)
                 }
                 404, 422, 501 -> ServerLookupOutcome.Unsupported("Server dictionary endpoint or language pair unsupported (HTTP $code)", localFallback)
                 408, 504 -> ServerLookupOutcome.Timeout("Server dictionary lookup timed out (HTTP $code)", localFallback)
@@ -402,6 +456,8 @@ object OptionalServerDictionaryClient {
             ?: emptyList()
         val externalTransfer = (dict["externalTransfer"] as? Boolean) ?: false
         val privacyPolicy = (dict["privacyPolicy"] as? String)?.trim().orEmpty()
+        val maxTextCodePoints = ((dict["maxTextCodePoints"] as? Number)?.toInt() ?: 128).coerceAtLeast(1)
+        val maxContextCodePoints = ((dict["maxContextCodePoints"] as? Number)?.toInt() ?: 256).coerceAtLeast(1)
         return ServerDictionaryCapability(
             version = version,
             endpoint = endpoint,
@@ -412,6 +468,8 @@ object OptionalServerDictionaryClient {
             languagePairs = pairs,
             externalTransfer = externalTransfer,
             privacyPolicy = privacyPolicy,
+            maxTextCodePoints = maxTextCodePoints,
+            maxContextCodePoints = maxContextCodePoints,
         )
     }
 
