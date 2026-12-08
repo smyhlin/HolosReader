@@ -148,43 +148,50 @@ internal class OpdsRetainedSession {
 
     private val outcomeLock = Any()
     private val pendingOutcomes = ArrayDeque<OpdsDownloadOutcome>()
-    private var downloadOutcomeListener: ((OpdsDownloadOutcome) -> Unit)? = null
+    private var downloadOutcomeAvailableListener: (() -> Unit)? = null
 
     fun isRestorable(): Boolean = !closed && (showingCatalogs || (activeClient != null && history.isNotEmpty()))
 
     /**
-     * R428: Deliver a completed or failed OPDS download outcome to the currently attached dialog,
-     * or buffer it across the detach/reattach window during Activity recreation.
+     * R428 / R449: Enqueue a terminal OPDS download outcome and keep it buffered until the
+     * currently attached UI actually consumes it on the main thread via [drainPendingOutcomes].
+     * This prevents outcomes dispatched right before a config-change detach from being dropped.
      */
     fun deliverDownloadOutcome(sessionGen: Long, outcome: OpdsDownloadOutcome) {
-        val listener = synchronized(outcomeLock) {
+        val notify = synchronized(outcomeLock) {
             if (closed || generation.get() != sessionGen) return
-            val current = downloadOutcomeListener
-            if (current == null) {
-                pendingOutcomes.addLast(outcome)
-                return
-            }
-            current
+            pendingOutcomes.addLast(outcome)
+            downloadOutcomeAvailableListener
         }
-        listener.invoke(outcome)
+        notify?.invoke()
     }
 
-    fun attachDownloadOutcomeListener(listener: (OpdsDownloadOutcome) -> Unit) {
-        val buffered = synchronized(outcomeLock) {
+    fun attachDownloadOutcomeListener(onPendingAvailable: () -> Unit) {
+        val hasPending = synchronized(outcomeLock) {
             if (closed) return
-            downloadOutcomeListener = listener
-            val drained = pendingOutcomes.toList()
-            pendingOutcomes.clear()
-            drained
+            downloadOutcomeAvailableListener = onPendingAvailable
+            pendingOutcomes.isNotEmpty()
         }
-        for (outcome in buffered) {
-            listener.invoke(outcome)
+        if (hasPending) {
+            onPendingAvailable()
+        }
+    }
+
+    fun drainPendingOutcomes(sessionGen: Long): List<OpdsDownloadOutcome> {
+        return synchronized(outcomeLock) {
+            if (closed || generation.get() != sessionGen || pendingOutcomes.isEmpty()) {
+                emptyList()
+            } else {
+                val drained = pendingOutcomes.toList()
+                pendingOutcomes.clear()
+                drained
+            }
         }
     }
 
     fun detachDownloadOutcomeListener() {
         synchronized(outcomeLock) {
-            downloadOutcomeListener = null
+            downloadOutcomeAvailableListener = null
         }
     }
 
@@ -192,7 +199,7 @@ internal class OpdsRetainedSession {
         closed = true
         generation.incrementAndGet()
         synchronized(outcomeLock) {
-            downloadOutcomeListener = null
+            downloadOutcomeAvailableListener = null
             pendingOutcomes.clear()
         }
         downloadRequests.values.forEach { it.cancel() }
@@ -249,10 +256,13 @@ internal class OpdsLibraryDialog(
     private var rootContainer: FrameLayout? = null
 
     init {
-        retainedSession.attachDownloadOutcomeListener { outcome ->
+        val attachedGen = retainedSession.generation.get()
+        retainedSession.attachDownloadOutcomeListener {
             activity.runOnUiThread {
                 if (!available()) return@runOnUiThread
-                handleDownloadOutcomeOnUi(outcome)
+                for (outcome in retainedSession.drainPendingOutcomes(attachedGen)) {
+                    handleDownloadOutcomeOnUi(outcome)
+                }
             }
         }
     }
@@ -1049,10 +1059,14 @@ internal class OpdsLibraryDialog(
                 setPadding(dp(12), dp(8), dp(12), dp(8))
             }
             val freshStart = resolveExpiredOpdsStartUrl(client.origin, feed.start, activeCatalog?.url)
-            val refreshExpiredCatalog: (() -> Unit)? = freshStart?.let { startUri ->
-                {
-                    history.clear()
-                    loadFeedIntoBrowser(client, startUri, pushToHistory = false) { renderCatalogManagerScreen() }
+            // R436: Refresh with the active (possibly re-authenticated) client that received 410.
+            val refreshExpiredCatalog: ((OpdsClient) -> Unit)? = freshStart?.let { startUri ->
+                { activeRefreshClient ->
+                    val verifiedStart = resolveExpiredOpdsStartUrl(activeRefreshClient.origin, startUri, activeCatalog?.url)
+                    if (verifiedStart != null) {
+                        history.clear()
+                        loadFeedIntoBrowser(activeRefreshClient, verifiedStart, pushToHistory = false) { renderCatalogManagerScreen() }
+                    }
                 }
             }
             val prevBtn = pillButton(
@@ -1697,7 +1711,7 @@ internal class OpdsLibraryDialog(
         client: OpdsClient,
         url: URI,
         pushToHistory: Boolean,
-        onExpiredRefresh: (() -> Unit)? = null,
+        onExpiredRefresh: ((OpdsClient) -> Unit)? = null,
         onBackOnError: () -> Unit,
     ) {
         val feedRequest: (OpdsClient, OpdsRequest) -> OpdsFeed = { c, req -> c.feed(url, req) }
@@ -1738,7 +1752,7 @@ internal class OpdsLibraryDialog(
         title: String,
         action: (OpdsClient, OpdsRequest) -> T,
         onBack: () -> Unit,
-        onExpiredRefresh: (() -> Unit)? = null,
+        onExpiredRefresh: ((OpdsClient) -> Unit)? = null,
         onSuccess: (OpdsClient, T) -> Unit,
     ) {
         if (!available()) return
@@ -1806,7 +1820,7 @@ internal class OpdsLibraryDialog(
                                     ),
                                 )
                                 .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
-                                    onExpiredRefresh()
+                                    onExpiredRefresh(client)
                                 }
                                 .setNegativeButton(tr("Назад", "Back")) { _, _ -> onBack() }
                                 .setOnCancelListener { onBack() }

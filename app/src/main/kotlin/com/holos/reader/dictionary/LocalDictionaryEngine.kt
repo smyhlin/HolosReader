@@ -400,13 +400,30 @@ class LocalDictionaryEngine(
 
         val candidates = UkrainianMorphology.candidateLemmas(raw)
         val matchedEntries = ArrayList<DictionaryEntry>()
-        val seenKeys = HashSet<String>()
+        // R445: Use a structured key that includes translation so distinct translations from
+        // the same pack survive deduplication while exact duplicates remain collapsed.
+        data class EntryDedupKey(
+            val packId: String,
+            val lemma: String,
+            val stressedHeadword: String,
+            val partOfSpeech: String,
+            val definition: String,
+            val translation: String,
+        )
+        val seenKeys = HashSet<EntryDedupKey>()
 
         for (cand in candidates) {
             for (pack in matchingPacks) {
                 val hits = pack.lookupExact(cand.lemma)
                 for (hit in hits) {
-                    val dedupKey = "${hit.packId}|${hit.lemma}|${hit.stressedHeadword}|${hit.partOfSpeech}|${hit.definition}"
+                    val dedupKey = EntryDedupKey(
+                        packId = hit.packId,
+                        lemma = hit.lemma,
+                        stressedHeadword = hit.stressedHeadword,
+                        partOfSpeech = hit.partOfSpeech,
+                        definition = hit.definition,
+                        translation = hit.translation,
+                    )
                     if (seenKeys.add(dedupKey)) {
                         matchedEntries.add(hit.copy(matchKind = cand.matchKind))
                     }

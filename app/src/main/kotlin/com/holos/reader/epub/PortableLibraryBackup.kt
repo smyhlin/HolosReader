@@ -222,7 +222,7 @@ object PortableLibraryBackup {
     const val FORMAT_ID = "holos-library-backup"
     const val MANIFEST_ENTRY = "manifest.json"
     const val PAYLOAD_ENTRY = "library.json"
-    private const val MAX_JSON_BYTES = 16 * 1024 * 1024
+    internal const val MAX_JSON_BYTES = 16 * 1024 * 1024
     private const val MAX_BACKUP_JSON_VALUES = 500_000
     private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
 
@@ -346,6 +346,12 @@ object PortableLibraryBackup {
             savedViews = savedViews,
         )
         val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
+        // R443: Enforce the same uncompressed restore byte cap at export time before writing any ZIP bytes.
+        if (payloadBytes.size > MAX_JSON_BYTES) {
+            throw IllegalArgumentException(
+                "Backup metadata (${payloadBytes.size} bytes) exceeds the ${MAX_JSON_BYTES / (1024 * 1024)} MiB restore limit.",
+            )
+        }
         val payloadSha = sha256Hex(payloadBytes)
 
         val pubRefs = LinkedHashMap<String, BackupPublicationRef>()
@@ -355,6 +361,11 @@ object PortableLibraryBackup {
                 val safeId = sanitizeEntryId(book.id)
                 val bytes = store.readPublicationBytes(book.id) ?: continue
                 if (bytes.isEmpty()) continue
+                if (bytes.size > MAX_EPUB_BYTES) {
+                    throw IllegalArgumentException(
+                        "Publication '${book.title}' (${bytes.size} bytes) exceeds the ${MAX_EPUB_BYTES / (1024 * 1024)} MiB restore limit.",
+                    )
+                }
                 val entryName = "publications/$safeId.epub"
                 pubRefs[book.id] = BackupPublicationRef(book.id, entryName, sha256Hex(bytes), bytes.size.toLong())
                 pubBlobs[entryName] = bytes
@@ -379,6 +390,11 @@ object PortableLibraryBackup {
             savedViewCount = savedViews.size,
         )
         val manifestBytes = serializeManifest(manifest).toByteArray(Charsets.UTF_8)
+        if (manifestBytes.size > MAX_JSON_BYTES) {
+            throw IllegalArgumentException(
+                "Backup manifest (${manifestBytes.size} bytes) exceeds the ${MAX_JSON_BYTES / (1024 * 1024)} MiB restore limit.",
+            )
+        }
 
         ZipOutputStream(output).use { zos ->
             zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))

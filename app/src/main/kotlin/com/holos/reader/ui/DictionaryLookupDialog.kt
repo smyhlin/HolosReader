@@ -304,9 +304,18 @@ object DictionaryLookupDialog {
             if (res.entries.size > 1) {
                 altLabel.visibility = View.VISIBLE
                 altScroller.visibility = View.VISIBLE
+                val labelCounts = res.entries.groupingBy { e ->
+                    if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
+                }.eachCount()
                 res.entries.forEachIndexed { i, e ->
+                    val baseChip = if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
+                    val chipLabel = if ((labelCounts[baseChip] ?: 0) > 1 && e.translation.isNotBlank()) {
+                        "$baseChip · ${e.translation.take(24)}"
+                    } else {
+                        baseChip
+                    }
                     val chip = TextView(activity).apply {
-                        text = if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
+                        text = chipLabel
                         textSize = 12f
                         setPadding(d(10), d(6), d(10), d(6))
                         setTextColor(if (i == selectedEntryIndex) p.sheetBg else p.primaryText)
@@ -333,7 +342,10 @@ object DictionaryLookupDialog {
                     if (entry.packLicense.isNotBlank()) append(" (").append(entry.packLicense).append(')')
                 }
                 translationTv.text = if (entry.translation.isNotBlank()) {
-                    "${tr("Переклад", "Translation")}: ${entry.translation}"
+                    val langSuffix = if (entry.targetLang.isNotBlank() && !entry.targetLang.equals(res.targetLang, ignoreCase = true)) {
+                        " (${entry.targetLang.uppercase(java.util.Locale.ROOT)})"
+                    } else ""
+                    "${tr("Переклад", "Translation")}$langSuffix: ${entry.translation}"
                 } else ""
                 translationTv.visibility = if (entry.translation.isNotBlank()) View.VISIBLE else View.GONE
                 definitionTv.text = entry.definition
@@ -508,8 +520,9 @@ object DictionaryLookupDialog {
                     stressedForm = entry?.stressedHeadword ?: surface,
                     definition = entry?.definition.orEmpty(),
                     translation = entry?.translation.orEmpty(),
-                    sourceLang = res.resolvedSourceLang,
-                    targetLang = res.targetLang,
+                    // R444: Save the selected entry's actual language pair (e.g. bilingual fallback uk->en).
+                    sourceLang = entry?.sourceLang?.ifBlank { res.resolvedSourceLang } ?: res.resolvedSourceLang,
+                    targetLang = entry?.targetLang?.ifBlank { res.targetLang } ?: res.targetLang,
                     dictionaryName = entry?.packName ?: "Manual",
                     contextSnippet = paragraphText.take(220),
                     spineIndex = spineIndex,

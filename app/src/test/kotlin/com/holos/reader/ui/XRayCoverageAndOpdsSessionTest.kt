@@ -120,9 +120,11 @@ class XRayCoverageAndOpdsSessionTest {
         val errOutcome = OpdsDownloadOutcome("acq-1", client, entry, null, Result.failure(java.io.IOException("net")))
         session.deliverDownloadOutcome(gen, errOutcome)
 
-        // New dialog attaches after recreation: buffered outcome is delivered immediately
+        // New dialog attaches after recreation: buffered outcome is delivered and drained once
         val delivered = mutableListOf<OpdsDownloadOutcome>()
-        session.attachDownloadOutcomeListener { delivered.add(it) }
+        session.attachDownloadOutcomeListener {
+            delivered.addAll(session.drainPendingOutcomes(gen))
+        }
         assertEquals(1, delivered.size)
         assertEquals("acq-1", delivered.single().acquisition)
 
@@ -130,5 +132,57 @@ class XRayCoverageAndOpdsSessionTest {
         session.cancelAndClear()
         session.deliverDownloadOutcome(gen, errOutcome)
         assertEquals(1, delivered.size)
+    }
+
+    @Test
+    fun r449_delayedUiCallbackAfterPreDetachDeliveryPreservesOutcomeForRestoredDialog() {
+        val session = OpdsRetainedSession()
+        val client = OpdsClient(URI("https://opds.example.test"))
+        val entry = com.holos.reader.opds.OpdsEntry(
+            id = "urn:book:449",
+            title = "Rotation Race Book",
+            authors = emptyList(),
+            summary = null,
+            updated = null,
+            epub = URI("https://opds.example.test/book449.epub"),
+            epubLength = null,
+            acquisitionTitle = null,
+            cover = null,
+            catalog = null,
+        )
+        val gen = session.generation.get()
+
+        // Old dialog is still attached; its listener posts a delayed UI runnable
+        var oldDialogAvailable = true
+        val oldDialogDelivered = mutableListOf<OpdsDownloadOutcome>()
+        val pendingUiRunnables = mutableListOf<() -> Unit>()
+        session.attachDownloadOutcomeListener {
+            pendingUiRunnables.add {
+                if (!oldDialogAvailable) return@add
+                oldDialogDelivered.addAll(session.drainPendingOutcomes(gen))
+            }
+        }
+
+        // Worker finishes while old dialog is still attached -> queues UI runnable
+        val errOutcome = OpdsDownloadOutcome("acq-449", client, entry, null, Result.failure(java.io.IOException("401/net")))
+        session.deliverDownloadOutcome(gen, errOutcome)
+        assertEquals(1, pendingUiRunnables.size)
+
+        // Device rotates BEFORE the old dialog's UI runnable executes
+        oldDialogAvailable = false
+        session.detachDownloadOutcomeListener()
+
+        // Old runnable finally runs on UI thread, sees closed dialog, and must NOT drain/drop the outcome
+        pendingUiRunnables.forEach { it() }
+        assertTrue(oldDialogDelivered.isEmpty())
+
+        // Restored dialog attaches and drains the preserved outcome exactly once
+        val restoredDelivered = mutableListOf<OpdsDownloadOutcome>()
+        session.attachDownloadOutcomeListener {
+            restoredDelivered.addAll(session.drainPendingOutcomes(gen))
+        }
+        assertEquals(1, restoredDelivered.size)
+        assertEquals("acq-449", restoredDelivered.single().acquisition)
+        assertTrue(session.drainPendingOutcomes(gen).isEmpty())
     }
 }
