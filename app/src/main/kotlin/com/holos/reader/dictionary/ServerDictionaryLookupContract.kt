@@ -557,6 +557,12 @@ object OptionalServerDictionaryClient {
             val ex = (obj["example"] as? String)?.trim().orEmpty()
             val packName = (obj["source_name"] as? String)?.trim().orEmpty().ifBlank { providerLabel }
             val license = (obj["license"] as? String)?.trim().orEmpty().ifBlank { "Operator-configured source" }
+            // R444: Preserve per-entry language pair when server returns a bilingual fallback entry
+            // while keeping the outer DictionaryLookupResult anchored to the requested direction.
+            val entrySourceLang = (obj["source_lang"] as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank)
+                ?: disclosure.sourceLang
+            val entryTargetLang = (obj["target_lang"] as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank)
+                ?: disclosure.targetLang
             if (headword.isNotEmpty() && (def.isNotEmpty() || trans.isNotEmpty())) {
                 entries.add(
                     DictionaryEntry(
@@ -567,8 +573,8 @@ object OptionalServerDictionaryClient {
                         definition = def,
                         translation = trans,
                         example = ex,
-                        sourceLang = disclosure.sourceLang,
-                        targetLang = disclosure.targetLang,
+                        sourceLang = entrySourceLang,
+                        targetLang = entryTargetLang,
                         packId = sourceId.ifBlank { "server-optional" },
                         packName = packName,
                         packLicense = license,

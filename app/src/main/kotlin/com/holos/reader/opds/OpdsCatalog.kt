@@ -113,12 +113,17 @@ internal object OpdsCatalog {
                     (link.rel(ACQUISITION) || link.rel("$ACQUISITION/open-access")) &&
                     !link.hasIndirectOrPrice()
             }.sortedByDescending { it.rel("$ACQUISITION/open-access") }
-            val directEpubPairs = directEpubNodes.mapNotNull { link ->
-                link.href()?.let { href -> href to link["title"]?.trim()?.takeIf(String::isNotBlank) }
+            // R431: Keep each direct EPUB link's title and valid byte length bound to that link.
+            val directEpubLinks = directEpubNodes.mapNotNull { link ->
+                val href = link.href() ?: return@mapNotNull null
+                val linkTitle = link["title"]?.trim()?.takeIf(String::isNotBlank)
+                val linkLength = link["length"]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+                Triple(href, linkTitle, linkLength)
             }.distinctBy { it.first }
-            val directEpubs = directEpubPairs.map { it.first }
+            val directEpubs = directEpubLinks.map { it.first }
             val epub = directEpubs.firstOrNull()
-            val acquisitionTitle = directEpubPairs.firstOrNull()?.second
+            val acquisitionTitle = directEpubLinks.firstOrNull()?.second
+            val epubLength = directEpubLinks.firstOrNull()?.third
             val catalog = links.firstNotNullOfOrNull { link ->
                 link.href().takeIf {
                     mime(link["type"]) in listOf("application/atom+xml", "application/opds+json") && !link.rel("self")
@@ -171,6 +176,7 @@ internal object OpdsCatalog {
                 updated = updated,
                 acquisitionTitle = acquisitionTitle,
                 fullCover = fullImage,
+                epubLength = epubLength,
             )
         }
         val rootLinks = root.links()
