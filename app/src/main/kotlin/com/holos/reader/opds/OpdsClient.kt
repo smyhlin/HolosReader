@@ -23,7 +23,7 @@ internal class OpdsHttpException(
 
 internal fun extractOpdsErrorCode(bodyText: String?): String? {
     if (bodyText.isNullOrBlank()) return null
-    val parsed = runCatching { com.holos.reader.util.BoundedJson.parseObject(bodyText) }.getOrNull() ?: return null
+    val parsed = runCatching { com.holos.reader.util.BoundedJson(bodyText).read() }.getOrNull() ?: return null
     return ((parsed["error"] as? String) ?: (parsed["code"] as? String))?.trim()?.takeIf { it.isNotEmpty() }
 }
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
