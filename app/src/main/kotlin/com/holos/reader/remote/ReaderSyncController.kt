@@ -50,8 +50,7 @@ internal class SyncRetryScheduler(
     fun complete(result: SyncRunResult): Boolean {
         inFlight = false
         val now = nowMs()
-        val failed = result is SyncRunResult.Offline ||
-            (result is SyncRunResult.Synced && result.pushError != null)
+        val failed = result is SyncRunResult.Offline
         if (failed) {
             consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(8)
             val shift = (consecutiveFailures - 1).coerceIn(0, 6)

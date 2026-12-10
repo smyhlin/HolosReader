@@ -144,9 +144,13 @@ sealed class SyncRunResult {
         val conflicts: Int,
         val pulled: Int,
         val latestSeq: Long,
-        val pushError: String? = null,
     ) : SyncRunResult()
-    data class Offline(val reason: String) : SyncRunResult()
+    data class Offline(
+        val reason: String,
+        val pulled: Int = 0,
+        val conflicts: Int = 0,
+        val latestSeq: Long = 0L,
+    ) : SyncRunResult()
 }
 
 object SyncWireCodec {

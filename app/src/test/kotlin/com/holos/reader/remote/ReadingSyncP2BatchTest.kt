@@ -453,8 +453,8 @@ class ReadingSyncP2BatchTest {
 
         // 1. First edit is submitted and committed on server (rev 2), but response is lost.
         coord.queueAnnotationUpsert(book, ann.copy(noteText = "v2"), eventId = "ev-sub-1")
-        val lostAck = coord.syncNow() as SyncRunResult.Synced
-        assertNotNull(lostAck.pushError)
+        val lostAck = coord.syncNow() as SyncRunResult.Offline
+        assertTrue(lostAck.reason.contains("timeout"))
         assertTrue(store.outbox.single().submitted)
 
         // 2. Offline second edit must NOT delete the submitted first event; both sit in outbox.
@@ -464,7 +464,6 @@ class ReadingSyncP2BatchTest {
         // 3. Retry sync: batch 1 replays ev-sub-1 (duplicate -> rev 2), batch 2 rebases ev-new-2 onto rev 2 -> rev 3!
         batchSizes.clear()
         val retry = coord.syncNow() as SyncRunResult.Synced
-        assertNull(retry.pushError)
         assertEquals(listOf(1, 1), batchSizes)
         assertEquals(1, retry.duplicates)
         assertEquals(1, retry.applied)
@@ -733,7 +732,7 @@ class ReadingSyncP2BatchTest {
 
         // Reconnect bypasses backoff once reconnect cooldown (5s) has elapsed.
         assertTrue("Reconnect after 5s cooldown must retry immediately", scheduler.tryAcquire(fromReconnect = true))
-        assertFalse(scheduler.complete(SyncRunResult.Synced(0, 0, 0, 0, 1, 2L, pushError = "503")))
+        assertFalse(scheduler.complete(SyncRunResult.Offline("503", pulled = 1, latestSeq = 2L)))
 
         // Rapid reconnect flap within 5s cooldown is suppressed.
         clock += 2_000L
@@ -790,8 +789,9 @@ class ReadingSyncP2BatchTest {
         val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
         coord.queueAnnotationUpsert(book, localAnn, eventId = "ev-local-pending")
 
-        val res = coord.syncNow() as SyncRunResult.Synced
-        assertNotNull("pushError must signal write failure", res.pushError)
+        val res = coord.syncNow() as SyncRunResult.Offline
+        assertTrue("reason must signal write failure", res.reason.contains("503"))
+        assertEquals(2, res.pulled)
         assertEquals(1, store.outbox.size) // Pending outbox item preserved!
         assertEquals("Remote BM", store.bookmarks["bm-remote"]?.third)
         assertEquals(2L, store.getLastServerSeq("default"))
@@ -864,7 +864,7 @@ class ReadingSyncP2BatchTest {
         // Queue a local outbox event while push is temporarily unavailable; rollback reset must preserve it.
         failPush = true
         coord.queuePositionUpdate(book, 2, 0, eventId = "ev-local-keep")
-        val afterRestore = coord.syncNow() as SyncRunResult.Synced
+        val afterRestore = coord.syncNow() as SyncRunResult.Offline
         assertEquals(2, afterRestore.pulled)
         assertEquals(1, store.outbox.size)
         assertEquals("ev-local-keep", store.outbox.single().eventId)

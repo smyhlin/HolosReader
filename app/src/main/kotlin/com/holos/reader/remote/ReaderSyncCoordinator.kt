@@ -715,10 +715,13 @@ class ReaderSyncCoordinator(
                 store.setLastServerGeneration(activeScope, status.generation)
             }
         } catch (e: IOException) {
-            return SyncRunResult.Offline(e.message ?: pushError ?: "network_error")
+            return SyncRunResult.Offline(e.message ?: pushError ?: "network_error", pulled, conflicts, latestSeq)
         }
 
-        return SyncRunResult.Synced(pushed, applied, duplicates, conflicts, pulled, latestSeq, pushError)
+        if (pushError != null) {
+            return SyncRunResult.Offline(pushError, pulled, conflicts, latestSeq)
+        }
+        return SyncRunResult.Synced(pushed, applied, duplicates, conflicts, pulled, latestSeq)
     }
 
     @Suppress("UNCHECKED_CAST")
