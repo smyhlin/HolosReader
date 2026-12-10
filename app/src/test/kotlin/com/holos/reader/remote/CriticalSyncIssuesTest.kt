@@ -489,12 +489,22 @@ class CriticalSyncIssuesTest {
                 val ev = (root["events"] as List<Map<String, Any?>>).single()
                 val remoteEntity = """{"deleted":false,"deviceLabel":"Phone B","clientUpdatedAtMs":500,"payload":{"kind":"note","colorHex":"#93C5FD","noteText":"Remote","quote":"Цитата","spineIndex":0,"blockIndex":0,"startOffset":0,"endOffset":6}}"""
                 return SyncPushResponse(
-                    results = listOf(SyncPushResultItem(ev["eventId"] as String, "conflict", 2L, 0L, remoteEntity)),
+                    results = listOf(
+                        SyncPushResultItem(
+                            eventId = ev["eventId"] as String,
+                            entityType = SyncEntityType.ANNOTATION,
+                            syncId = syncId,
+                            status = "conflict",
+                            serverSeq = 1L,
+                            revision = 2L,
+                            serverEntityJson = remoteEntity,
+                        ),
+                    ),
                     latestSeq = 1L,
                 )
             }
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse =
-                SyncPullResponse(emptyList(), 1L, false)
+                SyncPullResponse(sinceSeq = sinceSeq, latestSeq = 1L, hasMore = false, events = emptyList())
         }
 
         val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { conflictTransport })
