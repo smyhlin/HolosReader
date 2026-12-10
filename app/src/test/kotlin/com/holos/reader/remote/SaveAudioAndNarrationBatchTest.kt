@@ -303,16 +303,27 @@ class SaveAudioAndNarrationBatchTest {
         val caps = ReaderCapabilities(2000, narrator, null, adaptive)
 
         val pcmPayload = ByteArray(480) // 240 samples of silence
-        val api = ReaderApiV1(ReaderOrigin.parse("https://role-pause.invalid"), null, connect = { url ->
-            SimpleHttpsConnection(url, 200, "audio/pcm", pcmPayload)
-        })
-
         val contextual = listOf(
             PreparedStressOutputSegment(0, com.holos.reader.tts.VoiceRole.NARRATOR, "Він сказав."),
             PreparedStressOutputSegment(1, com.holos.reader.tts.VoiceRole.DIALOGUE, "Привіт!"),
         )
 
         fun runWithBreak(breakMs: Int?): List<Int> {
+            val ctrl = breakMs?.let { ReaderNarrationControl(breakMs = it) }
+            var callIndex = 0
+            val api = ReaderApiV1(ReaderOrigin.parse("https://role-pause.invalid"), null, connect = { url ->
+                val voice = if (callIndex++ == 0) narrator else dialogue
+                val headers = buildMap {
+                    put("X-Holos-Text-Mode", READER_PREPARED_TEXT_MODE)
+                    put("X-Holos-Audio-Format", "pcm_s16le")
+                    put("X-Holos-Sample-Rate", voice.sampleRate.toString())
+                    put("X-Holos-Channels", "1")
+                    put("X-Holos-Recipe", voice.recipe)
+                    put("X-Holos-Voice", voice.voice)
+                    if (ctrl != null) put("X-Holos-Narration-Controls-Recipe", ctrl.expectedLiveRecipe())
+                }
+                SimpleHttpsConnection(url, 200, "audio/pcm", pcmPayload, headers)
+            })
             val pauses = mutableListOf<Int>()
             api.streamBlock(
                 capabilities = caps,
@@ -324,7 +335,7 @@ class SaveAudioAndNarrationBatchTest {
                 maySendText = { true },
                 adaptivePlan = plan,
                 contextualSegments = contextual,
-                narrationControl = breakMs?.let { ReaderNarrationControl(breakMs = it) },
+                narrationControl = ctrl,
                 onRoleSwitchPauseMs = { pauses += it },
                 onPcm = {},
             )
@@ -358,7 +369,19 @@ class SaveAudioAndNarrationBatchTest {
                         extraHeaders = mapOf("Retry-After" to "1"),
                     )
                 } else {
-                    SimpleHttpsConnection(url, 200, "audio/pcm", pcmPayload)
+                    SimpleHttpsConnection(
+                        url = url,
+                        code = 200,
+                        type = "audio/pcm",
+                        payload = pcmPayload,
+                        extraHeaders = mapOf(
+                            "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                            "X-Holos-Audio-Format" to "pcm_s16le",
+                            "X-Holos-Sample-Rate" to voice.sampleRate.toString(),
+                            "X-Holos-Channels" to "1",
+                            "X-Holos-Recipe" to voice.recipe,
+                        ),
+                    )
                 }
             },
         )
