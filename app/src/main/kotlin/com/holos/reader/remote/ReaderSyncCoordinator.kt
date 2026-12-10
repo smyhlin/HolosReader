@@ -605,6 +605,7 @@ class ReaderSyncCoordinator(
                 pushed += batch.size
                 if (resp.latestSeq > latestSeq) latestSeq = resp.latestSeq
 
+                var progressed = 0
                 for (res in resp.results) {
                     val orig = batchById[res.eventId] ?: continue
                     when (res.status) {
@@ -613,17 +614,21 @@ class ReaderSyncCoordinator(
                             pushedRevisions[orig.entityType to orig.syncId] = res.revision
                             updateLocalRevisionAfterPush(orig, res.revision)
                             store.removeOutbox(orig.eventId)
+                            progressed++
                         }
                         "conflict" -> {
                             conflicts++
                             handlePushConflict(orig, res)
                             store.removeOutbox(orig.eventId)
+                            progressed++
                         }
                         else -> {
                             store.removeOutbox(orig.eventId)
+                            progressed++
                         }
                     }
                 }
+                if (progressed == 0) break
             }
         } catch (e: IOException) {
             pushError = e.message ?: "network_error"

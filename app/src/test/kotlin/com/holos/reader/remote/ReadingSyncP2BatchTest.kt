@@ -810,9 +810,13 @@ class ReadingSyncP2BatchTest {
 
         val serverEvents = ArrayList<SyncRemoteEvent>()
         var serverLatest = 0L
+        var failPush = false
 
         val transport = object : SyncTransport {
-            override fun pushEvents(bodyJson: String) = SyncPushResponse(serverLatest, emptyList())
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                if (failPush) throw IOException("503 during restore")
+                return SyncPushResponse(serverLatest, emptyList())
+            }
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
                 val matching = serverEvents.filter { it.serverSeq > sinceSeq }
                 return SyncPullResponse(sinceSeq, serverLatest, false, matching)
@@ -857,15 +861,18 @@ class ReadingSyncP2BatchTest {
         )
         serverLatest = 3L
 
-        // Queue a local outbox event that must survive the rollback reset.
+        // Queue a local outbox event while push is temporarily unavailable; rollback reset must preserve it.
+        failPush = true
         coord.queuePositionUpdate(book, 2, 0, eventId = "ev-local-keep")
-        // Make push succeed without touching serverLatest; pull must detect anchor divergence at seq 3!
         val afterRestore = coord.syncNow() as SyncRunResult.Synced
         assertEquals(2, afterRestore.pulled)
+        assertEquals(1, store.outbox.size)
+        assertEquals("ev-local-keep", store.outbox.single().eventId)
         assertEquals("Post-Restore 2", store.bookmarks["bm-restored-2"]?.third)
         assertEquals("Post-Restore 3", store.bookmarks["bm-restored-3"]?.third)
         assertEquals("ev-post-restore-3", store.getLastServerEventId("default"))
-
+        store.outbox.clear()
+        failPush = false
         // 4. Server restores to an even older backup where latestSeq < savedCursor (1 < 3).
         serverEvents.clear()
         serverEvents.add(
