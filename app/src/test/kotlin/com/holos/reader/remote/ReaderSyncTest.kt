@@ -329,8 +329,8 @@ class ReaderSyncTest {
         storeA.addBook(bookA, emptyList(), emptyMap())
         storeB.addBook(bookB, emptyList(), emptyMap())
 
-        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA) { server.transport() }
-        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB) { server.transport() }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "verified-owner" }) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "verified-owner" }) { server.transport() }
 
         coordA.queuePositionUpdate(bookA, spineIndex = 1, blockIndex = 2, clientUpdatedAtMs = 1_700_086_400_000L)
         coordA.syncNow()
@@ -343,7 +343,8 @@ class ReaderSyncTest {
         assertEquals(SyncEntityType.POSITION, conflict.entityType)
 
         // Explicitly accepting remote resolves conflict and moves B to (1, 2).
-        coordB.resolveConflict(conflict, SyncConflictResolution.KEEP_REMOTE)
+        assertEquals("verified-owner", conflict.destinationScope)
+        assertTrue(coordB.resolveConflict(conflict, SyncConflictResolution.KEEP_REMOTE))
         assertEquals(1 to 2, storeB.getBookProgress("bb"))
         assertTrue(storeB.listUnresolvedConflicts().isEmpty())
     }

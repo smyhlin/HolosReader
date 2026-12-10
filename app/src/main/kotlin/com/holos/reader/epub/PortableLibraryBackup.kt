@@ -4,6 +4,7 @@ import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -172,6 +173,37 @@ interface LibraryBackupTxn {
     fun updateBook(entry: BackupBookEntry)
     fun hasPublicationFile(bookId: String): Boolean
     fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray)
+    fun installPublicationStream(
+        bookId: String,
+        fileName: String,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        openStream: () -> InputStream,
+    ) {
+        val md = MessageDigest.getInstance("SHA-256")
+        val out = ByteArrayOutputStream(expectedSizeBytes.coerceIn(0L, 1_048_576L).toInt())
+        val buf = ByteArray(65_536)
+        var written = 0L
+        openStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    written += n
+                    if (expectedSizeBytes >= 0L && written > expectedSizeBytes) {
+                        throw IOException("Publication stream exceeded expected size for $bookId")
+                    }
+                    md.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        val sha = PortableLibraryBackup.digestToHex(md.digest())
+        if (written != expectedSizeBytes || !sha.equals(expectedSha256, ignoreCase = true)) {
+            throw IOException("Publication stream verification failed for $bookId")
+        }
+        installPublicationBytes(bookId, fileName, out.toByteArray())
+    }
     fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry>
     fun insertBookmark(bookId: String, entry: BackupBookmarkEntry)
     fun listAnnotationsForBook(bookId: String): List<BookAnnotation>
@@ -199,6 +231,8 @@ interface LibraryBackupStore {
     fun snapshotUserMetadata(): List<BackupUserMetadataEntry> = emptyList()
     fun snapshotSavedViews(): List<SavedLibraryView> = emptyList()
     fun readPublicationBytes(bookId: String): ByteArray?
+    fun openPublicationStream(bookId: String): InputStream? =
+        readPublicationBytes(bookId)?.inputStream()
     fun runInTransaction(block: (LibraryBackupTxn) -> Unit)
     fun applySafePreferences(prefs: Map<String, Any>)
 }
@@ -225,7 +259,7 @@ object PortableLibraryBackup {
     internal const val MAX_JSON_BYTES = 16 * 1024 * 1024
     private const val MAX_BACKUP_JSON_VALUES = 500_000
     private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
-
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
     val DOCUMENTED_EXCLUSIONS: List<String> = listOf(
         "server_credentials_and_tokens",
         "custom_voices_and_embeddings",
@@ -355,61 +389,79 @@ object PortableLibraryBackup {
         val payloadSha = sha256Hex(payloadBytes)
 
         val pubRefs = LinkedHashMap<String, BackupPublicationRef>()
-        val pubBlobs = LinkedHashMap<String, ByteArray>()
-        if (includePublications) {
-            for (book in books) {
-                val safeId = sanitizeEntryId(book.id)
-                val bytes = store.readPublicationBytes(book.id) ?: continue
-                if (bytes.isEmpty()) continue
-                if (bytes.size > MAX_EPUB_BYTES) {
-                    throw IllegalArgumentException(
-                        "Publication '${book.title}' (${bytes.size} bytes) exceeds the ${MAX_EPUB_BYTES / (1024 * 1024)} MiB restore limit.",
-                    )
-                }
-                val entryName = "publications/$safeId.epub"
-                pubRefs[book.id] = BackupPublicationRef(book.id, entryName, sha256Hex(bytes), bytes.size.toLong())
-                pubBlobs[entryName] = bytes
-            }
-        }
+        val streamBuf = ByteArray(STREAM_BUFFER_BYTES)
+        lateinit var manifest: BackupManifest
 
-        val manifest = BackupManifest(
-            schemaVersion = SCHEMA_VERSION,
-            format = FORMAT_ID,
-            createdAt = isoUtc(createdAtMs),
-            appVersion = appVersion,
-            includePublications = includePublications,
-            excluded = DOCUMENTED_EXCLUSIONS,
-            payloadSha256 = payloadSha,
-            bookCount = books.size,
-            bookmarkCount = bookmarks.size,
-            annotationCount = annotations.size,
-            activityDayCount = activity.size,
-            publications = pubRefs,
-            collectionCount = collections.size,
-            userMetadataCount = userMetadata.size,
-            savedViewCount = savedViews.size,
-        )
-        val manifestBytes = serializeManifest(manifest).toByteArray(Charsets.UTF_8)
-        if (manifestBytes.size > MAX_JSON_BYTES) {
-            throw IllegalArgumentException(
-                "Backup manifest (${manifestBytes.size} bytes) exceeds the ${MAX_JSON_BYTES / (1024 * 1024)} MiB restore limit.",
-            )
-        }
-
+        // R459: Stream included EPUBs directly into the ZIP with a bounded buffer and hash
+        // the exact bytes written; emit manifest.json after publications so its digests always
+        // match the streamed archive entries without retaining EPUB byte arrays in heap.
         ZipOutputStream(output).use { zos ->
-            zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
-            zos.write(manifestBytes)
-            zos.closeEntry()
-
             zos.putNextEntry(ZipEntry(PAYLOAD_ENTRY))
             zos.write(payloadBytes)
             zos.closeEntry()
 
-            for ((entryName, bytes) in pubBlobs) {
-                zos.putNextEntry(ZipEntry(entryName))
-                zos.write(bytes)
-                zos.closeEntry()
+            if (includePublications) {
+                for (book in books) {
+                    val safeId = sanitizeEntryId(book.id)
+                    val stream = store.openPublicationStream(book.id) ?: continue
+                    stream.use { input ->
+                        val firstRead = input.read(streamBuf)
+                        if (firstRead <= 0) return@use
+                        val entryName = "publications/$safeId.epub"
+                        val md = MessageDigest.getInstance("SHA-256")
+                        var totalBytes = 0L
+                        zos.putNextEntry(ZipEntry(entryName))
+                        var n = firstRead
+                        while (n >= 0) {
+                            if (n > 0) {
+                                totalBytes += n
+                                if (totalBytes > MAX_EPUB_BYTES.toLong()) {
+                                    throw IllegalArgumentException(
+                                        "Publication '${book.title}' ($totalBytes bytes) exceeds the ${MAX_EPUB_BYTES / (1024 * 1024)} MiB restore limit.",
+                                    )
+                                }
+                                md.update(streamBuf, 0, n)
+                                zos.write(streamBuf, 0, n)
+                            }
+                            n = input.read(streamBuf)
+                        }
+                        zos.closeEntry()
+                        pubRefs[book.id] = BackupPublicationRef(
+                            bookId = book.id,
+                            entryName = entryName,
+                            sha256 = digestToHex(md.digest()),
+                            sizeBytes = totalBytes,
+                        )
+                    }
+                }
             }
+
+            manifest = BackupManifest(
+                schemaVersion = SCHEMA_VERSION,
+                format = FORMAT_ID,
+                createdAt = isoUtc(createdAtMs),
+                appVersion = appVersion,
+                includePublications = includePublications,
+                excluded = DOCUMENTED_EXCLUSIONS,
+                payloadSha256 = payloadSha,
+                bookCount = books.size,
+                bookmarkCount = bookmarks.size,
+                annotationCount = annotations.size,
+                activityDayCount = activity.size,
+                publications = pubRefs,
+                collectionCount = collections.size,
+                userMetadataCount = userMetadata.size,
+                savedViewCount = savedViews.size,
+            )
+            val manifestBytes = serializeManifest(manifest).toByteArray(Charsets.UTF_8)
+            if (manifestBytes.size > MAX_JSON_BYTES) {
+                throw IllegalArgumentException(
+                    "Backup manifest (${manifestBytes.size} bytes) exceeds the ${MAX_JSON_BYTES / (1024 * 1024)} MiB restore limit.",
+                )
+            }
+            zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
+            zos.write(manifestBytes)
+            zos.closeEntry()
         }
         return manifest
     }
@@ -421,7 +473,6 @@ object PortableLibraryBackup {
         val annotations: List<BackupAnnotationEntry>,
         val activity: List<BackupActivityEntry>,
         val preferences: Map<String, Any>,
-        val publicationBytes: Map<String, ByteArray>,
         val collections: List<LibraryCollection> = emptyList(),
         val bookCollections: List<BackupBookCollectionEntry> = emptyList(),
         val userMetadata: List<BackupUserMetadataEntry> = emptyList(),
@@ -429,7 +480,7 @@ object PortableLibraryBackup {
     )
 
     fun inspectArchive(archiveFile: File): BackupPreview {
-        val parsed = readAndValidateArchive(archiveFile, loadPublications = false, isCancelled = { false })
+        val parsed = readAndValidateArchive(archiveFile, isCancelled = { false })
         return BackupPreview(
             manifest = parsed.manifest,
             bookTitles = parsed.books.map { it.title },
@@ -445,7 +496,7 @@ object PortableLibraryBackup {
         isCancelled: () -> Boolean = { false },
     ): RestoreReport {
         if (isCancelled()) throw BackupCancelledException()
-        val parsed = readAndValidateArchive(archiveFile, loadPublications = true, isCancelled = isCancelled)
+        val parsed = readAndValidateArchive(archiveFile, isCancelled = isCancelled)
         if (isCancelled()) throw BackupCancelledException()
 
         var booksCreated = 0
@@ -466,57 +517,64 @@ object PortableLibraryBackup {
         var savedViewsRestored = 0
         val outcomes = ArrayList<RestoreItemOutcome>()
 
-        store.runInTransaction { txn ->
-            if (isCancelled()) throw BackupCancelledException()
-            if (mode == RestoreMode.REPLACE) {
-                txn.clearAllData()
-            }
-
-            val idMap = HashMap<String, String>()
-            val shaMap = HashMap<String, String>()
-
-            for (incoming in parsed.books) {
+        val restoreZip = try {
+            ZipFile(archiveFile)
+        } catch (e: Exception) {
+            throw BackupValidationException("Backup archive is corrupted or unreadable ZIP", e)
+        }
+        restoreZip.use { zf ->
+            store.runInTransaction { txn ->
                 if (isCancelled()) throw BackupCancelledException()
-                val existing = if (mode == RestoreMode.MERGE) {
-                    txn.findBookBySha256OrId(incoming.contentSha256, incoming.id)
-                } else null
+                if (mode == RestoreMode.REPLACE) {
+                    txn.clearAllData()
+                }
 
-                val targetId: String
-                if (existing == null) {
-                    targetId = incoming.id
-                    txn.insertBook(incoming)
-                    booksCreated++
-                    val pubBytes = parsed.publicationBytes[incoming.id]
-                    if (pubBytes != null) {
-                        txn.installPublicationBytes(targetId, incoming.fileName, pubBytes)
-                        booksReattached++
-                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "created_with_epub"))
-                    } else if (!txn.hasPublicationFile(targetId)) {
-                        booksDetached++
-                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.DETACHED_NEEDS_EPUB, "metadata_restored"))
+                val idMap = HashMap<String, String>()
+                val shaMap = HashMap<String, String>()
+
+                for (book in parsed.books) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val pubRef = parsed.manifest.publications[book.id]
+                    // Older backups can omit the book hash even when they include the EPUB.
+                    val incoming = if (book.contentSha256 == null && pubRef != null) {
+                        book.copy(contentSha256 = pubRef.sha256.lowercase(Locale.US))
+                    } else book
+                    val existing = if (mode == RestoreMode.MERGE) {
+                        txn.findBookBySha256OrId(incoming.contentSha256, incoming.id)
+                    } else null
+                    val targetId: String
+                    if (existing == null) {
+                        targetId = incoming.id
+                        txn.insertBook(incoming)
+                        booksCreated++
+                        if (pubRef != null) {
+                            installStreamedPublication(zf, txn, targetId, incoming.fileName, pubRef, isCancelled)
+                            booksReattached++
+                            outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "created_with_epub"))
+                        } else if (!txn.hasPublicationFile(targetId)) {
+                            booksDetached++
+                            outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.DETACHED_NEEDS_EPUB, "metadata_restored"))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.CREATED, "existing_local_epub"))
+                        }
                     } else {
-                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.CREATED, "existing_local_epub"))
+                        targetId = existing.id
+                        val merged = mergeBook(existing, incoming)
+                        txn.updateBook(merged)
+                        booksMerged++
+                        if (!txn.hasPublicationFile(targetId) && pubRef != null) {
+                            installStreamedPublication(zf, txn, targetId, existing.fileName, pubRef, isCancelled)
+                            booksReattached++
+                            outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "merged_and_reattached"))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.MERGED, "progress_and_tags_merged"))
+                        }
                     }
-                } else {
-                    targetId = existing.id
-                    val merged = mergeBook(existing, incoming)
-                    txn.updateBook(merged)
-                    booksMerged++
-                    val pubBytes = parsed.publicationBytes[incoming.id]
-                    if (!txn.hasPublicationFile(targetId) && pubBytes != null) {
-                        txn.installPublicationBytes(targetId, existing.fileName, pubBytes)
-                        booksReattached++
-                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.REATTACHED, "merged_and_reattached"))
-                    } else {
-                        outcomes.add(RestoreItemOutcome("book", incoming.title, RestoreItemStatus.MERGED, "progress_and_tags_merged"))
+                    idMap[incoming.id] = targetId
+                    if (!incoming.contentSha256.isNullOrBlank()) {
+                        shaMap[incoming.contentSha256.lowercase(Locale.US)] = targetId
                     }
                 }
-                idMap[incoming.id] = targetId
-                if (!incoming.contentSha256.isNullOrBlank()) {
-                    shaMap[incoming.contentSha256.lowercase(Locale.US)] = targetId
-                }
-            }
-
             val bmCache = HashMap<String, MutableList<BackupBookmarkEntry>>()
             for (bm in parsed.bookmarks) {
                 if (isCancelled()) throw BackupCancelledException()
@@ -739,6 +797,7 @@ object PortableLibraryBackup {
                 txn.stageSafePreferences(parsed.preferences)
             }
         }
+        }
 
         val prefsCount = if (restorePreferences && parsed.preferences.isNotEmpty()) {
             store.applySafePreferences(parsed.preferences)
@@ -840,7 +899,6 @@ object PortableLibraryBackup {
     @Suppress("UNCHECKED_CAST")
     private fun readAndValidateArchive(
         archiveFile: File,
-        loadPublications: Boolean,
         isCancelled: () -> Boolean,
     ): ParsedArchive {
         if (!archiveFile.exists() || !archiveFile.isFile || archiveFile.length() == 0L) {
@@ -891,7 +949,6 @@ object PortableLibraryBackup {
 
             val pubRefsMap = LinkedHashMap<String, BackupPublicationRef>()
             val rawPubs = manifestRoot["publicationFiles"] as? Map<String, Any?> ?: emptyMap()
-            val pubBytesMap = LinkedHashMap<String, ByteArray>()
             for ((bookId, rawRef) in rawPubs) {
                 if (isCancelled()) throw BackupCancelledException()
                 val m = rawRef as? Map<String, Any?>
@@ -903,20 +960,15 @@ object PortableLibraryBackup {
                 val expectedSize = (m["sizeBytes"] as? Number)?.toLong() ?: -1L
                 val zEntry = zf.getEntry(entryName)
                     ?: throw BackupValidationException("Partial archive: missing declared publication entry $entryName")
-                val bytes = readZipEntryBounded(zf, zEntry, MAX_EPUB_BYTES)
-                if (expectedSize >= 0L && bytes.size.toLong() != expectedSize) {
+                val (actualSize, actualSha) = validateZipEntryStreamBounded(zf, zEntry, MAX_EPUB_BYTES.toLong(), isCancelled)
+                if (expectedSize >= 0L && actualSize != expectedSize) {
                     throw BackupValidationException("Publication size mismatch for $entryName")
                 }
-                val actualSha = sha256Hex(bytes)
                 if (!expectedSha.equals(actualSha, ignoreCase = true)) {
                     throw BackupValidationException("Publication checksum mismatch for $entryName")
                 }
-                pubRefsMap[bookId] = BackupPublicationRef(bookId, entryName, expectedSha, bytes.size.toLong())
-                if (loadPublications) {
-                    pubBytesMap[bookId] = bytes
-                }
+                pubRefsMap[bookId] = BackupPublicationRef(bookId, entryName, expectedSha, actualSize)
             }
-
             val payloadRoot = try {
                 BoundedJson(payloadBytes.toString(Charsets.UTF_8), maxValues = MAX_BACKUP_JSON_VALUES).read()
             } catch (e: Exception) {
@@ -960,7 +1012,6 @@ object PortableLibraryBackup {
                 annotations = annotations,
                 activity = activity,
                 preferences = safePrefs,
-                publicationBytes = pubBytesMap,
                 collections = collections,
                 bookCollections = bookCollections,
                 userMetadata = userMetadata,
@@ -991,6 +1042,79 @@ object PortableLibraryBackup {
             throw BackupValidationException("Failed to read archive entry ${entry.name}", e)
         }
         return out.toByteArray()
+    }
+
+    private fun validateZipEntryStreamBounded(
+        zf: ZipFile,
+        entry: ZipEntry,
+        maxBytes: Long,
+        isCancelled: () -> Boolean,
+    ): Pair<Long, String> {
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        val md = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        try {
+            zf.getInputStream(entry).use { input ->
+                while (true) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw BackupValidationException("Archive entry ${entry.name} exceeds size limit")
+                    }
+                    md.update(buf, 0, n)
+                }
+            }
+        } catch (e: BackupCancelledException) {
+            throw e
+        } catch (e: BackupValidationException) {
+            throw e
+        } catch (e: Exception) {
+            throw BackupValidationException("Failed to read archive entry ${entry.name}", e)
+        }
+        return total to digestToHex(md.digest())
+    }
+
+    private fun installStreamedPublication(
+        zf: ZipFile,
+        txn: LibraryBackupTxn,
+        bookId: String,
+        fileName: String,
+        ref: BackupPublicationRef,
+        isCancelled: () -> Boolean,
+    ) {
+        val zEntry = zf.getEntry(ref.entryName)
+            ?: throw BackupValidationException("Partial archive: missing declared publication entry ${ref.entryName}")
+        txn.installPublicationStream(bookId, fileName, ref.sizeBytes, ref.sha256) {
+            val raw = zf.getInputStream(zEntry)
+            object : InputStream() {
+                private var totalRead = 0L
+                override fun read(): Int {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val b = raw.read()
+                    if (b >= 0) {
+                        totalRead++
+                        if (totalRead > MAX_EPUB_BYTES.toLong()) {
+                            throw BackupValidationException("Archive entry ${ref.entryName} exceeds size limit")
+                        }
+                    }
+                    return b
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val n = raw.read(b, off, len)
+                    if (n > 0) {
+                        totalRead += n
+                        if (totalRead > MAX_EPUB_BYTES.toLong()) {
+                            throw BackupValidationException("Archive entry ${ref.entryName} exceeds size limit")
+                        }
+                    }
+                    return n
+                }
+                override fun close() = raw.close()
+            }
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1330,8 +1454,10 @@ object PortableLibraryBackup {
         return filterSafePreferences(parsed)
     }
 
-    internal fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    internal fun sha256Hex(bytes: ByteArray): String =
+        digestToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    internal fun digestToHex(digest: ByteArray): String {
         val hex = StringBuilder(digest.size * 2)
         for (b in digest) hex.append(((b.toInt() ushr 4) and 0xF).toString(16)).append((b.toInt() and 0xF).toString(16))
         return hex.toString()

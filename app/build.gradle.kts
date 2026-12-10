@@ -36,6 +36,12 @@ plugins {
 
 val enableLiteRt = providers.gradleProperty("enableLiteRt").orNull == "true"
 
+providers.gradleProperty("readerUnitTestMaxHeap").orNull?.let { heap ->
+    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+        maxHeapSize = heap
+    }
+}
+
 android {
     namespace = "com.holos.reader"
     compileSdk = if (enableLiteRt) 36 else 35

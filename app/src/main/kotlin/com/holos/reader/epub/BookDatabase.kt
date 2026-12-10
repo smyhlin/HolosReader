@@ -245,6 +245,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // Purely additive spoilerless X-Ray evidence & derived mention cache tables
             com.holos.reader.glossary.GlossaryStore.createTables(db)
         }
+        if (oldVersion < 17) {
+            // R439: Ensure destination_scope & submitted columns exist on upgraded DBs
+            SyncLocalStore.ensureColumns(db)
+        }
     }
 
     internal fun booksDirectory(): File = booksDir
@@ -1812,7 +1816,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 16
+        private const val DB_VERSION = 17
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
