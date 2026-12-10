@@ -21,7 +21,7 @@ Model and add-on downloads run as a **foreground notification transfer** — you
 
 ## 2. Managing Your Library
 
-- **Importing Books:** Tap **`+`** in the top search bar (or the **`+`** tile at the end of your library) to import a single `.epub` file or scan an entire folder of EPUBs. Batch imports are safely serialized so duplicates are detected automatically.
+- **Importing Books:** Tap **`+`** in the top search bar (or the **`+`** tile at the end of your library) to import a single `.epub` file, scan a folder, download from **OPDS catalogs**, save a **web article** (up to 5 pages), subscribe to **RSS / Atom / JSON Feeds**, or create a book from the clipboard. See [Web & Feed Import](WEB_IMPORT.md) for details.
 - **Grid & List Views:** Tap **`⋯`** (View Options) to switch between **Grid** (2, 3, or 4 columns) and **List** views, filter by status (*All / Unread / Reading / Finished*), or sort by *Recent*, *Title*, *Author*, or *Progress*.
 - **Instant Search & Scoped Bulk Actions:** Type in the search bar to filter even multi-thousand-book libraries smoothly. Long-press any book to enter **Selection Mode** (Open, Tag, Change Status, Details, Delete). **Select All** applies strictly to the currently displayed search/filter results — hidden books are never accidentally modified or deleted.
 - **Relinking Cloud-Restored Books:** If you restored your phone backup or moved your EPUB files, tap a book with a missing file to reattach its EPUB. HolosReader reuses your existing book record, keeps all your bookmarks and reading progress intact, and automatically restores missing embedded covers.
@@ -96,3 +96,29 @@ Install **Contextual Stress (Homographs)** in **Settings → TTS → Optional ON
 
 - **Verify / Repair Models:** In **Settings → Model Integrity → Verify / Repair Models & Add-ons**, HolosReader runs a background SHA-256 and ONNX header check across all installed models and add-ons. If any file is missing, truncated, or corrupted, tap **Repair Broken** — only broken files are re-downloaded, healthy files stay untouched, and your chosen INT8/FP16 precision is preserved.
 - **In-App Updates:** HolosReader checks GitHub Releases automatically when you're on the Library screen (never interrupting active reading) or on demand via **About → Check for updates**. Every APK is verified against the release `SHA256SUMS` manifest before Android's installer is launched.
+
+---
+
+## 8. Highlights, Notes & Local Dictionaries
+
+- **Highlights & Notes:** Select any passage in the reader to highlight it in your chosen color or attach a note. Open **Annotations** to browse, jump to, edit, or delete notes across the book, or export them to **Markdown** or **W3C Web Annotation JSON**.
+- **Offline Dictionaries:** Tap any word in the reader to look up definitions or translations using the built-in or user-imported local dictionary packs, with automatic fallback when a word belongs to a secondary language.
+
+---
+
+## 9. Portable Library Backups (`.holosbackup`)
+
+Export your library from the Library menu into a single checksum-verified `.holosbackup` ZIP archive containing book metadata, reading progress, bookmarks, highlights, notes, and reading activity (plus optional original `.epub` files):
+
+- **Merge:** Safely combines the backup with your current library without duplicating books or overwriting newer local notes.
+- **Replace:** Stages and verifies the entire backup before committing atomically; if cancelled or interrupted, your existing library remains untouched.
+- **Privacy:** Server tokens, custom voice WAV clips, offline chapter audio, and downloaded ONNX models are never exported into portable backups.
+
+---
+
+## 10. Home PC Server (`HolosReaderServer`) & Cross-Device Sync
+
+- **Pairing:** Connect to **[HolosReaderServer](https://github.com/smyhlin/HolosReaderServer)** automatically on local Wi-Fi (DNS-SD) or over HTTPS with your bearer token.
+- **Live Streaming & Data Saver:** Stream desktop HolosTTS or Supertonic 3 audio to your phone; on metered connections, **Data Saver** uses Opus compression and asks before falling back to uncompressed PCM.
+- **Save Audio (Offline Chapter Render):** Pre-render whole chapters on your home PC in the background even when the screen is off. Note: **Emotion-first** server preparation is not compatible with **Save Audio** — switch back to standard rendering when saving chapters offline.
+- **Opt-In Reading Sync:** Sync is **OFF** by default (`0` outgoing requests). When enabled for a paired server, it syncs reading positions, bookmarks, and notes across devices. Concurrent edits never silently overwrite each other based on clock skew — any conflict opens a side-by-side choice (**Keep Local**, **Use Remote**, or **Keep Both**).

@@ -83,6 +83,14 @@ HolosReader is a lightweight, zero-bloat EPUB 2 / EPUB 3 reader built for long w
   </tr>
 </table>
 
+### Highlights, Dictionaries & Portable Backups
+
+- **Highlights, Notes & Export:** Select any passage to highlight or attach notes, browse all annotations in one dialog, and export to Markdown or W3C Web Annotation JSON.
+- **Offline Dictionaries:** Tap any word for instant lookup using bundled or custom imported dictionaries with automatic language fallback.
+- **Portable Library Backups (`.holosbackup`):** Export your library, reading progress, bookmarks, highlights, notes, and reading stats (with optional original EPUB files) into a checksum-verified ZIP archive. Restore via **Merge** or **Replace** without losing newer local notes.
+
+- **Opt-In Cross-Device Sync (via [HolosReaderServer](https://github.com/smyhlin/HolosReaderServer)):** Disabled by default (`0` background requests). When enabled, syncs reading progress, bookmarks, and notes across devices with explicit conflict preservation (never silently overwriting edits based on device clock skew).
+
 ### Neural Audio Player & Voices
 
 <table>
@@ -158,9 +166,9 @@ HolosReader is a lightweight, zero-bloat EPUB 2 / EPUB 3 reader built for long w
 
 If you have a Linux PC, home server, or mini-PC on your network, you can pair HolosReader with **[HolosReaderServer](https://github.com/smyhlin/HolosReaderServer)** — a native C++20 + ONNX Runtime server (no Python stack required):
 
-- Runs **HolosTTS** (FP32 streaming, 24 kHz) and **Supertonic 3** (44.1 kHz) on desktop hardware.
+- Runs **HolosTTS** (FP32 streaming, 24 kHz) and **Supertonic 3** (44.1 kHz) on desktop hardware, plus optional private custom voices.
 - Connects automatically on your home Wi-Fi via DNS-SD, or remotely over HTTPS.
-- Streams real-time audio directly to your phone, or pre-renders chapters via **Offline chapter audio** so you can listen anywhere offline.
+- Streams real-time audio (with Opus / Data Saver support) directly to your phone, pre-renders chapters via **Offline chapter audio**, and optionally hosts **Reading Sync**.
 
 ---
 
@@ -168,8 +176,8 @@ If you have a Linux PC, home server, or mini-PC on your network, you can pair Ho
 
 Grab the latest APK from **[GitHub Releases](https://github.com/smyhlin/HolosReader/releases/latest)** (Android 10+ / API 29–35):
 
-- **`HolosReader-v6.0.0-arm64-v8a.apk`** (~40 MB) — recommended for almost all modern 64-bit Android phones.
-- **`HolosReader-v6.0.0-universal.apk`** (~141 MB) — includes all ABIs (ARM64, ARMv7, x86_64) for older devices or emulators.
+- **`HolosReader-v6.0.1-arm64-v8a.apk`** (~40 MB) — recommended for almost all modern 64-bit Android phones.
+- **`HolosReader-v6.0.1-universal.apk`** (~141 MB) — includes all ABIs (ARM64, ARMv7, x86_64) for older devices or emulators.
 
 Verify checksums against `SHA256SUMS` on the release page. Future updates can be pulled directly inside the app via **About → Check for updates** without logging in.
 
@@ -179,7 +187,7 @@ Verify checksums against `SHA256SUMS` on the release page. Future updates can be
 
 - [User Guide (EN)](docs/USER_GUIDE.md) · [Посібник користувача (UK)](docs/USER_GUIDE.uk.md)
 - [FAQ (EN)](docs/FAQ.md) · [Часті запитання (UK)](docs/FAQ.uk.md)
-- [ONNX Models & Add-ons](docs/ONNX_MODELS_AND_ADDONS.md) · [Web & Feed Import](docs/WEB_IMPORT.md) · [Architecture](docs/ARCHITECTURE.md)
+- [ONNX Models & Add-ons](docs/ONNX_MODELS_AND_ADDONS.md) · [Web & Feed Import](docs/WEB_IMPORT.md) · [Sync Design](docs/sync-design.md) · [Portable Backup & Annotations](docs/PORTABLE_BACKUP_AND_ANNOTATIONS.md) · [Architecture](docs/ARCHITECTURE.md)
 - [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
 
 ```bash
