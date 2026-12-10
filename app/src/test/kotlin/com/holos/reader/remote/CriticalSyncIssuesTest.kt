@@ -504,7 +504,7 @@ class CriticalSyncIssuesTest {
                 )
             }
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse =
-                SyncPullResponse(sinceSeq = sinceSeq, latestSeq = 1L, hasMore = false, events = emptyList())
+                SyncPullResponse(since = sinceSeq, latestSeq = 1L, hasMore = false, events = emptyList())
         }
 
         val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { conflictTransport })
