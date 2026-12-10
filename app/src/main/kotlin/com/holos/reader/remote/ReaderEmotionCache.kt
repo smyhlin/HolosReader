@@ -90,7 +90,12 @@ internal class ReaderEmotionCache(
     fun stageWithLease(): Pair<File, OfflineStorageManager.Lease> =
         OfflineStorageManager.createAndAcquireStagingDir(directory, ".reader-emotion-")
 
-    fun publish(stagedWav: File, receiptHash: String, checkActive: () -> Unit): File {
+    fun publish(
+        stagedWav: File,
+        receiptHash: String,
+        checkActive: () -> Unit,
+        onCommit: (() -> Boolean)? = null,
+    ): File {
         require(receiptHash.matches(Regex("[0-9a-f]{64}")) && isValid(stagedWav))
         val generation = hashEmotion("$receiptHash:${UUID.randomUUID()}".encodeToByteArray()).take(32)
         val target = File(directory, "$prefix$generation.wav")
@@ -103,12 +108,15 @@ internal class ReaderEmotionCache(
             try {
                 // The ready sidecar is the visibility barrier for users, playback and storage.
                 // Remote download verified all artifacts before this separate publication step.
-                for ((src, dst) in sourceFiles.zip(targets)) {
+                for ((idx, pair) in sourceFiles.zip(targets).withIndex()) {
+                    val (src, dst) = pair
                     checkActive()
+                    if (idx == targets.lastIndex && onCommit != null && !onCommit()) {
+                        throw InterruptedIOException()
+                    }
                     Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     moved += dst
                 }
-                checkActive()
             } catch (failure: Exception) {
                 for (dest in moved.asReversed()) dest.delete()
                 throw failure
@@ -152,6 +160,7 @@ internal class ReaderEmotionSave(
         cancel: ReaderRequestCancellation,
         mayContinue: () -> Boolean,
         progress: (ReaderChapterRender.Phase, Int, Int) -> Unit,
+        onCommit: (() -> Boolean)? = null,
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var submitted: ReaderEmotionJob? = null
@@ -196,11 +205,34 @@ internal class ReaderEmotionSave(
             stage = ReaderSaveStage.POLL
             val deadline = System.nanoTime() + 30L * 60 * 1_000_000_000L
             var completed = 0
+            val maxTransientPollFailures = 8
+            var transientPollFailures = 0
             val ready = run {
                 while (true) {
                     checkActive()
                     if (System.nanoTime() - deadline >= 0) stop(ReaderSaveProblem.TIMED_OUT)
-                    when (val current = retry(cancel, ::checkActive) { client.progress(job, cancel, mayContinue) }) {
+                    val current = try {
+                        client.progress(job, cancel, mayContinue).also { transientPollFailures = 0 }
+                    } catch (error: ReaderApiException) {
+                        if (error.httpStatus == 404) {
+                            throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = error)
+                        }
+                        if ((error.problem == ReaderApiProblem.BUSY || error.problem == ReaderApiProblem.NETWORK) &&
+                            ++transientPollFailures <= maxTransientPollFailures
+                        ) {
+                            val waitMs = if (error.problem == ReaderApiProblem.BUSY) {
+                                ((error.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
+                            } else {
+                                (1000L * transientPollFailures).coerceAtMost(5_000L)
+                            }
+                            cancel.check()
+                            Thread.sleep(waitMs)
+                            checkActive()
+                            continue
+                        }
+                        throw error
+                    }
+                    when (current) {
                         is ReaderEmotionClient.Status.Finished -> return@run current
                         is ReaderEmotionClient.Status.Stopped -> stop(ReaderSaveProblem.JOB_STOPPED)
                         is ReaderEmotionClient.Status.Processing -> {
@@ -213,17 +245,49 @@ internal class ReaderEmotionSave(
                 }
                 @Suppress("UNREACHABLE_CODE") error("Unreachable")
             }
-            // R381: Recheck Data Saver before downloading uncompressed PCM WAV artifacts.
+            // R381 / R440: Recheck Data Saver before each uncompressed PCM WAV download attempt
+            // and apply ordinary Save Audio retry/JOB_LOST recovery semantics.
             checkDataSaverForPcm()
             stage = ReaderSaveStage.WAV
             progress(ReaderChapterRender.Phase.DOWNLOADING, 0, ReaderChapterArtifact.entries.size)
             val (temporary, lease) = cache.stageWithLease()
             scratch = temporary
             scratchLease = lease
-            val generation = retry(cancel, ::checkActive) { client.download(ready, temporary, cancel, mayContinue) }
+            val generation = run {
+                val maxBusyRetries = 6
+                val maxNetworkRetries = 2
+                var busyAttempts = 0
+                var netAttempts = 0
+                while (true) {
+                    checkActive()
+                    checkDataSaverForPcm()
+                    try {
+                        return@run client.download(ready, temporary, cancel, mayContinue)
+                    } catch (error: ReaderApiException) {
+                        if (error.httpStatus == 404) {
+                            throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = error)
+                        }
+                        if (error.problem == ReaderApiProblem.BUSY && ++busyAttempts <= maxBusyRetries) {
+                            val waitMs = ((error.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
+                            cancel.check()
+                            Thread.sleep(waitMs)
+                            checkActive()
+                            continue
+                        }
+                        if (error.problem == ReaderApiProblem.NETWORK && ++netAttempts <= maxNetworkRetries) {
+                            cancel.check()
+                            Thread.sleep(1000L)
+                            checkActive()
+                            continue
+                        }
+                        throw error
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE") error("Unreachable")
+            }
             stage = ReaderSaveStage.PUBLISH
             val wav = File(File(generation, cache.chapterIndex.toString()), ReaderChapterArtifact.WAV.nameOnServer)
-            val published = cache.publish(wav, ready.receipt.sha256, ::checkActive)
+            val published = cache.publish(wav, ready.receipt.sha256, ::checkActive, onCommit = onCommit)
             progress(ReaderChapterRender.Phase.DOWNLOADING, ReaderChapterArtifact.entries.size, ReaderChapterArtifact.entries.size)
             return published
         } catch (cancelled: InterruptedIOException) {

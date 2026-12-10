@@ -45,29 +45,38 @@ internal class RemoteSaveHandle(
     val title: String,
     val emotion: Boolean,
 ) {
+    private val commitLock = Any()
     val cancelled = AtomicBoolean(false)
     val cancelledByUser = AtomicBoolean(false)
     val timedOut = AtomicBoolean(false)
+    val committed = AtomicBoolean(false)
     val terminated = AtomicBoolean(false)
     val cancellation = ReaderRequestCancellation { cancelled.get() }
 
     fun canCommit(maySendText: () -> Boolean): Boolean =
         !cancelled.get() && !timedOut.get() && !terminated.get() && maySendText()
 
-    fun requestCancel(byUser: Boolean): Boolean {
-        if (terminated.get()) return false
+    /** Atomically marks the chapter audio as committed so a late Stop cannot relabel it CANCELLED. */
+    fun tryMarkCommitted(maySendText: () -> Boolean): Boolean = synchronized(commitLock) {
+        if (cancelled.get() || timedOut.get() || terminated.get() || !maySendText()) return false
+        committed.set(true)
+        true
+    }
+
+    fun requestCancel(byUser: Boolean): Boolean = synchronized(commitLock) {
+        if (terminated.get() || committed.get()) return false
         if (!cancelled.compareAndSet(false, true)) return false
         if (byUser) cancelledByUser.set(true)
         cancellation.disconnect()
-        return true
+        true
     }
 
-    fun requestTimeout(): Boolean {
-        if (terminated.get()) return false
+    fun requestTimeout(): Boolean = synchronized(commitLock) {
+        if (terminated.get() || committed.get()) return false
         timedOut.set(true)
         cancelled.set(true)
         cancellation.disconnect()
-        return true
+        true
     }
 }
 
@@ -242,6 +251,7 @@ internal class RemoteSaveCoordinator {
             if (!current.terminated.compareAndSet(false, true)) return null
             activeHandle = null
             val effectiveOutcome = when {
+                current.committed.get() && outcome == RemoteSaveTerminal.SUCCEEDED -> RemoteSaveTerminal.SUCCEEDED
                 current.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
                 current.cancelled.get() && outcome == RemoteSaveTerminal.SUCCEEDED -> RemoteSaveTerminal.CANCELLED
                 else -> outcome

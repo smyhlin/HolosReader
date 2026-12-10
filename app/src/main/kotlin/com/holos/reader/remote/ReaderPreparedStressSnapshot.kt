@@ -8,6 +8,8 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Collections
 
+internal const val MAX_STRESS_SEGMENT_UTF8_BYTES = 4096
+
 /** Internal research acceptance only. No API request, capability, or model invocation. */
 internal data class PreparedStressPart(val role: VoiceRole, val raw: String)
 
@@ -134,7 +136,7 @@ internal class PreparedStressSnapshot private constructor(
             val preparation = stressifier.withoutContextualResolver()
             val final = source.flatMapIndexed { index, part ->
                 var trace = "" to emptyList<StressTraceSpan>()
-                val text = readerNarrationSegments(part.raw, maxPoints) { normalized ->
+                val text = readerNarrationSegments(part.raw, maxPoints, MAX_STRESS_SEGMENT_UTF8_BYTES) { normalized ->
                     preparation.stressifyWithProvenance(normalized).also { trace = it }.first
                 }
                 alignPrepared(index, part.role, trace.first, trace.second, text)

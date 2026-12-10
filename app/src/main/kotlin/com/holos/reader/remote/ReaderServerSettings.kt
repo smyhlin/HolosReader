@@ -462,6 +462,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     fun availableNarrationControlsFor(expected: Endpoint): ReaderNarrationControlsCapability? {
         if (!isAllowed(expected)) return null
+        // R451: Prepared-block Dynamic Emotions has a dedicated synthesis route without explicit controls.
+        val activeEmotion = emotionFor(expected)
+        if (activeEmotion != null && !activeEmotion.paragraphPacing) return null
         val current = overview() ?: return null
         val selected = remoteVoicePlan(expected)
         if (adaptiveVoiceWasRequested(expected) && selected == null) return null
@@ -512,13 +515,23 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     private fun collectVoiceNarrationControls(capabilities: ReaderCapabilities): Map<String, ReaderNarrationControlsCapability> {
         val out = LinkedHashMap<String, ReaderNarrationControlsCapability>()
+        val includeOffline = capabilities.offline != null
         fun mergeCatalog(catalog: ReaderAdaptiveCatalog?) {
             catalog ?: return
-            for (voiceId in catalog.live.keys.intersect(catalog.offline.keys)) {
+            val voiceIds = if (includeOffline) {
+                catalog.live.keys.intersect(catalog.offline.keys)
+            } else {
+                catalog.live.keys
+            }
+            for (voiceId in voiceIds) {
                 val liveCap = catalog.live[voiceId]?.narrationControls ?: continue
-                val offCap = catalog.offline[voiceId]?.narrationControls ?: continue
-                val shared = liveCap.intersect(offCap) ?: continue
-                out[voiceId] = out[voiceId]?.intersect(shared) ?: shared
+                val effective = if (includeOffline) {
+                    val offCap = catalog.offline[voiceId]?.narrationControls ?: continue
+                    liveCap.intersect(offCap) ?: continue
+                } else {
+                    liveCap
+                }
+                out[voiceId] = out[voiceId]?.intersect(effective) ?: effective
             }
         }
         mergeCatalog(capabilities.adaptive)

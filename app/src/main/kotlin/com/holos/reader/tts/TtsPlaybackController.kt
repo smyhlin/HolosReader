@@ -857,6 +857,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                 }
+                if (paced != null && narrationControl?.isActive == true) {
+                    throw ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE)
+                }
             }
         } catch (error: Exception) {
             if (emotion != null && (error as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED &&
@@ -949,7 +952,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                         listener?.onEffectiveTransportChanged(transport)
                                     }
                                 },
-                                onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
+                                onRoleSwitchPauseMs = { pauseMs -> feed(FloatArray((rate * pauseMs) / 1000)) },
                                 narrationControl = narrationControl,
                                 traceId = diagnosticTraceId.ifEmpty { null },
                                 onStreamTrace = if (TtsDiagnostics.ENABLED) { ev ->

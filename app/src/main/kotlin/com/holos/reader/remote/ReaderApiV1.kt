@@ -167,11 +167,15 @@ internal class ReaderApiV1(
         internal const val MAX_OPUS_POST_START_RETRIES = 1
         internal const val MAX_OPUS_POST_START_BUSY_RETRIES = 2
         internal const val MAX_OPUS_POST_START_RETRY_AFTER_S = 10
+        internal const val MAX_PRE_START_BUSY_RETRIES = 3
+        internal const val MAX_PRE_START_RETRY_AFTER_S = 5
         internal const val MAX_PREFLIGHT_BUSY_RETRIES = 2
         internal const val MAX_PREFLIGHT_RETRY_AFTER_S = 5
         internal const val MAX_PACING_SEGMENTS = 16
         internal const val MAX_PACING_REQUEST_BYTES = 256 * 1024
         internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
+        internal const val ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS = 90L * 1_000_000_000L
+        internal const val ARTIFACT_DOWNLOAD_MAX_TOTAL_NS = 60L * 60L * 1_000_000_000L
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
 
@@ -235,6 +239,7 @@ internal class ReaderApiV1(
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         onRoleSwitchPause: (() -> Unit)? = null,
+        onRoleSwitchPauseMs: ((Int) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
         segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
         traceId: String? = null,
@@ -372,11 +377,20 @@ internal class ReaderApiV1(
             val (segment, voice, ctrl) = item
             if (!awaitPlayback()) return false
             if (idx > 0) {
-                val prevVoice = coalesced[idx - 1].second
+                val prev = coalesced[idx - 1]
+                val prevVoice = prev.second
+                val prevBreakMs = prev.third?.breakMs ?: 0
                 if (prevVoice.voice != voice.voice || prevVoice.recipe != voice.recipe) {
-                    if (onRoleSwitchPause != null) {
-                        onRoleSwitchPause.invoke()
-                        blockFramesEmitted += (prevVoice.sampleRate * 135L) / 1000L
+                    // R452: Credit any explicit trailing breakMs already emitted on the previous segment.
+                    val shortfallMs = (135 - prevBreakMs).coerceAtLeast(0)
+                    if (shortfallMs > 0) {
+                        if (onRoleSwitchPauseMs != null) {
+                            onRoleSwitchPauseMs.invoke(shortfallMs)
+                            blockFramesEmitted += (prevVoice.sampleRate * shortfallMs.toLong()) / 1000L
+                        } else if (onRoleSwitchPause != null) {
+                            onRoleSwitchPause.invoke()
+                            blockFramesEmitted += (prevVoice.sampleRate * shortfallMs.toLong()) / 1000L
+                        }
                     }
                 }
             }
@@ -688,6 +702,7 @@ internal class ReaderApiV1(
             var emittedFrames = 0L
             var postStartRetries = 0
             var postStartBusyRetries = 0
+            var preStartBusyRetries = 0
             var reportedOpusTransport = false
             val opusTransport = EffectiveLiveTransport(
                 format = LiveAudioFormat.OGG_OPUS,
@@ -765,6 +780,18 @@ internal class ReaderApiV1(
                         else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
                     }
                     // Fail-before-audio (emittedFrames == 0L):
+                    // R460: Honor server Retry-After for transient 503 synthesis_busy before audio starts.
+                    if (e.problem == ReaderApiProblem.BUSY) {
+                        if (preStartBusyRetries < MAX_PRE_START_BUSY_RETRIES && maySendText()) {
+                            preStartBusyRetries++
+                            val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
+                            sleepCancellable(waitSeconds * 1000L, cancel)
+                            cancel.check()
+                            if (!maySendText()) throw e
+                            continue
+                        }
+                        throw e
+                    }
                     val meteredNow = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
                         liveNetworkCost() != NetworkCost.UNMETERED_WIFI
                     val blockedByDataSaver = e.problem == ReaderApiProblem.INCOMPATIBLE &&
@@ -788,49 +815,71 @@ internal class ReaderApiV1(
                 }
             }
         }
-        // R393: Recheck fresh network cost immediately before opening any new PCM POST.
-        val pcmNetworkCost = liveNetworkCost()
-        if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
-            pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-            !allowMeteredPcmFallback
-        ) {
-            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-        }
-        val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
-            (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+        // R393 / R460: Recheck fresh network cost before every PCM POST and honor Retry-After
+        // on pre-audio 503 synthesis_busy before any PCM frames are emitted.
+        var pcmPreStartBusyRetries = 0
+        while (true) {
+            cancel.check()
+            val pcmNetworkCost = liveNetworkCost()
+            if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
                 pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-                allowMeteredPcmFallback)
-        val pcmTransport = EffectiveLiveTransport(
-            format = LiveAudioFormat.PCM_S16LE,
-            sampleRate = voice.sampleRate,
-            bitrateBps = null,
-            policy = liveTransportPolicy,
-            networkCost = pcmNetworkCost,
-            fellBackToPcm = pcmFellBack,
-            userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
-        )
-        var reportedPcmTransport = false
-        if (requestLiveTiming) onLiveAttemptStart?.invoke()
-        streamWithFormat(
-            capabilities, text, speed, cancel, maySendText,
-            onPcm = { chunk ->
-                if (!reportedPcmTransport) {
-                    reportedPcmTransport = true
-                    onEffectiveTransport?.invoke(pcmTransport)
+                !allowMeteredPcmFallback
+            ) {
+                throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+            }
+            val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
+                (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+                    pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
+                    allowMeteredPcmFallback)
+            val pcmTransport = EffectiveLiveTransport(
+                format = LiveAudioFormat.PCM_S16LE,
+                sampleRate = voice.sampleRate,
+                bitrateBps = null,
+                policy = liveTransportPolicy,
+                networkCost = pcmNetworkCost,
+                fellBackToPcm = pcmFellBack,
+                userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
+            )
+            var reportedPcmTransport = false
+            if (requestLiveTiming) onLiveAttemptStart?.invoke()
+            try {
+                streamWithFormat(
+                    capabilities, text, speed, cancel, maySendText,
+                    onPcm = { chunk ->
+                        if (!reportedPcmTransport) {
+                            reportedPcmTransport = true
+                            onEffectiveTransport?.invoke(pcmTransport)
+                        }
+                        onPcm(chunk)
+                    },
+                    voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
+                    onTransportStats = onTransportStats,
+                    narrationControl = narrationControl,
+                    traceId = traceId,
+                    onStreamTrace = onStreamTrace,
+                    requestLiveTiming = requestLiveTiming,
+                    onLiveSpan = onLiveSpan,
+                    onLiveTimingEnd = onLiveTimingEnd,
+                    onLiveTimingInvalid = onLiveTimingInvalid,
+                )
+                return false
+            } catch (e: ReaderApiException) {
+                cancel.check()
+                if (!reportedPcmTransport &&
+                    e.problem == ReaderApiProblem.BUSY &&
+                    pcmPreStartBusyRetries < MAX_PRE_START_BUSY_RETRIES &&
+                    maySendText()
+                ) {
+                    pcmPreStartBusyRetries++
+                    val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
+                    sleepCancellable(waitSeconds * 1000L, cancel)
+                    cancel.check()
+                    if (!maySendText()) throw e
+                    continue
                 }
-                onPcm(chunk)
-            },
-            voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
-            onTransportStats = onTransportStats,
-            narrationControl = narrationControl,
-            traceId = traceId,
-            onStreamTrace = onStreamTrace,
-            requestLiveTiming = requestLiveTiming,
-            onLiveSpan = onLiveSpan,
-            onLiveTimingEnd = onLiveTimingEnd,
-            onLiveTimingInvalid = onLiveTimingInvalid,
-        )
-        return false
+                throw e
+            }
+        }
     }
 
     private fun streamWithFormat(
@@ -1123,6 +1172,7 @@ internal class ReaderApiV1(
         artifact: ReaderChapterArtifact,
         target: File,
         cancel: ReaderRequestCancellation,
+        nanoTime: () -> Long = System::nanoTime,
     ) {
         val serverName = artifact.serverFileName(job.audioFormat)
         request("${job.path}/chapters/${job.chapterIndex}/$serverName", "*/*", null, cancel) { connection, input ->
@@ -1133,7 +1183,11 @@ internal class ReaderApiV1(
                 connection.getHeaderField("Content-Encoding").let { it == null || it.equals("identity", ignoreCase = true) })
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(64 * 1024)
-            val deadline = System.nanoTime() + 10L * 60L * 1_000_000_000L
+            // R462: Use a progress-aware stall timeout instead of a fixed 10-minute wall-clock cap
+            // so slow but steady Save Audio downloads complete past 10 minutes while stalled streams fail promptly.
+            val startNs = nanoTime()
+            val maxDeadline = startNs + ARTIFACT_DOWNLOAD_MAX_TOTAL_NS
+            var stallDeadline = startNs + ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS
             var received = 0L
             val output = try {
                 FileOutputStream(target)
@@ -1143,17 +1197,27 @@ internal class ReaderApiV1(
             output.use { out ->
                 while (true) {
                     cancel.check()
-                    if (System.nanoTime() - deadline >= 0) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    val nowBefore = nanoTime()
+                    if (nowBefore - stallDeadline >= 0L || nowBefore - maxDeadline >= 0L) {
+                        throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    }
                     val count = input.read(buffer)
                     if (count < 0) break
-                    received += count
-                    validJob(received <= checkNotNull(length))
-                    try {
-                        out.write(buffer, 0, count)
-                    } catch (e: IOException) {
-                        throw ReaderLocalStorageException(e)
+                    if (count > 0) {
+                        val nowAfter = nanoTime()
+                        if (nowAfter - stallDeadline >= 0L || nowAfter - maxDeadline >= 0L) {
+                            throw ReaderApiException(ReaderApiProblem.NETWORK)
+                        }
+                        stallDeadline = nowAfter + ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS
+                        received += count
+                        validJob(received <= checkNotNull(length))
+                        try {
+                            out.write(buffer, 0, count)
+                        } catch (e: IOException) {
+                            throw ReaderLocalStorageException(e)
+                        }
+                        digest.update(buffer, 0, count)
                     }
-                    digest.update(buffer, 0, count)
                 }
                 if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
                 validJob(digest.digest().readerHex() == expectedHash)

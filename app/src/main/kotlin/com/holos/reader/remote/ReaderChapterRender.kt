@@ -97,100 +97,98 @@ internal class ReaderChapterJob(
         val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
         val defaultOfflineVoice = (if (flashSr != null) capabilities.flashSrOfflineVoice else null) ?: offline.voice
         val maxSegCp = capabilities.maxTextCodePoints
-        fun packPlainSegments(raw: List<String>): List<String> {
+        var anyActiveControl = false
+        var baseControlRecipe: String? = null
+        fun resolveControl(blockId: Int, segIdx: Int, text: String, voice: ReaderVoice): ReaderNarrationControl? {
+            val ctrl = (segmentControlResolver?.invoke(blockId, segIdx, text, voice) ?: narrationControl)
+                ?.takeIf { it.isActive }
+            verifyNarrationControlSupport(voice, ctrl)
+            if (ctrl != null) {
+                anyActiveControl = true
+                if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
+                else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            }
+            return ctrl
+        }
+        // R453: Assign effective controls before packing and never coalesce across an explicit breakMs > 0.
+        fun packPlainSegments(raw: List<Pair<String, ReaderNarrationControl?>>): List<Pair<String, ReaderNarrationControl?>> {
             if (raw.size <= 1) return raw
-            val out = ArrayList<String>(raw.size)
-            for (seg in raw) {
+            val out = ArrayList<Pair<String, ReaderNarrationControl?>>(raw.size)
+            for (item in raw) {
+                val (seg, ctrl) = item
                 if (out.isEmpty()) {
-                    out.add(seg)
+                    out.add(item)
                 } else {
-                    val prev = out[out.lastIndex]
-                    val combined = "$prev $seg"
-                    if (combined.codePointCount(0, combined.length) <= maxSegCp) {
-                        out[out.lastIndex] = combined
+                    val (prevText, prevCtrl) = out[out.lastIndex]
+                    val combined = "$prevText $seg"
+                    if (prevCtrl == ctrl && (prevCtrl?.breakMs ?: 0) == 0 &&
+                        combined.codePointCount(0, combined.length) <= maxSegCp
+                    ) {
+                        out[out.lastIndex] = combined to ctrl
                     } else {
-                        out.add(seg)
+                        out.add(item)
                     }
                 }
             }
             return out
         }
-        fun packAdaptiveSegments(raw: List<ReaderAdaptiveSegment>): List<ReaderAdaptiveSegment> {
+        fun packAdaptiveSegments(
+            raw: List<Pair<ReaderAdaptiveSegment, ReaderNarrationControl?>>,
+        ): List<Pair<ReaderAdaptiveSegment, ReaderNarrationControl?>> {
             if (raw.size <= 1) return raw
-            val out = ArrayList<ReaderAdaptiveSegment>(raw.size)
-            for (seg in raw) {
+            val out = ArrayList<Pair<ReaderAdaptiveSegment, ReaderNarrationControl?>>(raw.size)
+            for (item in raw) {
+                val (seg, ctrl) = item
                 if (out.isEmpty()) {
-                    out.add(seg)
+                    out.add(item)
                 } else {
-                    val prev = out[out.lastIndex]
-                    val combined = "${prev.text} ${seg.text}"
-                    if (prev.voice == seg.voice && prev.recipe == seg.recipe &&
+                    val (prevSeg, prevCtrl) = out[out.lastIndex]
+                    val combined = "${prevSeg.text} ${seg.text}"
+                    if (prevSeg.voice == seg.voice && prevSeg.recipe == seg.recipe &&
+                        prevCtrl == ctrl && (prevCtrl?.breakMs ?: 0) == 0 &&
                         combined.codePointCount(0, combined.length) <= maxSegCp
                     ) {
-                        out[out.lastIndex] = prev.copy(text = combined)
+                        out[out.lastIndex] = prevSeg.copy(text = combined) to ctrl
                     } else {
-                        out.add(seg)
+                        out.add(item)
                     }
                 }
             }
             return out
         }
 
+        val blockControls = ArrayList<Pair<Int, List<ReaderNarrationControl?>>>(blocks.size)
         val adaptiveBlocks = effectivePlan?.let { plan ->
             blocks.map { block ->
                 val rawSegs = contextualBlocks?.getValue(block.index)?.map { segment ->
                     val role = segment.role.ordinal
                     ReaderAdaptiveSegment(segment.text, plan.voiceIds[role], plan.offlineRecipes[role])
                 } ?: plan.segments(block.text, maxSegCp, offline = true, stressify)
-                val segments = packAdaptiveSegments(rawSegs)
-                if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
-                if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
-                block.index to segments
+                val controlledRaw = rawSegs.mapIndexed { segIdx, seg ->
+                    val voice = checkNotNull(offlineCatalogVoices).getValue(seg.voice)
+                    seg to resolveControl(block.index, segIdx, seg.text, voice)
+                }
+                val packed = packAdaptiveSegments(controlledRaw)
+                if (packed.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                if (packed.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                blockControls.add(block.index to packed.map { it.second })
+                block.index to packed.map { it.first }
             }
         }
         val plainBlocks = if (adaptiveBlocks == null) {
             blocks.map { block ->
                 val rawSegs = contextualBlocks?.getValue(block.index)?.map { it.text }
                     ?: readerNarrationSegments(block.text, maxSegCp, stressify)
-                val segments = packPlainSegments(rawSegs)
-                if (segments.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
-                if (segments.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
-                block.index to segments
+                val controlledRaw = rawSegs.mapIndexed { segIdx, segText ->
+                    segText to resolveControl(block.index, segIdx, segText, defaultOfflineVoice)
+                }
+                val packed = packPlainSegments(controlledRaw)
+                if (packed.isEmpty()) reject(ReaderSaveProblem.INVALID_CHAPTER)
+                if (packed.size > offline.maxSegmentsPerBlock) reject(ReaderSaveProblem.SEGMENT_LIMIT, offline.maxSegmentsPerBlock)
+                blockControls.add(block.index to packed.map { it.second })
+                block.index to packed.map { it.first }
             }
         } else null
-
-        val blockControls = ArrayList<Pair<Int, List<ReaderNarrationControl?>>>(blocks.size)
-        var anyActiveControl = false
-        var baseControlRecipe: String? = null
-        blocks.forEachIndexed { i, block ->
-            val controls = if (adaptiveBlocks != null) {
-                adaptiveBlocks[i].second.mapIndexed { segIdx, seg ->
-                    val voice = checkNotNull(offlineCatalogVoices).getValue(seg.voice)
-                    val ctrl = (segmentControlResolver?.invoke(block.index, segIdx, seg.text, voice) ?: narrationControl)
-                        ?.takeIf { it.isActive }
-                    verifyNarrationControlSupport(voice, ctrl)
-                    if (ctrl != null) {
-                        anyActiveControl = true
-                        if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
-                        else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-                    }
-                    ctrl
-                }
-            } else {
-                checkNotNull(plainBlocks)[i].second.mapIndexed { segIdx, segText ->
-                    val ctrl = (segmentControlResolver?.invoke(block.index, segIdx, segText, defaultOfflineVoice) ?: narrationControl)
-                        ?.takeIf { it.isActive }
-                    verifyNarrationControlSupport(defaultOfflineVoice, ctrl)
-                    if (ctrl != null) {
-                        anyActiveControl = true
-                        if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
-                        else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
-                    }
-                    ctrl
-                }
-            }
-            blockControls.add(block.index to controls)
-        }
 
         voicePlanSha256 = adaptiveBlocks?.let { readerVoicePlanSha(chapterIndex, it) }
         if (anyActiveControl) {
@@ -350,6 +348,7 @@ internal class ReaderChapterCache(
         job: ReaderChapterJob,
         stagedRawTimingSidecar: File? = null,
         onValidated: () -> Unit = {},
+        onCommit: (() -> Boolean)? = null,
         checkActive: () -> Unit,
     ): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
@@ -410,6 +409,7 @@ internal class ReaderChapterCache(
                     }
                 }
                 checkActive()
+                if (onCommit != null && !onCommit()) throw InterruptedIOException()
                 check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
                 published = true
             } finally {
@@ -454,6 +454,7 @@ internal class ReaderChapterRender(
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
         progress: (Phase, Int, Int) -> Unit,
+        onCommit: (() -> Boolean)? = null,
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var stagingDir: File? = null
@@ -550,8 +551,10 @@ internal class ReaderChapterRender(
                 if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
                 Thread.sleep(700)
             }
-            // R380: Recheck Data Saver before downloading a pending uncompressed PCM Save Audio job.
-            if (job.audioFormat == LiveAudioFormat.PCM_S16LE) {
+            // R380 / R442: Recheck Data Saver before downloading uncompressed PCM Save Audio
+            // (both before metadata fetch and immediately before every WAV GET / retry).
+            fun checkDataSaverForPcmDownload() {
+                if (job.audioFormat != LiveAudioFormat.PCM_S16LE) return
                 val dlCost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
                     ?: networkCost()
                 val dlDecision = ReaderOpusNegotiator.chooseLiveFormat(
@@ -564,6 +567,7 @@ internal class ReaderChapterRender(
                     throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
                 }
             }
+            checkDataSaverForPcmDownload()
             // R390: Fetch required small metadata (INDEX, READY) before the large chapter audio file (WAV/OGG).
             val orderedArtifacts = listOf(
                 ReaderChapterArtifact.INDEX,
@@ -583,6 +587,9 @@ internal class ReaderChapterRender(
                 var busyAttempts = 0
                 var netAttempts = 0
                 while (true) {
+                    if (artifact == ReaderChapterArtifact.WAV) {
+                        checkDataSaverForPcmDownload()
+                    }
                     try {
                         api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
                         break
@@ -645,7 +652,9 @@ internal class ReaderChapterRender(
             return cache.publish(
                 stagedWav, job,
                 stagedRawTimingSidecar = stagedRawTimingSidecar,
-                onValidated = { enter(ReaderSaveStage.PUBLISH) }, checkActive = ::checkActive,
+                onValidated = { enter(ReaderSaveStage.PUBLISH) },
+                onCommit = onCommit,
+                checkActive = ::checkActive,
             ).also { trace(ReaderSaveOutcome.READY) }
         } catch (cancelled: InterruptedIOException) {
             trace(ReaderSaveOutcome.CANCELLED)
@@ -679,35 +688,95 @@ internal class ReaderChapterRender(
     private fun release(job: ReaderChapterJob, cancelled: Boolean) {
         // Finishing and stopped jobs share DELETE. If the worker was rendering, it can
         // acknowledge asynchronously and a terminal job may still need releasing.
+        // R455: Transient NETWORK/BUSY errors on initial DELETE, foreground polls, or final DELETE
+        // must hand off to the bounded deferred cleanup loop instead of stranding the server job.
         val interrupted = Thread.interrupted()
         var needsDeferredRelease = false
+        var initialDeleteSent = false
         try {
-            runCatching {
+            val initialOk = try {
                 api.release(job)
-                if (cancelled) {
-                    repeat(3) {
+                initialDeleteSent = true
+                true
+            } catch (e: ReaderApiException) {
+                if (e.httpStatus == 404) {
+                    return
+                }
+                if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
+                    needsDeferredRelease = true
+                }
+                false
+            } catch (_: Exception) {
+                false
+            }
+            if (initialOk && cancelled) {
+                var terminal = false
+                var pollFailed = false
+                for (attempt in 0 until 3) {
+                    try {
                         val progress = api.chapterProgress(job, ReaderRequestCancellation())
                         if (progress.terminal) {
-                            api.release(job)
-                            return@runCatching
+                            terminal = true
+                            break
                         }
                         deferredReleaseSleepMs(200L)
+                    } catch (e: ReaderApiException) {
+                        if (e.httpStatus == 404) {
+                            return
+                        }
+                        if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
+                            needsDeferredRelease = true
+                        }
+                        pollFailed = true
+                        break
+                    } catch (_: Exception) {
+                        pollFailed = true
+                        break
                     }
+                }
+                if (terminal) {
+                    try {
+                        api.release(job)
+                    } catch (e: ReaderApiException) {
+                        if (e.httpStatus != 404 &&
+                            (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY)
+                        ) {
+                            needsDeferredRelease = true
+                        }
+                    } catch (_: Exception) {
+                    }
+                } else if (!pollFailed) {
                     needsDeferredRelease = true
                 }
             }
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
         }
-        // R341: If a slow-cancelling job is still active after the brief foreground poll window,
-        // continue bounded background cleanup so the server job is released once terminal.
+        // R341 / R455: Continue bounded background cleanup when a cancelled or transient-failed job
+        // still needs initial DELETE, terminal polling, or final DELETE.
         if (needsDeferredRelease) {
+            val deleteAlreadySent = initialDeleteSent
             runCatching {
                 deferredReleaseLauncher {
                     runCatching {
+                        var deleteSent = deleteAlreadySent
                         var delayMs = 500L
                         repeat(20) {
                             deferredReleaseSleepMs(delayMs)
+                            if (!deleteSent) {
+                                try {
+                                    api.release(job)
+                                    deleteSent = true
+                                    if (!cancelled) return@runCatching
+                                } catch (e: ReaderApiException) {
+                                    if (e.httpStatus == 404) return@runCatching
+                                    if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
+                                        delayMs = (delayMs * 2L).coerceAtMost(2_000L)
+                                        return@repeat
+                                    }
+                                    return@runCatching
+                                }
+                            }
                             val progress = try {
                                 api.chapterProgress(job, ReaderRequestCancellation())
                             } catch (e: ReaderApiException) {
@@ -719,8 +788,17 @@ internal class ReaderChapterRender(
                                 return@runCatching
                             }
                             if (progress.terminal) {
-                                runCatching { api.release(job) }
-                                return@runCatching
+                                try {
+                                    api.release(job)
+                                    return@runCatching
+                                } catch (e: ReaderApiException) {
+                                    if (e.httpStatus == 404) return@runCatching
+                                    if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
+                                        delayMs = (delayMs * 2L).coerceAtMost(2_000L)
+                                        return@repeat
+                                    }
+                                    return@runCatching
+                                }
                             }
                             delayMs = (delayMs * 2L).coerceAtMost(2_000L)
                         }

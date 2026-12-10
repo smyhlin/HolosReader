@@ -176,6 +176,13 @@ class RemoteSaveService : Service() {
             val contextualSession = req.contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
             val revision = contextualPronunciationRevision(pronunciations.revision, req.contextualStress)
             if (req.emotion != null && !req.emotion.paragraphPacing) {
+                if (req.narrationControl?.isActive == true) {
+                    throw ReaderSaveException(
+                        ReaderSaveStage.PREPARE,
+                        ReaderSaveProblem.API,
+                        api = ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+                    )
+                }
                 val cache = ReaderEmotionCache(
                     directory,
                     req.bookId,
@@ -194,7 +201,10 @@ class RemoteSaveService : Service() {
                         contextualSession,
                         transportPolicy = { settings.liveTransportPolicy() },
                         networkCost = { api.networkCost() },
-                    ) { stressifier }.render(cache, handle.cancellation, ::stillAllowed, progress)
+                    ) { stressifier }.render(
+                        cache, handle.cancellation, ::stillAllowed, progress,
+                        onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                    )
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
                         failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED &&
@@ -220,7 +230,10 @@ class RemoteSaveService : Service() {
                 )
                 ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                     stressifier.stressify(it)
-                }.render(cache, handle.cancellation, ::stillAllowed, progress)
+                }.render(
+                    cache, handle.cancellation, ::stillAllowed, progress,
+                    onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                )
             }
         }
         main.post { finishRun(run, result) }
@@ -238,6 +251,7 @@ class RemoteSaveService : Service() {
         val error = result.exceptionOrNull()
         val saveFailure = error as? ReaderSaveException
         val outcome = when {
+            handle.committed.get() && result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
             handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
             handle.cancelled.get() || (error is InterruptedIOException && error !is java.net.SocketTimeoutException) -> RemoteSaveTerminal.CANCELLED
             result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
