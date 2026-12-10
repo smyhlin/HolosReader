@@ -335,6 +335,7 @@ class LibraryActivity : Activity() {
         canShowDownloadSuccess = true
         applyTheme()
         refreshBooks()
+        com.holos.reader.remote.ReaderSyncController.retryPendingIfOnline(this)
         importSession.attach(::renderImportState)
         if (!autoOpenedOnce && !externalOpenPending && prefs.openLastBookOnStart && intent?.data == null && intent?.action != Intent.ACTION_SEND) {
             autoOpenedOnce = true
@@ -345,6 +346,7 @@ class LibraryActivity : Activity() {
     }
 
     private var canShowDownloadSuccess = false
+    private var syncNetworkCallback: Any? = null
 
     override fun onPause() {
         importSession.detach()
@@ -372,6 +374,7 @@ class LibraryActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        syncNetworkCallback = com.holos.reader.remote.ReaderSyncController.registerNetworkRetryCallback(this)
         ModelDownloadService.observe(
             modelDownloadObserver,
             refreshInstalled = { if (it.isModel) checkModelStatus() },
@@ -387,6 +390,8 @@ class LibraryActivity : Activity() {
     }
 
     override fun onStop() {
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
+        syncNetworkCallback = null
         ModelDownloadService.removeObserver(modelDownloadObserver)
         ModelDownloadService.removeQueueObserver(queueObserver)
         super.onStop()
@@ -2310,9 +2315,13 @@ class LibraryActivity : Activity() {
             "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}\nНе входить до архіву: глосарій (псевдоніми й факти) та картки словника з історією повторень.",
             "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}\nNot included in archive: authored glossary aliases/facts and vocabulary cards/review history.",
         )
+        val legacyNoteWarning = if (m.schemaVersion == 1 && m.annotationCount > 0) tr(
+            "\n\nАрхіви v1 не містять прив’язок нотаток до синхронізації. Відновлені нотатки збережуться окремо й можуть з’явитися поруч із синхронізованими копіями.",
+            "\n\nVersion 1 backups do not store note sync links. Restored notes stay separate and may appear alongside synced copies.",
+        ) else ""
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))
-            .setMessage(msg)
+            .setMessage(msg + legacyNoteWarning)
             .setPositiveButton(tr("Об'єднати", "Merge")) { _, _ -> executePortableRestore(tmp, RestoreMode.MERGE) }
             .setNeutralButton(tr("Замінити", "Replace")) { _, _ -> executePortableRestore(tmp, RestoreMode.REPLACE) }
             .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> tmp.delete() }
@@ -2346,9 +2355,23 @@ class LibraryActivity : Activity() {
                         "Готово (${report.mode}): книг +${report.booksCreated}/${report.booksMerged}, нотаток +${report.annotationsAdded}, оновлено ${report.annotationsUpdatedFromBackup}, збережено новіші локальні ${report.annotationsKeptLocalNewer}, конфлікти ${report.annotationsConflictPreserved}",
                         "Done (${report.mode}): books +${report.booksCreated}/${report.booksMerged} merged, annotations +${report.annotationsAdded}, updated ${report.annotationsUpdatedFromBackup}, kept newer local ${report.annotationsKeptLocalNewer}, conflicts preserved ${report.annotationsConflictPreserved}",
                     )
+                    val annotationDetails = buildString {
+                        if (report.unlinkedAnnotationsRestored > 0) append(
+                            tr(
+                                "\n\nВідновлено без прив’язки до синхронізації: ${report.unlinkedAnnotationsRestored}. Якщо після синхронізації з’являться дублікати, порівняйте їх у «Виділеннях та нотатках». Лише за потреби видаліть зайву копію з позначкою «Без прив’язки».",
+                                "\n\nRestored without a sync link: ${report.unlinkedAnnotationsRestored}. If sync shows duplicates, compare them in Highlights & notes. Remove the copy marked “Unlinked” only if you no longer need it.",
+                            ),
+                        )
+                        if (report.annotationsSkippedSyncDeleted > 0) append(
+                            tr(
+                                "\n\nНе відновлено нотаток, уже видалених синхронізацією: ${report.annotationsSkippedSyncDeleted}.",
+                                "\n\nNot restored because sync already deleted them: ${report.annotationsSkippedSyncDeleted}.",
+                            ),
+                        )
+                    }
                     UiTheme.dialogBuilder(this, prefs.theme)
                         .setTitle(tr("Результат відновлення", "Restore Summary"))
-                        .setMessage(summary)
+                        .setMessage(summary + annotationDetails)
                         .setPositiveButton("OK", null)
                         .showThemed()
                 }
