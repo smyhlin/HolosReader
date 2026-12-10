@@ -453,8 +453,8 @@ internal class ReaderChapterRender(
         cache: ReaderChapterCache,
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
-        progress: (Phase, Int, Int) -> Unit,
         onCommit: (() -> Boolean)? = null,
+        progress: (Phase, Int, Int) -> Unit,
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var stagingDir: File? = null

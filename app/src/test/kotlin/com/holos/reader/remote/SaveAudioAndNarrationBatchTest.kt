@@ -320,6 +320,8 @@ class SaveAudioAndNarrationBatchTest {
                 speed = 1.0f,
                 cancel = ReaderRequestCancellation(),
                 stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
                 adaptivePlan = plan,
                 contextualSegments = contextual,
                 narrationControl = breakMs?.let { ReaderNarrationControl(breakMs = it) },
@@ -368,6 +370,8 @@ class SaveAudioAndNarrationBatchTest {
             speed = 1.0f,
             cancel = ReaderRequestCancellation(),
             stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
             onPcm = { frames += it.size },
         )
         assertEquals(2, attempts)

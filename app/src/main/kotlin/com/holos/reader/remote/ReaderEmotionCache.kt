@@ -93,8 +93,8 @@ internal class ReaderEmotionCache(
     fun publish(
         stagedWav: File,
         receiptHash: String,
-        checkActive: () -> Unit,
         onCommit: (() -> Boolean)? = null,
+        checkActive: () -> Unit,
     ): File {
         require(receiptHash.matches(Regex("[0-9a-f]{64}")) && isValid(stagedWav))
         val generation = hashEmotion("$receiptHash:${UUID.randomUUID()}".encodeToByteArray()).take(32)
@@ -159,8 +159,8 @@ internal class ReaderEmotionSave(
         cache: ReaderEmotionCache,
         cancel: ReaderRequestCancellation,
         mayContinue: () -> Boolean,
-        progress: (ReaderChapterRender.Phase, Int, Int) -> Unit,
         onCommit: (() -> Boolean)? = null,
+        progress: (ReaderChapterRender.Phase, Int, Int) -> Unit,
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var submitted: ReaderEmotionJob? = null
@@ -287,7 +287,7 @@ internal class ReaderEmotionSave(
             }
             stage = ReaderSaveStage.PUBLISH
             val wav = File(File(generation, cache.chapterIndex.toString()), ReaderChapterArtifact.WAV.nameOnServer)
-            val published = cache.publish(wav, ready.receipt.sha256, ::checkActive, onCommit = onCommit)
+            val published = cache.publish(wav, ready.receipt.sha256, onCommit = onCommit, checkActive = ::checkActive)
             progress(ReaderChapterRender.Phase.DOWNLOADING, ReaderChapterArtifact.entries.size, ReaderChapterArtifact.entries.size)
             return published
         } catch (cancelled: InterruptedIOException) {

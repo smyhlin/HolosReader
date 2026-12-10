@@ -202,8 +202,9 @@ class RemoteSaveService : Service() {
                         transportPolicy = { settings.liveTransportPolicy() },
                         networkCost = { api.networkCost() },
                     ) { stressifier }.render(
-                        cache, handle.cancellation, ::stillAllowed, progress,
+                        cache, handle.cancellation, ::stillAllowed,
                         onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                        progress = progress,
                     )
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
@@ -231,8 +232,9 @@ class RemoteSaveService : Service() {
                 ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                     stressifier.stressify(it)
                 }.render(
-                    cache, handle.cancellation, ::stillAllowed, progress,
+                    cache, handle.cancellation, ::stillAllowed,
                     onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                    progress = progress,
                 )
             }
         }
