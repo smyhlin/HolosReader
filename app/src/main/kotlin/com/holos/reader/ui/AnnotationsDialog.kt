@@ -1,5 +1,6 @@
 package com.holos.reader.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
@@ -90,6 +91,7 @@ object AnnotationsDialog {
         b.show()
     }
 
+    @SuppressLint("SetTextI18n")
     fun showNoteConflictsDialog(
         activity: Activity,
         theme: ReaderTheme,
@@ -176,6 +178,7 @@ object AnnotationsDialog {
                     setPadding(0, d(4), 0, d(8))
                 })
                 val actions = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val actionButtons = ArrayList<Button>(view.availableResolutions.size)
                 for (res in view.availableResolutions) {
                     val btnLabel = when (res) {
                         SyncConflictResolution.KEEP_REMOTE ->
@@ -187,10 +190,10 @@ object AnnotationsDialog {
                         SyncConflictResolution.KEEP_BOTH ->
                             tr("Залишити обидві версії", "Keep both versions")
                     }
-                    actions.addView(Button(activity).apply {
+                    val btn = Button(activity).apply {
                         text = btnLabel
                         setOnClickListener {
-                            isEnabled = false
+                            actionButtons.forEach { it.isEnabled = false }
                             ReaderSyncController.resolveConflictAsync(activity.applicationContext, conflict, res) {
                                 activity.runOnUiThread {
                                     if (!activity.isFinishing && !activity.isDestroyed) {
@@ -204,7 +207,9 @@ object AnnotationsDialog {
                                 }
                             }
                         }
-                    }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                    }
+                    actionButtons.add(btn)
+                    actions.addView(btn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 }
                 card.addView(actions)
                 container.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
@@ -220,6 +225,7 @@ object AnnotationsDialog {
         dialog.show()
     }
 
+    @SuppressLint("SetTextI18n")
     fun showList(
         activity: Activity, db: BookDatabase, prefs: ReaderPreferences, book: BookRecord,
         onJump: (BookAnnotation) -> Unit, onChanged: () -> Unit,

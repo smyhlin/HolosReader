@@ -365,7 +365,7 @@ class SqliteLibraryBackupStore internal constructor(
 
             db.update("books", ContentValues().apply {
                 put("file_name", immutableName)
-                put("content_sha256", expectedSha256)
+                put("content_sha256", streamSha)
             }, "id=?", arrayOf(bookId))
 
             runCatching {

@@ -371,6 +371,13 @@ object SyncLocalStore {
         db.update("sync_conflicts", cv, "id = ?", arrayOf(conflictId.toString()))
     }
 
+    fun isConflictUnresolved(db: SQLiteDatabase, conflictId: Long): Boolean {
+        db.rawQuery(
+            "SELECT 1 FROM sync_conflicts WHERE id = ? AND resolved = 0 LIMIT 1",
+            arrayOf(conflictId.toString()),
+        ).use { c -> return c.moveToFirst() }
+    }
+
     fun setAnnotationOversizedBytes(db: SQLiteDatabase, syncId: String, payloadBytes: Int?) {
         val key = "oversized_ann:$syncId"
         if (payloadBytes == null) {
@@ -542,6 +549,34 @@ object SyncLocalStore {
 
     fun deleteAnnotationBySyncId(db: SQLiteDatabase, syncId: String): Int =
         db.delete("annotations", "sync_id = ?", arrayOf(syncId))
+
+    fun getAnnotationBySyncId(db: SQLiteDatabase, syncId: String): BookAnnotation? {
+        db.rawQuery(
+            """
+            SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx,
+                   start_offset, end_offset, locator_json, created_at, updated_at
+            FROM annotations WHERE sync_id = ? LIMIT 1
+            """.trimIndent(),
+            arrayOf(syncId),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return BookAnnotation(
+                id = c.getLong(0),
+                bookId = c.getString(1),
+                kind = AnnotationKind.fromCode(c.getString(2)),
+                colorHex = c.getString(3),
+                noteText = c.getString(4),
+                quote = c.getString(5),
+                spineIndex = c.getInt(6),
+                blockIndex = c.getInt(7),
+                startOffset = c.getInt(8),
+                endOffset = c.getInt(9),
+                locatorJson = if (c.isNull(10)) null else c.getString(10),
+                createdAtMs = c.getLong(11),
+                updatedAtMs = c.getLong(12),
+            )
+        }
+    }
 
     fun getBookPositionSyncRevision(db: SQLiteDatabase, bookId: String): Long {
         db.rawQuery(

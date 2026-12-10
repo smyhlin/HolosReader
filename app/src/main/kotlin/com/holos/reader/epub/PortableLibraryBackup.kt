@@ -180,8 +180,29 @@ interface LibraryBackupTxn {
         expectedSha256: String,
         openStream: () -> InputStream,
     ) {
-        val bytes = openStream().use { it.readBytes() }
-        installPublicationBytes(bookId, fileName, bytes)
+        val md = MessageDigest.getInstance("SHA-256")
+        val out = ByteArrayOutputStream(expectedSizeBytes.coerceIn(0L, 1_048_576L).toInt())
+        val buf = ByteArray(65_536)
+        var written = 0L
+        openStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    written += n
+                    if (expectedSizeBytes >= 0L && written > expectedSizeBytes) {
+                        throw IOException("Publication stream exceeded expected size for $bookId")
+                    }
+                    md.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        val sha = PortableLibraryBackup.digestToHex(md.digest())
+        if (written != expectedSizeBytes || !sha.equals(expectedSha256, ignoreCase = true)) {
+            throw IOException("Publication stream verification failed for $bookId")
+        }
+        installPublicationBytes(bookId, fileName, out.toByteArray())
     }
     fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry>
     fun insertBookmark(bookId: String, entry: BackupBookmarkEntry)

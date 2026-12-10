@@ -2546,6 +2546,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isFinalLinearChapter = isFinalLinear,
         )
         db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
+        com.holos.reader.remote.ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, blockIdx)
     }
 
     // --- TtsPlaybackController.Listener ---

@@ -72,9 +72,9 @@ internal class ReaderSyncMutationBridge(
             try {
                 withCoordinator { coord ->
                     coord.resolveConflict(conflict, resolution)
-                    val targetScope = conflict.destinationScope.takeIf { it.isNotBlank() } ?: "default"
-                    if (captureDestinationScope() == targetScope) {
-                        result = coord.syncNow()
+                    val targetScope = conflict.destinationScope.takeIf { it.isNotBlank() && it != "default" }
+                    if (targetScope != null && captureDestinationScope() == targetScope) {
+                        result = coord.syncNow(expectedScope = targetScope)
                     }
                 }
             } catch (e: Exception) {
@@ -91,7 +91,7 @@ internal class ReaderSyncMutationBridge(
                 withCoordinator { coord ->
                     enqueue(coord, capturedScope)
                     if (captureDestinationScope() == capturedScope) {
-                        coord.syncNow()
+                        coord.syncNow(expectedScope = capturedScope)
                     }
                 }
             } catch (_: Exception) {
