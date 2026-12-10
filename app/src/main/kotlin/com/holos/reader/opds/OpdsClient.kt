@@ -1,5 +1,7 @@
 package com.holos.reader.opds
 
+import com.holos.reader.util.BoundedJson
+
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -21,11 +23,15 @@ internal class OpdsHttpException(
     val errorCode: String? = null,
 ) : IOException("Catalog HTTP status $status")
 
-internal fun extractOpdsErrorCode(bodyText: String?): String? {
+private fun extractOpdsErrorCode(bodyText: String?): String? {
     if (bodyText.isNullOrBlank()) return null
-    val parsed = runCatching { com.holos.reader.util.BoundedJson(bodyText).read() }.getOrNull() ?: return null
-    return ((parsed["error"] as? String) ?: (parsed["code"] as? String))?.trim()?.takeIf { it.isNotEmpty() }
+    return runCatching { BoundedJson(bodyText).read()["error"] as? String }.getOrNull()
 }
+
+internal fun isOpdsStaleEditionAcquisitionError(origin: URI, error: Throwable): Boolean =
+    error is OpdsHttpException && error.status == 410 && error.errorCode == "opds_edition_changed" &&
+        error.responseUrl?.let { sameOrigin(origin, it) } == true
+
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
 internal class OpdsChecksumMismatchException(
     val expectedSha256: String,
@@ -183,7 +189,7 @@ internal class OpdsClient(
                 throw error
             } catch (error: OpdsHttpException) {
                 if (error.status == 401 || error.status == 403 ||
-                    (error.status == 410 && error.errorCode == "opds_edition_changed") ||
+                    isOpdsStaleEditionAcquisitionError(origin, error) ||
                     index == urls.lastIndex
                 ) throw error
                 lastError = error
@@ -269,6 +275,7 @@ internal class OpdsClient(
                                 }
                             }.getOrNull()
                         } else null
+                        if (request.isCancelled()) request.check(deadline)
                         val authDoc = if (status == 401 && response.contentType == OpdsAuthDocument.MIME && errorBody != null) {
                             runCatching { OpdsAuthDocument.parse(errorBody) }.getOrNull()
                         } else null

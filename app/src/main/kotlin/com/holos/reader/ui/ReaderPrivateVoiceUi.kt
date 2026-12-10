@@ -97,37 +97,6 @@ internal class PendingPrivateVoiceUpload(val key: String) {
     }
 }
 
-/**
- * R454: Serializable, secret-free identity for a pending private voice WAV picker request so
- * Activity recreation can revalidate the still-approved endpoint and resume confirmation safely.
- * Never stores bearer tokens or WAV sample bytes.
- */
-internal data class PendingPrivateVoicePickerState(
-    val originAddress: String,
-    val credentialGeneration: Long,
-    val enrollmentCapability: ReaderVoiceEnrollment,
-) {
-    fun encode(): String = "$originAddress\n$credentialGeneration\n${enrollmentCapability.encode()}"
-
-    fun matches(originAddress: String, credentialGeneration: Long, capability: ReaderVoiceEnrollment?): Boolean =
-        this.originAddress == originAddress &&
-            this.credentialGeneration == credentialGeneration &&
-            this.enrollmentCapability == capability
-
-    companion object {
-        fun decode(raw: String?): PendingPrivateVoicePickerState? {
-            if (raw.isNullOrBlank()) return null
-            val parts = raw.split('\n', limit = 3)
-            if (parts.size != 3) return null
-            val origin = parts[0].trim()
-            val generation = parts[1].trim().toLongOrNull() ?: return null
-            val cap = ReaderVoiceEnrollment.decode(parts[2].trim()) ?: return null
-            if (origin.isEmpty() || generation < 0L) return null
-            return PendingPrivateVoicePickerState(origin, generation, cap)
-        }
-    }
-}
-
 internal class ReaderPrivateVoiceUi(
     private val activity: Activity,
     private val prefs: ReaderPreferences,
@@ -135,33 +104,21 @@ internal class ReaderPrivateVoiceUi(
     private val refresh: () -> Unit,
 ) {
     private val settings = ReaderServerSettings(activity)
-    private data class Selection(
-        val endpoint: ReaderServerSettings.Endpoint,
-        val credentialGeneration: Long,
-        val capability: ReaderVoiceEnrollment,
-    )
-    private var pending: Selection? = null
-    private var restoredPending: PendingPrivateVoicePickerState? = null
+    private var pending: ReaderServerSettings.VoiceEnrollmentSelection? = null
     private var activeUpload: PendingPrivateVoiceUpload? = null
     private var cancelActive: (() -> Unit)? = null
 
     private fun tr(uk: String, en: String): String = AppStrings.t(activity, uk, en)
 
-    fun savePendingPickerState(): String? {
-        pending?.let {
-            return PendingPrivateVoicePickerState(it.endpoint.origin.address, it.credentialGeneration, it.capability).encode()
-        }
-        return restoredPending?.encode()
-    }
+    fun savePendingPickerState(): String? = pending?.encode()
 
     fun restorePendingPickerState(raw: String?) {
-        restoredPending = PendingPrivateVoicePickerState.decode(raw)
+        pending = ReaderServerSettings.VoiceEnrollmentSelection.decode(raw)
     }
 
     fun pick(endpoint: ReaderServerSettings.Endpoint, capability: ReaderVoiceEnrollment) {
-        if (cancelActive != null || !settings.isAllowed(endpoint)) return
-        pending = Selection(endpoint, settings.credentialGeneration(), capability)
-        restoredPending = null
+        if (cancelActive != null) return
+        pending = settings.selectVoiceEnrollment(endpoint, capability) ?: return notifyPickerSettingsChanged()
         try {
             chooseFile()
         } catch (_: android.content.ActivityNotFoundException) {
@@ -171,61 +128,18 @@ internal class ReaderPrivateVoiceUi(
     }
 
     fun picked(uri: Uri?) {
-        val direct = pending
-        val restored = restoredPending
+        val selection = pending
         pending = null
-        restoredPending = null
         if (uri == null) return
-        val selection = direct?.let { sel ->
-            if (settings.credentialGeneration() == sel.credentialGeneration && settings.isAllowed(sel.endpoint)) {
-                sel
-            } else {
-                notify(
-                    tr(
-                        "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
-                        "Server settings changed. Open Voices and select the WAV file again.",
-                    ),
-                )
-                return
-            }
-        } ?: restored?.let { state ->
-            val current = settings.forNarration()
-            val overview = settings.overview()
-            val currentGen = settings.credentialGeneration()
-            if (
-                current != null &&
-                settings.isAllowed(current) &&
-                state.matches(current.origin.address, currentGen, overview?.voiceEnrollment)
-            ) {
-                Selection(current, currentGen, state.enrollmentCapability)
-            } else {
-                notify(
-                    tr(
-                        "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
-                        "Server settings changed. Open Voices and select the WAV file again.",
-                    ),
-                )
-                return
-            }
-        } ?: run {
-            notify(
-                tr(
-                    "Стан вибору файлу втрачено. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
-                    "Voice file selection was interrupted. Open Voices and select the WAV file again.",
-                ),
-            )
+        if (selection == null) {
+            notify(tr(
+                "Стан вибору файлу втрачено. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
+                "Voice file selection was interrupted. Open Voices and select the WAV file again.",
+            ))
             return
         }
-        if (!settings.isAllowed(selection.endpoint)) {
-            notify(
-                tr(
-                    "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
-                    "Server settings changed. Open Voices and select the WAV file again.",
-                ),
-            )
-            return
-        }
-        val address = selection.endpoint.origin.address
+        val endpoint = settings.resolveVoiceEnrollment(selection) ?: return notifyPickerSettingsChanged()
+        val address = endpoint.origin.address
         val seconds = "${selection.capability.minSeconds}–${selection.capability.maxSeconds}"
         val key = UUID.randomUUID().toString().replace("-", "")
         UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
@@ -239,20 +153,32 @@ internal class ReaderPrivateVoiceUi(
                 activeUpload?.clear()
                 val bound = PendingPrivateVoiceUpload(key)
                 activeUpload = bound
-                upload(selection, uri, bound)
+                upload(endpoint, selection, uri, bound)
             }, prefs.theme)
     }
 
-    private fun upload(selection: Selection, uri: Uri, bound: PendingPrivateVoiceUpload) {
-        val starting = tr("Читання файлу…", "Reading WAV…")
+    private fun upload(
+        endpoint: ReaderServerSettings.Endpoint,
+        selection: ReaderServerSettings.VoiceEnrollmentSelection,
+        uri: Uri,
+        bound: PendingPrivateVoiceUpload,
+    ) {
+        val abandon: () -> Unit = {
+            bound.clear()
+            if (activeUpload === bound) activeUpload = null
+        }
+        val mayContinue = { settings.isVoiceEnrollmentAllowed(selection) }
+        if (!mayContinue()) {
+            abandon()
+            notifyPickerSettingsChanged()
+            return
+        }
         transfer(
-            endpoint = selection.endpoint,
-            message = starting,
-            retry = { upload(selection, uri, bound) },
-            onConfirmedOrAbandoned = {
-                bound.clear()
-                if (activeUpload === bound) activeUpload = null
-            },
+            endpoint = endpoint,
+            message = tr("Читання файлу…", "Reading WAV…"),
+            retry = { upload(endpoint, selection, uri, bound) },
+            onConfirmedOrAbandoned = abandon,
+            mayContinue = mayContinue,
         ) { api, cancel, progress ->
             val current = api.discover(cancel).voiceEnrollment ?: throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (current != selection.capability) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
@@ -272,7 +198,7 @@ internal class ReaderPrivateVoiceUi(
                 } ?: throw PrivateVoiceSampleChangedException()
             }
             try {
-                api.enrollVoice(bound.key, sample, current, cancel, { settings.isAllowed(selection.endpoint) }, progress)
+                api.enrollVoice(bound.key, sample, current, cancel, mayContinue, progress)
             } finally {
                 sample.fill(0)
             }
@@ -374,11 +300,15 @@ internal class ReaderPrivateVoiceUi(
         message: String,
         retry: (() -> Unit)? = null,
         onConfirmedOrAbandoned: () -> Unit = {},
+        mayContinue: () -> Boolean = { settings.isAllowed(endpoint) },
         send: (ReaderApiV1, ReaderRequestCancellation, (Int, Int) -> Unit) -> String,
     ) {
-        if (cancelActive != null || !settings.isAllowed(endpoint)) return
+        if (cancelActive != null || !mayContinue()) {
+            onConfirmedOrAbandoned()
+            return
+        }
         val cancelled = AtomicBoolean()
-        val cancel = ReaderRequestCancellation { cancelled.get() || !settings.isAllowed(endpoint) }
+        val cancel = ReaderRequestCancellation { cancelled.get() || !mayContinue() }
         val stop: () -> Unit = {
             cancelled.set(true)
             cancel.disconnect()
@@ -427,7 +357,7 @@ internal class ReaderPrivateVoiceUi(
                     return@runOnUiThread
                 }
                 if (dialog.isShowing) dialog.dismiss()
-                if (cancelled.get() || !settings.isAllowed(endpoint)) {
+                if (cancelled.get() || !mayContinue()) {
                     onConfirmedOrAbandoned()
                     return@runOnUiThread
                 }
@@ -487,6 +417,11 @@ internal class ReaderPrivateVoiceUi(
         else -> tr("Не вдалося оновити власні голоси. Перевірте сервер і повторіть.",
             "Could not update private voices. Check the server and try again.")
     }
+
+    private fun notifyPickerSettingsChanged() = notify(tr(
+        "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
+        "Server settings changed. Open Voices and select the WAV file again.",
+    ))
 
     private fun notify(message: String) = Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
 }

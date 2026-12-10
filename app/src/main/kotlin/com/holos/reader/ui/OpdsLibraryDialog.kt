@@ -38,6 +38,7 @@ import com.holos.reader.R
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.opds.OpdsAuthDocument
+import com.holos.reader.opds.isOpdsStaleEditionAcquisitionError
 import com.holos.reader.opds.isSameOrigin
 import com.holos.reader.opds.OpdsCredentialSaveException
 import com.holos.reader.opds.sameOpdsLogin
@@ -2111,12 +2112,5 @@ internal class OpdsLibraryDialog(
         )
         else -> tr("Перевірте з’єднання, доступний простір і посилання на каталог або EPUB, а потім повторіть.", "Check your connection, free storage, and the catalog or EPUB link, then retry.")
     }
-}
-internal fun isOpdsStaleEditionAcquisitionError(clientOrigin: java.net.URI, error: Throwable): Boolean {
-    val httpErr = error as? com.holos.reader.opds.OpdsHttpException ?: return false
-    if (httpErr.status != 410) return false
-    if (httpErr.errorCode != "opds_edition_changed") return false
-    val respUrl = httpErr.responseUrl ?: return false
-    return com.holos.reader.opds.isSameOrigin(clientOrigin, respUrl)
 }
 

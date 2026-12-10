@@ -241,6 +241,9 @@ class RegressionInstrumentation : Instrumentation() {
             "offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition",
         ) { DictionaryGlossaryInstrumentedTests.offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition(this) } + Case(
             DictionaryGlossaryInstrumentedTests::class.java.name,
+            "sameLanguageDictionaryMissSavesActualFallbackLanguage",
+        ) { DictionaryGlossaryInstrumentedTests.sameLanguageDictionaryMissSavesActualFallbackLanguage(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
             "spoilerAwareGlossaryDualAliasEditionsAndRollback",
         ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) } + Case(
             DictionaryGlossaryInstrumentedTests::class.java.name,

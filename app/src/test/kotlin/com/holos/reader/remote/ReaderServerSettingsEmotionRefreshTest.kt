@@ -5,8 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.InterruptedIOException
 
 class ReaderServerSettingsEmotionRefreshTest {
     @Test
@@ -71,6 +73,100 @@ class ReaderServerSettingsEmotionRefreshTest {
         // Negative control: unapproved endpoint cannot pass emotion compatibility check.
         assertFalse(settings.canChooseVoiceWithEmotion(ReaderServerSettings.Endpoint(origin, "other-token"), rolesV2))
     }
+
+    @Test
+    fun r454_removeAndReaddCannotRebindRecreatedPickerToAnotherAccount() {
+        val prefs = InMemorySharedPreferences()
+        val settings = ReaderServerSettings(prefs)
+        val origin = ReaderOrigin.parse("https://voice.example.test")
+        val original = ReaderServerSettings.Endpoint(origin, "first-account-secret")
+        val replacement = ReaderServerSettings.Endpoint(origin, "second-account-secret")
+        val caps = enrollmentCapabilities()
+
+        assertTrue(settings.saveTested(original, caps, null))
+        assertTrue(settings.enableNarration(original))
+        val pending = checkNotNull(settings.selectVoiceEnrollment(original, enrollment))
+        val encoded = pending.encode()
+        assertFalse(encoded.contains(original.token!!))
+        val recreated = ReaderServerSettings(prefs)
+        val restored = checkNotNull(ReaderServerSettings.VoiceEnrollmentSelection.decode(encoded))
+        assertEquals(original.token, recreated.resolveVoiceEnrollment(restored)?.token)
+
+        assertTrue(settings.removeExpected(original))
+        assertNull(recreated.resolveVoiceEnrollment(restored))
+        assertTrue(settings.saveTested(replacement, caps, null))
+        assertTrue(settings.enableNarration(replacement))
+
+        assertNull(recreated.resolveVoiceEnrollment(restored))
+        val fresh = checkNotNull(recreated.selectVoiceEnrollment(replacement, enrollment))
+        assertTrue(fresh.epoch > restored.epoch)
+        assertEquals(replacement.token, recreated.resolveVoiceEnrollment(fresh)?.token)
+
+        // Even re-adding identical credentials and capability is a separate approval.
+        recreated.remove()
+        assertTrue(settings.saveTested(replacement, caps, null))
+        assertTrue(settings.enableNarration(replacement))
+        assertNull(settings.resolveVoiceEnrollment(fresh))
+        assertEquals(replacement.token, settings.resolveVoiceEnrollment(
+            checkNotNull(settings.selectVoiceEnrollment(replacement, enrollment)),
+        )?.token)
+    }
+
+    @Test
+    fun r454_directAndRecreatedPickersRequireCurrentCapabilityAndNarrationApproval() {
+        val prefs = InMemorySharedPreferences()
+        val settings = ReaderServerSettings(prefs)
+        val endpoint = ReaderServerSettings.Endpoint(ReaderOrigin.parse("https://voice.example.test"), "token")
+        val caps = enrollmentCapabilities()
+        assertTrue(settings.saveTested(endpoint, caps, null))
+        assertTrue(settings.enableNarration(endpoint))
+        val direct = checkNotNull(settings.selectVoiceEnrollment(endpoint, enrollment))
+        val restored = checkNotNull(ReaderServerSettings.VoiceEnrollmentSelection.decode(direct.encode()))
+        val recreated = ReaderServerSettings(prefs)
+
+        // Routine capability discovery does not invalidate the picker when its limits are unchanged.
+        assertTrue(settings.saveTested(endpoint, caps, endpoint))
+        assertEquals(endpoint.origin.address, settings.resolveVoiceEnrollment(direct)?.origin?.address)
+        assertEquals(endpoint.origin.address, recreated.resolveVoiceEnrollment(restored)?.origin?.address)
+
+        assertTrue(settings.saveTested(endpoint, caps.copy(voiceEnrollment = enrollment.copy(minSeconds = 6)), endpoint))
+        assertNull(settings.selectVoiceEnrollment(endpoint, enrollment))
+        assertNull(settings.resolveVoiceEnrollment(direct))
+        assertNull(recreated.resolveVoiceEnrollment(restored))
+
+        assertTrue(settings.saveTested(endpoint, caps, endpoint))
+        assertNull(settings.resolveVoiceEnrollment(direct))
+        val fresh = checkNotNull(settings.selectVoiceEnrollment(endpoint, enrollment))
+        settings.disableNarration()
+        assertNull(settings.resolveVoiceEnrollment(fresh))
+        assertTrue(settings.enableNarration(endpoint))
+        assertNull(settings.resolveVoiceEnrollment(fresh))
+    }
+
+    @Test
+    fun r454_endpointChangeAfterPickerResultStopsCapabilityRequestBeforeConnecting() {
+        val settings = ReaderServerSettings(InMemorySharedPreferences())
+        val endpoint = ReaderServerSettings.Endpoint(ReaderOrigin.parse("https://voice.example.test"), "token")
+        val replacement = ReaderServerSettings.Endpoint(ReaderOrigin.parse("https://new.example.test"), "token")
+        val caps = enrollmentCapabilities()
+        assertTrue(settings.saveTested(endpoint, caps, null))
+        assertTrue(settings.enableNarration(endpoint))
+        val pending = checkNotNull(settings.selectVoiceEnrollment(endpoint, enrollment))
+        val confirmed = checkNotNull(settings.resolveVoiceEnrollment(pending))
+        val cancel = ReaderRequestCancellation { !settings.isVoiceEnrollmentAllowed(pending) }
+
+        assertTrue(settings.saveTested(replacement, caps, endpoint))
+        assertTrue(settings.enableNarration(replacement))
+        assertNull(settings.resolveVoiceEnrollment(pending))
+        val api = ReaderApiV1(confirmed.origin, confirmed.token, connect = { error("Revoked selection contacted $it") })
+        assertThrows(InterruptedIOException::class.java) { api.discover(cancel) }
+    }
+
+    private val enrollment = ReaderVoiceEnrollment(4 * 1024 * 1024, 5, 30, 16_000, 48_000)
+
+    private fun enrollmentCapabilities() = ReaderCapabilities(
+        2_000, ReaderVoice("narrator", "live", "cpu", 24_000, true), null, voiceEnrollment = enrollment,
+    )
 
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
