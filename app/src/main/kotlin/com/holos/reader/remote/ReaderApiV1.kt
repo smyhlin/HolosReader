@@ -145,6 +145,7 @@ internal class ReaderApiException(
     val problem: ReaderApiProblem,
     val httpStatus: Int = 0,
     val retryAfterSeconds: Int? = null,
+    val errorCode: String? = null,
 ) : IOException(problem.name)
 
 /** R361: Local filesystem open/write/sync error during Save Audio download (distinct from network I/O). */
@@ -232,6 +233,7 @@ internal class ReaderApiV1(
         emotionPacing: ReaderEmotionProfile? = null,
         onPacedPause: (Int) -> Unit = {},
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        liveTransportPolicyProvider: (() -> LiveTransportPolicy)? = null,
         isMeteredNetwork: (() -> Boolean)? = null,
         networkCost: () -> NetworkCost = { defaultNetworkCost(context) },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
@@ -424,6 +426,7 @@ internal class ReaderApiV1(
             val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, countingOnPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
                 liveTransportPolicy = liveTransportPolicy,
+                liveTransportPolicyProvider = liveTransportPolicyProvider,
                 blockNetworkCost = blockNetworkCost,
                 liveNetworkCost = liveNetworkCost,
                 deviceHasOpusDecoder = deviceHasOpusDecoder,
@@ -665,6 +668,7 @@ internal class ReaderApiV1(
         adaptive: Boolean,
         flash: Boolean = false,
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        liveTransportPolicyProvider: (() -> LiveTransportPolicy)? = null,
         blockNetworkCost: NetworkCost = defaultNetworkCost(context),
         liveNetworkCost: () -> NetworkCost = { blockNetworkCost },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
@@ -781,7 +785,7 @@ internal class ReaderApiV1(
                     }
                     // Fail-before-audio (emittedFrames == 0L):
                     // R460: Honor server Retry-After for transient 503 synthesis_busy before audio starts.
-                    if (e.problem == ReaderApiProblem.BUSY) {
+                    if (e.problem == ReaderApiProblem.BUSY && (e.errorCode == null || e.errorCode == "synthesis_busy")) {
                         if (preStartBusyRetries < MAX_PRE_START_BUSY_RETRIES && maySendText()) {
                             preStartBusyRetries++
                             val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
@@ -821,22 +825,22 @@ internal class ReaderApiV1(
         while (true) {
             cancel.check()
             val pcmNetworkCost = liveNetworkCost()
-            if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+            val activePolicy = liveTransportPolicyProvider?.invoke() ?: liveTransportPolicy
+            if (activePolicy == LiveTransportPolicy.DATA_SAVER &&
                 pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
                 !allowMeteredPcmFallback
             ) {
                 throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             }
             val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
-                (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+                (activePolicy == LiveTransportPolicy.DATA_SAVER &&
                     pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
                     allowMeteredPcmFallback)
             val pcmTransport = EffectiveLiveTransport(
                 format = LiveAudioFormat.PCM_S16LE,
                 sampleRate = voice.sampleRate,
                 bitrateBps = null,
-                policy = liveTransportPolicy,
-                networkCost = pcmNetworkCost,
+                policy = activePolicy,
                 fellBackToPcm = pcmFellBack,
                 userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
             )
@@ -867,6 +871,7 @@ internal class ReaderApiV1(
                 cancel.check()
                 if (!reportedPcmTransport &&
                     e.problem == ReaderApiProblem.BUSY &&
+                    (e.errorCode == null || e.errorCode == "synthesis_busy") &&
                     pcmPreStartBusyRetries < MAX_PRE_START_BUSY_RETRIES &&
                     maySendText()
                 ) {
@@ -1533,7 +1538,7 @@ internal class ReaderApiV1(
                         } else {
                             ReaderApiProblem.BUSY
                         }
-                        throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter)
+                        throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter, errorCode = code)
                     }
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }

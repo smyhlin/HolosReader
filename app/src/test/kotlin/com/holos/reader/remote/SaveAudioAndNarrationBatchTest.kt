@@ -44,6 +44,32 @@ class SaveAudioAndNarrationBatchTest {
     }
 
     @Test
+    fun r461_timeoutActiveAfterCommitWithDoesNotPublishTimedOutAndFailedPublishLeavesUncommitted() {
+        val coordinator = RemoteSaveCoordinator()
+        val handle = requireNotNull(
+            coordinator.start("book-1", 1, "Chapter 2", "Connecting…", emotion = false),
+        )
+        // If publishReady throws, committed stays false so cancel/timeout still works.
+        var threw = false
+        try {
+            handle.commitWith({ true }) { throw IllegalStateException("rename failed") }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertFalse(handle.committed.get())
+
+        // Once commitWith succeeds, timeoutActive must return null and never publish TIMED_OUT.
+        assertTrue(handle.commitWith({ true }) {})
+        assertTrue(handle.committed.get())
+        assertNull(coordinator.timeoutActive(handle.operationId, "Timed out"))
+        val finished = requireNotNull(
+            coordinator.finish(handle.operationId, RemoteSaveTerminal.SUCCEEDED, "Saved"),
+        )
+        assertEquals(RemoteSaveTerminal.SUCCEEDED, finished.status.terminal)
+    }
+
+    @Test
     fun multilingualParagraphRespectsContextualStressUtf8ByteLimit() {
         val jpChunk = "京都の古い街並みを歩く"
         val longText = "У місті стояв замок: " + List(150) { jpChunk }.joinToString(" ") + "."

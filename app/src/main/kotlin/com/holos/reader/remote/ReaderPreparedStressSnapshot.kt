@@ -136,8 +136,17 @@ internal class PreparedStressSnapshot private constructor(
             val preparation = stressifier.withoutContextualResolver()
             val final = source.flatMapIndexed { index, part ->
                 var trace = "" to emptyList<StressTraceSpan>()
-                val text = readerNarrationSegments(part.raw, maxPoints, MAX_STRESS_SEGMENT_UTF8_BYTES) { normalized ->
+                // R456: Probe stress spans first; enforce the 4096-byte contextual-stress segment cap
+                // only when eligible stress slots exist so valid non-stress CJK paragraphs are never rejected.
+                val rawSegments = readerNarrationSegments(part.raw, maxPoints) { normalized ->
                     preparation.stressifyWithProvenance(normalized).also { trace = it }.first
+                }
+                val text = if (trace.second.isNotEmpty() && rawSegments.any { it.encodeToByteArray().size > MAX_STRESS_SEGMENT_UTF8_BYTES }) {
+                    readerNarrationSegments(part.raw, maxPoints, MAX_STRESS_SEGMENT_UTF8_BYTES) { normalized ->
+                        preparation.stressifyWithProvenance(normalized).also { trace = it }.first
+                    }
+                } else {
+                    rawSegments
                 }
                 alignPrepared(index, part.role, trace.first, trace.second, text)
             }

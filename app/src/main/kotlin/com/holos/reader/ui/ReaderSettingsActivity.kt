@@ -2168,6 +2168,13 @@ class ReaderSettingsActivity : Activity() {
                         tr("Недоступно", "Unavailable"),
                     )
                 }
+            } else if (remoteSettings.emotionFor(remote)?.let { !it.paragraphPacing } == true) {
+                addonRows += remoteOptionStatus(
+                    controlsTitle,
+                    tr("Параметри дикції недоступні під час активного режиму «Динамічні емоції» (поблочна підготовка). Вимкніть емоції, щоб керувати дикцією.",
+                        "Narration controls are incompatible with prepared-block Dynamic Emotions. Turn off Dynamic Emotions to use narration controls."),
+                    tr("Несумісно", "Incompatible"),
+                )
             } else {
                 addonRows += remoteOptionStatus(
                     controlsTitle,

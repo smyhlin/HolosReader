@@ -63,6 +63,14 @@ internal class RemoteSaveHandle(
         true
     }
 
+    /** Atomically executes the final visibility publish under [commitLock] and marks committed only if it succeeds (#461). */
+    fun commitWith(maySendText: () -> Boolean, publishReady: () -> Unit): Boolean = synchronized(commitLock) {
+        if (cancelled.get() || timedOut.get() || terminated.get() || !maySendText()) return false
+        publishReady()
+        committed.set(true)
+        true
+    }
+
     fun requestCancel(byUser: Boolean): Boolean = synchronized(commitLock) {
         if (terminated.get() || committed.get()) return false
         if (!cancelled.compareAndSet(false, true)) return false
@@ -215,7 +223,7 @@ internal class RemoteSaveCoordinator {
         synchronized(lock) {
             val current = activeHandle ?: return null
             if (expectedOperationId != null && current.operationId != expectedOperationId) return null
-            current.requestTimeout()
+            if (!current.requestTimeout()) return null
             if (!current.terminated.compareAndSet(false, true)) return null
             activeHandle = null
             terminalStatus = RemoteSaveStatus(

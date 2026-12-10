@@ -397,7 +397,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 return@Thread
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
-            val remoteFile = if (remote != null && remoteCacheBook != null) {
+            val remoteFile = if (remote != null && remoteCacheBook != null && !narrationControlsBlocked) {
                 resolveRemoteOfflineChapterFile(
                     offlineDir = offlineDir(appContext),
                     bookId = remoteCacheBook.first,
@@ -945,6 +945,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 onPacedPause = setPauseMs,
                                 liveTransportPolicy = settings.liveTransportPolicy(),
+                                liveTransportPolicyProvider = { settings.liveTransportPolicy() },
                                 allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
                                 onEffectiveTransport = { transport ->
                                     if (isCurrent(gen, sessionCancel)) {
@@ -2079,6 +2080,7 @@ internal fun resolveRemoteOfflineChapterFile(
 ): File? = runCatching {
     val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
     if (emotion != null && !emotion.paragraphPacing) {
+        if (narrationControl?.isActive == true) return@runCatching null
         ReaderEmotionCache(
             offlineDir,
             bookId,

@@ -186,7 +186,14 @@ internal class ReaderEmotionClient(
             val sha = MessageDigest.getInstance("SHA-256")
             FileOutputStream(file).use { output ->
                 var total = 0L
-                readChecked(input, artifact.bytes, cancel, mayContinue, 10L * 60L * 1_000_000_000L) { bytes, count ->
+                readChecked(
+                    input,
+                    artifact.bytes,
+                    cancel,
+                    mayContinue,
+                    duration = 60L * 60L * 1_000_000_000L,
+                    stallTimeoutNs = 90L * 1_000_000_000L,
+                ) { bytes, count ->
                     total += count
                     sha.update(bytes, 0, count)
                     output.write(bytes, 0, count)
@@ -246,19 +253,26 @@ private fun checkActive(cancel: ReaderRequestCancellation, mayContinue: () -> Bo
 
 private fun readChecked(
     input: InputStream, limit: Int, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean,
-    duration: Long, each: (ByteArray, Int) -> Unit,
+    duration: Long, stallTimeoutNs: Long = duration, each: (ByteArray, Int) -> Unit,
 ) {
     val bytes = ByteArray(8192)
     var read = 0L
     val started = System.nanoTime()
+    var lastProgress = started
     while (true) {
         checkActive(cancel, mayContinue)
-        emotionRequire(System.nanoTime() - started <= duration)
+        val now = System.nanoTime()
+        if (now - started > duration || now - lastProgress > stallTimeoutNs) {
+            throw ReaderApiException(ReaderApiProblem.NETWORK)
+        }
         val count = input.read(bytes)
         checkActive(cancel, mayContinue)
         if (count < 0) break
         read += count
         emotionRequire(read <= limit)
-        if (count > 0) each(bytes, count)
+        if (count > 0) {
+            lastProgress = System.nanoTime()
+            each(bytes, count)
+        }
     }
 }

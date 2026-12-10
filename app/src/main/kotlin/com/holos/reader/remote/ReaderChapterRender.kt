@@ -309,7 +309,10 @@ internal class ReaderChapterCache(
                 adaptiveFingerprint?.let { add("adaptive-v1"); add(it) }
                 flashSr?.let { add("flashsr-v1"); add(it.encode()) }
                 emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
-                narrationControl?.takeIf { it.isActive }?.let { add("narration-controls-v1"); add(it.cacheKey()) }
+                narrationControl?.takeIf { it.isActive }?.let {
+                    add(if ((it.breakMs ?: 0) > 0) "narration-controls-v2" else "narration-controls-v1")
+                    add(it.cacheKey())
+                }
             }
             add(origin.address)
             add(speed.toString())
@@ -348,7 +351,7 @@ internal class ReaderChapterCache(
         job: ReaderChapterJob,
         stagedRawTimingSidecar: File? = null,
         onValidated: () -> Unit = {},
-        onCommit: (() -> Boolean)? = null,
+        onCommit: (((() -> Unit) -> Boolean))? = null,
         checkActive: () -> Unit,
     ): File {
         require(job.chapterIndex == chapterIndex && job.blockIds == ids && job.speed == speed &&
@@ -409,8 +412,13 @@ internal class ReaderChapterCache(
                     }
                 }
                 checkActive()
-                if (onCommit != null && !onCommit()) throw InterruptedIOException()
-                check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
+                if (onCommit != null) {
+                    if (!onCommit { check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady)) }) {
+                        throw InterruptedIOException()
+                    }
+                } else {
+                    check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
+                }
                 published = true
             } finally {
                 if (!published) {
@@ -453,7 +461,7 @@ internal class ReaderChapterRender(
         cache: ReaderChapterCache,
         cancel: ReaderRequestCancellation,
         maySendText: () -> Boolean,
-        onCommit: (() -> Boolean)? = null,
+        onCommit: (((() -> Unit) -> Boolean))? = null,
         progress: (Phase, Int, Int) -> Unit,
     ): File {
         var stage = ReaderSaveStage.DISCOVER

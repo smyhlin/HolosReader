@@ -93,7 +93,7 @@ internal class ReaderEmotionCache(
     fun publish(
         stagedWav: File,
         receiptHash: String,
-        onCommit: (() -> Boolean)? = null,
+        onCommit: (((() -> Unit) -> Boolean))? = null,
         checkActive: () -> Unit,
     ): File {
         require(receiptHash.matches(Regex("[0-9a-f]{64}")) && isValid(stagedWav))
@@ -111,11 +111,17 @@ internal class ReaderEmotionCache(
                 for ((idx, pair) in sourceFiles.zip(targets).withIndex()) {
                     val (src, dst) = pair
                     checkActive()
-                    if (idx == targets.lastIndex && onCommit != null && !onCommit()) {
-                        throw InterruptedIOException()
+                    if (idx == targets.lastIndex && onCommit != null) {
+                        if (!onCommit {
+                            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                            moved += dst
+                        }) {
+                            throw InterruptedIOException()
+                        }
+                    } else {
+                        Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        moved += dst
                     }
-                    Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                    moved += dst
                 }
             } catch (failure: Exception) {
                 for (dest in moved.asReversed()) dest.delete()
@@ -159,7 +165,7 @@ internal class ReaderEmotionSave(
         cache: ReaderEmotionCache,
         cancel: ReaderRequestCancellation,
         mayContinue: () -> Boolean,
-        onCommit: (() -> Boolean)? = null,
+        onCommit: (((() -> Unit) -> Boolean))? = null,
         progress: (ReaderChapterRender.Phase, Int, Int) -> Unit,
     ): File {
         var stage = ReaderSaveStage.DISCOVER
@@ -310,7 +316,7 @@ internal class ReaderEmotionSave(
                 scratchLease?.close()
             }
             val interrupted = Thread.interrupted()
-            try { submitted?.let { runCatching { client.release(it, ReaderRequestCancellation()) } } }
+            try { submitted?.let { releasePreparedJob(client, it) } }
             finally { if (interrupted) Thread.currentThread().interrupt() }
         }
     }
@@ -325,6 +331,20 @@ internal class ReaderEmotionSave(
             Thread.sleep(1000)
             checkActive()
             action()
+        }
+    }
+
+    /** R440: Bounded cancel -> terminal poll -> final release retry loop so prepared jobs don't leak server slots. */
+    private fun releasePreparedJob(client: ReaderEmotionClient, job: ReaderEmotionJob) {
+        for (attempt in 0 until 3) {
+            val released = runCatching {
+                client.release(job, ReaderRequestCancellation())
+                true
+            }.getOrDefault(false)
+            if (released) return
+            if (attempt < 2) {
+                runCatching { Thread.sleep(500L * (attempt + 1)) }
+            }
         }
     }
 }

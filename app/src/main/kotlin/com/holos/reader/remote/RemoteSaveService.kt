@@ -203,7 +203,7 @@ class RemoteSaveService : Service() {
                         networkCost = { api.networkCost() },
                     ) { stressifier }.render(
                         cache, handle.cancellation, ::stillAllowed,
-                        onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                        onCommit = { publishReady -> handle.commitWith(::stillAllowed, publishReady) },
                         progress = progress,
                     )
                 } catch (failure: ReaderSaveException) {
@@ -233,7 +233,7 @@ class RemoteSaveService : Service() {
                     stressifier.stressify(it)
                 }.render(
                     cache, handle.cancellation, ::stillAllowed,
-                    onCommit = { handle.tryMarkCommitted(::stillAllowed) },
+                    onCommit = { publishReady -> handle.commitWith(::stillAllowed, publishReady) },
                     progress = progress,
                 )
             }
@@ -312,13 +312,14 @@ class RemoteSaveService : Service() {
         workerThread = null
         if (run != null) {
             if (pendingRun === run) pendingRun = null
-            if (!run.handle.terminated.get()) {
-                run.handle.requestCancel(byUser = false)
-                coordinator.finish(
-                    run.handle.operationId,
-                    RemoteSaveTerminal.CANCELLED,
-                    text("Збереження скасовано", "Save cancelled"),
-                )
+            if (!run.handle.terminated.get() && !run.handle.committed.get()) {
+                if (run.handle.requestCancel(byUser = false)) {
+                    coordinator.finish(
+                        run.handle.operationId,
+                        RemoteSaveTerminal.CANCELLED,
+                        text("Збереження скасовано", "Save cancelled"),
+                    )
+                }
             }
         }
         thread?.interrupt()
@@ -584,6 +585,11 @@ class RemoteSaveService : Service() {
                         tr("Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.", "The server does not support the selected narration controls. Check the server or reset them in Settings.")
                     ReaderApiProblem.NARRATION_CONTROLS_INVALID ->
                         tr("Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.", "Narration controls are outside the server limits. Review narration settings.")
+                    ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ->
+                        tr(
+                            "Завантаження заблоковано режимом економії трафіку в мобільній мережі. Підключіться до Wi-Fi або змініть політику трафіку.",
+                            "Blocked by Data Saver on a metered network. Connect to Wi-Fi or adjust your Data Saver policy.",
+                        )
                     else -> when {
                         failure.api?.httpStatus == 413 ->
                             tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
