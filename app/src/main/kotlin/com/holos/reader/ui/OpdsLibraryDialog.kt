@@ -1681,6 +1681,31 @@ internal class OpdsLibraryDialog(
                     return@fold
                 }
                 val authError = error as? OpdsHttpException
+                val staleEdition = isOpdsStaleEditionAcquisitionError(client.origin, error)
+                val freshStart = if (staleEdition) {
+                    resolveExpiredOpdsStartUrl(client.origin, originatingPage.feed.start, activeCatalog?.url)
+                } else null
+                if (staleEdition && freshStart != null) {
+                    // R458: Server rejected a hash-pinned acquisition URL with HTTP 410 because the
+                    // EPUB edition changed. Offer refreshing the verified same-origin catalog instead
+                    // of retrying the expired hash-pinned URL.
+                    dialogBuilder(tr("Видання книги змінилося", "Book edition changed"))
+                        .setMessage(
+                            tr(
+                                "Файл цієї книги на сервері оновився після відкриття каталогу. Оновити каталог, щоб побачити нове видання?",
+                                "This book's file changed on the server after you opened the catalog. Refresh the catalog to see the current edition?",
+                            ),
+                        )
+                        .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
+                            history.clear()
+                            loadFeedIntoBrowser(client, freshStart, pushToHistory = false) {
+                                renderCatalogManagerScreen()
+                            }
+                        }
+                        .setNegativeButton(tr("Закрити", "Close"), null)
+                        .showSubDialog()
+                    return@fold
+                }
                 val canSignIn = authError?.let { err ->
                     (err.status == 401 || err.status == 403) &&
                         err.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
@@ -2087,3 +2112,10 @@ internal class OpdsLibraryDialog(
         else -> tr("Перевірте з’єднання, доступний простір і посилання на каталог або EPUB, а потім повторіть.", "Check your connection, free storage, and the catalog or EPUB link, then retry.")
     }
 }
+internal fun isOpdsStaleEditionAcquisitionError(clientOrigin: java.net.URI, error: Throwable): Boolean {
+    val httpErr = error as? com.holos.reader.opds.OpdsHttpException ?: return false
+    if (httpErr.status != 410) return false
+    val respUrl = httpErr.responseUrl ?: return true
+    return com.holos.reader.opds.isSameOrigin(clientOrigin, respUrl)
+}
+

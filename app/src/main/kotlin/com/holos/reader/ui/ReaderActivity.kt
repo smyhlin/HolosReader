@@ -613,6 +613,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         buildUi()
+        savedInstanceState?.getString(STATE_PENDING_PRIVATE_VOICE_PICKER)?.let {
+            if (::audioSheet.isInitialized) audioSheet.restorePendingPrivateVoicePickerState(it)
+        }
         applyTheme()
         val chapterCount = loaded.chapterCount.coerceAtLeast(1)
         chapterStartPages = IntArray(chapterCount + 1) { it }
@@ -805,6 +808,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             outState.putIntArray(STATE_NAV_BACK_BLOCKS, backSnap.map { it.second }.toIntArray())
         }
         outState.putBoolean(STATE_SHOW_RETURN_CHIP, showReturnNavChip)
+        if (::audioSheet.isInitialized) {
+            audioSheet.savePendingPrivateVoicePickerState()?.let {
+                outState.putString(STATE_PENDING_PRIVATE_VOICE_PICKER, it)
+            }
+        }
     }
 
     internal fun jumpToChapterForTesting(index: Int) {
@@ -6578,6 +6586,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val STATE_NAV_BACK_CHAPTERS = "state_nav_back_chapters"
         private const val STATE_NAV_BACK_BLOCKS = "state_nav_back_blocks"
         private const val STATE_SHOW_RETURN_CHIP = "state_show_return_chip"
+        private const val STATE_PENDING_PRIVATE_VOICE_PICKER = "state_pending_private_voice_picker"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002

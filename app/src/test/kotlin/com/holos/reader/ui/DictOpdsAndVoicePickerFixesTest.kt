@@ -1,0 +1,100 @@
+package com.holos.reader.ui
+
+import com.holos.reader.dictionary.DictionaryLookupRequest
+import com.holos.reader.dictionary.DictionaryLookupStatus
+import com.holos.reader.dictionary.HdictPack
+import com.holos.reader.dictionary.LocalDictionaryEngine
+import com.holos.reader.opds.OpdsHttpException
+import com.holos.reader.remote.ReaderVoiceEnrollment
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.URI
+
+class DictOpdsAndVoicePickerFixesTest {
+
+    // ── #464: Offline UK -> UK dictionary fallback when imported UK pack misses a word ───────
+
+    @Test
+    fun r464_fallsBackToBundledUkEnPackWhenImportedUkUkPackMissesWord() {
+        val bundledUkEn = """
+            #name: Starter UK-EN
+            #source_lang: uk
+            #target_lang: en
+            #version: 1.0
+            #license: CC0
+            ---
+            книжка|кни́жка|noun||book; small book|
+        """.trimIndent()
+        val importedUkUk = """
+            #name: User UK-UK
+            #source_lang: uk
+            #target_lang: uk
+            #version: 1.0
+            #license: CC0
+            ---
+            ліс|ліс|noun|Великий простір, зарослий деревами.||
+        """.trimIndent()
+
+        val ukEnPack = HdictPack.parse(ByteArrayInputStream(bundledUkEn.toByteArray()), fallbackId = "bundled-uk-en")
+        val ukUkPack = HdictPack.parse(ByteArrayInputStream(importedUkUk.toByteArray()), fallbackId = "user-uk-uk")
+        val engine = LocalDictionaryEngine(listOf(ukUkPack, ukEnPack))
+
+        // 1. Exact UK -> UK hit still comes from imported UK -> UK pack.
+        val exactHit = engine.lookup(DictionaryLookupRequest("ліс", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, exactHit.status)
+        assertEquals("user-uk-uk", exactHit.entries.single().packId)
+        assertEquals("uk", exactHit.entries.single().targetLang)
+
+        // 2. Miss in imported UK -> UK pack falls back to bundled UK -> EN pack, preserving targetLang="en".
+        val fallbackHit = engine.lookup(DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, fallbackHit.status)
+        assertEquals("bundled-uk-en", fallbackHit.entries.single().packId)
+        assertEquals("en", fallbackHit.entries.single().targetLang)
+        assertEquals("book; small book", fallbackHit.entries.single().translation)
+
+        // 3. Direct UK -> EN lookup remains unchanged.
+        val directUkEn = engine.lookup(DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, directUkEn.status)
+        assertEquals("bundled-uk-en", directUkEn.entries.single().packId)
+    }
+
+    // ── #458: Detect same-origin HTTP 410 stale edition on OPDS EPUB acquisition ──────────────
+
+    @Test
+    fun r458_identifiesSameOriginStaleEditionAcquisition410() {
+        val origin = URI("https://books.example.org/opds")
+        val sameOrigin410 = OpdsHttpException(410, responseUrl = URI("https://books.example.org/opds/dl/abc"))
+        val crossOrigin410 = OpdsHttpException(410, responseUrl = URI("https://other.example.org/opds/dl/abc"))
+        val sameOrigin503 = OpdsHttpException(503, responseUrl = URI("https://books.example.org/opds/dl/abc"))
+
+        assertTrue(isOpdsStaleEditionAcquisitionError(origin, sameOrigin410))
+        assertTrue(isOpdsStaleEditionAcquisitionError(origin, OpdsHttpException(410, responseUrl = null)))
+        assertFalse(isOpdsStaleEditionAcquisitionError(origin, crossOrigin410))
+        assertFalse(isOpdsStaleEditionAcquisitionError(origin, sameOrigin503))
+        assertFalse(isOpdsStaleEditionAcquisitionError(origin, IOException("timeout")))
+    }
+
+    // ── #454: Secret-free saved state for private voice WAV picker across recreation ─────────
+
+    @Test
+    fun r454_roundTripsPendingPrivateVoicePickerStateWithoutSecrets() {
+        val cap = ReaderVoiceEnrollment(
+            maxBytes = 4 * 1024 * 1024,
+            minSeconds = 5,
+            maxSeconds = 30,
+            minSampleRate = 16_000,
+            maxSampleRate = 48_000,
+        )
+        val state = PendingPrivateVoicePickerState("https://reader.example.org", cap)
+        val encoded = state.encode()
+        assertEquals(state, PendingPrivateVoicePickerState.decode(encoded))
+        assertNull(PendingPrivateVoicePickerState.decode(null))
+        assertNull(PendingPrivateVoicePickerState.decode(""))
+        assertNull(PendingPrivateVoicePickerState.decode("https://reader.example.org\ninvalid"))
+    }
+}
