@@ -390,7 +390,7 @@ class LibraryActivity : Activity() {
     }
 
     override fun onStop() {
-        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(this, syncNetworkCallback)
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
         syncNetworkCallback = null
         ModelDownloadService.removeObserver(modelDownloadObserver)
         ModelDownloadService.removeQueueObserver(queueObserver)
@@ -2348,9 +2348,23 @@ class LibraryActivity : Activity() {
                         "Готово (${report.mode}): книг +${report.booksCreated}/${report.booksMerged}, нотаток +${report.annotationsAdded}, оновлено ${report.annotationsUpdatedFromBackup}, збережено новіші локальні ${report.annotationsKeptLocalNewer}, конфлікти ${report.annotationsConflictPreserved}",
                         "Done (${report.mode}): books +${report.booksCreated}/${report.booksMerged} merged, annotations +${report.annotationsAdded}, updated ${report.annotationsUpdatedFromBackup}, kept newer local ${report.annotationsKeptLocalNewer}, conflicts preserved ${report.annotationsConflictPreserved}",
                     )
+                    val annotationDetails = buildString {
+                        if (report.unlinkedAnnotationsRestored > 0) append(
+                            tr(
+                                "\n\nВідновлено без прив’язки до синхронізації: ${report.unlinkedAnnotationsRestored}. Якщо після синхронізації з’являться дублікати, порівняйте їх у «Виділеннях та нотатках». Лише за потреби видаліть зайву копію з позначкою «Без прив’язки».",
+                                "\n\nRestored without a sync link: ${report.unlinkedAnnotationsRestored}. If sync shows duplicates, compare them in Highlights & notes. Remove the copy marked “Unlinked” only if you no longer need it.",
+                            ),
+                        )
+                        if (report.annotationsSkippedSyncDeleted > 0) append(
+                            tr(
+                                "\n\nНе відновлено нотаток, уже видалених синхронізацією: ${report.annotationsSkippedSyncDeleted}.",
+                                "\n\nNot restored because sync already deleted them: ${report.annotationsSkippedSyncDeleted}.",
+                            ),
+                        )
+                    }
                     UiTheme.dialogBuilder(this, prefs.theme)
                         .setTitle(tr("Результат відновлення", "Restore Summary"))
-                        .setMessage(summary)
+                        .setMessage(summary + annotationDetails)
                         .setPositiveButton("OK", null)
                         .showThemed()
                 }

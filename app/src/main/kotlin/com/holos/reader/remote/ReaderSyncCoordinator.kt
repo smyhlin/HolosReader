@@ -30,6 +30,7 @@ interface SyncTransport {
     fun pushEvents(bodyJson: String): SyncPushResponse
     fun pullEvents(sinceSeq: Long, limit: Int = 100): SyncPullResponse
     fun syncStatus(): SyncStatusResponse? = null
+    fun verifiedOwnerMatches(): Boolean = true
 }
 
 interface SyncBookStore {
@@ -65,7 +66,92 @@ interface SyncBookStore {
     fun listDeferredEventsForBook(logScope: String, bookSha256: String?, editionGroupId: String): List<SyncRemoteEvent> = emptyList()
     fun removeDeferredEvent(logScope: String, serverSeq: Long, eventId: String) = Unit
     fun listDeferredEventsForScope(logScope: String): List<SyncRemoteEvent> = emptyList()
-    fun resetScopeRevisionsOnRollback(logScope: String) = Unit
+    fun <T> inTransaction(block: () -> T): T = block()
+    fun savePullCheckpoint(logScope: String, seq: Long, eventId: String) {
+        setLastServerSeq(logScope, seq)
+        setLastServerEventId(logScope, eventId)
+    }
+    fun getPushAnchor(logScope: String): Pair<Long, String>? = null
+    fun savePushAnchor(logScope: String, seq: Long, eventId: String) = Unit
+    fun isLegacyCheckpoint(logScope: String): Boolean = false
+    fun isRecoveryPaused(logScope: String): Boolean = false
+    fun setRecoveryPaused(logScope: String, paused: Boolean) = Unit
+    fun rebuildThrough(logScope: String): Long? = null
+    fun startLogRebuild(logScope: String, archivePending: Boolean, divergent: Boolean = false): Boolean = false
+    fun finishLogRebuild(logScope: String) = Unit
+    fun listParkedOutbox(logScope: String): List<SyncOutboxEvent> = emptyList()
+    fun parkOutbox(eventId: String) = Unit
+    fun hasParkedOutboxFor(type: SyncEntityType, syncId: String, logScope: String): Boolean = false
+
+    fun outboxForEntity(event: SyncOutboxEvent): List<SyncOutboxEvent> =
+        listOutbox(256, event.destinationScope).filter { it.entityType == event.entityType && it.syncId == event.syncId }
+    fun rebaseUnsubmittedOutbox(event: SyncOutboxEvent, revision: Long) {
+        removeOutbox(event.eventId)
+        enqueueOutbox(event.copy(baseRevision = revision))
+    }
+    fun blockingConflictId(type: SyncEntityType, syncId: String, scope: String): Long? =
+        listUnresolvedConflicts().firstOrNull {
+            it.blocksPush && it.destinationScope == scope && it.entityType == type && it.syncId == syncId
+        }?.id
+    fun updateConflictLocalIntent(conflictId: Long, localJson: String) {
+        val conflict = listUnresolvedConflicts().firstOrNull { it.id == conflictId } ?: return
+        markConflictResolved(conflictId)
+        recordConflict(conflict.copy(id = 0L, localJson = localJson))
+    }
+
+    fun ensureScopedEntityId(type: SyncEntityType, localId: Long, scope: String): String? =
+        when (type) {
+            SyncEntityType.ANNOTATION -> ensureAnnotationSyncId(localId).first
+            SyncEntityType.BOOKMARK -> ensureBookmarkSyncId(localId).first
+            SyncEntityType.POSITION -> error("Positions have no local sync binding")
+        }
+
+    fun getEntityRevision(type: SyncEntityType, bookId: String, syncId: String, scope: String): Long =
+        when (type) {
+            SyncEntityType.POSITION -> getPositionRevisionForSyncId(bookId, syncId, scope)
+            SyncEntityType.ANNOTATION -> maxOf(getAnnotationRevision(syncId), getDeletedEntityRevision(type, syncId))
+            SyncEntityType.BOOKMARK -> maxOf(getBookmarkRevision(syncId), getDeletedEntityRevision(type, syncId))
+        }
+
+    fun recordEntityRevision(
+        type: SyncEntityType,
+        bookId: String?,
+        syncId: String,
+        scope: String,
+        revision: Long,
+        op: SyncOp,
+    ) {
+        if (revision <= getEntityRevision(type, bookId.orEmpty(), syncId, scope)) return
+        if (op == SyncOp.DELETE) {
+            recordDeletedEntityRevision(type, syncId, revision)
+        } else when (type) {
+            SyncEntityType.POSITION -> bookId?.let { updatePositionRevisionForSyncId(it, syncId, revision, null, scope) }
+            SyncEntityType.ANNOTATION -> updateAnnotationRevision(syncId, revision)
+            SyncEntityType.BOOKMARK -> updateBookmarkRevision(syncId, revision)
+        }
+    }
+
+    fun deleteScopedEntity(type: SyncEntityType, syncId: String, scope: String) {
+        when (type) {
+            SyncEntityType.ANNOTATION -> deleteSyncedAnnotation(syncId)
+            SyncEntityType.BOOKMARK -> deleteSyncedBookmark(syncId)
+            SyncEntityType.POSITION -> Unit
+        }
+    }
+
+    fun upsertScopedBookmark(
+        scope: String, syncId: String, bookId: String, chapterIndex: Int, blockIndex: Int, excerpt: String,
+        locatorJson: String?, revision: Long, createdAtMs: Long,
+    ) = upsertSyncedBookmark(syncId, bookId, chapterIndex, blockIndex, excerpt, locatorJson, revision, createdAtMs)
+
+    fun upsertScopedAnnotation(
+        scope: String, syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String,
+        quote: String, spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?,
+        revision: Long, updatedAtMs: Long,
+    ) = upsertSyncedAnnotation(
+        syncId, bookId, kind, colorHex, noteText, quote, spineIndex, blockIndex, startOffset, endOffset,
+        locatorJson, revision, updatedAtMs,
+    )
 
     fun recordConflict(conflict: SyncConflictRecord): Long
     fun listUnresolvedConflicts(): List<SyncConflictRecord>
@@ -144,6 +230,7 @@ interface SyncBookStore {
 
 internal class ReaderApiSyncTransport(
     private val api: ReaderApiV1,
+    private val expectedOwner: String,
     private val maySync: () -> Boolean,
 ) : SyncTransport {
     override fun pushEvents(bodyJson: String): SyncPushResponse =
@@ -152,8 +239,7 @@ internal class ReaderApiSyncTransport(
     override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse =
         api.pullSyncEvents(sinceSeq, limit, maySync = maySync)
 
-    override fun syncStatus(): SyncStatusResponse? =
-        runCatching { api.syncStatus(maySync = maySync) }.getOrNull()
+    override fun verifiedOwnerMatches(): Boolean = api.syncStatus(maySync = maySync).ownerId == expectedOwner
 }
 
 class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
@@ -229,8 +315,97 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
         SyncLocalStore.removeDeferredEvent(bookDb.writableDatabase, logScope, serverSeq, eventId)
     override fun listDeferredEventsForScope(logScope: String): List<SyncRemoteEvent> =
         SyncLocalStore.listDeferredEventsForScope(bookDb.readableDatabase, logScope)
-    override fun resetScopeRevisionsOnRollback(logScope: String) =
-        SyncLocalStore.resetScopeRevisionsOnRollback(bookDb.writableDatabase, logScope)
+    override fun <T> inTransaction(block: () -> T): T = SyncLocalStore.inTransaction(bookDb.writableDatabase, block)
+    override fun savePullCheckpoint(logScope: String, seq: Long, eventId: String) =
+        SyncLocalStore.savePullCheckpoint(bookDb.writableDatabase, logScope, seq, eventId)
+    override fun getPushAnchor(logScope: String): Pair<Long, String>? =
+        SyncLocalStore.getPushAnchor(bookDb.readableDatabase, logScope)
+    override fun savePushAnchor(logScope: String, seq: Long, eventId: String) =
+        SyncLocalStore.savePushAnchor(bookDb.writableDatabase, logScope, seq, eventId)
+    override fun isLegacyCheckpoint(logScope: String): Boolean =
+        SyncLocalStore.hasUnverifiedBaseline(bookDb.readableDatabase, logScope)
+    override fun isRecoveryPaused(logScope: String): Boolean =
+        SyncLocalStore.getState(bookDb.readableDatabase, "log_recovery:$logScope") == "1"
+    override fun setRecoveryPaused(logScope: String, paused: Boolean) {
+        if (paused != isRecoveryPaused(logScope)) {
+            SyncLocalStore.setState(bookDb.writableDatabase, "log_recovery:$logScope", if (paused) "1" else "0")
+        }
+    }
+
+    override fun rebuildThrough(logScope: String): Long? =
+        SyncLocalStore.rebuildThrough(bookDb.readableDatabase, logScope)
+    override fun startLogRebuild(logScope: String, archivePending: Boolean, divergent: Boolean): Boolean =
+        SyncLocalStore.startLogRebuild(bookDb.writableDatabase, logScope, archivePending, divergent)
+    override fun finishLogRebuild(logScope: String) =
+        SyncLocalStore.finishLogRebuild(bookDb.writableDatabase, logScope)
+    override fun listParkedOutbox(logScope: String): List<SyncOutboxEvent> =
+        SyncLocalStore.listParkedOutbox(bookDb.readableDatabase, logScope)
+    override fun parkOutbox(eventId: String) =
+        SyncLocalStore.parkOutbox(bookDb.writableDatabase, eventId)
+    override fun hasParkedOutboxFor(type: SyncEntityType, syncId: String, logScope: String): Boolean =
+        SyncLocalStore.hasParkedOutboxFor(bookDb.readableDatabase, type, syncId, logScope)
+
+    override fun outboxForEntity(event: SyncOutboxEvent): List<SyncOutboxEvent> =
+        SyncLocalStore.outboxForEntity(bookDb.readableDatabase, event)
+    override fun rebaseUnsubmittedOutbox(event: SyncOutboxEvent, revision: Long) =
+        SyncLocalStore.rebaseUnsubmittedOutbox(bookDb.writableDatabase, event.eventId, revision)
+    override fun blockingConflictId(type: SyncEntityType, syncId: String, scope: String): Long? =
+        SyncLocalStore.blockingConflictId(bookDb.readableDatabase, type, syncId, scope)
+    override fun updateConflictLocalIntent(conflictId: Long, localJson: String) =
+        SyncLocalStore.updateConflictLocalIntent(bookDb.writableDatabase, conflictId, localJson)
+
+    override fun ensureScopedEntityId(type: SyncEntityType, localId: Long, scope: String): String? =
+        SyncLocalStore.ensureScopedEntityId(bookDb.writableDatabase, type, localId, scope)
+    override fun getEntityRevision(type: SyncEntityType, bookId: String, syncId: String, scope: String): Long =
+        if (type == SyncEntityType.POSITION) getPositionRevisionForSyncId(bookId, syncId, scope)
+        else SyncLocalStore.getScopedEntityRevision(bookDb.readableDatabase, type, syncId, scope)
+
+    override fun recordEntityRevision(
+        type: SyncEntityType,
+        bookId: String?,
+        syncId: String,
+        scope: String,
+        revision: Long,
+        op: SyncOp,
+    ) {
+        val db = bookDb.writableDatabase
+        if (type == SyncEntityType.POSITION) {
+            SyncLocalStore.recordScopedPositionRevision(db, syncId, revision, scope)
+        } else {
+            if (revision < SyncLocalStore.getScopedEntityRevision(db, type, syncId, scope)) return
+            SyncLocalStore.recordScopedEntityRevision(db, type, syncId, scope, revision, op == SyncOp.DELETE)
+            if (op == SyncOp.UPSERT) SyncLocalStore.acknowledgeScopedRow(db, type, syncId, scope, revision)
+        }
+    }
+
+    override fun deleteScopedEntity(type: SyncEntityType, syncId: String, scope: String) {
+        val db = bookDb.writableDatabase
+        when (type) {
+            SyncEntityType.ANNOTATION -> SyncLocalStore.deleteAnnotationBySyncId(db, syncId, scope)
+            SyncEntityType.BOOKMARK -> SyncLocalStore.deleteBookmarkBySyncId(db, syncId, scope)
+            SyncEntityType.POSITION -> Unit
+        }
+    }
+
+    override fun upsertScopedBookmark(
+        scope: String, syncId: String, bookId: String, chapterIndex: Int, blockIndex: Int, excerpt: String,
+        locatorJson: String?, revision: Long, createdAtMs: Long,
+    ) {
+        SyncLocalStore.upsertBookmarkBySyncId(
+            bookDb.writableDatabase, syncId, bookId, chapterIndex, blockIndex, excerpt, locatorJson, revision, createdAtMs, scope,
+        )
+    }
+
+    override fun upsertScopedAnnotation(
+        scope: String, syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String,
+        quote: String, spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?,
+        revision: Long, updatedAtMs: Long,
+    ) {
+        SyncLocalStore.upsertAnnotationBySyncId(
+            bookDb.writableDatabase, syncId, bookId, kind, colorHex, noteText, quote, spineIndex, blockIndex, startOffset,
+            endOffset, locatorJson, revision, updatedAtMs, scope,
+        )
+    }
 
     override fun recordConflict(conflict: SyncConflictRecord): Long =
         SyncLocalStore.recordConflict(bookDb.writableDatabase, conflict)
@@ -362,6 +537,7 @@ class ReaderSyncCoordinator(
     private val deviceLabel: String,
     private val store: SyncBookStore,
     private val logScopeProvider: () -> String = { "default" },
+    private val maySync: () -> Boolean = { true },
     private val transportProvider: () -> SyncTransport?,
 ) {
     fun queuePositionUpdate(
@@ -377,14 +553,6 @@ class ReaderSyncCoordinator(
         val syncId = SyncWireCodec.positionSyncId(group)
         val baseRev = store.getPositionRevisionForSyncId(book.bookId, syncId, scope)
         val payload = SyncWireCodec.encodePositionPayload(spineIndex, blockIndex, locator?.toJson())
-        // R369 / R414: Coalesce only unsubmitted local position updates for the same syncId &
-        // destination scope; preserve already-submitted events so lost-response retries can recover
-        // their server revision via duplicate eventId before the newer checkpoint is pushed.
-        val existingPending = store.listOutbox(256, scope)
-            .filter { it.entityType == SyncEntityType.POSITION && it.syncId == syncId && !it.submitted }
-        for (stale in existingPending) {
-            store.removeOutbox(stale.eventId)
-        }
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.POSITION,
@@ -398,8 +566,7 @@ class ReaderSyncCoordinator(
             clientUpdatedAtMs = clientUpdatedAtMs,
             destinationScope = scope,
         )
-        store.enqueueOutbox(ev)
-        return ev
+        return queueEvent(ev)
     }
 
     fun queueBookmarkUpsert(
@@ -411,8 +578,11 @@ class ReaderSyncCoordinator(
         locator: PublicationLocator? = null,
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
-    ): SyncOutboxEvent {
-        val (syncId, baseRev) = store.ensureBookmarkSyncId(bookmarkId)
+    ): SyncOutboxEvent = store.inTransaction {
+        val scope = logScopeProvider().ifBlank { "default" }
+        val syncId = store.ensureScopedEntityId(SyncEntityType.BOOKMARK, bookmarkId, scope)
+            ?: throw IllegalStateException("Bookmark is not bound to this reading-sync destination")
+        val baseRev = store.getEntityRevision(SyncEntityType.BOOKMARK, book.bookId, syncId, scope)
         val payload = SyncWireCodec.encodeBookmarkPayload(chapterIndex, blockIndex, excerpt, locator?.toJson())
         val ev = SyncOutboxEvent(
             eventId = eventId,
@@ -425,10 +595,9 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = logScopeProvider().ifBlank { "default" },
+            destinationScope = scope,
         )
-        store.enqueueOutbox(ev)
-        return ev
+        queueEvent(ev)
     }
 
     fun queueBookmarkDelete(
@@ -451,8 +620,7 @@ class ReaderSyncCoordinator(
             clientUpdatedAtMs = clientUpdatedAtMs,
             destinationScope = logScopeProvider().ifBlank { "default" },
         )
-        store.enqueueOutbox(ev)
-        return ev
+        return queueEvent(ev)
     }
 
     fun queueAnnotationUpsert(
@@ -461,9 +629,11 @@ class ReaderSyncCoordinator(
         locator: PublicationLocator? = annotation.locator(),
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
-    ): SyncOutboxEvent {
+    ): SyncOutboxEvent = store.inTransaction {
         val scope = logScopeProvider().ifBlank { "default" }
-        val (syncId, baseRev) = store.ensureAnnotationSyncId(annotation.id)
+        val syncId = store.ensureScopedEntityId(SyncEntityType.ANNOTATION, annotation.id, scope)
+            ?: throw IllegalStateException("Annotation is not bound to this reading-sync destination")
+        val baseRev = store.getEntityRevision(SyncEntityType.ANNOTATION, book.bookId, syncId, scope)
         val payload = SyncWireCodec.encodeAnnotationPayload(
             kind = annotation.kind.code,
             colorHex = annotation.colorHex,
@@ -475,9 +645,6 @@ class ReaderSyncCoordinator(
             endOffset = annotation.endOffset,
             locatorJson = locator?.toJson() ?: annotation.locatorJson,
         )
-        // R463: Atomically coalesce all unsubmitted local annotation mutations for the same
-        // syncId & destination scope while preserving any already-submitted event verbatim.
-        store.removeUnsubmittedOutboxFor(SyncEntityType.ANNOTATION, syncId, scope)
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.ANNOTATION,
@@ -491,8 +658,7 @@ class ReaderSyncCoordinator(
             clientUpdatedAtMs = clientUpdatedAtMs,
             destinationScope = scope,
         )
-        store.enqueueOutbox(ev)
-        return ev
+        queueEvent(ev)
     }
 
     fun queueAnnotationDelete(
@@ -503,9 +669,6 @@ class ReaderSyncCoordinator(
         eventId: String = "ev-" + UUID.randomUUID().toString(),
     ): SyncOutboxEvent {
         val scope = logScopeProvider().ifBlank { "default" }
-        // R463: Atomically replace all unsubmitted annotation edits/deletes for the same syncId &
-        // scope while keeping any already-submitted event intact for duplicate recovery.
-        store.removeUnsubmittedOutboxFor(SyncEntityType.ANNOTATION, syncId, scope)
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.ANNOTATION,
@@ -519,556 +682,517 @@ class ReaderSyncCoordinator(
             clientUpdatedAtMs = clientUpdatedAtMs,
             destinationScope = scope,
         )
-        store.enqueueOutbox(ev)
-        return ev
+        return queueEvent(ev)
+    }
+
+    private fun queueEvent(event: SyncOutboxEvent): SyncOutboxEvent = store.inTransaction {
+        val blocker = store.blockingConflictId(event.entityType, event.syncId, event.destinationScope)
+        if (blocker != null) {
+            store.updateConflictLocalIntent(blocker, localEnvelope(event))
+        } else {
+            // Only unsubmitted writes may be replaced. A submitted event must retain its wire bytes.
+            store.removeUnsubmittedOutboxFor(event.entityType, event.syncId, event.destinationScope)
+            store.enqueueOutbox(event)
+            if (store.rebuildThrough(event.destinationScope) != null) store.parkOutbox(event.eventId)
+        }
+        event
     }
 
     /**
      * R337: Replay durably deferred sync events for a book imported after an earlier pull.
      */
     fun reconcileDeferredEventsForBook(book: SyncBookRef): Int {
-        val activeScope = logScopeProvider().ifBlank { "default" }
-        val deferred = store.listDeferredEventsForBook(activeScope, book.contentSha256, book.editionGroupId)
-        var replayed = 0
-        for (ev in deferred) {
-            if (ev.deviceId == deviceId) {
-                store.removeDeferredEvent(activeScope, ev.serverSeq, ev.eventId)
-                continue
-            }
-            applyRemoteEvent(ev, activeScope, allowDefer = false)
-            store.removeDeferredEvent(activeScope, ev.serverSeq, ev.eventId)
-            replayed++
-        }
-        return replayed
+        val scope = logScopeProvider().ifBlank { "default" }
+        if (!scopeIsActive(scope) || store.isLegacyCheckpoint(scope) ||
+            store.isRecoveryPaused(scope) || store.rebuildThrough(scope) != null
+        ) return 0
+        return replayDeferred(scope, store.listDeferredEventsForBook(scope, book.contentSha256, book.editionGroupId)).first
     }
 
-    fun syncNow(): SyncRunResult {
+    fun syncNow(): SyncRunResult = syncNow(archiveLegacyPending = false)
+
+    internal fun recoverLog(): SyncRunResult = syncNow(archiveLegacyPending = true)
+
+    private fun syncNow(archiveLegacyPending: Boolean, mayRebuildDivergent: Boolean = archiveLegacyPending): SyncRunResult {
         val transport = transportProvider() ?: return SyncRunResult.Disabled
-        val activeScope = logScopeProvider().ifBlank { "default" }
+        val scope = logScopeProvider().ifBlank { "default" }
+        var cursor = store.getLastServerSeq(scope)
+        var latestSeq = cursor
         var pushed = 0
         var applied = 0
         var duplicates = 0
         var conflicts = 0
         var pulled = 0
-        var latestSeq = store.getLastServerSeq(activeScope)
         var pushError: String? = null
-        val pushedRevisions = HashMap<Pair<SyncEntityType, String>, Long>()
-        val conflictedEntities = HashSet<Pair<SyncEntityType, String>>()
 
-        // R437: Check server latestSeq BEFORE pushing so a rolled-back server resets this scope's
-        // cursor & stale revisions before outbox events are pushed.
-        // Note: server `generation` increments on every normal event, so never reset on generation change alone.
-        var preflightStatus: SyncStatusResponse? = null
-        var rollbackResetDone = false
-        val initialCursor = store.getLastServerSeq(activeScope)
-        if (initialCursor > 0L) {
-            preflightStatus = runCatching { transport.syncStatus() }.getOrNull()
-            if (preflightStatus != null && preflightStatus.latestSeq < initialCursor) {
-                rollbackResetDone = true
-                if (logScopeProvider().ifBlank { "default" } == activeScope) {
-                    store.setLastServerSeq(activeScope, 0L)
-                    store.setLastServerEventId(activeScope, null)
-                    store.resetScopeRevisionsOnRollback(activeScope)
+        try {
+            if (!transport.verifiedOwnerMatches()) {
+                return SyncRunResult.RecoveryRequired(
+                    "The server no longer identifies this reading-sync account. Verify the server and sign in again. Pending changes remain on this device.",
+                )
+            }
+        } catch (e: IOException) {
+            return SyncRunResult.Offline(e.message ?: "Could not verify the reading-sync account", latestSeq = latestSeq)
+        }
+        if (!scopeIsActive(scope)) return SyncRunResult.Disabled
+
+        // An old sequence alone doesn't identify a history. A complete authenticated replay
+        // establishes the new baseline, and any writes with unverifiable bases require review.
+        if (store.isLegacyCheckpoint(scope)) {
+            if (!store.startLogRebuild(scope, archiveLegacyPending)) {
+                return SyncRunResult.RecoveryRequired(
+                    "Reading sync needs to verify its history. Open Narration server → Recover reading sync " +
+                        "to download the current history and review your pending changes before sending them.",
+                )
+            }
+            cursor = 0L
+            latestSeq = 0L
+        }
+        val historicalThrough = store.rebuildThrough(scope)
+        try {
+            val pullAnchor = store.getLastServerEventId(scope)?.let { cursor to it }
+            val pushAnchor = store.getPushAnchor(scope)?.takeIf { it.first > cursor }
+            for ((seq, eventId) in listOfNotNull(pullAnchor, pushAnchor)) {
+                val page = transport.pullEvents(seq - 1L, 1)
+                if (!scopeIsActive(scope)) return SyncRunResult.Disabled
+                if (page.latestSeq < seq || page.events.none { it.serverSeq == seq && it.eventId == eventId }) {
+                    if (mayRebuildDivergent && store.startLogRebuild(scope, archivePending = true, divergent = true)) {
+                        return syncNow(archiveLegacyPending = true, mayRebuildDivergent = false)
+                    }
+                    return rolledBack(scope)
                 }
             }
+        } catch (e: IOException) {
+            return SyncRunResult.Offline(e.message ?: "Could not verify the reading-sync log", latestSeq = latestSeq)
         }
+        if (mayRebuildDivergent && store.isRecoveryPaused(scope) &&
+            store.startLogRebuild(scope, archivePending = true, divergent = true)
+        ) return syncNow(archiveLegacyPending = true, mayRebuildDivergent = false)
+        store.setRecoveryPaused(scope, false)
 
-        // R438: Isolate push and pull failures so a transient server write failure still allows
-        // pulling committed remote updates while preserving pending outbox entries.
         try {
-            // R334 & R357: Pack destination-scoped push batches by BOTH count (64) AND UTF-8 byte budget (262,144).
-            val maxPushRequestBytes = 262_144
-            while (true) {
-                if (logScopeProvider().ifBlank { "default" } != activeScope) break
-                val candidates = store.listOutbox(64, activeScope)
-                    .filter { (it.entityType to it.syncId) !in conflictedEntities }
-                if (candidates.isEmpty()) break
-                val batch = ArrayList<SyncOutboxEvent>(candidates.size)
-                val seenEntityKeys = HashSet<Pair<SyncEntityType, String>>()
-                for (rawEv in candidates) {
-                    // R414 & R463: If an earlier mutation for the same (entityType, syncId) is
-                    // already in this batch (e.g. a submitted retry awaiting duplicate recovery),
-                    // flush it first so its acknowledged revision updates before the successor pushes.
-                    val entityKey = rawEv.entityType to rawEv.syncId
-                    if (!seenEntityKeys.add(entityKey)) {
-                        break
-                    }
-                    val ev = if (!rawEv.submitted) {
-                        val ownCausalRev = pushedRevisions[entityKey] ?: 0L
-                        val latestRev = when (rawEv.entityType) {
-                            SyncEntityType.POSITION -> maxOf(
-                                ownCausalRev,
-                                store.getPositionRevisionForSyncId(rawEv.bookId, rawEv.syncId, activeScope),
-                            )
-                            SyncEntityType.ANNOTATION -> maxOf(
-                                ownCausalRev,
-                                store.getAnnotationRevision(rawEv.syncId),
-                                store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, rawEv.syncId),
-                            )
-                            SyncEntityType.BOOKMARK -> maxOf(
-                                ownCausalRev,
-                                store.getBookmarkRevision(rawEv.syncId),
-                                store.getDeletedEntityRevision(SyncEntityType.BOOKMARK, rawEv.syncId),
-                            )
-                        }
-                        if (latestRev > rawEv.baseRevision) rawEv.copy(baseRevision = latestRev) else rawEv
-                    } else rawEv
-                    val trial = batch + ev
-                    val trialBytes = SyncWireCodec.encodePushBatch(deviceId, deviceLabel, trial)
-                        .toByteArray(Charsets.UTF_8).size
-                    if (batch.isNotEmpty() && trialBytes > maxPushRequestBytes) {
-                        break
-                    }
-                    batch.add(ev)
-                }
-                val batchById = batch.associateBy { it.eventId }
-                for (ev in batch) {
-                    // R429: Persist both the final rebased baseRevision and submitted=true
-                    // atomically before the first network attempt so retries replay unchanged.
-                    if (!ev.submitted) store.markOutboxSubmitted(ev.eventId, ev.baseRevision)
-                }
-                val body = SyncWireCodec.encodePushBatch(deviceId, deviceLabel, batch)
+            while (!archiveLegacyPending && historicalThrough == null && scopeIsActive(scope)) {
+                val (batch, body) = preparePushBatch(scope) ?: break
                 val resp = transport.pushEvents(body)
+                if (!scopeIsActive(scope)) return SyncRunResult.Disabled
                 pushed += batch.size
-                if (resp.latestSeq > latestSeq) latestSeq = resp.latestSeq
+                latestSeq = maxOf(latestSeq, resp.latestSeq)
 
-                var progressed = 0
-                for (res in resp.results) {
-                    val orig = batchById[res.eventId] ?: continue
-                    when (res.status) {
+                val byId = resp.results.associateBy { it.eventId }
+                var incomplete = false
+                for (event in batch) {
+                    val result = byId[event.eventId]
+                    if (result == null || result.entityType != event.entityType || result.syncId != event.syncId) {
+                        incomplete = true
+                        continue
+                    }
+                    when (result.status) {
                         "applied", "duplicate" -> {
-                            if (res.status == "applied") applied++ else duplicates++
-                            pushedRevisions[orig.entityType to orig.syncId] = res.revision
-                            updateLocalRevisionAfterPush(orig, res.revision)
-                            store.removeOutbox(orig.eventId)
-                            progressed++
+                            if (result.serverSeq <= 0L || result.revision != event.baseRevision + 1L) {
+                                incomplete = true
+                                continue
+                            }
+                            store.inTransaction {
+                                acknowledgePush(event, result)
+                            }
+                            if (result.status == "applied") applied++ else duplicates++
                         }
                         "conflict" -> {
+                            val reviewRecorded = store.inTransaction {
+                                val chain = store.outboxForEntity(event)
+                                if (chain.any { it.eventId != event.eventId && it.submitted }) return@inTransaction false
+                                val latest = chain.lastOrNull() ?: event
+                                handlePushConflict(latest, result, preserveVisibleLocal = latest.eventId != event.eventId)
+                                for (pending in chain) store.removeOutbox(pending.eventId)
+                                true
+                            }
+                            if (!reviewRecorded) {
+                                store.setRecoveryPaused(scope, true)
+                                return SyncRunResult.RecoveryRequired(
+                                    "Several previously submitted changes need review. " +
+                                        "Open Narration server → Recover reading sync; the original attempts remain saved.",
+                                )
+                            }
                             conflicts++
-                            conflictedEntities.add(orig.entityType to orig.syncId)
-                            handlePushConflict(orig, res)
-                            store.removeOutbox(orig.eventId)
-                            progressed++
                         }
-                        else -> {
-                            store.removeOutbox(orig.eventId)
-                            progressed++
-                        }
+                        else -> incomplete = true
                     }
                 }
-                if (progressed == 0) break
+                if (incomplete) throw IOException("Reading-sync server did not acknowledge every submitted event")
             }
         } catch (e: IOException) {
-            pushError = e.message ?: "network_error"
+            pushError = e.message ?: "Could not send reading-sync edits"
         }
+
+        val recoveryConflicts = if (historicalThrough != null) {
+            store.listUnresolvedConflicts().filter { it.destinationScope == scope }.groupBy { it.entityType to it.syncId }
+        } else emptyMap()
 
         try {
-            var cursor = store.getLastServerSeq(activeScope)
-            var savedEventId = store.getLastServerEventId(activeScope)
-            val status = preflightStatus ?: transport.syncStatus()
-            if (!rollbackResetDone && status != null && cursor > 0L && status.latestSeq < cursor) {
-                cursor = 0L
-                savedEventId = null
-                rollbackResetDone = true
-                if (logScopeProvider().ifBlank { "default" } == activeScope) {
-                    store.setLastServerSeq(activeScope, 0L)
-                    store.setLastServerEventId(activeScope, null)
-                    store.resetScopeRevisionsOnRollback(activeScope)
+            while (scopeIsActive(scope)) {
+                val pull = transport.pullEvents(cursor, 100)
+                if (!scopeIsActive(scope)) return SyncRunResult.Disabled
+                val outstandingAnchor = store.getPushAnchor(scope)?.takeIf { it.first > cursor }
+                if (pull.latestSeq < maxOf(cursor, outstandingAnchor?.first ?: 0L)) return rolledBack(scope)
+                val events = pull.events.filter { it.serverSeq > cursor }
+                if (outstandingAnchor != null && events.any { it.serverSeq >= outstandingAnchor.first } &&
+                    events.none { it.serverSeq == outstandingAnchor.first && it.eventId == outstandingAnchor.second }
+                ) return rolledBack(scope)
+                if (historicalThrough != null && events.withIndex().any { (i, ev) -> ev.serverSeq != cursor + i + 1L }) {
+                    throw IOException("Reading-sync history was incomplete")
                 }
-            }
-
-            var firstPage = true
-            while (true) {
-                if (logScopeProvider().ifBlank { "default" } != activeScope) break
-                val checkingAnchor = firstPage && !rollbackResetDone && cursor > 0L && savedEventId != null
-                val requestSince = if (checkingAnchor) (cursor - 1L).coerceAtLeast(0L) else cursor
-                val pull = transport.pullEvents(requestSince, 100)
-                if (logScopeProvider().ifBlank { "default" } != activeScope) break
-                firstPage = false
-
-                // R437: Detect restored/rolled-back server logs via either latestSeq < cursor or
-                // a missing/mismatched eventId at the previously observed cursor sequence.
-                if (!rollbackResetDone && cursor > 0L) {
-                    val seqRolledBack = pull.latestSeq < cursor
-                    val anchorDiverged = checkingAnchor &&
-                        pull.events.none { it.serverSeq == cursor && it.eventId == savedEventId }
-                    if (seqRolledBack || anchorDiverged) {
-                        cursor = 0L
-                        savedEventId = null
-                        rollbackResetDone = true
-                        if (logScopeProvider().ifBlank { "default" } == activeScope) {
-                            store.setLastServerSeq(activeScope, 0L)
-                            store.setLastServerEventId(activeScope, null)
-                            store.resetScopeRevisionsOnRollback(activeScope)
+                val anchor = events.lastOrNull()
+                if (anchor == null) {
+                    if (historicalThrough != null && (pull.hasMore || pull.latestSeq != cursor)) {
+                        throw IOException("Reading-sync history was incomplete")
+                    }
+                    break
+                }
+                store.inTransaction {
+                    for (ev in events) {
+                        if (historicalThrough != null && ((ev.entityType to ev.syncId) in recoveryConflicts ||
+                                store.hasParkedOutboxFor(ev.entityType, ev.syncId, scope))
+                        ) {
+                            store.saveDeferredEvent(scope, ev)
+                        } else if (ev.deviceId == deviceId ||
+                            (historicalThrough != null && ev.serverSeq <= historicalThrough && ev.entityType == SyncEntityType.POSITION)
+                        ) {
+                            // Learn acknowledged revisions without replaying the reader's own edits
+                            // or moving the current reading position during a historical rebuild.
+                            val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId)
+                            store.recordEntityRevision(ev.entityType, book?.bookId, ev.syncId, scope, ev.revision, ev.op)
+                        } else {
+                            pulled++
+                            val outcome = applyRemoteEvent(ev, scope)
+                            if (outcome == RemoteOutcome.CONFLICT) conflicts++
+                            if (outcome == RemoteOutcome.DEFERRED) store.saveDeferredEvent(scope, ev)
                         }
-                        continue
                     }
+                    store.savePullCheckpoint(scope, anchor.serverSeq, anchor.eventId)
                 }
-
-                var pageMaxSeq = cursor
-                var pageMaxEventId = savedEventId
-                for (ev in pull.events) {
-                    if (checkingAnchor && ev.serverSeq <= cursor) {
-                        continue
-                    }
-                    if (ev.serverSeq > pageMaxSeq) {
-                        pageMaxSeq = ev.serverSeq
-                        pageMaxEventId = ev.eventId
-                    }
-                    if (ev.deviceId == deviceId) continue
-                    pulled++
-                    val conflictCreated = applyRemoteEvent(ev, activeScope, allowDefer = true)
-                    if (conflictCreated) conflicts++
-                }
-                // R333 & R343: Advance per-source cursor ONLY through events received on this page!
-                cursor = pageMaxSeq
-                if (!pull.hasMore && pull.latestSeq > cursor) {
-                    cursor = pull.latestSeq
-                    pageMaxEventId = null
-                }
-                savedEventId = pageMaxEventId
-                if (logScopeProvider().ifBlank { "default" } == activeScope) {
-                    store.setLastServerSeq(activeScope, cursor)
-                    store.setLastServerEventId(activeScope, savedEventId)
-                }
+                cursor = anchor.serverSeq
                 latestSeq = maxOf(latestSeq, cursor)
-                if (!pull.hasMore || pull.events.isEmpty()) break
-            }
-            if (status != null && logScopeProvider().ifBlank { "default" } == activeScope) {
-                store.setLastServerGeneration(activeScope, status.generation)
-            }
-            // R435 & R438: Catch-up replay of deferred events for already-available books whose
-            // entities no longer have pending local outbox mutations.
-            if (logScopeProvider().ifBlank { "default" } == activeScope) {
-                for (deferredEv in store.listDeferredEventsForScope(activeScope)) {
-                    if (deferredEv.deviceId == deviceId) {
-                        store.removeDeferredEvent(activeScope, deferredEv.serverSeq, deferredEv.eventId)
-                        continue
-                    }
-                    if (store.findBookForSync(deferredEv.bookSha256, deferredEv.editionGroupId) == null) continue
-                    if (store.hasPendingOutboxFor(deferredEv.entityType, deferredEv.syncId, activeScope)) continue
-                    val conflictCreated = applyRemoteEvent(deferredEv, activeScope, allowDefer = false)
-                    if (conflictCreated) conflicts++
-                    store.removeDeferredEvent(activeScope, deferredEv.serverSeq, deferredEv.eventId)
+                if (!pull.hasMore) {
+                    if (historicalThrough != null && cursor != pull.latestSeq) throw IOException("Reading-sync history was incomplete")
+                    break
                 }
             }
         } catch (e: IOException) {
-            return SyncRunResult.Offline(e.message ?: pushError ?: "network_error", pulled, conflicts, latestSeq)
+            if (historicalThrough == null && scopeIsActive(scope)) {
+                conflicts += replayDeferred(scope, store.listDeferredEventsForScope(scope)).second
+            }
+            return SyncRunResult.Offline(pushError ?: e.message ?: "Could not pull reading-sync edits", pulled, conflicts, latestSeq)
         }
-
-        if (pushError != null) {
-            return SyncRunResult.Offline(pushError, pulled, conflicts, latestSeq)
+        if (!scopeIsActive(scope)) return SyncRunResult.Disabled
+        if (historicalThrough != null) {
+            conflicts += finishRebuild(scope, recoveryConflicts)
         }
+        conflicts += replayDeferred(scope, store.listDeferredEventsForScope(scope)).second
+        if (pushError != null) return SyncRunResult.Offline(pushError, pulled, conflicts, latestSeq)
         return SyncRunResult.Synced(pushed, applied, duplicates, conflicts, pulled, latestSeq)
+    }
+
+    private fun preparePushBatch(scope: String): Pair<List<SyncOutboxEvent>, String>? = store.inTransaction {
+        val candidates = store.listOutbox(64, scope)
+        if (candidates.isEmpty()) return@inTransaction null
+
+        val batch = ArrayList<SyncOutboxEvent>(candidates.size)
+        val seen = HashSet<Pair<SyncEntityType, String>>()
+        val prefix = SyncWireCodec.pushBatchPrefix(deviceId, deviceLabel)
+        val body = StringBuilder(prefix)
+        var bytes = prefix.toByteArray(Charsets.UTF_8).size + 2 // closing ]}
+        for (event in candidates) {
+            if (store.blockingConflictId(event.entityType, event.syncId, scope) != null) continue
+            if (!seen.add(event.entityType to event.syncId)) continue
+            val wire = SyncWireCodec.encodePushEvent(event)
+            val eventBytes = wire.toByteArray(Charsets.UTF_8).size + if (batch.isEmpty()) 0 else 1
+            if (bytes + eventBytes > 262_144) {
+                if (batch.isEmpty()) throw IOException("A queued reading-sync edit exceeds the request size limit")
+                break
+            }
+            if (batch.isNotEmpty()) body.append(',')
+            body.append(wire)
+            bytes += eventBytes
+            batch.add(event)
+            // Mark selected events submitted before releasing the transaction. A concurrent
+            // local delete must either replace an unsent edit or follow this immutable attempt.
+            if (!event.submitted) store.markOutboxSubmitted(event.eventId, event.baseRevision)
+        }
+        if (batch.isEmpty()) null else batch to body.append("]}").toString()
+    }
+
+    private fun finishRebuild(
+        scope: String,
+        recoveryConflicts: Map<Pair<SyncEntityType, String>, List<SyncConflictRecord>>,
+    ): Int = store.inTransaction {
+        var conflicts = 0
+        val parked = store.listParkedOutbox(scope).groupBy { it.entityType to it.syncId }
+        val recoveryKeys = parked.keys + recoveryConflicts.keys
+        if (recoveryKeys.isNotEmpty()) {
+            val byEntity = store.listDeferredEventsForScope(scope).groupBy { it.entityType to it.syncId }
+            for (key in recoveryKeys) {
+                val history = byEntity[key].orEmpty()
+                val latest = parked[key]?.lastOrNull()
+                val previous = recoveryConflicts[key].orEmpty()
+                val remote = history.lastOrNull()
+                val receipt = latest?.takeIf { it.submitted }?.let { submitted ->
+                    history.firstOrNull {
+                        it.eventId == submitted.eventId && it.deviceId == deviceId && it.op == submitted.op &&
+                            it.revision == submitted.baseRevision + 1L &&
+                            SyncWireCodec.parseJsonObject(it.payloadJson) == SyncWireCodec.parseJsonObject(submitted.payloadJson)
+                    }
+                }
+                if (receipt != null && latest != null && previous.isEmpty()) {
+                    store.recordEntityRevision(receipt.entityType, latest.bookId, receipt.syncId, scope, receipt.revision, receipt.op)
+                    for (ev in history) {
+                        if (ev.serverSeq <= receipt.serverSeq) store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
+                    }
+                    continue
+                }
+
+                val remoteJson = remote?.let {
+                    """{"deleted":${it.op == SyncOp.DELETE},"deviceLabel":${SyncWireCodec.jsonStr(it.deviceLabel)},"clientUpdatedAtMs":${it.clientUpdatedAtMs},"payload":${it.payloadJson}}"""
+                } ?: "{}"
+                val conflict = previous.lastOrNull()
+                for (row in previous) store.markConflictResolved(row.id)
+                store.recordConflict(
+                    SyncConflictRecord(
+                        entityType = key.first,
+                        syncId = key.second,
+                        bookId = latest?.bookId ?: requireNotNull(conflict).bookId,
+                        localJson = latest?.let(::localEnvelope) ?: requireNotNull(conflict).localJson,
+                        remoteJson = remoteJson,
+                        remoteDeviceLabel = remote?.deviceLabel.orEmpty(),
+                        remoteUpdatedAtMs = remote?.clientUpdatedAtMs ?: 0L,
+                        serverRevision = remote?.revision ?: 0L,
+                        destinationScope = scope,
+                        blocksPush = true,
+                    ),
+                )
+                conflicts++
+            }
+        }
+        store.finishLogRebuild(scope)
+        conflicts
+    }
+
+    private fun scopeIsActive(scope: String): Boolean = maySync() && logScopeProvider().ifBlank { "default" } == scope
+
+    private fun rolledBack(scope: String): SyncRunResult.RecoveryRequired {
+        store.setRecoveryPaused(scope, true)
+        return SyncRunResult.RecoveryRequired(
+            "The reading-sync server history changed. Sync is paused to protect local edits. " +
+                "Reconnect to the original server history, or open Narration server → Recover reading sync to review your changes against the current history.",
+        )
+    }
+
+    private fun replayDeferred(scope: String, events: List<SyncRemoteEvent>): Pair<Int, Int> {
+        var replayed = 0
+        var conflicts = 0
+        for (ev in events) {
+            if (!scopeIsActive(scope)) break
+            store.inTransaction {
+                val outcome = if (ev.deviceId == deviceId) RemoteOutcome.HANDLED else applyRemoteEvent(ev, scope)
+                if (outcome != RemoteOutcome.DEFERRED) {
+                    store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
+                    replayed++
+                    if (outcome == RemoteOutcome.CONFLICT) conflicts++
+                }
+            }
+        }
+        return replayed to conflicts
+    }
+
+    private fun acknowledgePush(event: SyncOutboxEvent, result: SyncPushResultItem) {
+        val scope = event.destinationScope
+        if (event.entityType == SyncEntityType.POSITION &&
+            result.revision > store.getPositionRevisionForSyncId(event.bookId, event.syncId, scope)
+        ) {
+            val locator = SyncWireCodec.parseJsonObject(event.payloadJson)?.get("locatorJson") as? String
+            store.updatePositionRevisionForSyncId(event.bookId, event.syncId, result.revision, locator, scope)
+        } else {
+            store.recordEntityRevision(event.entityType, event.bookId, event.syncId, scope, result.revision, event.op)
+        }
+        // Transfer the causal base to the very next queued write, atomically with acknowledging
+        // our predecessor. A revision learned from pull or a conflict is never a causal rebase.
+        val chain = store.outboxForEntity(event)
+        val predecessorIndex = chain.indexOfFirst { it.eventId == event.eventId }
+        val successor = if (predecessorIndex >= 0) chain.getOrNull(predecessorIndex + 1) else null
+        if (successor != null && !successor.submitted && successor.baseRevision == event.baseRevision) {
+            store.rebaseUnsubmittedOutbox(successor, result.revision)
+        }
+        store.savePushAnchor(scope, result.serverSeq, event.eventId)
+        store.removeOutbox(event.eventId)
     }
 
     @Suppress("UNCHECKED_CAST")
     fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, nowMs: Long = System.currentTimeMillis()) {
-        val targetScope = logScopeProvider().ifBlank { "default" }
-        when (conflict.entityType) {
-            SyncEntityType.POSITION -> {
-                if (resolution == SyncConflictResolution.KEEP_REMOTE) {
-                    val remoteMap = SyncWireCodec.parseJsonObject(conflict.remoteJson) ?: emptyMap()
-                    val payload = (remoteMap["payload"] as? Map<String, Any?>) ?: remoteMap
-                    val resolved = resolveLocatorFromPayload(conflict.bookId, null, payload)
-                    store.applyRemotePosition(
-                        conflict.bookId, resolved.spineIndex, resolved.blockIndex,
-                        conflict.serverRevision, resolved.remappedLocatorJson, conflict.remoteUpdatedAtMs,
-                    )
-                    store.updatePositionRevisionForSyncId(
-                        conflict.bookId,
-                        conflict.syncId,
-                        conflict.serverRevision,
-                        resolved.remappedLocatorJson,
-                        targetScope,
-                    )
-                } else if (resolution == SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION) {
-                    val (ch, blk) = store.getBookProgress(conflict.bookId)
-                    val localMap = SyncWireCodec.parseJsonObject(conflict.localJson) ?: emptyMap()
-                    val locJson = localMap["locatorJson"] as? String
-                    val editionGroup = (localMap["editionGroupId"] as? String)
-                        ?: conflict.syncId.removePrefix("pos:")
-                    store.enqueueOutbox(
-                        SyncOutboxEvent(
-                            eventId = "ev-" + UUID.randomUUID().toString(),
-                            entityType = SyncEntityType.POSITION,
-                            syncId = conflict.syncId,
-                            bookId = conflict.bookId,
-                            bookSha256 = localMap["bookSha256"] as? String,
-                            editionGroupId = editionGroup,
-                            baseRevision = conflict.serverRevision,
-                            op = SyncOp.UPSERT,
-                            payloadJson = SyncWireCodec.encodePositionPayload(ch, blk, locJson),
-                            clientUpdatedAtMs = nowMs,
-                            destinationScope = targetScope,
-                        ),
-                    )
-                }
-                store.markConflictResolved(conflict.id)
-            }
-            SyncEntityType.ANNOTATION -> {
-                val localMap = SyncWireCodec.parseJsonObject(conflict.localJson) ?: emptyMap()
-                val payload = (localMap["payload"] as? Map<String, Any?>) ?: localMap
-                val editionGroup = (localMap["editionGroupId"] as? String).orEmpty().ifBlank { "work:unknown" }
-                val bookSha = localMap["bookSha256"] as? String
-                when (resolution) {
-                    SyncConflictResolution.KEEP_REMOTE -> Unit
-                    SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION -> {
-                        val localOp = SyncOp.fromWire(localMap["op"] as? String) ?: SyncOp.UPSERT
-                        if (localOp == SyncOp.DELETE) {
-                            // R345: Preserve DELETE intent when retrying against authoritative serverRevision.
-                            store.deleteSyncedAnnotation(conflict.syncId)
-                            store.enqueueOutbox(
-                                SyncOutboxEvent(
-                                    eventId = "ev-" + UUID.randomUUID().toString(),
-                                    entityType = SyncEntityType.ANNOTATION,
-                                    syncId = conflict.syncId,
-                                    bookId = conflict.bookId,
-                                    bookSha256 = bookSha,
-                                    editionGroupId = editionGroup,
-                                    baseRevision = conflict.serverRevision,
-                                    op = SyncOp.DELETE,
-                                    payloadJson = "{}",
-                                    clientUpdatedAtMs = nowMs,
-                                ),
-                            )
-                        } else {
-                            val resolved = resolveLocatorFromPayload(conflict.bookId, bookSha, payload)
-                            val kind = AnnotationKind.fromCode(payload["kind"] as? String)
-                            val color = (payload["colorHex"] as? String) ?: "#FDE047"
-                            val note = (payload["noteText"] as? String).orEmpty()
-                            val quote = (payload["quote"] as? String).orEmpty()
-                            store.upsertSyncedAnnotation(
-                                conflict.syncId, conflict.bookId, kind, color, note, quote,
-                                resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                                resolved.remappedLocatorJson, conflict.serverRevision, nowMs,
-                            )
-                            store.enqueueOutbox(
-                                SyncOutboxEvent(
-                                    eventId = "ev-" + UUID.randomUUID().toString(),
-                                    entityType = SyncEntityType.ANNOTATION,
-                                    syncId = conflict.syncId,
-                                    bookId = conflict.bookId,
-                                    bookSha256 = bookSha,
-                                    editionGroupId = editionGroup,
-                                    baseRevision = conflict.serverRevision,
-                                    op = SyncOp.UPSERT,
-                                    payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                                        kind.code, color, note, quote,
-                                        resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                                        resolved.remappedLocatorJson,
-                                    ),
-                                    clientUpdatedAtMs = nowMs,
-                                ),
-                            )
-                        }
-                    }
-                    SyncConflictResolution.KEEP_BOTH -> {
-                        val newSyncId = "ann-" + UUID.randomUUID().toString()
-                        val resolved = resolveLocatorFromPayload(conflict.bookId, bookSha, payload)
-                        val kind = AnnotationKind.fromCode(payload["kind"] as? String)
-                        val color = (payload["colorHex"] as? String) ?: "#FDE047"
-                        val note = (payload["noteText"] as? String).orEmpty()
-                        val quote = (payload["quote"] as? String).orEmpty()
-                        store.upsertSyncedAnnotation(
-                            newSyncId, conflict.bookId, kind, color, note, quote,
-                            resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                            resolved.remappedLocatorJson, 0L, nowMs,
-                        )
-                        store.enqueueOutbox(
-                            SyncOutboxEvent(
-                                eventId = "ev-" + UUID.randomUUID().toString(),
-                                entityType = SyncEntityType.ANNOTATION,
-                                syncId = newSyncId,
-                                bookId = conflict.bookId,
-                                bookSha256 = bookSha,
-                                editionGroupId = editionGroup,
-                                baseRevision = 0L,
-                                op = SyncOp.UPSERT,
-                                payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                                    kind.code, color, note, quote,
-                                    resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                                    resolved.remappedLocatorJson,
-                                ),
-                                clientUpdatedAtMs = nowMs,
-                            ),
-                        )
-                    }
-                }
-                store.markConflictResolved(conflict.id)
-            }
-            SyncEntityType.BOOKMARK -> {
-                store.markConflictResolved(conflict.id)
-            }
-        }
-    }
+        val scope = logScopeProvider().ifBlank { "default" }
+        if (conflict.destinationScope != scope || !scopeIsActive(scope) || store.isRecoveryPaused(scope) ||
+            store.isLegacyCheckpoint(scope) || store.rebuildThrough(scope) != null
+        ) return
+        store.inTransaction {
+            val current = store.listUnresolvedConflicts().firstOrNull { it.id == conflict.id && it.destinationScope == scope }
+                ?: return@inTransaction
+            val local = SyncWireCodec.parseJsonObject(current.localJson) ?: emptyMap()
+            val localOp = SyncOp.fromWire(local["op"] as? String) ?: SyncOp.UPSERT
+            val localPayload = (local["payload"] as? Map<String, Any?>) ?: local
+            val bookSha = local["bookSha256"] as? String
+            val edition = (local["editionGroupId"] as? String) ?: current.syncId.removePrefix("pos:")
+            val remote = SyncWireCodec.parseJsonObject(current.remoteJson) ?: emptyMap()
+            val remoteOp = if (remote["deleted"] == true) SyncOp.DELETE else SyncOp.UPSERT
+            val remotePayload = (remote["payload"] as? Map<String, Any?>) ?: remote
 
-    private fun updateLocalRevisionAfterPush(orig: SyncOutboxEvent, newRevision: Long) {
-        when (orig.entityType) {
-            SyncEntityType.POSITION -> {
-                val locJson = (SyncWireCodec.parseJsonObject(orig.payloadJson)?.get("locatorJson") as? String)
-                store.updatePositionRevisionForSyncId(
-                    orig.bookId, orig.syncId, newRevision, locJson, orig.destinationScope,
+            val keepBoth = resolution == SyncConflictResolution.KEEP_BOTH &&
+                current.entityType == SyncEntityType.ANNOTATION && localOp == SyncOp.UPSERT
+            if (resolution == SyncConflictResolution.KEEP_BOTH && !keepBoth) return@inTransaction
+            if (resolution == SyncConflictResolution.KEEP_REMOTE || keepBoth) {
+                if (remote.isNotEmpty()) {
+                    applyEntityPayload(
+                        current.entityType, current.bookId, bookSha, current.syncId, scope,
+                        remoteOp, remotePayload, current.serverRevision, current.remoteUpdatedAtMs,
+                    )
+                } else if (current.serverRevision == 0L) {
+                    store.deleteScopedEntity(current.entityType, current.syncId, scope)
+                }
+            }
+            if (resolution == SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION || keepBoth) {
+                val syncId = if (keepBoth) "ann-" + UUID.randomUUID().toString() else current.syncId
+                val base = if (keepBoth) 0L else current.serverRevision
+                if (current.entityType != SyncEntityType.POSITION) {
+                    applyEntityPayload(current.entityType, current.bookId, bookSha, syncId, scope, localOp, localPayload, base, nowMs)
+                }
+                val payloadJson = if (localOp == SyncOp.DELETE) "{}" else SyncWireCodec.encodeAny(localPayload)
+                store.enqueueOutbox(
+                    SyncOutboxEvent(
+                        eventId = "ev-" + UUID.randomUUID().toString(), entityType = current.entityType, syncId = syncId,
+                        bookId = current.bookId, bookSha256 = bookSha, editionGroupId = edition, baseRevision = base,
+                        op = localOp, payloadJson = payloadJson, clientUpdatedAtMs = nowMs, destinationScope = scope,
+                    ),
                 )
             }
-            SyncEntityType.BOOKMARK -> {
-                if (orig.op == SyncOp.UPSERT) store.updateBookmarkRevision(orig.syncId, newRevision)
-                else store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, orig.syncId, newRevision)
-            }
-            SyncEntityType.ANNOTATION -> {
-                if (orig.op == SyncOp.UPSERT) store.updateAnnotationRevision(orig.syncId, newRevision)
-                else store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, orig.syncId, newRevision)
-            }
+            store.markConflictResolved(current.id)
         }
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun handlePushConflict(orig: SyncOutboxEvent, res: SyncPushResultItem) {
-        val serverEntityMap = res.serverEntityJson?.let { SyncWireCodec.parseJsonObject(it) }
-        val remoteDeviceLabel = (serverEntityMap?.get("deviceLabel") as? String).orEmpty()
-        val remoteUpdatedAtMs = (serverEntityMap?.get("clientUpdatedAtMs") as? Number)?.toLong() ?: 0L
-        val localEnvelope = buildString {
-            append("{\"op\":").append(SyncWireCodec.jsonStr(orig.op.wire))
-            append(",\"editionGroupId\":").append(SyncWireCodec.jsonStr(orig.editionGroupId))
-            if (!orig.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(SyncWireCodec.jsonStr(orig.bookSha256))
-            append(",\"payload\":").append(orig.payloadJson.ifBlank { "{}" }).append('}')
-        }
+    private fun handlePushConflict(orig: SyncOutboxEvent, res: SyncPushResultItem, preserveVisibleLocal: Boolean) {
+        val remote = res.serverEntityJson?.let(SyncWireCodec::parseJsonObject)
+        val remoteUpdatedAtMs = (remote?.get("clientUpdatedAtMs") as? Number)?.toLong() ?: 0L
         store.recordConflict(
             SyncConflictRecord(
                 entityType = orig.entityType,
                 syncId = orig.syncId,
                 bookId = orig.bookId,
-                localJson = localEnvelope,
+                localJson = localEnvelope(orig),
                 remoteJson = res.serverEntityJson ?: "{}",
-                remoteDeviceLabel = remoteDeviceLabel,
+                remoteDeviceLabel = (remote?.get("deviceLabel") as? String).orEmpty(),
                 remoteUpdatedAtMs = remoteUpdatedAtMs,
                 serverRevision = res.revision,
+                destinationScope = orig.destinationScope,
+                blocksPush = true,
             ),
         )
-        if (serverEntityMap != null && orig.entityType != SyncEntityType.POSITION) {
-            val deleted = serverEntityMap["deleted"] as? Boolean ?: false
-            val payload = (serverEntityMap["payload"] as? Map<String, Any?>) ?: emptyMap()
-            when (orig.entityType) {
-                SyncEntityType.BOOKMARK -> {
-                    if (deleted) {
-                        store.deleteSyncedBookmark(orig.syncId)
-                        store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, orig.syncId, res.revision)
-                    } else applyBookmarkPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
-                }
-                SyncEntityType.ANNOTATION -> {
-                    if (deleted) {
-                        store.deleteSyncedAnnotation(orig.syncId)
-                        store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, orig.syncId, res.revision)
-                    } else applyAnnotationPayload(orig.bookId, orig.bookSha256, orig.syncId, payload, res.revision, remoteUpdatedAtMs)
-                }
-                SyncEntityType.POSITION -> Unit
-            }
+        if (!preserveVisibleLocal && !remote.isNullOrEmpty() && orig.entityType != SyncEntityType.POSITION) {
+            val op = if (remote["deleted"] == true) SyncOp.DELETE else SyncOp.UPSERT
+            val payload = (remote["payload"] as? Map<String, Any?>) ?: emptyMap()
+            applyEntityPayload(
+                orig.entityType, orig.bookId, orig.bookSha256, orig.syncId, orig.destinationScope,
+                op, payload, res.revision, remoteUpdatedAtMs,
+            )
         }
     }
 
-    private fun applyRemoteEvent(ev: SyncRemoteEvent, logScope: String = "default", allowDefer: Boolean = true): Boolean {
-        val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId)
-        if (book == null) {
-            // R337: Durably defer unmatched events so books imported later catch up without stalling other books.
-            if (allowDefer) store.saveDeferredEvent(logScope, ev)
-            return false
-        }
-        val payload = SyncWireCodec.parseJsonObject(ev.payloadJson) ?: emptyMap()
+    private fun applyRemoteEvent(ev: SyncRemoteEvent, scope: String): RemoteOutcome {
+        val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId) ?: return RemoteOutcome.DEFERRED
+        // #450: Ignore earlier/equal revisions before comparing coordinates or recording conflicts.
+        if (ev.revision <= store.getEntityRevision(ev.entityType, book.bookId, ev.syncId, scope)) return RemoteOutcome.HANDLED
+        if (store.hasPendingOutboxFor(ev.entityType, ev.syncId, scope) ||
+            store.blockingConflictId(ev.entityType, ev.syncId, scope) != null
+        ) return RemoteOutcome.DEFERRED
 
-        return when (ev.entityType) {
-            SyncEntityType.POSITION -> {
-                if (ev.op == SyncOp.DELETE) return false
-                // R450: Ignore stale or already-acknowledged position revisions for this scope
-                // before comparing coordinates or recording conflicts.
-                val knownRev = store.getPositionRevisionForSyncId(book.bookId, ev.syncId, logScope)
-                if (ev.revision <= knownRev) return false
-                val resolved = resolveLocatorFromPayload(book.bookId, book.contentSha256, payload)
-                // R360: Never jump reading position to an unresolved or ambiguous cross-edition target.
-                if (!resolved.placed) return false
-                val (localCh, localBlk) = store.getBookProgress(book.bookId)
-                val wouldMoveBackward = resolved.spineIndex < localCh ||
-                    (resolved.spineIndex == localCh && resolved.blockIndex < localBlk)
-                val hasPending = store.hasPendingOutboxFor(SyncEntityType.POSITION, ev.syncId, logScope)
-                if (hasPending || wouldMoveBackward) {
-                    val localJson = SyncWireCodec.encodePositionPayload(localCh, localBlk, null)
-                    store.recordConflict(
-                        SyncConflictRecord(
-                            entityType = SyncEntityType.POSITION,
-                            syncId = ev.syncId,
-                            bookId = book.bookId,
-                            localJson = localJson,
-                            remoteJson = ev.payloadJson,
-                            remoteDeviceLabel = ev.deviceLabel,
-                            remoteUpdatedAtMs = ev.clientUpdatedAtMs,
-                            serverRevision = ev.revision,
-                        ),
-                    )
-                    true
-                } else {
-                    store.applyRemotePosition(
-                        book.bookId, resolved.spineIndex, resolved.blockIndex,
-                        ev.revision, resolved.remappedLocatorJson, ev.clientUpdatedAtMs,
-                    )
-                    store.updatePositionRevisionForSyncId(
-                        book.bookId, ev.syncId, ev.revision, resolved.remappedLocatorJson, logScope,
-                    )
-                    false
-                }
-            }
-            SyncEntityType.BOOKMARK -> {
-                // R398 / R409: Guard against stale revisions using both active row revision and acknowledged tombstone revision.
-                val knownRev = maxOf(
-                    store.getBookmarkRevision(ev.syncId),
-                    store.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev.syncId),
+        val payload = SyncWireCodec.parseJsonObject(ev.payloadJson) ?: emptyMap()
+        if (ev.entityType == SyncEntityType.POSITION && ev.op == SyncOp.UPSERT) {
+            val resolved = resolveLocatorFromPayload(book.bookId, book.contentSha256, payload)
+            if (!resolved.placed) return RemoteOutcome.HANDLED
+            val (ch, blk) = store.getBookProgress(book.bookId)
+            if (resolved.spineIndex < ch || (resolved.spineIndex == ch && resolved.blockIndex < blk)) {
+                val local = SyncWireCodec.encodePositionPayload(ch, blk, null)
+                store.recordConflict(
+                    SyncConflictRecord(
+                        entityType = ev.entityType,
+                        syncId = ev.syncId,
+                        bookId = book.bookId,
+                        localJson = localEnvelope(ev.op, ev.editionGroupId, ev.bookSha256, local),
+                        remoteJson = ev.payloadJson,
+                        remoteDeviceLabel = ev.deviceLabel,
+                        remoteUpdatedAtMs = ev.clientUpdatedAtMs,
+                        serverRevision = ev.revision,
+                        destinationScope = scope,
+                    ),
                 )
-                if (ev.revision <= knownRev) return false
-                // R438: Preserve local pending outbox writes and defer newer remote event for catch-up replay.
-                if (store.hasPendingOutboxFor(SyncEntityType.BOOKMARK, ev.syncId, logScope)) {
-                    if (allowDefer) store.saveDeferredEvent(logScope, ev)
-                    return false
-                }
-                if (ev.op == SyncOp.DELETE) {
-                    store.deleteSyncedBookmark(ev.syncId)
-                    store.recordDeletedEntityRevision(SyncEntityType.BOOKMARK, ev.syncId, ev.revision)
-                } else {
-                    applyBookmarkPayload(book.bookId, book.contentSha256, ev.syncId, payload, ev.revision, ev.clientUpdatedAtMs)
-                }
-                false
+                return RemoteOutcome.CONFLICT
             }
-            SyncEntityType.ANNOTATION -> {
-                // R398 / R409: Guard against stale revisions using both active row revision and acknowledged tombstone revision.
-                val knownRev = maxOf(
-                    store.getAnnotationRevision(ev.syncId),
-                    store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, ev.syncId),
-                )
-                if (ev.revision <= knownRev) return false
-                // R438 / R463: Preserve local pending outbox writes and defer newer remote event for catch-up replay.
-                if (store.hasPendingOutboxFor(SyncEntityType.ANNOTATION, ev.syncId, logScope)) {
-                    if (allowDefer) store.saveDeferredEvent(logScope, ev)
-                    return false
-                }
-                if (ev.op == SyncOp.DELETE) {
-                    store.deleteSyncedAnnotation(ev.syncId)
-                    store.recordDeletedEntityRevision(SyncEntityType.ANNOTATION, ev.syncId, ev.revision)
-                } else {
-                    applyAnnotationPayload(book.bookId, book.contentSha256, ev.syncId, payload, ev.revision, ev.clientUpdatedAtMs)
-                }
-                false
-            }
+            applyPosition(book.bookId, ev.syncId, scope, resolved, ev.revision, ev.clientUpdatedAtMs)
+        } else {
+            applyEntityPayload(
+                ev.entityType, book.bookId, book.contentSha256, ev.syncId, scope, ev.op, payload, ev.revision, ev.clientUpdatedAtMs,
+            )
         }
+        return RemoteOutcome.HANDLED
+    }
+
+    private enum class RemoteOutcome { HANDLED, DEFERRED, CONFLICT }
+
+    private fun localEnvelope(event: SyncOutboxEvent): String =
+        localEnvelope(event.op, event.editionGroupId, event.bookSha256, event.payloadJson)
+
+    private fun localEnvelope(op: SyncOp, editionGroupId: String, bookSha256: String?, payloadJson: String): String = buildString {
+        append("{\"op\":").append(SyncWireCodec.jsonStr(op.wire))
+        append(",\"editionGroupId\":").append(SyncWireCodec.jsonStr(editionGroupId))
+        if (!bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(SyncWireCodec.jsonStr(bookSha256))
+        append(",\"payload\":").append(payloadJson).append('}')
+    }
+
+    private fun applyPosition(bookId: String, syncId: String, scope: String, coords: ResolvedCoords, revision: Long, updatedAtMs: Long) {
+        store.applyRemotePosition(bookId, coords.spineIndex, coords.blockIndex, revision, coords.remappedLocatorJson, updatedAtMs)
+        store.updatePositionRevisionForSyncId(bookId, syncId, revision, coords.remappedLocatorJson, scope)
+    }
+
+    private fun applyEntityPayload(
+        type: SyncEntityType, bookId: String, bookSha: String?, syncId: String, scope: String, op: SyncOp,
+        payload: Map<String, Any?>, revision: Long, updatedAtMs: Long,
+    ) {
+        if (type == SyncEntityType.POSITION) {
+            if (op == SyncOp.UPSERT) {
+                val coords = resolveLocatorFromPayload(bookId, bookSha, payload)
+                if (coords.placed) applyPosition(bookId, syncId, scope, coords, revision, updatedAtMs)
+            }
+            return
+        }
+        if (op == SyncOp.DELETE) {
+            store.deleteScopedEntity(type, syncId, scope)
+        } else when (type) {
+            SyncEntityType.ANNOTATION -> applyAnnotationPayload(bookId, bookSha, syncId, scope, payload, revision, updatedAtMs)
+            SyncEntityType.BOOKMARK -> applyBookmarkPayload(bookId, bookSha, syncId, scope, payload, revision, updatedAtMs)
+            SyncEntityType.POSITION -> Unit
+        }
+        if (revision > 0L) store.recordEntityRevision(type, bookId, syncId, scope, revision, op)
     }
 
     private fun applyBookmarkPayload(
         bookId: String,
         bookSha256: String?,
         syncId: String,
+        scope: String,
         payload: Map<String, Any?>,
         revision: Long,
         createdAtMs: Long,
     ) {
         val resolved = resolveLocatorFromPayload(bookId, bookSha256, payload)
         val excerpt = (payload["excerpt"] as? String).orEmpty()
-        store.upsertSyncedBookmark(
+        store.upsertScopedBookmark(
+            scope = scope,
             syncId = syncId,
             bookId = bookId,
             chapterIndex = resolved.spineIndex,
@@ -1084,6 +1208,7 @@ class ReaderSyncCoordinator(
         bookId: String,
         bookSha256: String?,
         syncId: String,
+        scope: String,
         payload: Map<String, Any?>,
         revision: Long,
         updatedAtMs: Long,
@@ -1093,7 +1218,8 @@ class ReaderSyncCoordinator(
         val colorHex = (payload["colorHex"] as? String) ?: "#FDE047"
         val noteText = (payload["noteText"] as? String).orEmpty()
         val quote = (payload["quote"] as? String).orEmpty()
-        store.upsertSyncedAnnotation(
+        store.upsertScopedAnnotation(
+            scope = scope,
             syncId = syncId,
             bookId = bookId,
             kind = kind,
@@ -1201,29 +1327,52 @@ class ReaderSyncCoordinator(
             }
         }
 
-        fun forContext(context: Context, bookDb: BookDatabase): ReaderSyncCoordinator {
+        fun forContext(context: Context, bookDb: BookDatabase): ReaderSyncCoordinator =
+            forContext(context, bookDb, verifiedDestination(context))
+
+        internal fun verifiedDestination(context: Context): VerifiedSyncDestination? {
+            val overview = ReaderServerSettings(context).overview()?.takeIf { it.isSyncActive } ?: return null
+            val endpoint = overview.endpoint
+            val cap = overview.sync ?: return null
+            if (endpoint.token.isNullOrBlank() || (cap.ownerScope == "multi-owner-v1" && cap.ownerId.isNullOrBlank())) return null
+            return VerifiedSyncDestination(
+                endpoint,
+                computeLogScope(endpoint.origin.address, cap.ownerScope, cap.ownerId),
+                cap.ownerId ?: cap.ownerScope,
+            )
+        }
+
+        internal fun forContext(
+            context: Context,
+            bookDb: BookDatabase,
+            target: VerifiedSyncDestination?,
+            mayRun: () -> Boolean = { true },
+        ): ReaderSyncCoordinator {
             val settings = ReaderServerSettings(context)
-            val deviceId = settings.syncDeviceId()
-            val label = "${Build.MODEL} (API ${Build.VERSION.SDK_INT})"
+            val current = { target != null && mayRun() && target.matches(verifiedDestination(context)) }
             return ReaderSyncCoordinator(
-                deviceId = deviceId,
-                deviceLabel = label,
+                deviceId = settings.syncDeviceId(),
+                deviceLabel = "${Build.MODEL} (API ${Build.VERSION.SDK_INT})",
                 store = SqliteSyncBookStore(bookDb),
-                logScopeProvider = {
-                    val ep = settings.forSync() ?: return@ReaderSyncCoordinator "default"
-                    val syncCap = settings.overview()?.sync
-                    computeLogScope(
-                        ep.origin.address,
-                        syncCap?.ownerScope ?: "default",
-                        syncCap?.ownerId,
-                    )
-                },
+                logScopeProvider = { target?.scope ?: "default" },
+                maySync = current,
                 transportProvider = {
-                    val endpoint = settings.forSync() ?: return@ReaderSyncCoordinator null
+                    if (target == null || !current()) return@ReaderSyncCoordinator null
+                    val endpoint = target.endpoint
                     val api = ReaderApiV1(endpoint.origin, endpoint.token, context.applicationContext, endpoint.confirmedPlainLan)
-                    ReaderApiSyncTransport(api) { settings.isSyncAllowed(endpoint) }
+                    ReaderApiSyncTransport(api, target.ownerId, current)
                 },
             )
         }
     }
+}
+
+internal class VerifiedSyncDestination(
+    val endpoint: ReaderServerSettings.Endpoint,
+    val scope: String,
+    val ownerId: String,
+) {
+    fun matches(other: VerifiedSyncDestination?): Boolean =
+        other != null && scope == other.scope && endpoint.origin.address == other.endpoint.origin.address &&
+            endpoint.token == other.endpoint.token && endpoint.confirmedPlainLan == other.endpoint.confirmedPlainLan
 }

@@ -25,6 +25,11 @@ class ReadingSyncP2BatchTest {
         val seqByScope = LinkedHashMap<String, Long>()
         val genByScope = LinkedHashMap<String, Long>()
         val eventIdByScope = LinkedHashMap<String, String?>()
+        val pushAnchorByScope = HashMap<String, Pair<Long, String>>()
+        val pausedScopes = HashSet<String>()
+        val rebuildingScopes = HashMap<String, Long>()
+        val parkedIds = HashSet<String>()
+        val archivedIds = HashSet<String>()
         val outbox = ArrayList<SyncOutboxEvent>()
         val deferred = LinkedHashMap<String, ArrayList<SyncRemoteEvent>>()
         val conflicts = ArrayList<SyncConflictRecord>()
@@ -124,7 +129,7 @@ class ReadingSyncP2BatchTest {
 
         override fun listOutbox(limit: Int): List<SyncOutboxEvent> = outbox.take(limit)
         override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
-            outbox.filter { it.destinationScope == destinationScope }.take(limit)
+            outbox.filter { it.destinationScope == destinationScope && it.eventId !in parkedIds }.take(limit)
 
         override fun removeOutbox(eventId: String) {
             outbox.removeAll { it.eventId == eventId }
@@ -142,7 +147,40 @@ class ReadingSyncP2BatchTest {
             outbox.any { it.entityType == entityType && it.syncId == syncId }
 
         override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String): Boolean =
-            outbox.any { it.entityType == entityType && it.syncId == syncId && it.destinationScope == destinationScope }
+            outbox.any {
+                it.entityType == entityType && it.syncId == syncId && it.destinationScope == destinationScope && it.eventId !in parkedIds
+            }
+
+        override fun removeUnsubmittedOutboxFor(entityType: SyncEntityType, syncId: String, destinationScope: String) {
+            outbox.removeAll {
+                it.entityType == entityType && it.syncId == syncId && it.destinationScope == destinationScope &&
+                    !it.submitted && it.eventId !in parkedIds
+            }
+        }
+
+        override fun startLogRebuild(logScope: String, archivePending: Boolean, divergent: Boolean): Boolean {
+            val pending = listOutbox(256, logScope)
+            if (pending.isNotEmpty() && !archivePending) return false
+            for (event in pending) parkOutbox(event.eventId)
+            rebuildingScopes[logScope] = maxOf(getLastServerSeq(logScope), pushAnchorByScope[logScope]?.first ?: 0L)
+            pushAnchorByScope.remove(logScope)
+            deferred.remove(logScope)
+            setLastServerSeq(logScope, 0L)
+            setLastServerEventId(logScope, null)
+            posRevsByScope.keys.removeAll { it.first == logScope }
+            return true
+        }
+
+        override fun rebuildThrough(logScope: String): Long? = rebuildingScopes[logScope]
+        override fun finishLogRebuild(logScope: String) {
+            rebuildingScopes.remove(logScope)
+            archivedIds.addAll(listParkedOutbox(logScope).map { it.eventId })
+        }
+        override fun parkOutbox(eventId: String) { parkedIds.add(eventId) }
+        override fun listParkedOutbox(logScope: String): List<SyncOutboxEvent> =
+            outbox.filter { it.destinationScope == logScope && it.eventId in parkedIds && it.eventId !in archivedIds }
+        override fun hasParkedOutboxFor(type: SyncEntityType, syncId: String, logScope: String): Boolean =
+            listParkedOutbox(logScope).any { it.entityType == type && it.syncId == syncId }
 
         override fun saveDeferredEvent(logScope: String, event: SyncRemoteEvent) {
             val list = deferred.getOrPut(logScope) { ArrayList() }
@@ -153,12 +191,19 @@ class ReadingSyncP2BatchTest {
         override fun listDeferredEventsForScope(logScope: String): List<SyncRemoteEvent> =
             deferred[logScope]?.toList().orEmpty()
 
-        override fun resetScopeRevisionsOnRollback(logScope: String) {
-            posRevsByScope.keys.removeAll { it.first == logScope }
-            deferred.remove(logScope)
-            annotations.forEach { if (!it.syncId.isNullOrBlank()) it.revision = 0L }
-            bookmarkRevs.keys.forEach { bookmarkRevs[it] = 0L }
-            deletedRevs.clear()
+        override fun isLegacyCheckpoint(logScope: String): Boolean =
+            getLastServerSeq(logScope) > 0L && getLastServerEventId(logScope) == null
+
+        override fun isRecoveryPaused(logScope: String): Boolean = logScope in pausedScopes
+        override fun setRecoveryPaused(logScope: String, paused: Boolean) {
+            if (paused) pausedScopes.add(logScope) else pausedScopes.remove(logScope)
+        }
+
+        override fun getPushAnchor(logScope: String): Pair<Long, String>? = pushAnchorByScope[logScope]
+        override fun savePushAnchor(logScope: String, seq: Long, eventId: String) {
+            if (seq > maxOf(getLastServerSeq(logScope), pushAnchorByScope[logScope]?.first ?: 0L)) {
+                pushAnchorByScope[logScope] = seq to eventId
+            }
         }
 
         override fun listDeferredEventsForBook(
@@ -350,6 +395,79 @@ class ReadingSyncP2BatchTest {
         }
     }
 
+    /** Models the wire log, including immutable applied receipts and after-commit response loss. */
+    private class BatchLog : SyncTransport {
+        val events = ArrayList<SyncRemoteEvent>()
+        val requests = ArrayList<String>()
+        var refuseWrites = false
+        var loseNextReceipt = false
+        var refuseReads = false
+
+        fun append(
+            book: SyncBookRef,
+            eventId: String,
+            deviceId: String,
+            type: SyncEntityType,
+            syncId: String,
+            payload: String,
+            op: SyncOp = SyncOp.UPSERT,
+        ): SyncRemoteEvent {
+            val last = events.lastOrNull { it.entityType == type && it.syncId == syncId }
+            return SyncRemoteEvent(
+                events.size + 1L, eventId, deviceId, deviceId, type, syncId, book.contentSha256, book.editionGroupId, op,
+                (last?.revision ?: 0L) + 1L, 1000L, 1000L, payload,
+            ).also { events.add(it) }
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        override fun pushEvents(bodyJson: String): SyncPushResponse {
+            requests.add(bodyJson)
+            if (refuseWrites) throw IOException("503 write unavailable")
+            val root = SyncWireCodec.parseJsonObject(bodyJson)!!
+            val results = (root["events"] as List<Map<String, Any?>>).map { submitted ->
+                val id = submitted["eventId"] as String
+                val entity = SyncEntityType.fromWire(submitted["entityType"] as String)!!
+                val syncId = submitted["syncId"] as String
+                val recorded = events.firstOrNull { it.eventId == id }
+                if (recorded != null) {
+                    SyncPushResultItem(id, entity, syncId, "duplicate", recorded.serverSeq, recorded.revision)
+                } else {
+                    val latest = events.lastOrNull { it.entityType == entity && it.syncId == syncId }
+                    val revision = latest?.revision ?: 0L
+                    if ((submitted["baseRevision"] as Number).toLong() == revision) {
+                        val accepted = SyncRemoteEvent(
+                            events.size + 1L, id, root["deviceId"] as String, root["deviceLabel"] as String,
+                            entity, syncId, submitted["bookSha256"] as? String, submitted["editionGroupId"] as String,
+                            SyncOp.fromWire(submitted["op"] as String)!!, revision + 1L,
+                            (submitted["clientUpdatedAtMs"] as Number).toLong(), 1000L, SyncWireCodec.encodeAny(submitted["payload"]),
+                        )
+                        events.add(accepted)
+                        SyncPushResultItem(id, entity, syncId, "applied", accepted.serverSeq, accepted.revision)
+                    } else {
+                        val remote = latest?.let {
+                            """{"deleted":${it.op == SyncOp.DELETE},"deviceLabel":"${it.deviceLabel}","payload":${it.payloadJson}}"""
+                        }
+                        SyncPushResultItem(id, entity, syncId, "conflict", latest?.serverSeq ?: 0L, revision, remote)
+                    }
+                }
+            }
+            if (loseNextReceipt) {
+                loseNextReceipt = false
+                throw IOException("timeout after server commit")
+            }
+            return SyncPushResponse(events.size.toLong(), results)
+        }
+
+        override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+            if (refuseReads) throw IOException("503 read unavailable")
+            val next = events.filter { it.serverSeq > sinceSeq }
+            return SyncPullResponse(sinceSeq, events.size.toLong(), next.size > limit, next.take(limit))
+        }
+    }
+
+    private fun notePayload(note: String) =
+        SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", note, "quote", 0, 1, 0, 5, null)
+
     // ── #463: Coalesce offline annotation mutations & rebase after submitted retry ───────────
 
     @Test
@@ -359,35 +477,9 @@ class ReadingSyncP2BatchTest {
         store.books[book.bookId] = book
         val ann = store.insertLocalAnnotation(book.bookId, syncId = "ann-1", revision = 1L, noteText = "Initial")
 
-        val pushedBatches = ArrayList<List<Map<String, Any?>>>()
-        var serverRev = 1L
-        val transport = object : SyncTransport {
-            @Suppress("UNCHECKED_CAST")
-            override fun pushEvents(bodyJson: String): SyncPushResponse {
-                val evs = SyncWireCodec.parseJsonObject(bodyJson)!!["events"] as List<Map<String, Any?>>
-                pushedBatches.add(evs)
-                val results = evs.map { ev ->
-                    val base = (ev["baseRevision"] as Number).toLong()
-                    if (base == serverRev) {
-                        serverRev++
-                        SyncPushResultItem(
-                            ev["eventId"] as String, SyncEntityType.ANNOTATION, ev["syncId"] as String,
-                            "applied", serverRev, serverRev, null,
-                        )
-                    } else {
-                        SyncPushResultItem(
-                            ev["eventId"] as String, SyncEntityType.ANNOTATION, ev["syncId"] as String,
-                            "conflict", serverRev, serverRev, """{"revision":$serverRev,"deleted":false,"payload":{"noteText":"srv"}}""",
-                        )
-                    }
-                }
-                return SyncPushResponse(serverRev, results)
-            }
-
-            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, serverRev, false, emptyList())
-        }
-
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        val server = BatchLog()
+        server.append(book, "initial", "other", SyncEntityType.ANNOTATION, "ann-1", notePayload("Initial"))
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
 
         // Queue two offline edits to the same annotation -> coalesced into 1 unsubmitted event with latest text.
         coord.queueAnnotationUpsert(book, ann.copy(noteText = "Draft 1"), eventId = "ev-edit-1")
@@ -399,6 +491,7 @@ class ReadingSyncP2BatchTest {
         assertEquals(0, res1.conflicts)
         assertEquals(1, res1.applied)
         assertEquals(2L, store.getAnnotationRevision("ann-1"))
+        assertTrue(server.events.last().payloadJson.contains("Final Draft"))
 
         // Queue offline edit followed by offline delete -> coalesced into a single DELETE.
         coord.queueAnnotationUpsert(book, ann.copy(noteText = "Before Delete"), eventId = "ev-edit-3")
@@ -419,48 +512,10 @@ class ReadingSyncP2BatchTest {
         store.books[book.bookId] = book
         val ann = store.insertLocalAnnotation(book.bookId, syncId = "ann-retry", revision = 1L, noteText = "v1")
 
-        var serverRev = 1L
-        val seenEventIds = HashMap<String, Long>()
-        var failNextPushAfterApply = true
-        val batchSizes = ArrayList<Int>()
-
-        val transport = object : SyncTransport {
-            @Suppress("UNCHECKED_CAST")
-            override fun pushEvents(bodyJson: String): SyncPushResponse {
-                val evs = SyncWireCodec.parseJsonObject(bodyJson)!!["events"] as List<Map<String, Any?>>
-                batchSizes.add(evs.size)
-                val results = evs.map { ev ->
-                    val eid = ev["eventId"] as String
-                    val base = (ev["baseRevision"] as Number).toLong()
-                    val existing = seenEventIds[eid]
-                    when {
-                        existing != null -> SyncPushResultItem(
-                            eid, SyncEntityType.ANNOTATION, ev["syncId"] as String, "duplicate", existing, existing, null,
-                        )
-                        base == serverRev -> {
-                            serverRev++
-                            seenEventIds[eid] = serverRev
-                            SyncPushResultItem(
-                                eid, SyncEntityType.ANNOTATION, ev["syncId"] as String, "applied", serverRev, serverRev, null,
-                            )
-                        }
-                        else -> SyncPushResultItem(
-                            eid, SyncEntityType.ANNOTATION, ev["syncId"] as String, "conflict", serverRev, serverRev,
-                            """{"revision":$serverRev,"deleted":false,"payload":{"noteText":"remote"}}""",
-                        )
-                    }
-                }
-                if (failNextPushAfterApply) {
-                    failNextPushAfterApply = false
-                    throw IOException("timeout after server commit")
-                }
-                return SyncPushResponse(serverRev, results)
-            }
-
-            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, serverRev, false, emptyList())
-        }
-
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        val server = BatchLog()
+        server.append(book, "initial", "other", SyncEntityType.ANNOTATION, "ann-retry", notePayload("v1"))
+        server.loseNextReceipt = true
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
 
         // 1. First edit is submitted and committed on server (rev 2), but response is lost.
         coord.queueAnnotationUpsert(book, ann.copy(noteText = "v2"), eventId = "ev-sub-1")
@@ -473,18 +528,20 @@ class ReadingSyncP2BatchTest {
         assertEquals(2, store.outbox.size)
 
         // 3. Retry sync: batch 1 replays ev-sub-1 (duplicate -> rev 2), batch 2 rebases ev-new-2 onto rev 2 -> rev 3!
-        batchSizes.clear()
-        val retry = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(listOf(1, 1), batchSizes)
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
+        val retry = restarted.syncNow() as SyncRunResult.Synced
+        assertEquals(server.requests[0], server.requests[1])
+        assertEquals(3, server.requests.size)
+        assertTrue(server.events.last().payloadJson.contains("v3"))
         assertEquals(1, retry.duplicates)
         assertEquals(1, retry.applied)
         assertEquals(0, retry.conflicts)
         assertEquals(3L, store.getAnnotationRevision("ann-retry"))
 
         // 4. Real remote concurrent edit on server (serverRev advances to 4) still triggers a conflict!
-        serverRev = 4L
-        coord.queueAnnotationUpsert(book, ann.copy(noteText = "local-concurrent"), eventId = "ev-conc")
-        val conflictRun = coord.syncNow() as SyncRunResult.Synced
+        server.append(book, "remote-4", "other", SyncEntityType.ANNOTATION, "ann-retry", notePayload("Concurrent peer edit"))
+        restarted.queueAnnotationUpsert(book, ann.copy(noteText = "local-concurrent"), eventId = "ev-conc")
+        val conflictRun = restarted.syncNow() as SyncRunResult.Synced
         assertEquals(1, conflictRun.conflicts)
         assertEquals(1, store.listUnresolvedConflicts().size)
     }
@@ -498,78 +555,31 @@ class ReadingSyncP2BatchTest {
         store.books[book.bookId] = book
         store.progress[book.bookId] = 0 to 2
         val posSyncId = SyncWireCodec.positionSyncId(book.editionGroupId)
-        store.updatePositionRevisionForSyncId(book.bookId, posSyncId, 2L, null, "scope-a")
+        store.updatePositionRevisionForSyncId(book.bookId, posSyncId, 1L, null, "scope-a")
 
-        var phase = 1
-        val transport = object : SyncTransport {
-            override fun pushEvents(bodyJson: String) = SyncPushResponse(3L, emptyList())
-            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = when (phase) {
-                1 -> SyncPullResponse(
-                    since = sinceSeq,
-                    latestSeq = 1L,
-                    hasMore = false,
-                    events = listOf(
-                        SyncRemoteEvent(
-                            serverSeq = 1L, eventId = "ev-stale-1", deviceId = "dev-other", deviceLabel = "Tablet",
-                            entityType = SyncEntityType.POSITION, syncId = posSyncId,
-                            bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                            op = SyncOp.UPSERT, revision = 1L, clientUpdatedAtMs = 500L, serverReceivedAtMs = 500L,
-                            payloadJson = """{"spineIndex":0,"blockIndex":9}""",
-                        ),
-                    ),
-                )
-                2 -> SyncPullResponse(
-                    since = sinceSeq,
-                    latestSeq = 3L,
-                    hasMore = false,
-                    events = listOf(
-                        SyncRemoteEvent(
-                            serverSeq = 3L, eventId = "ev-newer-forward", deviceId = "dev-other", deviceLabel = "Tablet",
-                            entityType = SyncEntityType.POSITION, syncId = posSyncId,
-                            bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                            op = SyncOp.UPSERT, revision = 3L, clientUpdatedAtMs = 900L, serverReceivedAtMs = 900L,
-                            payloadJson = """{"spineIndex":1,"blockIndex":4}""",
-                        ),
-                    ),
-                )
-                else -> SyncPullResponse(
-                    since = sinceSeq,
-                    latestSeq = 4L,
-                    hasMore = false,
-                    events = listOf(
-                        SyncRemoteEvent(
-                            serverSeq = 4L, eventId = "ev-newer-backward", deviceId = "dev-other", deviceLabel = "Tablet",
-                            entityType = SyncEntityType.POSITION, syncId = posSyncId,
-                            bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                            op = SyncOp.UPSERT, revision = 4L, clientUpdatedAtMs = 1200L, serverReceivedAtMs = 1200L,
-                            payloadJson = """{"spineIndex":0,"blockIndex":1}""",
-                        ),
-                    ),
-                )
-            }
-        }
+        val server = BatchLog()
+        server.append(book, "stale-forward", "other", SyncEntityType.POSITION, posSyncId, """{"spineIndex":0,"blockIndex":9}""")
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
 
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { transport }
-
-        // Phase 1: stale rev 1 (even though block 9 > local block 2!) must be ignored, cursor still advances to 1.
+        // The earlier pull applied rev 1 but did not store its cursor. The reader moved back to
+        // block 2 and uploads rev 2. Replaying rev 1 must not jump forward or lower the base.
+        coord.queuePositionUpdate(book, 0, 2, eventId = "own-new")
         val res1 = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, res1.applied)
         assertEquals(0, res1.conflicts)
         assertEquals(0 to 2, store.getBookProgress(book.bookId))
         assertEquals(2L, store.getPositionRevisionForSyncId(book.bookId, posSyncId, "scope-a"))
-        assertEquals(1L, store.getLastServerSeq("scope-a"))
+        assertEquals(2L, store.getLastServerSeq("scope-a"))
 
-        // Phase 2: genuinely newer forward rev 3 applies cleanly.
-        phase = 2
+        server.append(book, "newer-forward", "other", SyncEntityType.POSITION, posSyncId, """{"spineIndex":1,"blockIndex":4}""")
         val res2 = coord.syncNow() as SyncRunResult.Synced
         assertEquals(0, res2.conflicts)
         assertEquals(1 to 4, store.getBookProgress(book.bookId))
-        assertEquals(3L, store.getPositionRevisionForSyncId(book.bookId, posSyncId, "scope-a"))
 
-        // Phase 3: genuinely newer backward rev 4 still triggers conflict policy.
-        phase = 3
+        server.append(book, "newer-backward", "other", SyncEntityType.POSITION, posSyncId, """{"spineIndex":0,"blockIndex":1}""")
         val res3 = coord.syncNow() as SyncRunResult.Synced
         assertEquals(1, res3.conflicts)
-        assertEquals(1, store.listUnresolvedConflicts().size)
+        assertEquals(1 to 4, store.getBookProgress(book.bookId))
     }
 
     // ── #434: Scope acknowledged position revisions per server/owner ────────────────────────
@@ -582,61 +592,17 @@ class ReadingSyncP2BatchTest {
 
         val scopeA = ReaderSyncCoordinator.computeLogScope("https://srv.local", "multi-owner-v1", "owner-a")
         val scopeB = ReaderSyncCoordinator.computeLogScope("https://srv.local", "multi-owner-v1", "owner-b")
-        var activeScope = scopeA
+        val scopeC = ReaderSyncCoordinator.computeLogScope("https://elsewhere.local", "multi-owner-v1", "owner-a")
+        val logs = mapOf(scopeA to BatchLog(), scopeB to BatchLog(), scopeC to BatchLog())
 
-        val pushedBasesByScope = HashMap<String, MutableList<Long>>()
-        val serverRevByScope = hashMapOf(scopeA to 0L, scopeB to 0L)
-
-        val transport = object : SyncTransport {
-            @Suppress("UNCHECKED_CAST")
-            override fun pushEvents(bodyJson: String): SyncPushResponse {
-                val evs = SyncWireCodec.parseJsonObject(bodyJson)!!["events"] as List<Map<String, Any?>>
-                val curRev = serverRevByScope[activeScope] ?: 0L
-                val results = evs.map { ev ->
-                    val base = (ev["baseRevision"] as Number).toLong()
-                    pushedBasesByScope.getOrPut(activeScope) { ArrayList() }.add(base)
-                    if (base == curRev) {
-                        val next = curRev + 1L
-                        serverRevByScope[activeScope] = next
-                        SyncPushResultItem(
-                            ev["eventId"] as String, SyncEntityType.POSITION, ev["syncId"] as String,
-                            "applied", next, next, null,
-                        )
-                    } else {
-                        SyncPushResultItem(
-                            ev["eventId"] as String, SyncEntityType.POSITION, ev["syncId"] as String,
-                            "conflict", curRev, curRev, "{}",
-                        )
-                    }
-                }
-                return SyncPushResponse(serverRevByScope[activeScope] ?: 0L, results)
-            }
-
-            override fun pullEvents(sinceSeq: Long, limit: Int) =
-                SyncPullResponse(sinceSeq, serverRevByScope[activeScope] ?: 0L, false, emptyList())
+        for ((scope, block) in listOf(scopeA to 5, scopeB to 6, scopeC to 7, scopeA to 8)) {
+            val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { scope }) { logs.getValue(scope) }
+            coord.queuePositionUpdate(book, 0, block)
+            assertEquals(1, (coord.syncNow() as SyncRunResult.Synced).applied)
         }
-
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { activeScope }) { transport }
-
-        // 1. Sync on owner A -> baseRev 0 -> acked rev 1.
-        coord.queuePositionUpdate(book, 0, 5)
-        val a1 = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(0, a1.conflicts)
-        assertEquals(listOf(0L), pushedBasesByScope[scopeA])
-
-        // 2. Switch to empty owner B -> must start at baseRev 0 (NOT owner A's rev 1!).
-        activeScope = scopeB
-        coord.queuePositionUpdate(book, 0, 6)
-        val b1 = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(0, b1.conflicts)
-        assertEquals(listOf(0L), pushedBasesByScope[scopeB])
-
-        // 3. Switch back to owner A -> resumes owner A's rev 1!
-        activeScope = scopeA
-        coord.queuePositionUpdate(book, 1, 0)
-        val a2 = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(0, a2.conflicts)
-        assertEquals(listOf(0L, 1L), pushedBasesByScope[scopeA])
+        assertEquals(listOf(1L, 2L), logs.getValue(scopeA).events.map { it.revision })
+        assertEquals(1L, logs.getValue(scopeB).events.single().revision)
+        assertEquals(1L, logs.getValue(scopeC).events.single().revision)
     }
 
     // ── #447: Reconcile restored unlinked annotations with remote sync records ──────────────
@@ -744,51 +710,30 @@ class ReadingSyncP2BatchTest {
         val book = SyncBookRef("b1", "f".repeat(64), "Book", "Author", 0, 0)
         store.books[book.bookId] = book
         val localAnn = store.insertLocalAnnotation(book.bookId, syncId = "ann-pending", revision = 1L, noteText = "Local Edit")
-
-        val transport = object : SyncTransport {
-            override fun pushEvents(bodyJson: String): SyncPushResponse {
-                throw IOException("HTTP 503 Service Unavailable")
-            }
-
-            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(
-                since = sinceSeq,
-                latestSeq = 2L,
-                hasMore = false,
-                events = listOf(
-                    // Unrelated bookmark must still be applied.
-                    SyncRemoteEvent(
-                        serverSeq = 1L, eventId = "ev-bm-1", deviceId = "dev-other", deviceLabel = "Other",
-                        entityType = SyncEntityType.BOOKMARK, syncId = "bm-remote",
-                        bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                        op = SyncOp.UPSERT, revision = 1L, clientUpdatedAtMs = 1000L, serverReceivedAtMs = 1000L,
-                        payloadJson = """{"chapterIndex":1,"blockIndex":3,"excerpt":"Remote BM"}""",
-                    ),
-                    // Concurrent remote edit to the annotation we have pending in outbox must NOT overwrite local row.
-                    SyncRemoteEvent(
-                        serverSeq = 2L, eventId = "ev-ann-remote", deviceId = "dev-other", deviceLabel = "Other",
-                        entityType = SyncEntityType.ANNOTATION, syncId = "ann-pending",
-                        bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                        op = SyncOp.UPSERT, revision = 2L, clientUpdatedAtMs = 1100L, serverReceivedAtMs = 1100L,
-                        payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                            "note", "#FDE047", "Remote Overwrite", "Quote", 0, 1, 0, 5, null,
-                        ),
-                    ),
-                ),
-            )
-        }
-
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        val server = BatchLog()
+        server.append(book, "initial-note", "other", SyncEntityType.ANNOTATION, "ann-pending", notePayload("Original"))
+        server.append(
+            book, "remote-bookmark", "other", SyncEntityType.BOOKMARK, "bm-remote",
+            """{"chapterIndex":1,"blockIndex":3,"excerpt":"Remote BM"}""",
+        )
+        server.refuseWrites = true
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
         coord.queueAnnotationUpsert(book, localAnn, eventId = "ev-local-pending")
 
-        val res = coord.syncNow() as SyncRunResult.Offline
-        assertTrue("reason must signal write failure", res.reason.contains("503"))
-        assertEquals(2, res.pulled)
-        assertEquals(1, store.outbox.size) // Pending outbox item preserved!
+        val partial = coord.syncNow() as SyncRunResult.Offline
+        assertTrue(partial.reason.contains("503"))
+        assertEquals(2, partial.pulled)
         assertEquals("Remote BM", store.bookmarks["bm-remote"]?.third)
         assertEquals(2L, store.getLastServerSeq("default"))
-        // Pending local annotation was NOT overwritten by the remote pull.
-        assertEquals("Local Edit", store.annotations.first { it.syncId == "ann-pending" }.noteText)
-        assertEquals(1L, store.getAnnotationRevision("ann-pending"))
+        assertEquals("Local Edit", store.annotations.single().noteText)
+        assertEquals("ev-local-pending", store.outbox.single().eventId)
+
+        server.refuseWrites = false
+        val recovered = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
+        assertEquals(1, (recovered.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(server.requests[0], server.requests[1])
+        assertTrue(store.outbox.isEmpty())
+        assertTrue(server.events.last().payloadJson.contains("Local Edit"))
     }
 
     // ── #437: Detect restored/rolled-back server logs (seq rollback + reused seq + generation) ─
@@ -798,86 +743,49 @@ class ReadingSyncP2BatchTest {
         val store = FullScopedMemoryStore()
         val book = SyncBookRef("b1", "1".repeat(64), "Book", "Author", 0, 0)
         store.books[book.bookId] = book
-
-        val serverEvents = ArrayList<SyncRemoteEvent>()
-        var serverLatest = 0L
-        var failPush = false
-
-        val transport = object : SyncTransport {
-            override fun pushEvents(bodyJson: String): SyncPushResponse {
-                if (failPush) throw IOException("503 during restore")
-                return SyncPushResponse(serverLatest, emptyList())
-            }
-            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
-                val matching = serverEvents.filter { it.serverSeq > sinceSeq }
-                return SyncPullResponse(sinceSeq, serverLatest, false, matching)
-            }
+        val server = BatchLog()
+        val other = BatchLog()
+        fun appendBookmark(log: BatchLog, id: String, excerpt: String) {
+            log.append(book, id, "peer", SyncEntityType.BOOKMARK, id, """{"excerpt":"$excerpt"}""")
         }
+        appendBookmark(server, "retained-1", "Retained")
+        appendBookmark(server, "old-2", "Before restore 2")
+        appendBookmark(server, "old-3", "Before restore 3")
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        assertEquals(3, (coord.syncNow() as SyncRunResult.Synced).pulled)
+        assertEquals(0, (coord.syncNow() as SyncRunResult.Synced).pulled)
+        assertEquals("old-3", store.getLastServerEventId("scope-a"))
 
-        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        val otherCoord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-b" }) { other }
+        otherCoord.queuePositionUpdate(book, 0, 5)
+        assertEquals(1, (otherCoord.syncNow() as SyncRunResult.Synced).applied)
 
-        // 1. Initial sync advances cursor to seq 3 with eventId "ev-orig-3".
-        serverEvents.add(
-            SyncRemoteEvent(
-                3L, "ev-orig-3", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-orig",
-                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 1000L, 1000L,
-                """{"chapterIndex":0,"blockIndex":1,"excerpt":"Original"}""",
-            ),
-        )
-        serverLatest = 3L
-        val initial = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(1, initial.pulled)
-        assertEquals(3L, store.getLastServerSeq("default"))
-        assertEquals("ev-orig-3", store.getLastServerEventId("default"))
+        val submitted = coord.queuePositionUpdate(book, 2, 0, eventId = "ev-local-keep").copy(submitted = true)
+        store.enqueueOutbox(submitted)
+        server.events.subList(1, 3).clear()
+        assertTrue(coord.syncNow() is SyncRunResult.RecoveryRequired)
+        appendBookmark(server, "new-2", "After restore 2")
+        appendBookmark(server, "new-3", "After restore 3")
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        assertTrue(restarted.syncNow() is SyncRunResult.RecoveryRequired)
+        assertFalse(store.bookmarks.containsKey("new-2"))
+        assertEquals(listOf(submitted), store.outbox)
+        assertEquals("old-3", store.getLastServerEventId("scope-a"))
+        assertTrue(server.requests.isEmpty())
 
-        // 2. Intact server re-sync must NOT double-count or re-apply anchor event.
-        val noop = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(0, noop.pulled)
+        // Confirmed recovery starts from the retained backup and includes both reused sequences
+        // without pushing the old submitted attempt or resetting the other owner's revision.
+        assertEquals(1, (restarted.recoverLog() as SyncRunResult.Synced).conflicts)
+        assertEquals("After restore 2", store.bookmarks["new-2"]?.third)
+        assertEquals("After restore 3", store.bookmarks["new-3"]?.third)
+        assertEquals("new-3", store.getLastServerEventId("scope-a"))
+        assertEquals(listOf(submitted), store.outbox)
+        assertTrue(store.listOutbox(1, "scope-a").isEmpty())
+        assertTrue(server.requests.isEmpty())
 
-        // 3. Server restores an older backup AND advances to seq 3 again with DIFFERENT eventIds (reused sequences!).
-        serverEvents.clear()
-        serverEvents.add(
-            SyncRemoteEvent(
-                2L, "ev-post-restore-2", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-restored-2",
-                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 2000L, 2000L,
-                """{"chapterIndex":1,"blockIndex":2,"excerpt":"Post-Restore 2"}""",
-            ),
-        )
-        serverEvents.add(
-            SyncRemoteEvent(
-                3L, "ev-post-restore-3", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-restored-3",
-                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 2100L, 2100L,
-                """{"chapterIndex":1,"blockIndex":5,"excerpt":"Post-Restore 3"}""",
-            ),
-        )
-        serverLatest = 3L
-
-        // Queue a local outbox event while push is temporarily unavailable; rollback reset must preserve it.
-        failPush = true
-        coord.queuePositionUpdate(book, 2, 0, eventId = "ev-local-keep")
-        val afterRestore = coord.syncNow() as SyncRunResult.Offline
-        assertEquals(2, afterRestore.pulled)
-        assertEquals(1, store.outbox.size)
-        assertEquals("ev-local-keep", store.outbox.single().eventId)
-        assertEquals("Post-Restore 2", store.bookmarks["bm-restored-2"]?.third)
-        assertEquals("Post-Restore 3", store.bookmarks["bm-restored-3"]?.third)
-        assertEquals("ev-post-restore-3", store.getLastServerEventId("default"))
-        store.outbox.clear()
-        failPush = false
-        // 4. Server restores to an even older backup where latestSeq < savedCursor (1 < 3).
-        serverEvents.clear()
-        serverEvents.add(
-            SyncRemoteEvent(
-                1L, "ev-older-1", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-older-1",
-                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 3000L, 3000L,
-                """{"chapterIndex":2,"blockIndex":1,"excerpt":"Older 1"}""",
-            ),
-        )
-        serverLatest = 1L
-        val afterRollback = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(1, afterRollback.pulled)
-        assertEquals("Older 1", store.bookmarks["bm-older-1"]?.third)
-        assertEquals(1L, store.getLastServerSeq("default"))
+        otherCoord.queuePositionUpdate(book, 0, 6)
+        assertEquals(1, (otherCoord.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(2L, other.events.last().revision)
     }
 
     @Test
@@ -921,7 +829,7 @@ class ReadingSyncP2BatchTest {
         val res = coord.syncNow() as SyncRunResult.Synced
         assertEquals(1, res.pulled)
         assertEquals(2L, store.getLastServerSeq("default"))
-        // Must only request anchor (sinceSeq=0 for cursor=1) once, NOT reset cursor to 0 and re-pull ev-1.
+        assertEquals(listOf(0L, 0L, 1L), requestedSince)
         assertEquals("Second", store.bookmarks["bm-2"]?.third)
     }
 
@@ -930,7 +838,7 @@ class ReadingSyncP2BatchTest {
         val store = FullScopedMemoryStore()
         val book = SyncBookRef("b1", "3".repeat(64), "Book", "Author", 0, 0)
         store.books[book.bookId] = book
-        val ann = store.insertLocalAnnotation(book.bookId, syncId = "ann-c", revision = 1L, noteText = "A1")
+        val ann = store.insertLocalAnnotation(book.bookId, syncId = "ann-c", revision = 1L, noteText = "A2")
 
         // Queue a submitted edit + an unsubmitted successor for the same annotation.
         store.enqueueOutbox(
@@ -983,9 +891,169 @@ class ReadingSyncP2BatchTest {
         assertEquals(1, res.conflicts)
         // Only ev-a1 was pushed; ev-a2 was NOT rebased onto B's rev 2 or pushed to overwrite B!
         assertEquals(listOf("ev-a1"), pushedIds)
-        assertEquals(1, store.outbox.size)
-        assertEquals("ev-a2", store.outbox.single().eventId)
-        assertEquals(1L, store.outbox.single().baseRevision)
+        assertTrue(store.outbox.isEmpty())
+        assertTrue(store.listUnresolvedConflicts().single().localJson.contains("A2"))
+        assertEquals("A2", store.annotations.first { it.syncId == "ann-c" }.noteText)
+
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        restarted.queueAnnotationUpsert(book, ann.copy(noteText = "A3"), eventId = "ev-a3")
+        restarted.syncNow()
+        assertEquals(listOf("ev-a1"), pushedIds)
+        assertTrue(store.listUnresolvedConflicts().single().localJson.contains("A3"))
+    }
+
+    @Test
+    fun r437_legacyUnanchoredCheckpointNeverPushesAgainstReusedSequence() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "8".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        store.setLastServerSeq("scope-a", 1L)
+        val server = BatchLog()
+        server.append(book, "reused-1", "other", SyncEntityType.BOOKMARK, "bm-post-restore", "{}")
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        val local = coord.queuePositionUpdate(book, 1, 2)
+        assertTrue(coord.syncNow() is SyncRunResult.RecoveryRequired)
+        assertEquals(listOf(local), store.outbox)
+        assertTrue(server.requests.isEmpty())
+        assertEquals(1L, store.getLastServerSeq("scope-a"))
+        assertNull(store.getLastServerEventId("scope-a"))
+    }
+
+    @Test
+    fun r434_cleanLegacyUpgradeUsesAuthenticatedPositionHistoryAsBaseline() {
+        val scope = "scope-a"
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "4".repeat(64), "Book", "Author", 0, 3)
+        store.books[book.bookId] = book
+        store.progress[book.bookId] = 0 to 3
+        store.setLastServerSeq(scope, 1L)
+        val server = BatchLog()
+        val syncId = SyncWireCodec.positionSyncId(book.editionGroupId)
+        server.append(book, "verified-history", "other", SyncEntityType.POSITION, syncId, """{"spineIndex":0,"blockIndex":9}""")
+
+        val first = ReaderSyncCoordinator("dev-1", "Phone", store, { scope }) { server }
+        assertTrue(first.syncNow() is SyncRunResult.Synced)
+        assertEquals(0 to 3, store.getBookProgress(book.bookId))
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store, { scope }) { server }
+        restarted.queuePositionUpdate(book, 0, 5)
+        assertEquals(1, (restarted.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(2L, server.events.last().revision)
+    }
+
+    @Test
+    fun r437_explicitLegacyReviewKeepsSubmittedBytesAndUsesCurrentServerRevisionForApprovedEdit() {
+        val scope = "scope-a"
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "2".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        store.setLastServerSeq(scope, 1L)
+        val server = BatchLog()
+        val syncId = SyncWireCodec.positionSyncId(book.editionGroupId)
+        server.append(book, "reused-peer-position", "peer", SyncEntityType.POSITION, syncId, """{"spineIndex":0,"blockIndex":9}""")
+        val original = ReaderSyncCoordinator("dev-1", "Phone", store, { scope }) { server }
+        val pending = original.queuePositionUpdate(book, 0, 4, eventId = "unproven-original").copy(submitted = true)
+        store.enqueueOutbox(pending)
+
+        assertTrue(original.syncNow() is SyncRunResult.RecoveryRequired)
+        assertEquals(1, (original.recoverLog() as SyncRunResult.Synced).conflicts)
+        assertTrue(server.requests.isEmpty())
+        assertEquals(listOf(pending), store.outbox)
+        assertTrue(store.listOutbox(1, scope).isEmpty())
+
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store, { scope }) { server }
+        val conflict = store.listUnresolvedConflicts().single()
+        assertTrue(conflict.localJson.contains("\"blockIndex\":4"))
+        assertTrue(conflict.remoteJson.contains("\"blockIndex\":9"))
+        restarted.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+        assertEquals(1, (restarted.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(listOf(pending), store.outbox)
+        assertTrue(store.listOutbox(1, scope).isEmpty())
+        assertEquals(2L, server.events.last().revision)
+        assertTrue(server.events.last().eventId != pending.eventId)
+        assertTrue(server.events.last().payloadJson.contains("\"blockIndex\":4"))
+    }
+
+    @Test
+    fun r437_acknowledgedButUnpulledEventAlsoAnchorsHistoryBeforeNextPush() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "7".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val server = BatchLog()
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        coord.queuePositionUpdate(book, 0, 1, eventId = "own-ack")
+        server.refuseReads = true
+        assertTrue(coord.syncNow() is SyncRunResult.Offline)
+        assertEquals(0L, store.getLastServerSeq("scope-a"))
+        assertTrue(store.outbox.isEmpty())
+        server.refuseReads = false
+        server.events.clear()
+        server.append(book, "replacement", "other", SyncEntityType.BOOKMARK, "bm-displaced", "{}")
+
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        val edit = restarted.queuePositionUpdate(book, 0, 2)
+        assertTrue(restarted.syncNow() is SyncRunResult.RecoveryRequired)
+        assertEquals(listOf(edit), store.outbox)
+        assertEquals(1, server.requests.size)
+    }
+
+    @Test
+    fun r450_ownDevicePullReestablishesRevisionWithoutChangingSavedPosition() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "6".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val server = BatchLog()
+        server.append(
+            book, "own-existing", "dev-1", SyncEntityType.POSITION,
+            SyncWireCodec.positionSyncId(book.editionGroupId), """{"spineIndex":0,"blockIndex":9}""",
+        )
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        assertTrue(coord.syncNow() is SyncRunResult.Synced)
+        assertEquals(0 to 0, store.getBookProgress(book.bookId))
+        assertEquals(1L, coord.queuePositionUpdate(book, 0, 3).baseRevision)
+        assertEquals(1, (coord.syncNow() as SyncRunResult.Synced).applied)
+    }
+
+    @Test
+    fun r446_reconnectWaitsForCapabilitiesAndIgnoresDuplicateAndOldNetworkCallbacks() {
+        val signal = SyncReconnectSignal()
+        assertFalse(signal.changed("wifi", online = false, validated = false))
+        assertTrue(signal.changed("wifi", online = true, validated = false))
+        assertFalse(signal.changed("wifi", online = true, validated = false))
+        assertTrue(signal.changed("wifi", online = true, validated = true))
+        assertTrue(signal.changed("mobile", online = true, validated = true))
+        signal.lost("wifi")
+        assertFalse(signal.changed("mobile", online = true, validated = true))
+        signal.lost("mobile")
+        assertTrue(signal.changed("wifi", online = true, validated = true))
+    }
+
+    @Test
+    fun r435_importWhilePendingKeepsRemoteEventUntilLostAckRecovers() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "5".repeat(64), "Book", "Author", 0, 0)
+        val server = BatchLog()
+        val before = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        val local = store.insertLocalAnnotation(book.bookId, syncId = "ann-pending", noteText = "local edit")
+        before.queueAnnotationUpsert(book, local, eventId = "own-lost")
+        server.loseNextReceipt = true
+        assertTrue(before.syncNow() is SyncRunResult.Offline)
+        server.append(book, "peer-after-own", "other", SyncEntityType.ANNOTATION, "ann-pending", notePayload("later peer edit"))
+        server.refuseWrites = true
+        val partial = before.syncNow() as SyncRunResult.Offline
+        assertEquals(1, partial.pulled)
+        assertEquals("own-lost", store.outbox.single().eventId)
+
+        store.books[book.bookId] = book
+        val offline = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { null }
+        assertEquals(0, offline.reconcileDeferredEventsForBook(book))
+        assertEquals("local edit", store.annotations.single().noteText)
+        assertEquals("peer-after-own", store.listDeferredEventsForScope("scope-a").single().eventId)
+
+        server.refuseWrites = false
+        val resumed = ReaderSyncCoordinator("dev-1", "Phone", store, { "scope-a" }) { server }
+        assertEquals(1, (resumed.syncNow() as SyncRunResult.Synced).duplicates)
+        assertEquals("later peer edit", store.annotations.single().noteText)
+        assertTrue(store.listDeferredEventsForScope("scope-a").isEmpty())
     }
 
     // ── #435: Replay deferred events immediately after importing an EPUB (even offline) ──────

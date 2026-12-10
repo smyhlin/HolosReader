@@ -133,6 +133,8 @@ data class SyncConflictRecord(
     val serverRevision: Long = 0L,
     val resolved: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val destinationScope: String = "default",
+    val blocksPush: Boolean = false,
 )
 
 sealed class SyncRunResult {
@@ -145,6 +147,8 @@ sealed class SyncRunResult {
         val pulled: Int,
         val latestSeq: Long,
     ) : SyncRunResult()
+    data class RecoveryRequired(val reason: String) : SyncRunResult()
+
     data class Offline(
         val reason: String,
         val pulled: Int = 0,
@@ -309,23 +313,28 @@ object SyncWireCodec {
         deviceLabel: String,
         events: List<SyncOutboxEvent>,
     ): String = buildString(512) {
-        append("{\"deviceId\":").append(jsonStr(deviceId))
-        append(",\"deviceLabel\":").append(jsonStr(deviceLabel.take(128)))
-        append(",\"events\":[")
+        append(pushBatchPrefix(deviceId, deviceLabel))
         events.forEachIndexed { idx, ev ->
             if (idx > 0) append(',')
-            append("{\"eventId\":").append(jsonStr(ev.eventId))
-            append(",\"entityType\":").append(jsonStr(ev.entityType.wire))
-            append(",\"syncId\":").append(jsonStr(ev.syncId))
-            if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(jsonStr(ev.bookSha256))
-            append(",\"editionGroupId\":").append(jsonStr(ev.editionGroupId))
-            append(",\"baseRevision\":").append(ev.baseRevision)
-            append(",\"op\":").append(jsonStr(ev.op.wire))
-            append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
-            append(",\"payload\":").append(ev.payloadJson.ifBlank { "{}" })
-            append('}')
+            append(encodePushEvent(ev))
         }
         append("]}")
+    }
+
+    internal fun pushBatchPrefix(deviceId: String, deviceLabel: String): String =
+        "{\"deviceId\":${jsonStr(deviceId)},\"deviceLabel\":${jsonStr(deviceLabel.take(128))},\"events\":["
+
+    internal fun encodePushEvent(ev: SyncOutboxEvent): String = buildString {
+        append("{\"eventId\":").append(jsonStr(ev.eventId))
+        append(",\"entityType\":").append(jsonStr(ev.entityType.wire))
+        append(",\"syncId\":").append(jsonStr(ev.syncId))
+        if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(jsonStr(ev.bookSha256))
+        append(",\"editionGroupId\":").append(jsonStr(ev.editionGroupId))
+        append(",\"baseRevision\":").append(ev.baseRevision)
+        append(",\"op\":").append(jsonStr(ev.op.wire))
+        append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
+        append(",\"payload\":").append(ev.payloadJson.ifBlank { "{}" })
+        append('}')
     }
 
     fun parseJsonObject(raw: String): Map<String, Any?>? =

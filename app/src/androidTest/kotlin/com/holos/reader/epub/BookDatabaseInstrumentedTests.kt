@@ -5,6 +5,17 @@ import android.content.ContextWrapper
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.SystemClock
+import com.holos.reader.remote.ReaderCapabilities
+import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderSyncCapability
+import com.holos.reader.remote.ReaderSyncCoordinator
+import com.holos.reader.remote.ReaderVoice
+import com.holos.reader.remote.SyncEntityType
+import com.holos.reader.remote.SyncOp
+import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncWireCodec
 import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.web.FeedStore
 import com.holos.reader.web.WebArticles
@@ -50,6 +61,8 @@ object BookDatabaseInstrumentedTests {
             case("detachedVersion3RelinkRequiresMatchingSpineAndConfirmation", ::detachedVersion3RelinkRequiresMatchingSpineAndConfirmation),
             case("reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles", ::reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles),
             case("v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds", ::v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds),
+            case("scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen", ::scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen),
+            case("ordinaryEpubImportReplaysDeferredNoteWithoutNetwork", ::ordinaryEpubImportReplaysDeferredNoteWithoutNetwork),
         )
     }
 
@@ -110,6 +123,73 @@ object BookDatabaseInstrumentedTests {
             store.remove(feed)
             ensure(store.sources().isEmpty(), "Unsubscribe removes the feed")
         }
+    }
+
+    private fun scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen(f: Fixture) {
+        val book = f.importBook()
+        val syncId = "pos:sqlite-ci"
+        val ownerA = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://a.example", "multi-owner-v1", "alice",
+        )
+        val ownerB = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://a.example", "multi-owner-v1", "bob",
+        )
+        val otherOrigin = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://b.example", "multi-owner-v1", "alice",
+        )
+        fun revision(scope: String) =
+            SyncLocalStore.getPositionRevisionForSyncId(f.db.readableDatabase, syncId, scope)
+
+        equal(0L, revision(ownerA), "An empty verified log starts at revision zero")
+        SyncLocalStore.updatePositionRevisionForSyncId(f.db.writableDatabase, book.id, syncId, 3, null, ownerA)
+        equal(0L, revision(ownerB), "A second owner cannot inherit the first owner's revision")
+        equal(0L, revision(otherOrigin), "The same owner name on another origin is independent")
+        SyncLocalStore.updatePositionRevisionForSyncId(f.db.writableDatabase, book.id, syncId, 1, null, ownerB)
+
+        f.reopenDatabase()
+        equal(3L, revision(ownerA), "Opening the original destination resumes its own revision")
+        equal(1L, revision(ownerB), "Reopening SQLite preserves the second owner's revision")
+        equal(0L, revision(otherOrigin), "Reopening SQLite does not create a baseline for a third destination")
+    }
+
+    private fun ordinaryEpubImportReplaysDeferredNoteWithoutNetwork(f: Fixture) {
+        val origin = ReaderOrigin.parse("https://sync.example.invalid")
+        val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+        val capability = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262_144, ownerId = "import-owner")
+        val settings = ReaderServerSettings(f.testContext)
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = ReaderVoice("fixture", "recipe", "cpu", 24_000, true),
+            offline = null,
+            sync = capability,
+        )
+        ensure(settings.saveTested(endpoint, caps, settings.configured()), "Could not store verified sync fixture")
+        ensure(settings.enableSync(endpoint), "Could not enable sync for import fixture")
+
+        val epub = f.epub("offline-import.epub", "Deferred note test")
+        val digest = sha256(epub.readBytes())
+        val scope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, capability.ownerId)
+        val edition = SyncWireCodec.editionGroupId("Deferred note test", "Synthetic Author")
+        val first = SyncRemoteEvent(
+            serverSeq = 1, eventId = "ev-ci-import", deviceId = "other-reader", deviceLabel = "Other Reader",
+            entityType = SyncEntityType.ANNOTATION, syncId = "ann-ci-import", bookSha256 = digest,
+            editionGroupId = edition, op = SyncOp.UPSERT, revision = 1, clientUpdatedAtMs = 1_000,
+            serverReceivedAtMs = 1_000,
+            payloadJson = SyncWireCodec.encodeAnnotationPayload(
+                "note", "#FDE047", "A note from the deferred log", "Synthetic", 0, 0, 0, 9, null,
+            ),
+        )
+        SyncLocalStore.saveDeferredEvent(f.db.writableDatabase, scope, first)
+
+        val book = f.db.importFromUri(Uri.fromFile(epub), epub.name)
+        val deadline = SystemClock.elapsedRealtime() + 5_000L
+        while (SyncLocalStore.listDeferredEventsForBook(f.db.readableDatabase, scope, digest, edition).isNotEmpty() &&
+            SystemClock.elapsedRealtime() < deadline
+        ) {
+            SystemClock.sleep(20)
+        }
+        equal("A note from the deferred log", f.db.listAnnotations(book.id).singleOrNull()?.noteText,
+            "The production import callback must replay the stored note on an unreachable server")
     }
 
     private fun v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds(f: Fixture) {
@@ -598,6 +678,8 @@ object BookDatabaseInstrumentedTests {
         val root = File(base.cacheDir, "import-regression-${UUID.randomUUID()}").apply { mkdirs() }
         private val isolated = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                super.getSharedPreferences("${root.name}-$name", mode)
             override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
             override fun getCacheDir(): File = File(root, "cache").apply { mkdirs() }
             override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
@@ -711,6 +793,7 @@ object BookDatabaseInstrumentedTests {
 
         override fun close() {
             db.close()
+            isolated.deleteSharedPreferences("${root.name}-reader_server")
             ensure(root.deleteRecursively(), "Could not remove isolated regression data")
         }
     }

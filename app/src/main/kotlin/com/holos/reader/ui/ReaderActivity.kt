@@ -702,7 +702,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStop() {
         isUiVisible = false
         unregisterFullscreenStatusReceiver()
-        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(this, syncNetworkCallback)
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
         syncNetworkCallback = null
         wordAnimator?.cancel()
         wordAnimator = null
@@ -3277,11 +3277,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
-            val bmSync = runCatching { com.holos.reader.epub.SyncLocalStore.ensureBookmarkSyncId(db.writableDatabase, existingId) }.getOrNull()
-            db.deleteBookmark(existingId)
-            if (bmSync != null) {
-                com.holos.reader.remote.ReaderSyncController.onBookmarkDeleted(applicationContext, b, bmSync.first, bmSync.second)
-            }
+            com.holos.reader.remote.ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId)
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {

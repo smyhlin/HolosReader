@@ -200,7 +200,9 @@ object ReaderSyncInstrumentedTests {
                     }
 
                     val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val scope = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx)).scope
                     val now = 1_733_100_000_000L
+                    lateinit var note3Event: SyncOutboxEvent
 
                     // Upsert 3 notes with deterministic syncIds so both devices can reference them cleanly.
                     val notes = listOf(
@@ -211,10 +213,19 @@ object ReaderSyncInstrumentedTests {
                     for ((sid, text, evId) in notes) {
                         val rowId = SyncLocalStore.upsertAnnotationBySyncId(
                             db.writableDatabase, sid, book.bookId, AnnotationKind.NOTE, "#FDE047",
-                            text, loc.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(), 0L, now,
+                            text, loc.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(), 0L, now, scope,
                         )
                         val ann = db.listAnnotations(book.bookId).first { it.id == rowId }
-                        coord.queueAnnotationUpsert(book, ann, loc, clientUpdatedAtMs = now, eventId = evId)
+                        // Seed a locally generated binding under the verified test destination.
+                        val ev = SyncOutboxEvent(
+                            evId, SyncEntityType.ANNOTATION, sid, book.bookId, book.contentSha256, book.editionGroupId, 0L, SyncOp.UPSERT,
+                            SyncWireCodec.encodeAnnotationPayload(
+                                ann.kind.code, ann.colorHex, ann.noteText, ann.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(),
+                            ),
+                            now, destinationScope = scope,
+                        )
+                        SyncLocalStore.enqueueOutbox(db.writableDatabase, ev)
+                        if (evId == NOTE3_EVENT_ID) note3Event = ev
                     }
 
                     db.addBookmark(book.bookId, 2, 5, ANCHOR_TEXT, loc.toJson())
@@ -228,8 +239,7 @@ object ReaderSyncInstrumentedTests {
                     check(sync1.applied == 5 && sync1.conflicts == 0) { "Unexpected a_stage result: $sync1" }
 
                     // Retry lost-response request (duplicate eventId idempotency check).
-                    val note3 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Visible Repeated Href Note" }
-                    coord.queueAnnotationUpsert(book, note3, loc, clientUpdatedAtMs = now, eventId = NOTE3_EVENT_ID)
+                    SyncLocalStore.enqueueOutbox(db.writableDatabase, note3Event.copy(submitted = true))
                     val dupRes = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on duplicate retry")
                     check(dupRes.duplicates == 1 && dupRes.applied == 0 && dupRes.latestSeq == sync1.latestSeq) {
@@ -245,6 +255,7 @@ object ReaderSyncInstrumentedTests {
                     val book = SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
 
                     val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val scope = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx)).scope
                     val pulled = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on b_pull")
                     check(pulled.pulled >= 5) { "Expected >=5 pulled events on B, got $pulled" }
@@ -261,7 +272,7 @@ object ReaderSyncInstrumentedTests {
                     }
 
                     // Order 1: B deletes Note 1 and pushes delete tombstone (rev 1 -> rev 2).
-                    SyncLocalStore.deleteAnnotationBySyncId(db.writableDatabase, NOTE1_SYNC_ID)
+                    SyncLocalStore.deleteAnnotationBySyncId(db.writableDatabase, NOTE1_SYNC_ID, scope)
                     coord.queueAnnotationDelete(book, NOTE1_SYNC_ID, baseRevision = 1L, clientUpdatedAtMs = 1_733_100_001_000L)
                     val pushDel = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on B delete push")
@@ -272,7 +283,7 @@ object ReaderSyncInstrumentedTests {
                     val movedNote2 = note2.copy(noteText = "C12 Note Two Moved By B", blockIndex = 4)
                     SyncLocalStore.upsertAnnotationBySyncId(
                         db.writableDatabase, NOTE2_SYNC_ID, book.bookId, AnnotationKind.NOTE, "#86EFAC",
-                        movedNote2.noteText, movedNote2.quote, 3, 4, 0, 10, movedNote2.locatorJson, 1L, 1_733_186_400_000L,
+                        movedNote2.noteText, movedNote2.quote, 3, 4, 0, 10, movedNote2.locatorJson, 1L, 1_733_186_400_000L, scope,
                     )
                     coord.queueAnnotationUpsert(book, movedNote2, clientUpdatedAtMs = 1_733_186_400_000L)
                 }

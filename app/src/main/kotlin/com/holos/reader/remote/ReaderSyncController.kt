@@ -4,6 +4,11 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
@@ -17,7 +22,7 @@ import java.util.concurrent.TimeUnit
  * Coalescing, bounded-backoff retry gate for automatic reading-sync outbox flushes (#446).
  */
 internal class SyncRetryScheduler(
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val initialBackoffMs: Long = 15_000L,
     private val maxBackoffMs: Long = 300_000L,
     private val reconnectCooldownMs: Long = 5_000L,
@@ -104,21 +109,55 @@ object ReaderSyncController {
         Thread(r, "holos-reading-sync").apply { isDaemon = true }
     }
 
-    private val retryScheduler = SyncRetryScheduler()
     private val retryTimer = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "holos-sync-retry-timer").apply { isDaemon = true }
     }
-    private val retryTimerLock = Any()
-    private var scheduledRetry: ScheduledFuture<*>? = null
+    private val foregroundLock = Any()
+    private val foreground = HashSet<ForegroundListener>()
+    private var retrySession: RetrySession? = null
 
-    private fun scheduleDelayedRetry(appCtx: Context, delayMs: Long) {
-        if (delayMs <= 0L) return
-        synchronized(retryTimerLock) {
-            val existing = scheduledRetry
-            if (existing != null && !existing.isDone) return
-            scheduledRetry = retryTimer.schedule({
-                synchronized(retryTimerLock) { scheduledRetry = null }
-                retryPendingIfOnline(appCtx, fromReconnect = false)
+    private class RetrySession(val target: VerifiedSyncDestination) {
+        val scheduler = SyncRetryScheduler()
+        var timer: ScheduledFuture<*>? = null
+        var timerTicket: Any? = null
+        var reportedRecovery: String? = null
+    }
+
+    private class ForegroundListener(
+        val manager: ConnectivityManager?,
+        private val appCtx: Context,
+    ) : ConnectivityManager.NetworkCallback() {
+        private val signal = SyncReconnectSignal()
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (signal.changed(
+                    network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                ) && synchronized(foregroundLock) { this in foreground }
+            ) {
+                val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
+                requestRetry(appCtx, target, fromReconnect = true, observedOnline = true)
+            }
+        }
+
+        override fun onLost(network: Network) = signal.lost(network)
+    }
+
+    private fun scheduleDelayedRetry(appCtx: Context, session: RetrySession, delayMs: Long, fromReconnect: Boolean) {
+        synchronized(foregroundLock) {
+            if (retrySession !== session) return
+            val existing = session.timer
+            if (existing != null && !existing.isDone && existing.getDelay(TimeUnit.MILLISECONDS) <= delayMs) return
+            existing?.cancel(false)
+            val ticket = Any()
+            session.timerTicket = ticket
+            session.timer = retryTimer.schedule({
+                synchronized(foregroundLock) {
+                    if (session.timerTicket !== ticket) return@schedule
+                    session.timer = null
+                    session.timerTicket = null
+                }
+                requestRetry(appCtx, session.target, fromReconnect, expected = session)
             }, delayMs, TimeUnit.MILLISECONDS)
         }
     }
@@ -126,74 +165,95 @@ object ReaderSyncController {
     private fun isOnline(context: Context): Boolean = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
         val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        cm.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     }.getOrDefault(false)
 
     /**
-     * R446: Coalesced, bounded-backoff retry for queued outbox items on resume or reconnect.
-     * Emits zero traffic when sync is disabled, offline, or the active scope has no pending outbox.
+     * R446: Resume retries only for the currently verified foreground destination. A delayed
+     * retry cannot follow a saved endpoint, token, or owner change to a different destination.
      */
     fun retryPendingIfOnline(context: Context, fromReconnect: Boolean = false) {
         val appCtx = context.applicationContext
-        val settings = ReaderServerSettings(appCtx)
-        val ep = settings.forSync() ?: return
-        if (!isOnline(appCtx)) return
-        if (!retryScheduler.tryAcquire(fromReconnect)) {
-            retryScheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, it) }
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
+        requestRetry(appCtx, target, fromReconnect)
+    }
+
+    private fun requestRetry(
+        appCtx: Context,
+        target: VerifiedSyncDestination,
+        fromReconnect: Boolean = false,
+        observedOnline: Boolean = false,
+        expected: RetrySession? = null,
+    ) {
+        if (!target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) return
+        if (!observedOnline && !isOnline(appCtx)) return
+        val session = synchronized(foregroundLock) {
+            if (foreground.isEmpty() || (expected != null && retrySession !== expected)) return
+            val current = retrySession
+            if (current != null && target.matches(current.target)) current else {
+                current?.timer?.cancel(false)
+                RetrySession(target).also { retrySession = it }
+            }
+        }
+        if (!session.scheduler.tryAcquire(fromReconnect)) {
+            session.scheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, session, it, fromReconnect) }
             return
         }
-        val syncCap = settings.overview()?.sync
-        val activeScope = ReaderSyncCoordinator.computeLogScope(
-            ep.origin.address,
-            syncCap?.ownerScope ?: "default",
-            syncCap?.ownerId,
-        )
         executor.execute {
-            val db = BookDatabase(appCtx)
-            val result = try {
-                val hasPending = SyncLocalStore.listOutbox(db.readableDatabase, 1, activeScope).isNotEmpty()
-                if (!hasPending) {
-                    SyncRunResult.Disabled
-                } else {
-                    ReaderSyncCoordinator.forContext(appCtx, db).syncNow()
-                }
-            } catch (e: Exception) {
-                SyncRunResult.Offline(e.message ?: "sync_error")
-            } finally {
-                runCatching { db.close() }
+            val mayRun = { synchronized(foregroundLock) { retrySession === session && foreground.isNotEmpty() } }
+            val result = runSyncTask(appCtx) { db ->
+                if (!mayRun() || !target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx)) ||
+                    !SyncLocalStore.requiresReadingSync(db.readableDatabase, target.scope)
+                ) SyncRunResult.Disabled else ReaderSyncCoordinator.forContext(appCtx, db, target, mayRun).syncNow()
             }
-            if (retryScheduler.complete(result)) {
-                retryPendingIfOnline(appCtx, fromReconnect = false)
+            val again = session.scheduler.complete(result)
+            if (result is SyncRunResult.RecoveryRequired && session.reportedRecovery != result.reason && mayRun()) {
+                session.reportedRecovery = result.reason
+                showRecovery(appCtx, target, result.reason, mayRun)
+            } else if (result is SyncRunResult.Synced) {
+                session.reportedRecovery = null
+            }
+            if (again) {
+                requestRetry(appCtx, target, expected = session)
             } else if (result is SyncRunResult.Offline) {
-                retryScheduler.retryDelayMs(fromReconnect = false)?.let { scheduleDelayedRetry(appCtx, it) }
+                session.scheduler.retryDelayMs()?.let { scheduleDelayedRetry(appCtx, session, it, fromReconnect = false) }
             }
         }
     }
 
-    fun registerNetworkRetryCallback(context: Context): Any? {
+    fun registerNetworkRetryCallback(context: Context): Any {
         val appCtx = context.applicationContext
-        val cm = runCatching {
-            appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        }.getOrNull() ?: return null
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                retryPendingIfOnline(appCtx, fromReconnect = true)
-            }
-        }
-        return runCatching {
-            cm.registerDefaultNetworkCallback(cb)
-            cb
-        }.getOrNull()
+        val manager = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val listener = ForegroundListener(manager, appCtx)
+        synchronized(foregroundLock) { foreground.add(listener) }
+        runCatching { manager?.registerDefaultNetworkCallback(listener) }
+        return listener
     }
 
-    fun unregisterNetworkRetryCallback(context: Context, handle: Any?) {
-        val cb = handle as? ConnectivityManager.NetworkCallback ?: return
-        val appCtx = context.applicationContext
-        runCatching {
-            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            cm?.unregisterNetworkCallback(cb)
+    fun unregisterNetworkRetryCallback(handle: Any?) {
+        val listener = handle as? ForegroundListener ?: return
+        synchronized(foregroundLock) {
+            foreground.remove(listener)
+            if (foreground.isEmpty()) {
+                retrySession?.timer?.cancel(false)
+                retrySession = null
+            }
         }
+        runCatching { listener.manager?.unregisterNetworkCallback(listener) }
+    }
+
+    private fun showRecovery(appCtx: Context, target: VerifiedSyncDestination, reason: String, mayShow: () -> Boolean) {
+        Handler(Looper.getMainLooper()).post {
+            if (mayShow() && target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
+                Toast.makeText(appCtx, reason, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun runSyncTask(appCtx: Context, block: (BookDatabase) -> SyncRunResult): SyncRunResult = try {
+        BookDatabase(appCtx).use(block)
+    } catch (e: Exception) {
+        SyncRunResult.Offline(e.message ?: "Reading sync could not finish")
     }
 
     private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(
@@ -207,20 +267,78 @@ object ReaderSyncController {
 
     fun syncAsync(context: Context, onDone: ((SyncRunResult) -> Unit)? = null) {
         val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) {
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx)
+        if (target == null) {
             onDone?.invoke(SyncRunResult.Disabled)
             return
         }
         executor.execute {
-            val db = BookDatabase(appCtx)
-            val result = try {
-                ReaderSyncCoordinator.forContext(appCtx, db).syncNow()
-            } catch (e: Exception) {
-                SyncRunResult.Offline(e.message ?: "sync_error")
-            } finally {
-                runCatching { db.close() }
-            }
+            val result = runSyncTask(appCtx) { db -> ReaderSyncCoordinator.forContext(appCtx, db, target).syncNow() }
+            if (result is SyncRunResult.RecoveryRequired) showRecovery(appCtx, target, result.reason) { true }
             onDone?.invoke(result)
+        }
+    }
+
+    internal fun recoverReadingSync(
+        context: Context,
+        onDone: (SyncRunResult, List<SyncConflictRecord>) -> Unit,
+    ) {
+        val appCtx = context.applicationContext
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx)
+        if (target == null) {
+            onDone(SyncRunResult.Disabled, emptyList())
+            return
+        }
+        executor.execute {
+            var conflicts = emptyList<SyncConflictRecord>()
+            val result = runSyncTask(appCtx) { db ->
+                val coordinator = ReaderSyncCoordinator.forContext(appCtx, db, target)
+                coordinator.recoverLog().also {
+                    if (it is SyncRunResult.Synced && target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
+                        conflicts = SyncLocalStore.listUnresolvedConflicts(db.readableDatabase).filter { row ->
+                            row.destinationScope == target.scope && row.blocksPush
+                        }
+                    }
+                }
+            }
+            Handler(Looper.getMainLooper()).post {
+                if (target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) onDone(result, conflicts)
+                else onDone(SyncRunResult.Disabled, emptyList())
+            }
+        }
+    }
+
+    internal fun resolveRecoveredConflict(context: Context, conflict: SyncConflictRecord, resolution: SyncConflictResolution) {
+        val appCtx = context.applicationContext
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx)?.takeIf { it.scope == conflict.destinationScope } ?: return
+        executor.execute {
+            val result = runSyncTask(appCtx) { db ->
+                ReaderSyncCoordinator.forContext(appCtx, db, target).resolveConflict(conflict, resolution)
+                SyncRunResult.Disabled
+            }
+            if (result is SyncRunResult.Offline) {
+                showRecovery(appCtx, target, result.reason) { true }
+            } else {
+                requestRetry(appCtx, target)
+            }
+        }
+    }
+
+    private fun queueMutation(
+        context: Context,
+        target: VerifiedSyncDestination,
+        block: (ReaderSyncCoordinator) -> Unit,
+    ) {
+        val appCtx = context.applicationContext
+        executor.execute {
+            try {
+                BookDatabase(appCtx).use { db ->
+                    block(ReaderSyncCoordinator.forContext(appCtx, db, target))
+                }
+                requestRetry(appCtx, target)
+            } catch (e: Exception) {
+                Log.w("ReaderSync", "Could not queue reading-sync edit (${e.javaClass.simpleName})")
+            }
         }
     }
 
@@ -231,20 +349,9 @@ object ReaderSyncController {
         blockIndex: Int,
         locator: PublicationLocator? = null,
     ) {
-        val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) return
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        executor.execute {
-            val db = BookDatabase(appCtx)
-            try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator)
-                coord.syncNow()
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
-            }
-        }
+        queueMutation(context, target) { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
     }
 
     fun onBookmarkAdded(
@@ -256,97 +363,96 @@ object ReaderSyncController {
         excerpt: String,
         locator: PublicationLocator? = null,
     ) {
-        val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) return
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        executor.execute {
-            val db = BookDatabase(appCtx)
-            try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.queueBookmarkUpsert(ref, bookmarkId, chapterIndex, blockIndex, excerpt, locator)
-                coord.syncNow()
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
-            }
+        queueMutation(context, target) { coord ->
+            coord.queueBookmarkUpsert(ref, bookmarkId, chapterIndex, blockIndex, excerpt, locator)
         }
     }
 
-    fun onBookmarkDeleted(
-        context: Context,
-        book: BookRecord,
-        syncId: String?,
-        baseRevision: Long,
-    ) {
-        if (syncId.isNullOrBlank()) return
-        val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) return
-        val ref = bookRef(book)
-        executor.execute {
-            val db = BookDatabase(appCtx)
-            try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.queueBookmarkDelete(ref, syncId, baseRevision)
-                coord.syncNow()
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
-            }
-        }
-    }
+    fun deleteBookmark(context: Context, db: BookDatabase, book: BookRecord, bookmarkId: Long) =
+        deleteBoundEntity(context, db, book, bookmarkId, SyncEntityType.BOOKMARK) { db.deleteBookmark(bookmarkId) }
 
     fun onAnnotationSaved(context: Context, book: BookRecord, annotation: BookAnnotation) {
-        val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) return
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        executor.execute {
-            val db = BookDatabase(appCtx)
-            try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.queueAnnotationUpsert(ref, annotation)
-                coord.syncNow()
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
-            }
-        }
+        queueMutation(context, target) { coord -> coord.queueAnnotationUpsert(ref, annotation) }
     }
 
-    fun onAnnotationDeleted(context: Context, book: BookRecord, annotationId: Long) {
-        val appCtx = context.applicationContext
-        if (ReaderServerSettings(appCtx).forSync() == null) return
-        val ref = bookRef(book)
-        val preDb = BookDatabase(appCtx)
-        val pair = try {
-            runCatching { SyncLocalStore.ensureAnnotationSyncId(preDb.writableDatabase, annotationId) }.getOrNull()
-        } finally {
-            runCatching { preDb.close() }
-        } ?: return
-        executor.execute {
-            val db = BookDatabase(appCtx)
-            try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.queueAnnotationDelete(ref, pair.first, pair.second)
-                coord.syncNow()
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
-            }
+    fun deleteAnnotation(context: Context, db: BookDatabase, book: BookRecord, annotationId: Long) =
+        deleteBoundEntity(context, db, book, annotationId, SyncEntityType.ANNOTATION) { db.deleteAnnotation(annotationId) }
+
+    private fun deleteBoundEntity(
+        context: Context,
+        db: BookDatabase,
+        book: BookRecord,
+        id: Long,
+        type: SyncEntityType,
+        deleteLocal: () -> Unit,
+    ) {
+        val target = ReaderSyncCoordinator.verifiedDestination(context)
+        if (target == null) {
+            deleteLocal()
+            return
         }
+        val sqlite = db.writableDatabase
+        val queued = SyncLocalStore.inTransaction(sqlite) {
+            // Serialize with an in-flight first binding. Either the row is still unlinked
+            // and no create can follow deletion, or its tombstone becomes durable with it.
+            val syncId = SyncLocalStore.getBoundEntityId(sqlite, type, id, target.scope)
+            if (syncId != null) {
+                val revision = SyncLocalStore.getScopedEntityRevision(sqlite, type, syncId, target.scope)
+                val coord = ReaderSyncCoordinator.forContext(context.applicationContext, db, target)
+                val ref = bookRef(book)
+                when (type) {
+                    SyncEntityType.BOOKMARK -> coord.queueBookmarkDelete(ref, syncId, revision)
+                    SyncEntityType.ANNOTATION -> coord.queueAnnotationDelete(ref, syncId, revision)
+                    SyncEntityType.POSITION -> error("Positions have no local sync binding")
+                }
+            }
+            deleteLocal()
+            syncId != null
+        }
+        if (queued) requestRetry(context.applicationContext, target)
     }
 
     fun onBookImported(context: Context, book: BookRecord) {
         val appCtx = context.applicationContext
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
         val ref = bookRef(book)
         executor.execute {
-            val db = BookDatabase(appCtx)
             try {
-                val coord = ReaderSyncCoordinator.forContext(appCtx, db)
-                coord.reconcileDeferredEventsForBook(ref)
-            } catch (_: Exception) {
-            } finally {
-                runCatching { db.close() }
+                if (target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
+                    BookDatabase(appCtx).use { db ->
+                        ReaderSyncCoordinator.forContext(appCtx, db, target).reconcileDeferredEventsForBook(ref)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("ReaderSync", "Reading-sync import replay will retry later (${e.javaClass.simpleName})")
             }
+        }
+    }
+}
+
+/** Default-network callback readiness; onAvailable alone does not carry capabilities. */
+internal class SyncReconnectSignal {
+    private var currentNetwork: Any? = null
+    private var wasOnline = false
+    private var wasValidated = false
+
+    fun changed(network: Any, online: Boolean, validated: Boolean): Boolean {
+        val ready = online && (currentNetwork != network || !wasOnline || (!wasValidated && validated))
+        currentNetwork = network
+        wasOnline = online
+        wasValidated = validated
+        return ready
+    }
+
+    fun lost(network: Any) {
+        if (currentNetwork == network) {
+            currentNetwork = null
+            wasOnline = false
+            wasValidated = false
         }
     }
 }

@@ -18,6 +18,7 @@ import android.widget.ListView
 import android.widget.TextView
 import com.holos.reader.epub.AnnotationColor
 import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.AnnotationStore
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
@@ -93,6 +94,7 @@ object AnnotationsDialog {
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
         val titles = db.queryToc(book.id).associate { it.spineIndex to it.title }
         val items = ArrayList(db.listAnnotations(book.id))
+        var unlinkedIds = AnnotationStore.unlinkedIdsForBook(db.readableDatabase, book.id)
         val emptyTv = TextView(activity).apply {
             text = tr("У цій книзі ще немає нотаток.", "No highlights or notes yet.")
             textSize = 14f; setTextColor(p.secondaryText); gravity = Gravity.CENTER; setPadding(d(16), d(20), d(16), d(20))
@@ -113,8 +115,9 @@ object AnnotationsDialog {
                 val ch = titles[ann.spineIndex] ?: tr("Розділ ${ann.spineIndex + 1}", "Chapter ${ann.spineIndex + 1}")
                 val badge = if (ann.kind == AnnotationKind.NOTE) tr("Нотатка", "Note") else tr("Виділення", "Highlight")
                 val unresolvedTag = if (ann.id in unresolvedIds) " · " + tr("Не знайдено у виданні", "Unresolved anchor") else ""
+                val unlinkedTag = if (ann.id in unlinkedIds) " · " + tr("Без прив’язки", "Unlinked") else ""
                 box.findViewWithTag<TextView>("m").apply {
-                    text = "$badge · $ch$unresolvedTag"
+                    text = "$badge · $ch$unresolvedTag$unlinkedTag"
                     setTextColor(if (ann.id in unresolvedIds) p.secondaryText else p.accentBlue)
                 }
                 box.findViewWithTag<TextView>("q").apply { text = "«${ann.quote}»"; setTextColor(p.primaryText) }
@@ -137,6 +140,14 @@ object AnnotationsDialog {
             addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, d(300)))
             addView(exportRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
+        fun refreshAnnotations() {
+            items.clear()
+            items.addAll(db.listAnnotations(book.id))
+            unlinkedIds = AnnotationStore.unlinkedIdsForBook(db.readableDatabase, book.id)
+            emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+            adapter.notifyDataSetChanged()
+            onChanged()
+        }
         val dialog = AlertDialog.Builder(activity).setTitle(tr("Виділення та нотатки", "Highlights & notes")).setView(root).setNegativeButton(tr("Закрити", "Close"), null).create()
         listView.setOnItemClickListener { _, _, pos, _ -> items.getOrNull(pos)?.let { dialog.dismiss(); onJump(it) } }
         listView.setOnItemLongClickListener { _, _, pos, _ ->
@@ -146,12 +157,11 @@ object AnnotationsDialog {
                     db.updateAnnotation(ann.id, hex, note)
                     val updated = db.listAnnotations(book.id).firstOrNull { it.id == ann.id }
                     if (updated != null) com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(activity.applicationContext, book, updated)
-                    items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged()
+                    refreshAnnotations()
                 },
                 onDelete = {
-                    com.holos.reader.remote.ReaderSyncController.onAnnotationDeleted(activity.applicationContext, book, ann.id)
-                    db.deleteAnnotation(ann.id)
-                    items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; adapter.notifyDataSetChanged(); onChanged()
+                    com.holos.reader.remote.ReaderSyncController.deleteAnnotation(activity.applicationContext, db, book, ann.id)
+                    refreshAnnotations()
                 },
             ); true
         }

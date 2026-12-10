@@ -2,6 +2,7 @@ package com.holos.reader.epub
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.tts.ReaderPreferences
 import java.io.File
 import org.json.JSONArray
@@ -92,22 +93,39 @@ class SqliteLibraryBackupStore internal constructor(
 
     override fun snapshotAnnotations(): List<BackupAnnotationEntry> {
         val booksById = bookDb.listBooks().associateBy { it.id }
-        return AnnotationStore.listAll(bookDb.readableDatabase).map { ann ->
-            BackupAnnotationEntry(
-                bookId = ann.bookId,
-                bookContentSha256 = booksById[ann.bookId]?.contentSha256,
-                kind = ann.kind,
-                colorHex = ann.colorHex,
-                noteText = ann.noteText,
-                quote = ann.quote,
-                spineIndex = ann.spineIndex,
-                blockIndex = ann.blockIndex,
-                startOffset = ann.startOffset,
-                endOffset = ann.endOffset,
-                locatorJson = ann.locatorJson,
-                createdAtMs = ann.createdAtMs,
-                updatedAtMs = ann.updatedAtMs,
-            )
+        return buildList {
+            bookDb.readableDatabase.rawQuery(
+                "SELECT ${AnnotationStore.COLUMNS}, sync_owner_scope, sync_id, sync_owner_proven FROM annotations " +
+                    "ORDER BY book_id, spine_idx, block_idx, start_offset, created_at",
+                null,
+            ).use { c ->
+                val scope = c.getColumnIndexOrThrow("sync_owner_scope")
+                val syncId = c.getColumnIndexOrThrow("sync_id")
+                val proof = c.getColumnIndexOrThrow("sync_owner_proven")
+                while (c.moveToNext()) {
+                    val ann = AnnotationStore.readRow(c)
+                    add(
+                        BackupAnnotationEntry(
+                            bookId = ann.bookId,
+                            bookContentSha256 = booksById[ann.bookId]?.contentSha256,
+                            kind = ann.kind,
+                            colorHex = ann.colorHex,
+                            noteText = ann.noteText,
+                            quote = ann.quote,
+                            spineIndex = ann.spineIndex,
+                            blockIndex = ann.blockIndex,
+                            startOffset = ann.startOffset,
+                            endOffset = ann.endOffset,
+                            locatorJson = ann.locatorJson,
+                            createdAtMs = ann.createdAtMs,
+                            updatedAtMs = ann.updatedAtMs,
+                            syncIdentity = if (c.getInt(proof) == 1) {
+                                BackupAnnotationSyncIdentity.of(c.getString(scope), c.getString(syncId))
+                            } else null,
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -395,14 +413,37 @@ class SqliteLibraryBackupStore internal constructor(
             })
         }
 
-        override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> =
-            AnnotationStore.listForBook(db, bookId)
+        override fun listUnlinkedAnnotationsForBook(bookId: String): List<BookAnnotation> = buildList {
+            db.rawQuery(
+                "SELECT ${AnnotationStore.COLUMNS} FROM annotations WHERE book_id = ? AND sync_owner_scope IS NULL",
+                arrayOf(bookId),
+            ).use { c -> while (c.moveToNext()) add(AnnotationStore.readRow(c)) }
+        }
 
-        override fun insertAnnotation(ann: BookAnnotation): Long =
-            AnnotationStore.insert(db, ann)
+        override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? =
+            db.rawQuery(
+                "SELECT ${AnnotationStore.COLUMNS} FROM annotations WHERE sync_owner_scope = ? AND sync_id = ?",
+                arrayOf(identity.ownerScope, identity.syncId),
+            ).use { c -> if (c.moveToFirst()) AnnotationStore.readRow(c) else null }
 
-        override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) =
-            AnnotationStore.update(db, id, colorHex, noteText, updatedAtMs)
+        override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean =
+            SyncLocalStore.getScopedEntityRevision(
+                db, SyncEntityType.ANNOTATION, identity.syncId, identity.ownerScope, deletedOnly = true,
+            ) > 0L
+
+        override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) {
+            val values = AnnotationStore.valuesFor(ann)
+            if (syncIdentity != null) {
+                // The archive supplies a reconciliation key, not a server acknowledgment.
+                values.put("sync_owner_scope", syncIdentity.ownerScope)
+                values.put("sync_id", syncIdentity.syncId)
+            }
+            db.insertOrThrow("annotations", null, values)
+        }
+
+        override fun updateAnnotation(ann: BookAnnotation) {
+            db.update("annotations", AnnotationStore.valuesFor(ann), "id = ?", arrayOf(ann.id.toString()))
+        }
 
         override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
             db.execSQL(
