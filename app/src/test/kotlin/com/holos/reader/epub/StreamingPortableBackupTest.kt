@@ -1,0 +1,346 @@
+package com.holos.reader.epub
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class StreamingPortableBackupTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    /** Synthetic publication bytes generated on demand, without keeping source EPUBs in heap or on disk. */
+    private class GeneratedPublication(val size: Int, private val marker: Byte) {
+        fun open(): InputStream = object : InputStream() {
+            private var remaining = size
+
+            override fun read(): Int {
+                if (remaining == 0) return -1
+                remaining--
+                return marker.toInt() and 0xff
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                if (remaining == 0) return -1
+                val count = minOf(remaining, len)
+                b.fill(marker, off, off + count)
+                remaining -= count
+                return count
+            }
+        }
+
+        fun sha256(): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val chunk = ByteArray(16 * 1024) { marker }
+            var offset = 0
+            while (offset < size) {
+                val count = minOf(chunk.size, size - offset)
+                md.update(chunk, 0, count)
+                offset += count
+            }
+            return PortableLibraryBackup.digestToHex(md.digest())
+        }
+    }
+
+    /** JVM fixture with real staging files; the codec's whole-file adapters are deliberately unavailable. */
+    private class StreamingFileStore(
+        private val root: File,
+        private val stageDirectory: (String) -> File = { root },
+    ) : LibraryBackupStore {
+        val books = LinkedHashMap<String, BackupBookEntry>()
+        val generated = HashMap<String, GeneratedPublication>()
+        val files = HashMap<String, File>()
+
+        override fun snapshotBooks(): List<BackupBookEntry> = books.values.toList()
+        override fun snapshotBookmarks(): List<BackupBookmarkEntry> = emptyList()
+        override fun snapshotAnnotations(): List<BackupAnnotationEntry> = emptyList()
+        override fun snapshotReadingActivity(): List<BackupActivityEntry> = emptyList()
+        override fun snapshotSafePreferences(): Map<String, Any> = emptyMap()
+        override fun applySafePreferences(prefs: Map<String, Any>) = Unit
+
+        override fun readPublicationBytes(bookId: String): ByteArray? =
+            error("Use the publication stream for export")
+
+        override fun openPublicationStream(bookId: String): InputStream? =
+            generated[bookId]?.open() ?: files[bookId]?.inputStream()
+
+        override fun runInTransaction(block: (LibraryBackupTxn) -> Unit) {
+            val originalBooks = LinkedHashMap(books)
+            val originalFiles = HashMap(files)
+            val created = ArrayList<File>()
+            try {
+                block(object : LibraryBackupTxn {
+                    override fun clearAllData() {
+                        books.clear()
+                        files.clear()
+                    }
+
+                    override fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry? =
+                        contentSha256?.let { sha ->
+                            books.values.firstOrNull { it.contentSha256.equals(sha, ignoreCase = true) }
+                        } ?: books[id]
+
+                    override fun insertBook(entry: BackupBookEntry) { books[entry.id] = entry }
+                    override fun updateBook(entry: BackupBookEntry) { books[entry.id] = entry }
+                    override fun hasPublicationFile(bookId: String): Boolean = files[bookId]?.isFile == true
+
+                    override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) {
+                        error("Use the publication stream for restore")
+                    }
+
+                    override fun installPublicationStream(
+                        bookId: String,
+                        fileName: String,
+                        expectedSizeBytes: Long,
+                        expectedSha256: String,
+                        openStream: () -> InputStream,
+                    ) {
+                        val stage = File.createTempFile("restore-", ".stage", stageDirectory(bookId))
+                        created.add(stage)
+                        openStream().use { input -> stage.outputStream().use { input.copyTo(it, 64 * 1024) } }
+                        val dest = File(root, "${stage.nameWithoutExtension}.epub")
+                        if (!stage.renameTo(dest)) throw IOException("Cannot install $bookId")
+                        created.add(dest)
+                        files[bookId] = dest
+                    }
+
+                    override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = emptyList()
+                    override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) = Unit
+                    override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
+                    override fun insertAnnotation(ann: BookAnnotation): Long = 1L
+                    override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) = Unit
+                    override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) = Unit
+                })
+            } catch (e: Throwable) {
+                books.clear()
+                books.putAll(originalBooks)
+                files.clear()
+                files.putAll(originalFiles)
+                created.forEach { it.delete() }
+                throw e
+            }
+            val active = files.values.toSet()
+            originalFiles.values.forEach { if (it !in active) it.delete() }
+        }
+
+        fun addGeneratedBook(index: Int, publication: GeneratedPublication) {
+            val id = "book-$index"
+            generated[id] = publication
+            books[id] = BackupBookEntry(id, null, "Book $index", "Author $index", fileName = "$id.epub")
+        }
+
+        fun seedLocalBook(): Pair<BackupBookEntry, File> {
+            val file = File(root, "local.epub").apply { writeText("Existing publication") }
+            val book = BackupBookEntry("local-id", sha256(file), "Local book", "Author", fileName = file.name)
+            books[book.id] = book
+            files[book.id] = file
+            return book to file
+        }
+    }
+
+    @Test
+    fun r459_streamingExportPreviewAndRestoreRoundTripWithoutBufferingWholeEpubs() {
+        val src = StreamingFileStore(tmp.newFolder())
+        val expected = (1..6).associate { index ->
+            val publication = GeneratedPublication(48 * 1024 * 1024 + index * 137, index.toByte())
+            src.addGeneratedBook(index, publication)
+            "book-$index" to (publication.size.toLong() to publication.sha256())
+        }
+        val archive = tmp.newFile("large.zip")
+        val manifest = archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
+        assertEquals(1, manifest.schemaVersion)
+        assertEquals(6, manifest.bookCount)
+        assertEquals(expected, manifest.publications.mapValues { (_, ref) -> ref.sizeBytes to ref.sha256 })
+
+        val preview = PortableLibraryBackup.inspectArchive(archive)
+        assertEquals((1..6).map { "Book $it" }, preview.bookTitles)
+        assertEquals(expected, preview.manifest.publications.mapValues { (_, ref) -> ref.sizeBytes to ref.sha256 })
+
+        val dst = StreamingFileStore(tmp.newFolder())
+        val (local, localFile) = dst.seedLocalBook()
+        for (mode in listOf(RestoreMode.MERGE, RestoreMode.REPLACE)) {
+            val report = PortableLibraryBackup.restoreArchive(dst, archive, mode)
+            assertEquals(6, report.booksCreated)
+            assertEquals(6, report.booksReattached)
+            assertEquals(0, report.booksDetached)
+            val expectedIds = if (mode == RestoreMode.MERGE) expected.keys + local.id else expected.keys
+            assertEquals(expectedIds, dst.books.keys)
+            assertEquals(expectedIds, dst.files.keys)
+            assertEquals(mode == RestoreMode.MERGE, localFile.isFile)
+            for ((id, info) in expected) {
+                val restored = dst.files.getValue(id)
+                assertEquals(id, info.first, restored.length())
+                assertEquals(id, info.second, sha256(restored))
+            }
+        }
+    }
+
+    @Test
+    fun r459_mergeMatchesLegacySchemaV1PublicationHashWhenBookHashIsMissing() {
+        val dst = StreamingFileStore(tmp.newFolder())
+        val (local, localFile) = dst.seedLocalBook()
+        val archive = legacyArchive(localFile, local.contentSha256!!.uppercase(Locale.US))
+
+        val report = PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.MERGE)
+
+        assertEquals(0, report.booksCreated)
+        assertEquals(1, report.booksMerged)
+        assertEquals(0, report.booksReattached)
+        assertEquals(setOf(local.id), dst.books.keys)
+        assertEquals(7, dst.books.getValue(local.id).lastBlockIndex)
+        assertEquals(mapOf(local.id to localFile), dst.files)
+        assertEquals(local.contentSha256, sha256(localFile))
+    }
+
+    @Test
+    fun r459_metadataOnlySchemaV1RoundTripLeavesBookDetached() {
+        val src = StreamingFileStore(tmp.newFolder())
+        src.addGeneratedBook(1, GeneratedPublication(128 * 1024, 1))
+        val archive = tmp.newFile("metadata-only.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+        val preview = PortableLibraryBackup.inspectArchive(archive)
+        assertEquals(1, preview.manifest.schemaVersion)
+        assertFalse(preview.manifest.includePublications)
+        assertTrue(preview.manifest.publications.isEmpty())
+        assertEquals(listOf("Book 1"), preview.bookTitles)
+
+        val dst = StreamingFileStore(tmp.newFolder())
+        val report = PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE)
+        assertEquals(1, report.booksCreated)
+        assertEquals(1, report.booksDetached)
+        assertEquals(0, report.booksReattached)
+        assertEquals("Book 1", dst.books.getValue("book-1").title)
+        assertNull(dst.books.getValue("book-1").contentSha256)
+        assertTrue(dst.files.isEmpty())
+    }
+
+    @Test
+    fun r459_corruptedPublicationChecksumFailsBeforeMutatingLibrary() {
+        val root = tmp.newFolder()
+        val dst = StreamingFileStore(root)
+        val (local, localFile) = dst.seedLocalBook()
+        val sha = checkNotNull(local.contentSha256)
+        val differentSha = (if (sha[0] == '0') "1" else "0") + sha.drop(1)
+        for (invalidSha in listOf("not-a-sha256", differentSha)) {
+            val archive = legacyArchive(localFile, invalidSha)
+            val previewError = assertThrows(BackupValidationException::class.java) {
+                PortableLibraryBackup.inspectArchive(archive)
+            }
+            assertTrue(previewError.message.orEmpty().contains("Publication checksum mismatch"))
+
+            val restoreError = assertThrows(BackupValidationException::class.java) {
+                PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE)
+            }
+            assertTrue(restoreError.message.orEmpty().contains("Publication checksum mismatch"))
+            assertLocalLibraryIntact(root, dst, local, localFile)
+        }
+    }
+
+    @Test
+    fun r459_cancelledDuringSecondStagePreservesExistingLibrary() {
+        val archive = twoPublicationArchive()
+        val root = tmp.newFolder()
+        val dst = StreamingFileStore(root)
+        val (local, localFile) = dst.seedLocalBook()
+        var reachedPartialStage = false
+        assertThrows(BackupCancelledException::class.java) {
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE, isCancelled = {
+                reachedPartialStage = dst.files.containsKey("book-1") &&
+                    root.listFiles().orEmpty().any { it.extension == "stage" && it.length() > 0L }
+                reachedPartialStage
+            })
+        }
+        assertTrue("Cancelled after installing one publication and partially staging the next", reachedPartialStage)
+        assertLocalLibraryIntact(root, dst, local, localFile)
+    }
+
+    @Test
+    fun r459_storageFailureDuringSecondStageRollsBackFirstPublication() {
+        val archive = twoPublicationArchive()
+        val root = tmp.newFolder()
+        val notADirectory = tmp.newFile("stage-obstruction")
+        var firstPublication: File? = null
+        val dst = StreamingFileStore(root) { id ->
+            if (id == "book-2") {
+                firstPublication = root.listFiles().orEmpty().single { it.extension == "epub" && it.name != "local.epub" }
+                notADirectory
+            } else root
+        }
+        val (local, localFile) = dst.seedLocalBook()
+
+        assertThrows(IOException::class.java) {
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE)
+        }
+        assertFalse(checkNotNull(firstPublication).exists())
+        assertLocalLibraryIntact(root, dst, local, localFile)
+    }
+
+    private fun twoPublicationArchive(): File {
+        val src = StreamingFileStore(tmp.newFolder())
+        src.addGeneratedBook(1, GeneratedPublication(128 * 1024, 1))
+        src.addGeneratedBook(2, GeneratedPublication(128 * 1024, 2))
+        return tmp.newFile("two-publications.zip").also { archive ->
+            archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
+        }
+    }
+
+    private fun legacyArchive(publication: File, declaredSha256: String): File {
+        val payload = """
+            {"books":[{"id":"archived-id","title":"Archived Book","fileName":"archived.epub",
+            "lastBlockIndex":7,"lastReadAtMs":2000}]}
+        """.trimIndent().toByteArray()
+        val manifest = """
+            {"schemaVersion":1,"format":"holos-library-backup","includePublications":true,
+            "payloadSha256":"${PortableLibraryBackup.sha256Hex(payload)}",
+            "publicationFiles":{"archived-id":{"entryName":"publications/archived-id.epub","sha256":"$declaredSha256"}}}
+        """.trimIndent().toByteArray()
+        return tmp.newFile().also { archive ->
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write(manifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("library.json"))
+                zip.write(payload)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("publications/archived-id.epub"))
+                publication.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
+    }
+
+    private fun assertLocalLibraryIntact(root: File, dst: StreamingFileStore, local: BackupBookEntry, localFile: File) {
+        assertEquals(mapOf(local.id to local), dst.books)
+        assertEquals(mapOf(local.id to localFile), dst.files)
+        assertEquals(setOf(localFile), root.listFiles().orEmpty().toSet())
+        assertEquals(local.contentSha256, sha256(localFile))
+    }
+
+    private companion object {
+        fun sha256(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val chunk = ByteArray(64 * 1024)
+            file.inputStream().use { input ->
+                while (true) {
+                    val count = input.read(chunk)
+                    if (count < 0) break
+                    md.update(chunk, 0, count)
+                }
+            }
+            return PortableLibraryBackup.digestToHex(md.digest())
+        }
+    }
+}

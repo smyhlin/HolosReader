@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import com.holos.reader.util.BoundedJson
+import java.io.IOException
 import java.util.Locale
 
 internal data class ReaderSyncCapability(
@@ -26,6 +27,7 @@ internal data class ReaderSyncCapability(
             val maxBytes = parts[4].toIntOrNull() ?: return null
             if (v != 1 || parts[1].isBlank() || parts[2].isBlank() || maxEv !in 1..256 || maxBytes < 1024) return null
             val ownerId = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
+            if (parts[2] == "multi-owner-v1" && ownerId == null) return null
             return ReaderSyncCapability(v, parts[1], parts[2], maxEv, maxBytes, ownerId)
         }
     }
@@ -135,7 +137,76 @@ data class SyncConflictRecord(
     val createdAtMs: Long = System.currentTimeMillis(),
     val destinationScope: String = "default",
     val blocksPush: Boolean = false,
+) {
+    internal fun matchesDestination(activeScope: String?): Boolean =
+        destinationScope.isNotBlank() && destinationScope != "default" && destinationScope == activeScope
+
+    val hasConfirmedRemoteAbsence: Boolean
+        get() = blocksPush && serverRevision == 0L && remoteJson == CONFIRMED_ABSENCE
+
+    internal companion object {
+        const val CONFIRMED_ABSENCE = "{\"absent\":true}"
+    }
+}
+
+class SyncPayloadTooLargeException(
+    val payloadBytes: Int,
+    val maxBytes: Int = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES,
+) : IllegalArgumentException("Sync payload ($payloadBytes UTF-8 bytes) exceeds server limit ($maxBytes bytes)")
+
+data class SyncAnnotationConflictView(
+    val conflict: SyncConflictRecord,
+    val localOp: SyncOp,
+    val remoteDeleted: Boolean,
+    val hasRemoteVersion: Boolean,
+    val localNoteText: String,
+    val remoteNoteText: String,
+    val localQuote: String,
+    val remoteQuote: String,
+    val localColorHex: String,
+    val remoteColorHex: String,
+    val remoteDeviceLabel: String,
+    val availableResolutions: List<SyncConflictResolution>,
 )
+
+object SyncConflictPresentation {
+    @Suppress("UNCHECKED_CAST")
+    fun describeAnnotationConflict(conflict: SyncConflictRecord): SyncAnnotationConflictView {
+        val localMap = SyncWireCodec.parseJsonObject(conflict.localJson) ?: emptyMap()
+        val localOp = SyncOp.fromWire(localMap["op"] as? String) ?: SyncOp.UPSERT
+        val localPayload = (localMap["payload"] as? Map<String, Any?>) ?: localMap
+
+        val remoteMap = SyncWireCodec.parseJsonObject(conflict.remoteJson) ?: emptyMap()
+        val remoteDeleted = remoteMap["deleted"] == true
+        val remotePayload = remoteMap["payload"] as? Map<String, Any?>
+        val hasRemoteVersion = remotePayload != null && (remoteDeleted ||
+            (remoteMap["deleted"] == false && (remotePayload["noteText"] is String || remotePayload["quote"] is String)))
+
+        val resolutions = buildList {
+            if (hasRemoteVersion) add(SyncConflictResolution.KEEP_REMOTE)
+            add(SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+            if (hasRemoteVersion && localOp == SyncOp.UPSERT) {
+                add(SyncConflictResolution.KEEP_BOTH)
+            }
+        }
+        return SyncAnnotationConflictView(
+            conflict = conflict,
+            localOp = localOp,
+            remoteDeleted = remoteDeleted,
+            hasRemoteVersion = hasRemoteVersion,
+            localNoteText = (localPayload["noteText"] as? String).orEmpty(),
+            remoteNoteText = (remotePayload?.get("noteText") as? String).orEmpty(),
+            localQuote = (localPayload["quote"] as? String).orEmpty(),
+            remoteQuote = (remotePayload?.get("quote") as? String).orEmpty(),
+            localColorHex = (localPayload["colorHex"] as? String).orEmpty(),
+            remoteColorHex = (remotePayload?.get("colorHex") as? String).orEmpty(),
+            remoteDeviceLabel = conflict.remoteDeviceLabel,
+            availableResolutions = resolutions,
+        )
+    }
+}
+
+internal class SyncDestinationChanged : IOException("Sync destination is no longer approved")
 
 sealed class SyncRunResult {
     data object Disabled : SyncRunResult()
@@ -159,9 +230,22 @@ sealed class SyncRunResult {
 
 object SyncWireCodec {
 
+    const val MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES = 32_768
     private const val MAX_EDITION_GROUP_UTF8_BYTES = 256
     private val SAFE_ASCII_ID_RE = Regex("^[a-zA-Z0-9._:-]{1,110}$")
 
+    fun truncateUtf16Safe(value: String, maxChars: Int): String {
+        if (maxChars <= 0) return ""
+        if (value.length <= maxChars) return value
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(value[end - 1])) {
+            end--
+        }
+        return value.substring(0, end)
+    }
+
+    fun isPayloadWithinServerLimit(payloadJson: String): Boolean =
+        payloadJson.toByteArray(Charsets.UTF_8).size <= MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES
     private fun sha256Hex(value: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         val hex = "0123456789abcdef"
@@ -298,8 +382,8 @@ object SyncWireCodec {
     ): String = buildString(384) {
         append("{\"kind\":").append(jsonStr(kind))
         append(",\"colorHex\":").append(jsonStr(colorHex))
-        append(",\"noteText\":").append(jsonStr(noteText.take(8192)))
-        append(",\"quote\":").append(jsonStr(quote.take(512)))
+        append(",\"noteText\":").append(jsonStr(noteText))
+        append(",\"quote\":").append(jsonStr(truncateUtf16Safe(quote, 512)))
         append(",\"spineIndex\":").append(spineIndex)
         append(",\"blockIndex\":").append(blockIndex)
         append(",\"startOffset\":").append(startOffset)

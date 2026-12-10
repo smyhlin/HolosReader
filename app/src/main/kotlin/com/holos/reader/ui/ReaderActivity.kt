@@ -1,6 +1,8 @@
 package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderSyncController
+import com.holos.reader.remote.ReadingSyncCheckpoint
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
 
@@ -206,6 +208,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var pulseBlockIndex: Int = -1
     private var pulseUntilMs: Long = 0L
     private var viewportBlockIndex: Int = 0
+    private val readingSyncCheckpoint = ReadingSyncCheckpoint()
     private var suppressViewportScroll = false
     private val pendingBlockAnchor = PendingBlockAnchorState()
     private var pendingAnchorCheckPosted = false
@@ -653,7 +656,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStart() {
         super.onStart()
         isUiVisible = true
-        syncNetworkCallback = com.holos.reader.remote.ReaderSyncController.registerNetworkRetryCallback(this)
+        syncNetworkCallback = ReaderSyncController.registerNetworkRetryCallback(this)
         registerFullscreenStatusReceiver()
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
@@ -673,13 +676,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book
         if (drained > 0L && b != null) {
             db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
-            com.holos.reader.remote.ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, viewportBlockIndex)
+            syncMovedPosition(b, viewportBlockIndex)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        com.holos.reader.remote.ReaderSyncController.retryPendingIfOnline(this)
+        ReaderSyncController.retryPendingIfOnline(this)
         isUiVisible = true
         syncReadingTimePolicy()
         sessionTracker.setForeground(true)
@@ -702,7 +705,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStop() {
         isUiVisible = false
         unregisterFullscreenStatusReceiver()
-        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
+        ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
         syncNetworkCallback = null
         wordAnimator?.cancel()
         wordAnimator = null
@@ -1890,6 +1893,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
                 viewportBlockIndex = resolvedBlock
                 activeBlockIndex = resolvedBlock
+                if (openingFresh) readingSyncCheckpoint.restore(chapterIndex, resolvedBlock)
                 chapterCommitCount.incrementAndGet()
                 suppressViewportScroll = true
                 val targetTopOffset = -blocksListView.paddingTop
@@ -2535,6 +2539,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay)
     }
 
+    private fun syncMovedPosition(book: BookRecord, blockIndex: Int) {
+        if (contentCommitted && readingSyncCheckpoint.moveTo(chapterIndex, blockIndex)) {
+            ReaderSyncController.onPositionUpdated(applicationContext, book, chapterIndex, blockIndex)
+        }
+    }
+
     private fun saveProgress(
         blockIdx: Int = currentAnchorBlock(),
         event: com.holos.reader.tts.ProgressEvent,
@@ -2552,6 +2562,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isFinalLinearChapter = isFinalLinear,
         )
         db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
+        syncMovedPosition(b, blockIdx)
     }
 
     // --- TtsPlaybackController.Listener ---
@@ -3277,7 +3288,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
-            com.holos.reader.remote.ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId)
+            ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId)
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
@@ -3290,7 +3301,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             db.addBookmark(b.id, chapterIndex, idx, excerpt, capturedLoc?.toJson())
             val newBmId = db.findBookmarkId(b.id, chapterIndex, idx)
             if (newBmId != null) {
-                com.holos.reader.remote.ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
+                ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
             }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
@@ -4385,8 +4396,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                             )
                                             val insertedId = db.addAnnotation(created)
                                             if (insertedId > 0L) {
-                                                com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(
-                                                    this@ReaderActivity, b, created.copy(id = insertedId),
+                                                ReaderSyncController.onAnnotationSaved(
+                                                    applicationContext, b, created.copy(id = insertedId),
                                                 )
                                             }
                                             refreshChapterAnnotations()

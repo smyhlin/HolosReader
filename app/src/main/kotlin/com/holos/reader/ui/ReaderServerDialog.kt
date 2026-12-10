@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.holos.reader.epub.BookDatabase
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
@@ -28,11 +29,8 @@ import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.ReaderSyncController
-import com.holos.reader.remote.SyncConflictRecord
-import com.holos.reader.remote.SyncConflictResolution
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncRunResult
-import com.holos.reader.remote.SyncWireCodec
 import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
@@ -94,6 +92,7 @@ internal class ReaderServerDialog(
         val syncSummary = label(muted = true)
         val syncToggle = action("")
         val syncRecovery = action(tr("Відновити синхронізацію читання", "Recover reading sync"))
+        val syncReview = action("")
         val overview = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(modeSummary)
@@ -167,6 +166,7 @@ internal class ReaderServerDialog(
                 setPadding(dp(20), 0, dp(20), dp(8))
                 addView(overview)
                 addView(editor)
+                addView(syncReview, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             })
         }
 
@@ -222,6 +222,19 @@ internal class ReaderServerDialog(
             positive.text = if (editing == null) tr("Змінити", "Edit") else tr("Перевірити й зберегти", "Test and save")
             positive.isEnabled = !testing
             negative.text = if (editing == null) tr("Закрити", "Close") else tr("Скасувати", "Cancel")
+
+            val reviewable = runCatching {
+                BookDatabase(activity.applicationContext).use { AnnotationsDialog.listSyncConflicts(it) }
+            }.getOrDefault(emptyList())
+            val count = reviewable.size
+            syncReview.visibility = if (count == 0) View.GONE else View.VISIBLE
+            if (count > 0) {
+                syncReview.text = if (reviewable.all { it.entityType == SyncEntityType.ANNOTATION }) {
+                    tr("Конфлікти нотаток ($count) — переглянути", "Note sync conflicts ($count) — review")
+                } else {
+                    tr("Переглянути зміни синхронізації ($count)", "Review reading sync changes ($count)")
+                }
+            }
 
             if (editing == null && saved != null) {
                 originSummary.text = saved.endpoint.origin.address
@@ -358,56 +371,18 @@ internal class ReaderServerDialog(
                 settings.disableSync()
             } else {
                 settings.enableSync(saved.endpoint)
-                com.holos.reader.remote.ReaderSyncController.syncAsync(activity.applicationContext)
+                ReaderSyncController.syncAsync(activity.applicationContext)
             }
             render()
         }
 
-        fun describeChange(conflict: SyncConflictRecord, json: String): String {
-            val envelope = SyncWireCodec.parseJsonObject(json).orEmpty()
-            if (envelope["op"] == "delete" || envelope["deleted"] == true) return tr("Видалення", "Deletion")
-            if (envelope.isEmpty()) return tr("Запис відсутній", "No matching entry")
-            val payload = (envelope["payload"] as? Map<*, *>) ?: envelope
-            return when (conflict.entityType) {
-                SyncEntityType.ANNOTATION -> listOfNotNull(
-                    (payload["noteText"] as? String)?.takeIf { it.isNotBlank() },
-                    (payload["quote"] as? String)?.takeIf { it.isNotBlank() },
-                ).joinToString("\n")
-                SyncEntityType.BOOKMARK -> (payload["excerpt"] as? String).orEmpty()
-                SyncEntityType.POSITION -> tr("Розділ", "Chapter") + " " +
-                    (((payload["spineIndex"] as? Number)?.toInt() ?: 0) + 1) + ", " + tr("блок", "block") + " " +
-                    (((payload["blockIndex"] as? Number)?.toInt() ?: 0) + 1)
+        fun reviewSyncChanges() {
+            AnnotationsDialog.showSyncConflictsDialog(activity, theme) {
+                if (dialog.isShowing) render()
             }
         }
 
-        fun reviewRecovered(conflicts: List<SyncConflictRecord>, index: Int = 0) {
-            val conflict = conflicts.getOrNull(index) ?: return
-            val detail = TextView(activity).apply {
-                setPadding(dp(24), dp(8), dp(24), dp(16))
-                setTextIsSelectable(true)
-                text = tr("На цьому пристрої:", "On this device:") + "\n" + describeChange(conflict, conflict.localJson) +
-                    "\n\n" + tr("На сервері:", "On the server:") + "\n" + describeChange(conflict, conflict.remoteJson)
-            }
-            fun choose(resolution: SyncConflictResolution) {
-                ReaderSyncController.resolveRecoveredConflict(activity.applicationContext, conflict, resolution)
-                reviewRecovered(conflicts, index + 1)
-            }
-            UiTheme.showThemedDialog(
-                UiTheme.dialogBuilder(activity, theme)
-                    .setTitle(tr("Перегляньте зміну", "Review pending change") + " (${index + 1}/${conflicts.size})")
-                    .setView(ScrollView(activity).apply { addView(detail) })
-                    .setPositiveButton(tr("Надіслати мою зміну", "Send my change")) { _, _ ->
-                        choose(SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
-                    }
-                    .setNegativeButton(tr("Залишити серверну", "Keep server version")) { _, _ ->
-                        choose(SyncConflictResolution.KEEP_REMOTE)
-                    }
-                    .setNeutralButton(tr("Пізніше", "Later"), null)
-                    .create(),
-                theme,
-            )
-        }
-
+        syncReview.setOnClickListener { reviewSyncChanges() }
         syncRecovery.setOnClickListener {
             UiTheme.showThemedDialog(
                 UiTheme.dialogBuilder(activity, theme)
@@ -418,6 +393,7 @@ internal class ReaderServerDialog(
                     ))
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
                     .setPositiveButton(tr("Перевірити й переглянути", "Verify and review")) { _, _ ->
+                        if (!dialog.isShowing || state != State.Overview) return@setPositiveButton
                         syncRecovery.isEnabled = false
                         ReaderSyncController.recoverReadingSync(activity.applicationContext) { result, conflicts ->
                             if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@recoverReadingSync
@@ -428,15 +404,14 @@ internal class ReaderServerDialog(
                                 is SyncRunResult.Synced -> if (conflicts.isEmpty()) tr("Журнал перевірено; немає змін для перегляду.", "History verified; no changes to review.") else ""
                                 SyncRunResult.Disabled -> ""
                             }
-                            overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
-                            if (conflicts.isNotEmpty()) reviewRecovered(conflicts)
+                            render()
+                            if (conflicts.isNotEmpty() && state == State.Overview) reviewSyncChanges()
                         }
                     }
                     .create(),
                 theme,
             )
         }
-
         narration.setOnClickListener {
             val current = settings.overview() ?: return@setOnClickListener
             if (current.isActive) {

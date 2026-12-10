@@ -247,7 +247,9 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // Purely additive spoilerless X-Ray evidence & derived mention cache tables
             com.holos.reader.glossary.GlossaryStore.createTables(db)
         }
-        if (oldVersion < 18 && oldVersion >= 15) {
+        if (oldVersion in 15..17) {
+            // Adds the v18 scoped revisions and provenance, including the v17 conflict
+            // and outbox columns through createTables' in-place column migration.
             SyncLocalStore.createTables(db)
         }
     }

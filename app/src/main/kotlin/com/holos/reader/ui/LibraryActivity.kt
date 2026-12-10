@@ -2277,7 +2277,9 @@ class LibraryActivity : Activity() {
                         Toast.LENGTH_LONG,
                     ).show()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
+                runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
                 runOnUiThread {
                     Toast.makeText(this, tr("Помилка: ${e.message}", "Backup failed: ${e.message}"), Toast.LENGTH_LONG).show()
                 }
@@ -2297,7 +2299,8 @@ class LibraryActivity : Activity() {
                     if (isFinishing || isDestroyed) { tmp.delete(); return@runOnUiThread }
                     showRestorePreviewDialog(tmp, preview)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
                 tmp.delete()
                 runOnUiThread {
                     Toast.makeText(this, tr("Недійсний архів: ${e.message}", "Invalid backup: ${e.message}"), Toast.LENGTH_LONG).show()
@@ -2312,9 +2315,13 @@ class LibraryActivity : Activity() {
             "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}\nНе входить до архіву: глосарій (псевдоніми й факти) та картки словника з історією повторень.",
             "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}\nNot included in archive: authored glossary aliases/facts and vocabulary cards/review history.",
         )
+        val legacyNoteWarning = if (m.schemaVersion == 1 && m.annotationCount > 0) tr(
+            "\n\nАрхіви v1 не містять прив’язок нотаток до синхронізації. Відновлені нотатки збережуться окремо й можуть з’явитися поруч із синхронізованими копіями.",
+            "\n\nVersion 1 backups do not store note sync links. Restored notes stay separate and may appear alongside synced copies.",
+        ) else ""
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))
-            .setMessage(msg)
+            .setMessage(msg + legacyNoteWarning)
             .setPositiveButton(tr("Об'єднати", "Merge")) { _, _ -> executePortableRestore(tmp, RestoreMode.MERGE) }
             .setNeutralButton(tr("Замінити", "Replace")) { _, _ -> executePortableRestore(tmp, RestoreMode.REPLACE) }
             .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> tmp.delete() }
@@ -2373,7 +2380,8 @@ class LibraryActivity : Activity() {
                     if (dlg.isShowing) dlg.dismiss()
                     Toast.makeText(this, tr("Відновлення скасовано; бібліотеку збережено", "Restore cancelled; prior library intact"), Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
                 runOnUiThread {
                     if (dlg.isShowing) dlg.dismiss()
                     Toast.makeText(this, tr("Помилка відновлення: ${e.message}", "Restore failed (rolled back): ${e.message}"), Toast.LENGTH_LONG).show()

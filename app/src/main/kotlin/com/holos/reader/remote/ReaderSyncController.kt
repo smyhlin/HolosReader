@@ -14,9 +14,71 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.SyncLocalStore
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+
+/** Opening the reader establishes a baseline; only moving the reading position creates a sync mutation. */
+internal class ReadingSyncCheckpoint {
+    private var chapterIndex = -1
+    private var blockIndex = -1
+
+    fun restore(chapterIndex: Int, blockIndex: Int) {
+        this.chapterIndex = chapterIndex
+        this.blockIndex = blockIndex
+    }
+
+    fun moveTo(chapterIndex: Int, blockIndex: Int): Boolean {
+        if (this.chapterIndex == chapterIndex && this.blockIndex == blockIndex) return false
+        restore(chapterIndex, blockIndex)
+        return true
+    }
+}
+
+/**
+ */
+/** Carries the verified target captured at acceptance through queued work, including credential changes. */
+internal class ReaderSyncMutationBridge(
+    private val executor: Executor,
+    private val captureDestination: () -> VerifiedSyncDestination?,
+    private val withCoordinator: (VerifiedSyncDestination, (ReaderSyncCoordinator) -> Unit) -> Unit,
+    private val requestSync: (VerifiedSyncDestination) -> Unit,
+) {
+    fun enqueue(mutation: (ReaderSyncCoordinator) -> Unit): Boolean {
+        val target = captureDestination() ?: return false
+        executor.execute {
+            try {
+                withCoordinator(target, mutation)
+            } catch (_: SyncPayloadTooLargeException) {
+                // The complete note and its local-only state are already durable.
+            } catch (e: Exception) {
+                Log.w("ReaderSync", "Could not queue reading-sync edit (${e.javaClass.simpleName})")
+                return@execute
+            }
+            requestSync(target)
+        }
+        return true
+    }
+
+    fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, onDone: (Boolean) -> Unit) {
+        val target = captureDestination()
+        if (target == null || !conflict.matchesDestination(target.scope)) {
+            onDone(false)
+            return
+        }
+        executor.execute {
+            var resolved = false
+            try {
+                withCoordinator(target) { coord -> resolved = coord.resolveConflict(conflict, resolution) }
+            } catch (e: Exception) {
+                Log.w("ReaderSync", "Could not resolve reading-sync conflict (${e.javaClass.simpleName})")
+            }
+            if (resolved) requestSync(target)
+            onDone(resolved)
+        }
+    }
+}
 
 /**
  * Coalescing, bounded-backoff retry gate for automatic reading-sync outbox flushes (#446).
@@ -101,6 +163,7 @@ internal class SyncRetryScheduler(
  * Guarantees:
  * - Zero outgoing requests when reading sync opt-in is disabled.
  * - All local mutation queueing and network exchange runs off the main thread.
+ * - Captures the approved destination scope synchronously before handing work to the executor (#441).
  * - Enqueues destination-scoped outbox events (#357) and reconciles deferred events on import (#337).
  */
 object ReaderSyncController {
@@ -265,6 +328,15 @@ object ReaderSyncController {
         lastBlock = book.lastBlockIndex,
     )
 
+    private fun bridge(appCtx: Context): ReaderSyncMutationBridge = ReaderSyncMutationBridge(
+        executor = executor,
+        captureDestination = { ReaderSyncCoordinator.verifiedDestination(appCtx) },
+        withCoordinator = { target, action ->
+            BookDatabase(appCtx).use { db -> action(ReaderSyncCoordinator.forContext(appCtx, db, target)) }
+        },
+        requestSync = { target -> requestRetry(appCtx, target) },
+    )
+
     fun syncAsync(context: Context, onDone: ((SyncRunResult) -> Unit)? = null) {
         val appCtx = context.applicationContext
         val target = ReaderSyncCoordinator.verifiedDestination(appCtx)
@@ -308,37 +380,33 @@ object ReaderSyncController {
         }
     }
 
-    internal fun resolveRecoveredConflict(context: Context, conflict: SyncConflictRecord, resolution: SyncConflictResolution) {
-        val appCtx = context.applicationContext
-        val target = ReaderSyncCoordinator.verifiedDestination(appCtx)?.takeIf { it.scope == conflict.destinationScope } ?: return
-        executor.execute {
-            val result = runSyncTask(appCtx) { db ->
-                ReaderSyncCoordinator.forContext(appCtx, db, target).resolveConflict(conflict, resolution)
-                SyncRunResult.Disabled
-            }
-            if (result is SyncRunResult.Offline) {
-                showRecovery(appCtx, target, result.reason) { true }
-            } else {
-                requestRetry(appCtx, target)
-            }
-        }
+    internal fun conflictResolutions(
+        context: Context,
+        db: BookDatabase,
+        conflict: SyncConflictRecord,
+    ): List<SyncConflictResolution> {
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return emptyList()
+        return ReaderSyncCoordinator.forContext(context, db, target).conflictResolutions(conflict)
     }
 
-    private fun queueMutation(
+    internal fun annotationConflict(context: Context, db: BookDatabase, annotation: BookAnnotation): SyncAnnotationConflictView? {
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return null
+        val sqlite = db.readableDatabase
+        val syncId = SyncLocalStore.getBoundEntityId(sqlite, SyncEntityType.ANNOTATION, annotation.id, target.scope) ?: return null
+        val conflict = SyncLocalStore.findLatestConflict(sqlite, SyncEntityType.ANNOTATION, syncId, target.scope)
+            ?.takeIf { !it.resolved && it.bookId == annotation.bookId } ?: return null
+        val choices = ReaderSyncCoordinator.forContext(context, db, target).conflictResolutions(conflict)
+        return SyncConflictPresentation.describeAnnotationConflict(conflict).copy(availableResolutions = choices)
+    }
+
+    fun resolveConflictAsync(
         context: Context,
-        target: VerifiedSyncDestination,
-        block: (ReaderSyncCoordinator) -> Unit,
+        conflict: SyncConflictRecord,
+        resolution: SyncConflictResolution,
+        onDone: ((Boolean) -> Unit)? = null,
     ) {
-        val appCtx = context.applicationContext
-        executor.execute {
-            try {
-                BookDatabase(appCtx).use { db ->
-                    block(ReaderSyncCoordinator.forContext(appCtx, db, target))
-                }
-                requestRetry(appCtx, target)
-            } catch (e: Exception) {
-                Log.w("ReaderSync", "Could not queue reading-sync edit (${e.javaClass.simpleName})")
-            }
+        bridge(context.applicationContext).resolveConflict(conflict, resolution) { resolved ->
+            if (onDone != null) Handler(Looper.getMainLooper()).post { onDone(resolved) }
         }
     }
 
@@ -349,9 +417,8 @@ object ReaderSyncController {
         blockIndex: Int,
         locator: PublicationLocator? = null,
     ) {
-        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        queueMutation(context, target) { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
+        bridge(context.applicationContext).enqueue { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
     }
 
     fun onBookmarkAdded(
@@ -363,9 +430,8 @@ object ReaderSyncController {
         excerpt: String,
         locator: PublicationLocator? = null,
     ) {
-        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        queueMutation(context, target) { coord ->
+        bridge(context.applicationContext).enqueue { coord ->
             coord.queueBookmarkUpsert(ref, bookmarkId, chapterIndex, blockIndex, excerpt, locator)
         }
     }
@@ -374,9 +440,8 @@ object ReaderSyncController {
         deleteBoundEntity(context, db, book, bookmarkId, SyncEntityType.BOOKMARK) { db.deleteBookmark(bookmarkId) }
 
     fun onAnnotationSaved(context: Context, book: BookRecord, annotation: BookAnnotation) {
-        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return
         val ref = bookRef(book)
-        queueMutation(context, target) { coord -> coord.queueAnnotationUpsert(ref, annotation) }
+        bridge(context.applicationContext).enqueue { coord -> coord.queueAnnotationUpsert(ref, annotation) }
     }
 
     fun deleteAnnotation(context: Context, db: BookDatabase, book: BookRecord, annotationId: Long) =
