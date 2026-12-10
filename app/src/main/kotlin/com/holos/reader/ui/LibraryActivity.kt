@@ -335,6 +335,7 @@ class LibraryActivity : Activity() {
         canShowDownloadSuccess = true
         applyTheme()
         refreshBooks()
+        com.holos.reader.remote.ReaderSyncController.retryPendingIfOnline(this)
         importSession.attach(::renderImportState)
         if (!autoOpenedOnce && !externalOpenPending && prefs.openLastBookOnStart && intent?.data == null && intent?.action != Intent.ACTION_SEND) {
             autoOpenedOnce = true
@@ -345,6 +346,7 @@ class LibraryActivity : Activity() {
     }
 
     private var canShowDownloadSuccess = false
+    private var syncNetworkCallback: Any? = null
 
     override fun onPause() {
         importSession.detach()
@@ -372,6 +374,7 @@ class LibraryActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        syncNetworkCallback = com.holos.reader.remote.ReaderSyncController.registerNetworkRetryCallback(this)
         ModelDownloadService.observe(
             modelDownloadObserver,
             refreshInstalled = { if (it.isModel) checkModelStatus() },
@@ -387,6 +390,8 @@ class LibraryActivity : Activity() {
     }
 
     override fun onStop() {
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(this, syncNetworkCallback)
+        syncNetworkCallback = null
         ModelDownloadService.removeObserver(modelDownloadObserver)
         ModelDownloadService.removeQueueObserver(queueObserver)
         super.onStop()

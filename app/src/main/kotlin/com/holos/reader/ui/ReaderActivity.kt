@@ -648,9 +648,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private var syncNetworkCallback: Any? = null
+
     override fun onStart() {
         super.onStart()
         isUiVisible = true
+        syncNetworkCallback = com.holos.reader.remote.ReaderSyncController.registerNetworkRetryCallback(this)
         registerFullscreenStatusReceiver()
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
@@ -676,6 +679,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     override fun onResume() {
         super.onResume()
+        com.holos.reader.remote.ReaderSyncController.retryPendingIfOnline(this)
         isUiVisible = true
         syncReadingTimePolicy()
         sessionTracker.setForeground(true)
@@ -698,6 +702,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStop() {
         isUiVisible = false
         unregisterFullscreenStatusReceiver()
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(this, syncNetworkCallback)
+        syncNetworkCallback = null
         wordAnimator?.cancel()
         wordAnimator = null
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)

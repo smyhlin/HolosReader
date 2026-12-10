@@ -1,6 +1,9 @@
 package com.holos.reader.remote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
@@ -8,6 +11,71 @@ import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.SyncLocalStore
 import java.util.concurrent.Executors
 
+/**
+ * Coalescing, bounded-backoff retry gate for automatic reading-sync outbox flushes (#446).
+ */
+internal class SyncRetryScheduler(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val initialBackoffMs: Long = 15_000L,
+    private val maxBackoffMs: Long = 300_000L,
+    private val reconnectCooldownMs: Long = 5_000L,
+) {
+    private var inFlight = false
+    private var rerunPending = false
+    private var consecutiveFailures = 0
+    private var nextAllowedAtMs = 0L
+    private var lastAttemptAtMs = 0L
+
+    @Synchronized
+    fun tryAcquire(fromReconnect: Boolean = false): Boolean {
+        val now = nowMs()
+        if (inFlight) {
+            rerunPending = true
+            return false
+        }
+        if (fromReconnect) {
+            if (lastAttemptAtMs > 0L && now - lastAttemptAtMs < reconnectCooldownMs) {
+                return false
+            }
+        } else if (now < nextAllowedAtMs) {
+            return false
+        }
+        inFlight = true
+        rerunPending = false
+        lastAttemptAtMs = now
+        return true
+    }
+
+    @Synchronized
+    fun complete(result: SyncRunResult): Boolean {
+        inFlight = false
+        val now = nowMs()
+        val failed = result is SyncRunResult.Offline ||
+            (result is SyncRunResult.Synced && result.pushError != null)
+        if (failed) {
+            consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(8)
+            val shift = (consecutiveFailures - 1).coerceIn(0, 6)
+            val delay = (initialBackoffMs shl shift).coerceAtMost(maxBackoffMs)
+            nextAllowedAtMs = now + delay
+            rerunPending = false
+            return false
+        }
+        consecutiveFailures = 0
+        nextAllowedAtMs = 0L
+        val shouldRerun = rerunPending
+        rerunPending = false
+        return shouldRerun
+    }
+
+    @Synchronized
+    fun reset() {
+        inFlight = false
+        rerunPending = false
+        consecutiveFailures = 0
+        nextAllowedAtMs = 0L
+        lastAttemptAtMs = 0L
+    }
+}
 /**
  * Production off-main-thread reading-sync trigger & mutation bridge (#332).
  *
@@ -20,6 +88,76 @@ object ReaderSyncController {
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "holos-reading-sync").apply { isDaemon = true }
+    }
+
+    private val retryScheduler = SyncRetryScheduler()
+
+    private fun isOnline(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(false)
+
+    /**
+     * R446: Coalesced, bounded-backoff retry for queued outbox items on resume or reconnect.
+     * Emits zero traffic when sync is disabled, offline, or the active scope has no pending outbox.
+     */
+    fun retryPendingIfOnline(context: Context, fromReconnect: Boolean = false) {
+        val appCtx = context.applicationContext
+        val settings = ReaderServerSettings(appCtx)
+        val ep = settings.forSync() ?: return
+        if (!isOnline(appCtx)) return
+        if (!retryScheduler.tryAcquire(fromReconnect)) return
+        val syncCap = settings.overview()?.sync
+        val activeScope = ReaderSyncCoordinator.computeLogScope(
+            ep.origin.address,
+            syncCap?.ownerScope ?: "default",
+            syncCap?.ownerId,
+        )
+        executor.execute {
+            val db = BookDatabase(appCtx)
+            val result = try {
+                val hasPending = SyncLocalStore.listOutbox(db.readableDatabase, 1, activeScope).isNotEmpty()
+                if (!hasPending) {
+                    SyncRunResult.Disabled
+                } else {
+                    ReaderSyncCoordinator.forContext(appCtx, db).syncNow()
+                }
+            } catch (e: Exception) {
+                SyncRunResult.Offline(e.message ?: "sync_error")
+            } finally {
+                runCatching { db.close() }
+            }
+            if (retryScheduler.complete(result)) {
+                retryPendingIfOnline(appCtx, fromReconnect = false)
+            }
+        }
+    }
+
+    fun registerNetworkRetryCallback(context: Context): Any? {
+        val appCtx = context.applicationContext
+        val cm = runCatching {
+            appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return null
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                retryPendingIfOnline(appCtx, fromReconnect = true)
+            }
+        }
+        return runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            cb
+        }.getOrNull()
+    }
+
+    fun unregisterNetworkRetryCallback(context: Context, handle: Any?) {
+        val cb = handle as? ConnectivityManager.NetworkCallback ?: return
+        val appCtx = context.applicationContext
+        runCatching {
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        }
     }
 
     private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(

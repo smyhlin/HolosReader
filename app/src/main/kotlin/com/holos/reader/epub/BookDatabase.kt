@@ -37,6 +37,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private val appCtx = context.applicationContext
     private val booksDir = File(appCtx.filesDir, "books").apply { mkdirs() }
     private val coversDir = File(appCtx.filesDir, "covers").apply { mkdirs() }
+    internal var onBookImportedCallback: (Context, BookRecord) -> Unit =
+        com.holos.reader.remote.ReaderSyncController::onBookImported
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
@@ -934,12 +936,17 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         sourceSha256: String? = null,
         sourceCharset: String? = null,
     ): ImportedBook = synchronized(importIndexLock) {
-        try {
+        val imported = try {
             checkImportCancelled()
             indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
         } finally {
             stagedFile.delete()
         }
+        // R435: Replay any durably deferred reading-sync events for newly imported or reattached books.
+        if (imported.status == ImportStatus.CREATED || imported.status == ImportStatus.REATTACHED) {
+            runCatching { onBookImportedCallback(appCtx, imported.book) }
+        }
+        imported
     }
 
     private fun indexStagedEpub(

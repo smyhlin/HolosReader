@@ -144,6 +144,7 @@ sealed class SyncRunResult {
         val conflicts: Int,
         val pulled: Int,
         val latestSeq: Long,
+        val pushError: String? = null,
     ) : SyncRunResult()
     data class Offline(val reason: String) : SyncRunResult()
 }

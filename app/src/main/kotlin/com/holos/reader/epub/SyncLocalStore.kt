@@ -85,6 +85,7 @@ object SyncLocalStore {
                 PRIMARY KEY (entity_type, sync_id)
             )
         """)
+        ensureScopedPositionRevisionsTable(db)
         ensureColumns(db)
     }
 
@@ -142,6 +143,26 @@ object SyncLocalStore {
 
     fun setLastServerSeq(db: SQLiteDatabase, seq: Long, logScope: String = "default") {
         setState(db, seqKey(logScope), seq.coerceAtLeast(0L).toString())
+    }
+
+    private fun genKey(logScope: String): String =
+        if (logScope == "default" || logScope.isBlank()) "last_server_gen" else "last_server_gen:$logScope"
+
+    fun getLastServerGeneration(db: SQLiteDatabase, logScope: String = "default"): Long? =
+        getState(db, genKey(logScope))?.toLongOrNull()
+
+    fun setLastServerGeneration(db: SQLiteDatabase, generation: Long, logScope: String = "default") {
+        setState(db, genKey(logScope), generation.toString())
+    }
+
+    private fun eventIdKey(logScope: String): String =
+        if (logScope == "default" || logScope.isBlank()) "last_server_event_id" else "last_server_event_id:$logScope"
+
+    fun getLastServerEventId(db: SQLiteDatabase, logScope: String = "default"): String? =
+        getState(db, eventIdKey(logScope))?.takeIf { it.isNotBlank() }
+
+    fun setLastServerEventId(db: SQLiteDatabase, eventId: String?, logScope: String = "default") {
+        setState(db, eventIdKey(logScope), eventId.orEmpty())
     }
 
     fun enqueueOutbox(db: SQLiteDatabase, event: SyncOutboxEvent) {
@@ -479,6 +500,8 @@ object SyncLocalStore {
         revision: Long,
         updatedAtMs: Long,
     ): Long {
+        val boundedNote = noteText.take(8192)
+        val boundedQuote = quote.take(512)
         db.rawQuery("SELECT id FROM annotations WHERE sync_id = ? LIMIT 1", arrayOf(syncId)).use { c ->
             if (c.moveToFirst()) {
                 val id = c.getLong(0)
@@ -486,8 +509,8 @@ object SyncLocalStore {
                     put("book_id", bookId)
                     put("kind", kind.code)
                     put("color_hex", colorHex)
-                    put("note_text", noteText.take(8192))
-                    put("quote", quote.take(512))
+                    put("note_text", boundedNote)
+                    put("quote", boundedQuote)
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -499,6 +522,50 @@ object SyncLocalStore {
                 db.update("annotations", cv, "id = ?", arrayOf(id.toString()))
                 return id
             }
+        }
+        // R447: Reconcile a uniquely matching unlinked local annotation (e.g. after Portable Library Backup
+        // restore) instead of inserting a duplicate row. Never merge ambiguous duplicates or touch rows
+        // already bound to a different sync_id.
+        val unlinkedMatchIds = ArrayList<Long>(2)
+        db.rawQuery(
+            """
+            SELECT id FROM annotations
+            WHERE (sync_id IS NULL OR sync_id = '')
+              AND book_id = ?
+              AND kind = ?
+              AND color_hex = ?
+              AND note_text = ?
+              AND quote = ?
+              AND spine_idx = ?
+              AND block_idx = ?
+              AND start_offset = ?
+              AND end_offset = ?
+            LIMIT 2
+            """.trimIndent(),
+            arrayOf(
+                bookId,
+                kind.code,
+                colorHex,
+                boundedNote,
+                boundedQuote,
+                spineIndex.toString(),
+                blockIndex.toString(),
+                startOffset.toString(),
+                endOffset.toString(),
+            ),
+        ).use { c ->
+            while (c.moveToNext()) unlinkedMatchIds.add(c.getLong(0))
+        }
+        if (unlinkedMatchIds.size == 1) {
+            val id = unlinkedMatchIds[0]
+            val cv = ContentValues().apply {
+                put("sync_id", syncId)
+                put("sync_revision", revision)
+                if (locatorJson != null) put("locator_json", locatorJson)
+                put("updated_at", updatedAtMs)
+            }
+            db.update("annotations", cv, "id = ?", arrayOf(id.toString()))
+            return id
         }
         val cv = ContentValues().apply {
             put("book_id", bookId)
@@ -568,12 +635,35 @@ object SyncLocalStore {
         """)
     }
 
+    private fun ensureScopedPositionRevisionsTable(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_scoped_position_revisions (
+                log_scope TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (log_scope, sync_id)
+            )
+        """)
+    }
+
     /**
-     * R408: Returns the acknowledged revision for the exact wire position [syncId], or 0 if this
-     * syncId has never been acknowledged (preventing pre-upgrade legacy revisions from causing
-     * false conflicts when the wire syncId changes on upgrade).
+     * R408 & R434: Returns the acknowledged revision for the exact wire position [syncId] within
+     * [logScope], or 0 if this (logScope, syncId) pair has never been acknowledged.
+     * Legacy unscoped rows in sync_entity_revisions are consulted only for the default scope so
+     * switching servers or owners never inherits another account's revision.
      */
-    fun getPositionRevisionForSyncId(db: SQLiteDatabase, syncId: String): Long {
+    fun getPositionRevisionForSyncId(
+        db: SQLiteDatabase,
+        syncId: String,
+        logScope: String = "default",
+    ): Long {
+        ensureScopedPositionRevisionsTable(db)
+        val scope = logScope.ifBlank { "default" }
+        db.rawQuery(
+            "SELECT revision FROM sync_scoped_position_revisions WHERE log_scope = ? AND sync_id = ?",
+            arrayOf(scope, syncId),
+        ).use { c -> if (c.moveToFirst()) return c.getLong(0) }
+        if (scope != "default") return 0L
         ensureEntityRevisionsTable(db)
         return db.rawQuery(
             "SELECT revision FROM sync_entity_revisions WHERE entity_type = ? AND sync_id = ?",
@@ -587,16 +677,27 @@ object SyncLocalStore {
         syncId: String,
         revision: Long,
         locatorJson: String?,
+        logScope: String = "default",
     ) {
-        ensureEntityRevisionsTable(db)
+        ensureScopedPositionRevisionsTable(db)
         updateBookPositionSyncRevision(db, bookId, revision, locatorJson)
+        val scope = logScope.ifBlank { "default" }
         val cv = ContentValues().apply {
-            put("entity_type", SyncEntityType.POSITION.wire)
+            put("log_scope", scope)
             put("sync_id", syncId)
             put("revision", revision)
-            put("deleted", 0)
         }
-        db.insertWithOnConflict("sync_entity_revisions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insertWithOnConflict("sync_scoped_position_revisions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (scope == "default") {
+            ensureEntityRevisionsTable(db)
+            val legacyCv = ContentValues().apply {
+                put("entity_type", SyncEntityType.POSITION.wire)
+                put("sync_id", syncId)
+                put("revision", revision)
+                put("deleted", 0)
+            }
+            db.insertWithOnConflict("sync_entity_revisions", null, legacyCv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
     }
 
     /**
