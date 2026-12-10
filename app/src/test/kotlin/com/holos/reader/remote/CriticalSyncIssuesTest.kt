@@ -154,6 +154,8 @@ class CriticalSyncIssuesTest {
 
     private class RecordingServerTransport : SyncTransport {
         val pushedBodies = ArrayList<String>()
+        var pullRequests = 0
+            private set
         var seq = 0L
         private val entities = HashMap<Pair<SyncEntityType, String>, Pair<Long, Map<String, Any?>>>()
         private val log = ArrayList<SyncRemoteEvent>()
@@ -217,8 +219,9 @@ class CriticalSyncIssuesTest {
         }
 
         override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
-            val matching = log.filter { it.serverSeq > sinceSeq }.take(limit)
-            return SyncPullResponse(sinceSeq, seq, false, matching)
+            pullRequests++
+            val matching = log.filter { it.serverSeq > sinceSeq }
+            return SyncPullResponse(sinceSeq, seq, matching.size > limit, matching.take(limit))
         }
     }
 
@@ -275,6 +278,7 @@ class CriticalSyncIssuesTest {
 
         // Zero traffic to B, and all 5 rows remain scoped strictly to A.
         assertTrue("B must receive zero pushes", transportB.pushedBodies.isEmpty())
+        assertEquals("B must receive zero pulls", 0, transportB.pullRequests)
         assertEquals(0, store.listOutbox(64, scopeB).size)
         assertEquals(5, store.listOutbox(64, scopeA).size)
 
@@ -284,10 +288,11 @@ class CriticalSyncIssuesTest {
         executor.drainAll()
         assertTrue(transportA.pushedBodies.isEmpty())
         assertTrue(transportB.pushedBodies.isEmpty())
+        assertEquals(0, transportA.pullRequests + transportB.pullRequests)
 
         // Re-select destination A and sync: A receives all 5 queued events.
         activeScope = scopeA
-        val coordA = ReaderSyncCoordinator("dev-1", "Phone", store, { scopeA }, { transportA })
+        val coordA = ReaderSyncCoordinator("dev-1", "Phone", store, { scopeA }) { transportA }
         val res = coordA.syncNow() as SyncRunResult.Synced
         assertEquals(5, res.pushed)
         assertEquals(0, store.listOutbox(64, scopeA).size)
@@ -305,8 +310,8 @@ class CriticalSyncIssuesTest {
 
         val storeA = MemoryStore().apply { books["b1"] = sampleBook() }
         val storeB = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coordA = ReaderSyncCoordinator("dev-a", "Tablet A", storeA, { scopeA }, { server })
-        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { scopeA }, { server })
+        val coordA = ReaderSyncCoordinator("dev-a", "Tablet A", storeA, { scopeA }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { scopeA }) { server }
 
         // 1. Seed shared note at rev 1 on both devices.
         val initial = BookAnnotation(
@@ -358,7 +363,8 @@ class CriticalSyncIssuesTest {
         assertEquals(false, resolved)
         assertEquals(conflict, storeB.listUnresolvedConflicts().single())
         assertEquals("Версія планшета A", storeB.annotations[syncId]?.noteText)
-        assertTrue("Switched destination B must receive zero traffic", transportB.pushedBodies.isEmpty())
+        assertTrue("Switched destination B must receive zero pushes", transportB.pushedBodies.isEmpty())
+        assertEquals("Switched destination B must receive zero pulls", 0, transportB.pullRequests)
         assertTrue(storeB.outbox.isEmpty())
 
         // 5. Restore the original approval, explicitly choose again, and both devices converge.
@@ -401,8 +407,8 @@ class CriticalSyncIssuesTest {
         val server = RecordingServerTransport()
         val storeA = MemoryStore().apply { books["b1"] = sampleBook() }
         val storeB = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }, { server })
-        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }, { server })
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
 
         val tailMarker = "ФІНАЛЬНЕ_РЕЧЕННЯ_ЗБЕРЕЖЕНО."
         val longNote = "У".repeat(8260 - tailMarker.length) + tailMarker
@@ -435,7 +441,7 @@ class CriticalSyncIssuesTest {
     fun r433_overBudgetNoteIsNotTruncatedOrQueuedAndClearsStatusWhenShortened() {
         val server = RecordingServerTransport()
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { server })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }) { server }
 
         // 20,000 Cyrillic chars = 40,000 UTF-8 bytes > 32,768 server limit.
         val hugeNote = "Я".repeat(20_000)
@@ -513,7 +519,7 @@ class CriticalSyncIssuesTest {
                 SyncPullResponse(since = sinceSeq, latestSeq = 1L, hasMore = false, events = emptyList())
         }
 
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { conflictTransport })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }) { conflictTransport }
         coord.queueAnnotationUpsert(sampleBook(), ann, destinationScope = "s1")
         val result = coord.syncNow()
         assertTrue(result is SyncRunResult.Offline)
@@ -524,7 +530,7 @@ class CriticalSyncIssuesTest {
     @Test
     fun r439_doubleResolveConflictIsNoOp() {
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { RecordingServerTransport() })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }) { RecordingServerTransport() }
         val localEnvelope = """{"op":"upsert","editionGroupId":"${sampleBook().editionGroupId}","payload":{"kind":"note","colorHex":"#FDE047","noteText":"Mine","quote":"Q","spineIndex":0,"blockIndex":0,"startOffset":0,"endOffset":1}}"""
         val id = store.recordConflict(
             SyncConflictRecord(
@@ -570,8 +576,8 @@ class CriticalSyncIssuesTest {
         val server = RecordingServerTransport()
         val storeA = MemoryStore().apply { books["b1"] = sampleBook() }
         val storeB = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }, { server })
-        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }, { server })
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
 
         val initial = BookAnnotation(
             id = 21L, bookId = "b1", kind = AnnotationKind.NOTE, colorHex = "#FDE047",
@@ -629,7 +635,7 @@ class CriticalSyncIssuesTest {
     @Test
     fun r439_unboundLegacyConflictStaysReadOnlyWithAnActiveAccount() {
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }, { RecordingServerTransport() })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }) { RecordingServerTransport() }
         val local = note("Unsent private edit")
         store.annotations["ann-1"] = local
         store.recordConflict(
@@ -649,7 +655,7 @@ class CriticalSyncIssuesTest {
     @Test
     fun r439_olderConflictCannotOverwriteANewerLocalOnlyEdit() {
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }, { RecordingServerTransport() })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }) { RecordingServerTransport() }
         val newerEdit = note("New edit made while reading sync was off")
         store.annotations["ann-1"] = newerEdit
         store.recordConflict(
@@ -691,8 +697,8 @@ class CriticalSyncIssuesTest {
                 val server = RecordingServerTransport()
                 val local = MemoryStore().apply { books["b1"] = sampleBook() }
                 val other = MemoryStore().apply { books["b1"] = sampleBook() }
-                val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }, { server })
-                val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }, { server })
+                val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }) { server }
+                val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }) { server }
                 val initial = localSync.queueAnnotationUpsert(sampleBook(), note("Shared text"))
                 localSync.syncNow()
                 otherSync.syncNow()
@@ -748,8 +754,8 @@ class CriticalSyncIssuesTest {
         }
         val local = MemoryStore().apply { books["b1"] = sampleBook() }
         val other = MemoryStore().apply { books["b1"] = sampleBook() }
-        val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }, { unreliable })
-        val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }, { server })
+        val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }) { unreliable }
+        val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }) { server }
         val initial = localSync.queueAnnotationUpsert(sampleBook(), note("Shared text"))
         localSync.syncNow()
         otherSync.syncNow()
@@ -830,7 +836,7 @@ class CriticalSyncIssuesTest {
         val checkpoint = ReadingSyncCheckpoint()
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
         val server = RecordingServerTransport()
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "owner-a" }, { server })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "owner-a" }) { server }
         fun checkpointAt(chapter: Int, block: Int) {
             if (checkpoint.moveTo(chapter, block)) {
                 coord.queuePositionUpdate(sampleBook(), chapter, block)
