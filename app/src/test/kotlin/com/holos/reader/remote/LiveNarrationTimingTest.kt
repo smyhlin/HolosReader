@@ -9,6 +9,7 @@ import com.holos.reader.tts.TimingGranularity
 import com.holos.reader.tts.TimingSource
 import com.holos.reader.tts.UkrainianTextSpanMapper
 import com.holos.reader.tts.VoiceRole
+import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
