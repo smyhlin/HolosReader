@@ -415,9 +415,11 @@ class SaveAudioAndNarrationBatchTest {
         override fun usingProxy(): Boolean = false
         override fun getResponseCode(): Int = code
         override fun getContentType(): String = type
-        override fun getHeaderField(name: String?): String? =
-            extraHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
-                ?: if ("Content-Length".equals(name, ignoreCase = true)) payload.size.toString() else null
+        override fun getHeaderField(name: String?): String? = when {
+            "Content-Type".equals(name, ignoreCase = true) -> type
+            "Content-Length".equals(name, ignoreCase = true) -> payload.size.toString()
+            else -> extraHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+        }
         override fun getInputStream(): InputStream = ByteArrayInputStream(payload)
         override fun getErrorStream(): InputStream = ByteArrayInputStream(payload)
         override fun getOutputStream() = out
