@@ -1683,7 +1683,7 @@ internal class OpdsLibraryDialog(
                 val authError = error as? OpdsHttpException
                 val staleEdition = isOpdsStaleEditionAcquisitionError(client.origin, error)
                 val freshStart = if (staleEdition) {
-                    resolveExpiredOpdsStartUrl(client.origin, originatingPage.feed.start, activeCatalog?.url)
+                    resolveExpiredOpdsStartUrl(client.origin, originatingPage?.feed?.start, activeCatalog?.url)
                 } else null
                 if (staleEdition && freshStart != null) {
                     // R458: Server rejected a hash-pinned acquisition URL with HTTP 410 because the
