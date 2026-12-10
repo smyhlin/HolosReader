@@ -327,20 +327,6 @@ class ReaderSyncCoordinator(
 ) {
     private var bindingProvider: (() -> SyncTransportBinding?)? = null
 
-    internal constructor(
-        deviceId: String,
-        deviceLabel: String,
-        store: SyncBookStore,
-        bindingProvider: () -> SyncTransportBinding?,
-    ) : this(
-        deviceId = deviceId,
-        deviceLabel = deviceLabel,
-        store = store,
-        logScopeProvider = { bindingProvider()?.scope ?: "default" },
-        transportProvider = { bindingProvider()?.transport },
-    ) {
-        this.bindingProvider = bindingProvider
-    }
     fun queuePositionUpdate(
         book: SyncBookRef,
         spineIndex: Int,
@@ -1127,16 +1113,29 @@ class ReaderSyncCoordinator(
             val settings = ReaderServerSettings(context)
             val deviceId = settings.syncDeviceId()
             val label = "${Build.MODEL} (API ${Build.VERSION.SDK_INT})"
-            return ReaderSyncCoordinator(
+            return withBindingProvider(
                 deviceId = deviceId,
                 deviceLabel = label,
                 store = SqliteSyncBookStore(bookDb),
                 bindingProvider = {
-                    val (endpoint, scope) = settings.currentSyncBinding() ?: return@ReaderSyncCoordinator null
+                    val (endpoint, scope) = settings.currentSyncBinding() ?: return@withBindingProvider null
                     val api = ReaderApiV1(endpoint.origin, endpoint.token, context.applicationContext, endpoint.confirmedPlainLan)
                     SyncTransportBinding(scope, ReaderApiSyncTransport(api) { settings.isSyncBindingAllowed(endpoint, scope) })
                 },
             )
         }
+
+        internal fun withBindingProvider(
+            deviceId: String,
+            deviceLabel: String,
+            store: SyncBookStore,
+            bindingProvider: () -> SyncTransportBinding?,
+        ): ReaderSyncCoordinator = ReaderSyncCoordinator(
+            deviceId = deviceId,
+            deviceLabel = deviceLabel,
+            store = store,
+            logScopeProvider = { bindingProvider()?.scope ?: "default" },
+            transportProvider = { bindingProvider()?.transport },
+        ).also { it.bindingProvider = bindingProvider }
     }
 }

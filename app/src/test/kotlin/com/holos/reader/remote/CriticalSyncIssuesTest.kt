@@ -535,7 +535,7 @@ class CriticalSyncIssuesTest {
             override fun pushEvents(bodyJson: String): SyncPushResponse { networkCalls++; error("Should not push") }
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse { networkCalls++; error("Should not pull") }
         }
-        val coord = ReaderSyncCoordinator(
+        val coord = ReaderSyncCoordinator.withBindingProvider(
             deviceId = "dev-a", deviceLabel = "A", store = store,
             bindingProvider = { activeScope?.let { SyncTransportBinding(it, transport) } },
         )
