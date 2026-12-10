@@ -132,6 +132,68 @@ object DictionaryGlossaryInstrumentedTests {
         }
     }
 
+    fun sameLanguageDictionaryMissSavesActualFallbackLanguage(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val oldSource = prefs.dictionarySourceLang
+        val oldTarget = prefs.dictionaryTargetLang
+        val oldServerLookup = prefs.dictionaryServerLookupEnabled
+        val pack = File.createTempFile("uk-uk-ci-", ".hdict", LocalDictionaryEngine.userDictionariesDir(ctx))
+        val epub = createSyntheticUkrainianEpub(ctx, "dictionary_fallback_${pack.nameWithoutExtension}.epub")
+        try {
+            pack.writeText(
+                "# name: Ukrainian fixture\n# source_lang: uk\n# target_lang: uk\n" +
+                    "ліс\tліс\tіменник\tГусте скупчення дерев.\t\t\n",
+            )
+            prefs.dictionarySourceLang = "uk"
+            prefs.dictionaryTargetLang = "uk"
+            prefs.dictionaryServerLookupEnabled = false
+            BookDatabase(ctx).use { db ->
+                val book = epub.inputStream().use { db.importAcquiredEpub(it, epub.name) }
+                try {
+                    val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                    }
+                    val activity = inst.startActivitySync(intent) as ReaderActivity
+                    try {
+                        waitUntil(10_000L) { activity.isChapterCommittedForTest(0) }
+                        val dictionary = onUi(inst) { activity.openDictionaryForTest("книжка") }
+                            ?: error("Could not open offline lookup")
+                        try {
+                            val translation = onUi(inst) {
+                                (findViewByTag(dictionary, "dict_translation") as TextView).text.toString()
+                            }
+                            check("(EN)" in translation && "book" in translation) {
+                                "Expected the bundled English translation to be labelled EN: $translation"
+                            }
+                            onUi(inst) {
+                                check(findViewByTag(dictionary, "dict_save_vocab_btn")?.performClick() == true)
+                            }
+                        } finally {
+                            onUi(inst) { dictionary.dismiss() }
+                        }
+                        val saved = db.listVocabularyForBook(book.id).single()
+                        check(saved.lemma == "книжка" && saved.sourceLang == "uk" && saved.targetLang == "en") {
+                            "Vocabulary must keep the fallback entry language rather than the requested UK→UK direction"
+                        }
+                    } finally {
+                        onUi(inst) { activity.finish() }
+                        inst.waitForIdleSync()
+                    }
+                } finally {
+                    db.deleteBooks(listOf(book.id))
+                }
+            }
+        } finally {
+            prefs.dictionarySourceLang = oldSource
+            prefs.dictionaryTargetLang = oldTarget
+            prefs.dictionaryServerLookupEnabled = oldServerLookup
+            pack.delete()
+            epub.delete()
+        }
+    }
+
     fun spoilerAwareGlossaryDualAliasEditionsAndRollback(inst: Instrumentation) {
         val ctx = inst.targetContext
         val db = BookDatabase(ctx)

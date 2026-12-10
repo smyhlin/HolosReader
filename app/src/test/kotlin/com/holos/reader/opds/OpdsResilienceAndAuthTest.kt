@@ -3,6 +3,7 @@ package com.holos.reader.opds
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.URI
+import java.security.MessageDigest
 import java.security.cert.Certificate
 import javax.net.ssl.HttpsURLConnection
 import org.junit.Assert.assertArrayEquals
@@ -174,6 +175,117 @@ class OpdsResilienceAndAuthTest {
     }
 
     @Test
+    fun r458_sameOriginEditionChangeStopsImportUntilUserAcquiresRefreshedEntry() {
+        val initial = "EPUB-v1".toByteArray()
+        val epubPath = "/v1/opds/books/book-id/download"
+        val alternate = source.resolve("/books/alternate.epub")
+        fun editionUrl(bytes: ByteArray): URI {
+            val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            return source.resolve("$epubPath?sha256=$hash")
+        }
+
+        for (replacement in listOf("EPUB-v2", "EPUB-v2-longer").map { it.toByteArray() }) {
+            var current = initial
+            val requested = mutableListOf<URI>()
+            val imported = mutableListOf<ByteArray>()
+            val client = OpdsClient(source, "reader", "password") { uri ->
+                requested += uri
+                val currentUrl = editionUrl(current)
+                when (uri) {
+                    source -> Response(uri, contentType = "application/atom+xml", body = """
+                        <feed xmlns="http://www.w3.org/2005/Atom">
+                          <title>Test catalog</title>
+                          <link rel="start" href="$source"/>
+                          <entry>
+                            <id>book-id</id>
+                            <title>Book</title>
+                            <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="$currentUrl"/>
+                            <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="$alternate"/>
+                          </entry>
+                        </feed>
+                    """.trimIndent().toByteArray())
+                    currentUrl -> Response(uri, contentType = "application/epub+zip", body = current)
+                    editionUrl(initial) -> Response(uri, 410, "application/json", errorBody = STALE_EDITION_JSON.toByteArray())
+                    alternate -> Response(uri, contentType = "application/epub+zip", body = initial)
+                    else -> error("Unexpected catalog request: $uri")
+                }
+            }
+
+            val browse = client.feed(source)
+            val stale = browse.entries.single()
+            assertEquals(editionUrl(initial), stale.epub)
+            current = replacement
+            val error = assertThrows(OpdsHttpException::class.java) {
+                client.acquireAny(stale.allEpubLinks) { imported.add(it.readBytes()) }
+            }
+            assertEquals("opds_edition_changed", error.errorCode)
+            assertEquals(stale.epub, error.responseUrl)
+            assertTrue(isOpdsStaleEditionAcquisitionError(client.origin, error))
+            assertEquals(listOf(source, stale.epub), requested)
+            assertTrue(imported.isEmpty())
+
+            val fresh = client.feed(checkNotNull(browse.start)).entries.single()
+            assertEquals(editionUrl(replacement), fresh.epub)
+            assertTrue(imported.isEmpty())
+
+            client.acquireAny(fresh.allEpubLinks) { imported.add(it.readBytes()) }
+            assertArrayEquals(replacement, imported.single())
+            assertEquals(listOf(source, stale.epub, source, fresh.epub), requested)
+        }
+    }
+
+    @Test
+    fun r458_editionCodeAtAlternateOriginDoesNotStopFallbackOrReceiveCredentials() {
+        val primary = source.resolve("/books/redirected.epub")
+        val otherOrigin = URI("https://catalog.test:8443/books/expired.epub")
+        val alternate = source.resolve("/books/alternate.epub")
+        val payload = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+        val requests = mutableListOf<Pair<URI, String?>>()
+        val client = OpdsClient(source, "reader", "password") { uri ->
+            val response = when (uri) {
+                primary -> Response(uri, 302, location = otherOrigin)
+                otherOrigin -> Response(uri, 410, "application/json", errorBody = STALE_EDITION_JSON.toByteArray())
+                alternate -> Response(uri, body = payload)
+                else -> error("Unexpected acquisition: $uri")
+            }
+            response.recordRequest = { requests += uri to it }
+            response
+        }
+
+        assertArrayEquals(payload, client.acquireAny(listOf(primary, alternate)) { it.readBytes() })
+        assertEquals(
+            listOf(primary to "Basic cmVhZGVyOnBhc3N3b3Jk", otherOrigin to null, alternate to "Basic cmVhZGVyOnBhc3N3b3Jk"),
+            requests,
+        )
+
+        val finalError = assertThrows(OpdsHttpException::class.java) {
+            client.acquireAny(listOf(primary)) { error("Expired acquisition supplied EPUB bytes") }
+        }
+        assertEquals(otherOrigin, finalError.responseUrl)
+        assertEquals("opds_edition_changed", finalError.errorCode)
+        assertFalse(isOpdsStaleEditionAcquisitionError(client.origin, finalError))
+    }
+
+    @Test
+    fun r458_ordinaryAndNonExact410ResponsesKeepAlternateAcquisition() {
+        val primary = source.resolve("/books/gone.epub")
+        val alternate = source.resolve("/books/alternate.epub")
+        val payload = byteArrayOf(0x50, 0x4b, 0x03, 0x04)
+        for (body in listOf(
+            "<html>opds_edition_changed</html>",
+            """{"error":"opds_edition_changed "}""",
+            """{"error":"opds_snapshot_expired"}""",
+            """{"code":"opds_edition_changed"}""",
+        )) {
+            val client = OpdsClient(source) { uri ->
+                if (uri == primary) Response(uri, 410, "application/json", errorBody = body.toByteArray())
+                else Response(uri, body = payload)
+            }
+            assertArrayEquals(body, payload, client.acquireAny(listOf(primary, alternate)) { it.readBytes() })
+        }
+    }
+
+    @Test
     fun authDocumentRejectsUnsupportedOnlyFlowCleanly() {
         val doc = OpdsAuthDocument.parse("""
             {"title":"OAuth Library","authentication":[{"type":"http://opds-spec.org/auth/oauth/implicit"}]}
@@ -256,8 +368,22 @@ class OpdsResilienceAndAuthTest {
         private val body: ByteArray = byteArrayOf(),
         private val errorBody: ByteArray = byteArrayOf(),
         private val declaredLength: Long = -1L,
+        private val location: URI? = null,
     ) : HttpsURLConnection(uri.toURL()) {
-        override fun getResponseCode() = code
+        var recordRequest: ((String?) -> Unit)? = null
+        private var authorization: String? = null
+
+        override fun setRequestProperty(name: String?, value: String?) {
+            if (name.equals("Authorization", ignoreCase = true)) authorization = value
+        }
+
+        override fun getResponseCode(): Int {
+            recordRequest?.invoke(authorization)
+            return code
+        }
+
+        override fun getHeaderField(name: String?): String? =
+            if (name.equals("Location", ignoreCase = true)) location?.toASCIIString() else null
         override fun getContentType() = contentType
         override fun getContentLengthLong() = declaredLength
         override fun getInputStream() = ByteArrayInputStream(body)
@@ -268,5 +394,9 @@ class OpdsResilienceAndAuthTest {
         override fun getCipherSuite() = ""
         override fun getLocalCertificates(): Array<Certificate>? = null
         override fun getServerCertificates(): Array<Certificate>? = null
+    }
+
+    private companion object {
+        const val STALE_EDITION_JSON = """{"error":"opds_edition_changed"}"""
     }
 }

@@ -127,6 +127,7 @@ jobs:
             'PortableBackupRecoveryInstrumentedTests#replaceInterruptedByCancellation'
             'PortableBackupRecoveryInstrumentedTests#replaceFailsOnControlledLocalStorageError'
             'PortableBackupRecoveryInstrumentedTests#mergeMatchFromPublicationHashKeepsLocalId'
+            'DictionaryGlossaryInstrumentedTests#sameLanguageDictionaryMissSavesActualFallbackLanguage'
             'BookDatabaseInstrumentedTests#scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen'
             'BookDatabaseInstrumentedTests#ordinaryEpubImportReplaysDeferredNoteWithoutNetwork'
             'PortableBackupRecoveryInstrumentedTests#restoredSyncedAnnotationTracksOnlyItsOriginalOwner'
