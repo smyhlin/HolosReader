@@ -896,7 +896,8 @@ class ReadingSyncP2BatchTest {
         )
         val requestedSince = ArrayList<Long>()
         val transport = object : SyncTransport {
-            override fun syncStatus(): SyncServerStatus = SyncServerStatus(serverGen, serverEvents.size.toLong())
+            override fun syncStatus(): SyncStatusResponse =
+                SyncStatusResponse(1, "owner-1", serverEvents.size.toLong(), serverGen, 0, serverEvents.size, 0, 0)
             override fun pushEvents(bodyJson: String) = SyncPushResponse(serverEvents.size.toLong(), emptyList())
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
                 requestedSince.add(sinceSeq)

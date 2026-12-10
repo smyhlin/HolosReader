@@ -558,7 +558,7 @@ class ReaderSyncCoordinator(
         // R437: Check server latestSeq BEFORE pushing so a rolled-back server resets this scope's
         // cursor & stale revisions before outbox events are pushed.
         // Note: server `generation` increments on every normal event, so never reset on generation change alone.
-        var preflightStatus: SyncServerStatus? = null
+        var preflightStatus: SyncStatusResponse? = null
         var rollbackResetDone = false
         val initialCursor = store.getLastServerSeq(activeScope)
         if (initialCursor > 0L) {
@@ -764,8 +764,7 @@ class ReaderSyncCoordinator(
 
     @Suppress("UNCHECKED_CAST")
     fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, nowMs: Long = System.currentTimeMillis()) {
-        val targetScope = conflict.destinationScope.takeIf { it.isNotBlank() && it != "default" }
-            ?: logScopeProvider().ifBlank { "default" }
+        val targetScope = logScopeProvider().ifBlank { "default" }
         when (conflict.entityType) {
             SyncEntityType.POSITION -> {
                 if (resolution == SyncConflictResolution.KEEP_REMOTE) {
