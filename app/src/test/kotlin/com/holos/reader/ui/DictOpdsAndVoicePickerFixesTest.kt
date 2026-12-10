@@ -21,24 +21,24 @@ class DictOpdsAndVoicePickerFixesTest {
 
     @Test
     fun r464_fallsBackToBundledUkEnPackWhenImportedUkUkPackMissesWord() {
-        val bundledUkEn = """
-            #name: Starter UK-EN
-            #source_lang: uk
-            #target_lang: en
-            #version: 1.0
-            #license: CC0
-            ---
-            книжка|кни́жка|noun||book; small book|
-        """.trimIndent()
-        val importedUkUk = """
-            #name: User UK-UK
-            #source_lang: uk
-            #target_lang: uk
-            #version: 1.0
-            #license: CC0
-            ---
-            ліс|ліс|noun|Великий простір, зарослий деревами.||
-        """.trimIndent()
+        val bundledUkEn = listOf(
+            "# id: bundled-uk-en",
+            "# name: Starter UK-EN",
+            "# source_lang: uk",
+            "# target_lang: en",
+            "# version: 1.0",
+            "# license: CC0",
+            "книжка\tкни\u0301жка\tіменник\tЗшите видання.\tbook; small book\t",
+        ).joinToString("\n")
+        val importedUkUk = listOf(
+            "# id: user-uk-uk",
+            "# name: User UK-UK",
+            "# source_lang: uk",
+            "# target_lang: uk",
+            "# version: 1.0",
+            "# license: CC0",
+            "ліс\tліс\tіменник\tВеликий простір, зарослий деревами.\t\t",
+        ).joinToString("\n")
 
         val ukEnPack = HdictPack.parse(ByteArrayInputStream(bundledUkEn.toByteArray()), fallbackId = "bundled-uk-en")
         val ukUkPack = HdictPack.parse(ByteArrayInputStream(importedUkUk.toByteArray()), fallbackId = "user-uk-uk")
