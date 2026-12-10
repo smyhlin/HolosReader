@@ -960,7 +960,20 @@ class ReadingSyncP2BatchTest {
                 val evs = root["events"] as List<Map<String, Any?>>
                 pushedIds.addAll(evs.map { it["eventId"] as String })
                 val remoteJson = """{"deleted":false,"deviceLabel":"B","clientUpdatedAtMs":150,"payload":{"kind":"note","colorHex":"#FDE047","noteText":"Remote B","quote":"Q","spineIndex":0,"blockIndex":1,"startOffset":0,"endOffset":5}}"""
-                return SyncPushResponse(2L, listOf(SyncPushResultItem("ev-a1", "conflict", 2L, 0L, remoteJson)))
+                return SyncPushResponse(
+                    2L,
+                    listOf(
+                        SyncPushResultItem(
+                            eventId = "ev-a1",
+                            entityType = SyncEntityType.ANNOTATION,
+                            syncId = "ann-c",
+                            status = "conflict",
+                            serverSeq = 2L,
+                            revision = 2L,
+                            serverEntityJson = remoteJson,
+                        ),
+                    ),
+                )
             }
             override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, 2L, false, emptyList())
         }
