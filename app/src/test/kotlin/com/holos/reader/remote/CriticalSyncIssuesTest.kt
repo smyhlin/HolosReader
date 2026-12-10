@@ -537,8 +537,6 @@ class CriticalSyncIssuesTest {
         }
         val coord = ReaderSyncCoordinator(
             deviceId = "dev-a", deviceLabel = "A", store = store,
-            logScopeProvider = { activeScope ?: "default" },
-            transportProvider = { if (activeScope != null) transport else null },
             bindingProvider = { activeScope?.let { SyncTransportBinding(it, transport) } },
         )
         val bridge = ReaderSyncMutationBridge(exec, { activeScope }, { it(coord) })

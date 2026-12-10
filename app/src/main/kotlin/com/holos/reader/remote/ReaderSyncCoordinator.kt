@@ -324,8 +324,23 @@ class ReaderSyncCoordinator(
     private val store: SyncBookStore,
     private val logScopeProvider: () -> String = { "default" },
     private val transportProvider: () -> SyncTransport?,
-    private val bindingProvider: (() -> SyncTransportBinding?)? = null,
 ) {
+    private var bindingProvider: (() -> SyncTransportBinding?)? = null
+
+    internal constructor(
+        deviceId: String,
+        deviceLabel: String,
+        store: SyncBookStore,
+        bindingProvider: () -> SyncTransportBinding?,
+    ) : this(
+        deviceId = deviceId,
+        deviceLabel = deviceLabel,
+        store = store,
+        logScopeProvider = { bindingProvider()?.scope ?: "default" },
+        transportProvider = { bindingProvider()?.transport },
+    ) {
+        this.bindingProvider = bindingProvider
+    }
     fun queuePositionUpdate(
         book: SyncBookRef,
         spineIndex: Int,
@@ -1116,14 +1131,6 @@ class ReaderSyncCoordinator(
                 deviceId = deviceId,
                 deviceLabel = label,
                 store = SqliteSyncBookStore(bookDb),
-                logScopeProvider = {
-                    settings.currentSyncDestinationScope() ?: "default"
-                },
-                transportProvider = {
-                    val (endpoint, scope) = settings.currentSyncBinding() ?: return@ReaderSyncCoordinator null
-                    val api = ReaderApiV1(endpoint.origin, endpoint.token, context.applicationContext, endpoint.confirmedPlainLan)
-                    ReaderApiSyncTransport(api) { settings.isSyncBindingAllowed(endpoint, scope) }
-                },
                 bindingProvider = {
                     val (endpoint, scope) = settings.currentSyncBinding() ?: return@ReaderSyncCoordinator null
                     val api = ReaderApiV1(endpoint.origin, endpoint.token, context.applicationContext, endpoint.confirmedPlainLan)
