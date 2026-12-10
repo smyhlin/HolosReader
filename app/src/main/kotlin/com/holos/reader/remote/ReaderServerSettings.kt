@@ -60,6 +60,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
     fun overview(): Overview? {
         val snapshot = prefs.all
         val endpoint = endpoint(snapshot) ?: return null
+        val sync = ReaderSyncCapability.decode(snapshot["verified_sync"] as? String)
         val voice = (snapshot["verified_voice"] as? String)?.let { name ->
             (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
         }
@@ -73,9 +74,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_adaptive"] as? String),
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String),
             ReaderVoiceEnrollment.decode(snapshot["verified_voice_enrollment"] as? String),
-            ReaderSyncCapability.decode(snapshot["verified_sync"] as? String),
-            snapshot["sync_origin"] == endpoint.origin.address &&
-                ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) != null,
+            sync,
+            !endpoint.token.isNullOrBlank() && snapshot["sync_origin"] == endpoint.origin.address &&
+                syncApprovalMatches(snapshot, sync),
             ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
             decodeNarrationControlsMap(snapshot["verified_narration_controls_by_voice"] as? String))
     }
@@ -239,9 +240,11 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                     remove("emotion_remote_approved")
                     remove("contextual_stress_remote_approved")
                     remove("sync_origin")
+                    remove("sync_approved_capability")
                     remove("narration_controls_remote_approved")
-                } else if (sync == null) {
+                } else if (!syncApprovalMatches(previous, sync)) {
                     remove("sync_origin")
+                    remove("sync_approved_capability")
                 }
             }
             .apply()
@@ -249,30 +252,52 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     private fun configEpoch(snapshot: Map<String, *>): Long = snapshot[CONFIG_EPOCH] as? Long ?: 0L
 
-    fun enableSync(expected: Endpoint): Boolean {
-        val current = configured() ?: return false
-        if (!sameEndpoint(current, expected)) return false
-        if (current.token.isNullOrBlank()) return false
-        if (ReaderSyncCapability.decode(prefs.getString("verified_sync", null)) == null) return false
-        return prefs.edit().putString("sync_origin", current.origin.address).commit()
+    fun enableSync(expected: Endpoint): Boolean = synchronized(prefs) {
+        val snapshot = prefs.all
+        val current = endpoint(snapshot) ?: return@synchronized false
+        if (!sameEndpoint(current, expected) || current.token.isNullOrBlank()) return@synchronized false
+        val capability = snapshot["verified_sync"] as? String ?: return@synchronized false
+        if (ReaderSyncCapability.decode(capability) == null) return@synchronized false
+        prefs.edit().putString("sync_origin", current.origin.address)
+            .putString("sync_approved_capability", capability).commit()
     }
 
     fun disableSync() {
-        prefs.edit().remove("sync_origin").commit()
+        synchronized(prefs) {
+            prefs.edit().remove("sync_origin").remove("sync_approved_capability").commit()
+        }
     }
 
-    fun forSync(): Endpoint? {
+    fun forSync(): Endpoint? = currentSyncBinding()?.first
+
+    /**
+     * R441: Atomically snapshots the currently approved sync destination scope (no credentials)
+     * so queued mutations remain bound to the destination authorized when the edit was accepted.
+     */
+    fun currentSyncBinding(): Pair<Endpoint, String>? {
         val snapshot = prefs.all
         val endpoint = endpoint(snapshot) ?: return null
         if (endpoint.token.isNullOrBlank()) return null
         if (snapshot["sync_origin"] != endpoint.origin.address) return null
-        if (ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) == null) return null
-        return endpoint
+        val syncCap = ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) ?: return null
+        if (!syncApprovalMatches(snapshot, syncCap)) return null
+        val scope = ReaderSyncCoordinator.computeLogScope(endpoint.origin.address, syncCap.ownerScope, syncCap.ownerId)
+        return endpoint to scope
     }
 
-    fun isSyncAllowed(expected: Endpoint): Boolean {
-        val active = forSync() ?: return false
-        return sameEndpoint(active, expected)
+    private fun syncApprovalMatches(snapshot: Map<String, *>, current: ReaderSyncCapability?): Boolean {
+        if (current == null) return false
+        val previous = ReaderSyncCapability.decode(
+            (snapshot["sync_approved_capability"] ?: snapshot["verified_sync"]) as? String,
+        ) ?: return false
+        return current.ownerScope == previous.ownerScope && current.ownerId == previous.ownerId
+    }
+
+    fun currentSyncDestinationScope(): String? = currentSyncBinding()?.second
+
+    fun isSyncBindingAllowed(expectedEndpoint: Endpoint, expectedScope: String): Boolean {
+        val (activeEndpoint, activeScope) = currentSyncBinding() ?: return false
+        return sameEndpoint(activeEndpoint, expectedEndpoint) && activeScope == expectedScope
     }
 
     fun syncDeviceId(): String {

@@ -1296,8 +1296,7 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncStatusResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
-        return request("/v1/sync/status", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+        return request("/v1/sync/status", "application/json", null, cancel, method = "GET", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > 64 * 1024 || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1310,12 +1309,12 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncPushResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
+        if (!maySync()) throw SyncDestinationChanged()
         val payload = bodyJson.toByteArray(Charsets.UTF_8)
         // R372: Bound push receipts at 4 MiB so batches of up to 64 large (32 KiB) conflict snapshots succeed
         // while genuinely over-budget or abusive responses are still rejected.
         val maxReceiptBytes = 4 * 1024 * 1024
-        return request("/v1/sync/events", "application/json", payload, cancel, maySync, method = "POST") { connection, input ->
+        return request("/v1/sync/events", "application/json", payload, cancel, method = "POST", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > maxReceiptBytes || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1329,10 +1328,9 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncPullResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
         val safeSince = sinceSeq.coerceAtLeast(0L)
         val safeLimit = limit.coerceIn(1, 256)
-        return request("/v1/sync/events?since=$safeSince&limit=$safeLimit", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+        return request("/v1/sync/events?since=$safeSince&limit=$safeLimit", "application/json", null, cancel, method = "GET", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > 512 * 1024 || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1353,11 +1351,20 @@ internal class ReaderApiV1(
         contentType: String = "application/json; charset=utf-8",
         uploadProgress: ((Int, Int) -> Unit)? = null,
         traceId: String? = null,
+        maySendRequest: (() -> Boolean)? = null,
         read: (HttpURLConnection, InputStream) -> T,
     ): T {
+        fun checkSendAllowed() {
+            if (maySendRequest != null) {
+                if (!maySendRequest()) throw SyncDestinationChanged()
+            } else {
+                check(body == null || maySendText()) { "Remote narration consent is required" }
+            }
+        }
+
         try {
             cancel.check()
-            check(body == null || maySendText()) { "Remote narration consent is required" }
+            checkSendAllowed()
             val requestUrl = origin.uri.resolve(path)
             require(path.startsWith('/') && !path.startsWith("//") &&
                 requestUrl.scheme == origin.uri.scheme && requestUrl.rawAuthority == origin.uri.rawAuthority)
@@ -1387,9 +1394,10 @@ internal class ReaderApiV1(
                     connection.doOutput = true
                     connection.setRequestProperty("Content-Type", contentType)
                     connection.setFixedLengthStreamingMode(body.size)
+                    checkSendAllowed()
                     connection.outputStream.use {
                         cancel.check()
-                        check(maySendText()) { "Remote narration consent is required" }
+                        checkSendAllowed()
                         if (uploadProgress == null) it.write(body) else {
                             var sent = 0
                             while (sent < body.size) {
@@ -1403,6 +1411,7 @@ internal class ReaderApiV1(
                         }
                     }
                 }
+                if (maySendRequest?.invoke() == false) throw SyncDestinationChanged()
                 val status = connection.responseCode
                 when (status) {
                     successCode -> Unit
@@ -1478,6 +1487,8 @@ internal class ReaderApiV1(
             } finally {
                 if (cancel.detach(connection)) connection.disconnect()
             }
+        } catch (error: SyncDestinationChanged) {
+            throw error
         } catch (error: ReaderApiException) {
             throw error
         } catch (error: ReaderLocalStorageException) {

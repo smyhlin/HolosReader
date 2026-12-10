@@ -18,6 +18,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.SyncLocalStore
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
@@ -27,6 +29,7 @@ import com.holos.reader.remote.ReaderLanDiscovery
 import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
@@ -87,6 +90,7 @@ internal class ReaderServerDialog(
         val narration = action("")
         val syncSummary = label(muted = true)
         val syncToggle = action("")
+        val syncConflicts = action("")
         val overview = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(modeSummary)
@@ -97,6 +101,7 @@ internal class ReaderServerDialog(
             addView(narration, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(syncSummary, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
             addView(syncToggle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(syncConflicts, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         }
 
         val address = EditText(activity).apply {
@@ -250,6 +255,22 @@ internal class ReaderServerDialog(
                         tr("Увімкнути синхронізацію", "Enable reading sync")
                     }
                 }
+                val unresolvedNoteConflicts = runCatching {
+                    val db = BookDatabase(activity.applicationContext)
+                    try {
+                        SyncLocalStore.listUnresolvedConflicts(db.readableDatabase)
+                            .count { it.entityType == SyncEntityType.ANNOTATION }
+                    } finally {
+                        runCatching { db.close() }
+                    }
+                }.getOrDefault(0)
+                syncConflicts.visibility = if (unresolvedNoteConflicts > 0) View.VISIBLE else View.GONE
+                if (unresolvedNoteConflicts > 0) {
+                    syncConflicts.text = tr(
+                        "Конфлікти нотаток ($unresolvedNoteConflicts) — переглянути",
+                        "Note sync conflicts ($unresolvedNoteConflicts) — review",
+                    )
+                }
                 overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
             } else if (editing != null) {
                 address.isEnabled = !testing
@@ -352,6 +373,12 @@ internal class ReaderServerDialog(
                 com.holos.reader.remote.ReaderSyncController.syncAsync(activity.applicationContext)
             }
             render()
+        }
+
+        syncConflicts.setOnClickListener {
+            AnnotationsDialog.showNoteConflictsDialog(activity, theme, bookId = null) {
+                render()
+            }
         }
 
         narration.setOnClickListener {
