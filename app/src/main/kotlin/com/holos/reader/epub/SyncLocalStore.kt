@@ -920,11 +920,11 @@ object SyncLocalStore {
     fun recordScopedPositionRevision(db: SQLiteDatabase, syncId: String, revision: Long, logScope: String) {
         db.execSQL(
             "INSERT OR IGNORE INTO sync_scoped_position_revisions(log_scope, sync_id, revision) VALUES (?, ?, ?)",
-            arrayOf(logScope, syncId, revision),
+            arrayOf<Any>(logScope, syncId, revision),
         )
         db.execSQL(
             "UPDATE sync_scoped_position_revisions SET revision = ? WHERE log_scope = ? AND sync_id = ? AND revision < ?",
-            arrayOf(revision, logScope, syncId, revision),
+            arrayOf<Any>(revision, logScope, syncId, revision),
         )
     }
 
@@ -971,12 +971,12 @@ object SyncLocalStore {
         db.execSQL(
             """INSERT OR IGNORE INTO sync_scoped_entity_revisions(log_scope, entity_type, sync_id, revision, deleted)
                VALUES (?, ?, ?, ?, ?)""",
-            arrayOf(logScope, entityType.wire, syncId, revision, tombstone),
+            arrayOf<Any>(logScope, entityType.wire, syncId, revision, tombstone),
         )
         db.execSQL(
             """UPDATE sync_scoped_entity_revisions SET revision = ?, deleted = ?
                WHERE log_scope = ? AND entity_type = ? AND sync_id = ? AND revision < ?""",
-            arrayOf(revision, tombstone, logScope, entityType.wire, syncId, revision),
+            arrayOf<Any>(revision, tombstone, logScope, entityType.wire, syncId, revision),
         )
     }
 
