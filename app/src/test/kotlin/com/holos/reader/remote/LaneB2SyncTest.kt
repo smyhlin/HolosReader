@@ -216,8 +216,13 @@ class LaneB2SyncTest {
                     SyncPushResultItem(it["eventId"] as String, SyncEntityType.POSITION, it["syncId"] as String, "applied", 100L, 1L, null)
                 })
             }
-            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse =
-                SyncPullResponse(sinceSeq, 100L, false, emptyList())
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+                val anchor = SyncRemoteEvent(
+                    100L, "ev-a-100", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-from-a",
+                    book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 100L, 100L, "{}",
+                )
+                return SyncPullResponse(sinceSeq, 100L, false, if (sinceSeq < 100L) listOf(anchor) else emptyList())
+            }
         }
         val transportB = object : SyncTransport {
             override fun pushEvents(bodyJson: String): SyncPushResponse {

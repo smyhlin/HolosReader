@@ -37,6 +37,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private val appCtx = context.applicationContext
     private val booksDir = File(appCtx.filesDir, "books").apply { mkdirs() }
     private val coversDir = File(appCtx.filesDir, "covers").apply { mkdirs() }
+    internal var onBookImportedCallback: (Context, BookRecord) -> Unit =
+        com.holos.reader.remote.ReaderSyncController::onBookImported
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
@@ -245,9 +247,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // Purely additive spoilerless X-Ray evidence & derived mention cache tables
             com.holos.reader.glossary.GlossaryStore.createTables(db)
         }
-        if (oldVersion < 17) {
-            // R439: Ensure destination_scope & submitted columns exist on upgraded DBs
-            SyncLocalStore.ensureColumns(db)
+        if (oldVersion in 15..17) {
+            // Adds the v18 scoped revisions and provenance, including the v17 conflict
+            // and outbox columns through createTables' in-place column migration.
+            SyncLocalStore.createTables(db)
         }
     }
 
@@ -938,12 +941,17 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         sourceSha256: String? = null,
         sourceCharset: String? = null,
     ): ImportedBook = synchronized(importIndexLock) {
-        try {
+        val imported = try {
             checkImportCancelled()
             indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
         } finally {
             stagedFile.delete()
         }
+        // R435: Replay any durably deferred reading-sync events for newly imported or reattached books.
+        if (imported.status == ImportStatus.CREATED || imported.status == ImportStatus.REATTACHED) {
+            runCatching { onBookImportedCallback(appCtx, imported.book) }
+        }
+        imported
     }
 
     private fun indexStagedEpub(
@@ -1816,7 +1824,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 17
+        private const val DB_VERSION = 18
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()

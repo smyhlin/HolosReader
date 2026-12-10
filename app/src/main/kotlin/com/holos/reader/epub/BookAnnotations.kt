@@ -1,6 +1,7 @@
 package com.holos.reader.epub
 
 import android.content.ContentValues
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import com.holos.reader.util.BoundedJson
 import java.text.SimpleDateFormat
@@ -250,6 +251,15 @@ class ChapterAnnotationState {
 }
 
 object AnnotationStore {
+    internal const val COLUMNS =
+        "id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at"
+
+    internal fun readRow(c: Cursor): BookAnnotation = BookAnnotation(
+        c.getLong(0), c.getString(1), AnnotationKind.fromCode(c.getString(2)),
+        c.getString(3), c.getString(4), c.getString(5), c.getInt(6), c.getInt(7),
+        c.getInt(8), c.getInt(9), c.getString(10), c.getLong(11), c.getLong(12),
+    )
+
     fun createTables(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS annotations (
@@ -272,23 +282,28 @@ object AnnotationStore {
     }
 
     fun insert(db: SQLiteDatabase, ann: BookAnnotation): Long {
-        val now = System.currentTimeMillis()
-        val created = ann.createdAtMs.takeIf { it > 0L } ?: now
+        val created = ann.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
         val updated = ann.updatedAtMs.takeIf { it > 0L } ?: created
-        return db.insert("annotations", null, ContentValues().apply {
-            put("book_id", ann.bookId)
-            put("kind", ann.kind.code)
-            put("color_hex", ann.colorHex)
-            put("note_text", ann.noteText)
-            put("quote", ann.quote)
-            put("spine_idx", ann.spineIndex)
-            put("block_idx", ann.blockIndex)
-            put("start_offset", ann.startOffset)
-            put("end_offset", ann.endOffset)
-            if (ann.locatorJson != null) put("locator_json", ann.locatorJson)
-            put("created_at", created)
-            put("updated_at", updated)
-        })
+        return db.insert("annotations", null, valuesFor(ann, created, updated))
+    }
+
+    internal fun valuesFor(
+        ann: BookAnnotation,
+        createdAtMs: Long = ann.createdAtMs,
+        updatedAtMs: Long = ann.updatedAtMs,
+    ): ContentValues = ContentValues().apply {
+        put("book_id", ann.bookId)
+        put("kind", ann.kind.code)
+        put("color_hex", ann.colorHex)
+        put("note_text", ann.noteText)
+        put("quote", ann.quote)
+        put("spine_idx", ann.spineIndex)
+        put("block_idx", ann.blockIndex)
+        put("start_offset", ann.startOffset)
+        put("end_offset", ann.endOffset)
+        put("locator_json", ann.locatorJson)
+        put("created_at", createdAtMs)
+        put("updated_at", updatedAtMs)
     }
 
     fun update(db: SQLiteDatabase, id: Long, colorHex: String, noteText: String, updatedAtMs: Long = System.currentTimeMillis()) {
@@ -306,35 +321,33 @@ object AnnotationStore {
 
     fun listAll(db: SQLiteDatabase): List<BookAnnotation> = query(
         db,
-        "SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at " +
-            "FROM annotations ORDER BY book_id ASC, spine_idx ASC, block_idx ASC, start_offset ASC, created_at ASC",
+        "SELECT $COLUMNS FROM annotations ORDER BY book_id ASC, spine_idx ASC, block_idx ASC, start_offset ASC, created_at ASC",
         emptyArray(),
     )
 
     fun listForBook(db: SQLiteDatabase, bookId: String): List<BookAnnotation> = query(
         db,
-        "SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at " +
-            "FROM annotations WHERE book_id=? ORDER BY spine_idx ASC, block_idx ASC, start_offset ASC, created_at ASC",
+        "SELECT $COLUMNS FROM annotations WHERE book_id=? ORDER BY spine_idx ASC, block_idx ASC, start_offset ASC, created_at ASC",
         arrayOf(bookId),
     )
 
     fun listForChapter(db: SQLiteDatabase, bookId: String, spineIndex: Int): List<BookAnnotation> = query(
         db,
-        "SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at " +
-            "FROM annotations WHERE book_id=? AND spine_idx=? ORDER BY block_idx ASC, start_offset ASC",
+        "SELECT $COLUMNS FROM annotations WHERE book_id=? AND spine_idx=? ORDER BY block_idx ASC, start_offset ASC",
         arrayOf(bookId, spineIndex.toString()),
     )
+
+    internal fun unlinkedIdsForBook(db: SQLiteDatabase, bookId: String): Set<Long> = buildSet {
+        db.rawQuery(
+            "SELECT id FROM annotations WHERE book_id = ? AND sync_owner_scope IS NULL",
+            arrayOf(bookId),
+        ).use { c -> while (c.moveToNext()) add(c.getLong(0)) }
+    }
 
     private fun query(db: SQLiteDatabase, sql: String, args: Array<String>): List<BookAnnotation> {
         val out = ArrayList<BookAnnotation>()
         db.rawQuery(sql, args).use { c ->
-            while (c.moveToNext()) {
-                out.add(BookAnnotation(
-                    c.getLong(0), c.getString(1), AnnotationKind.fromCode(c.getString(2)),
-                    c.getString(3), c.getString(4), c.getString(5), c.getInt(6), c.getInt(7),
-                    c.getInt(8), c.getInt(9), c.getString(10), c.getLong(11), c.getLong(12),
-                ))
-            }
+            while (c.moveToNext()) out.add(readRow(c))
         }
         return out
     }

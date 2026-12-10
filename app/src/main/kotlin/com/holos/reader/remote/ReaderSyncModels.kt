@@ -136,9 +136,17 @@ data class SyncConflictRecord(
     val resolved: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val destinationScope: String = "default",
+    val blocksPush: Boolean = false,
 ) {
     internal fun matchesDestination(activeScope: String?): Boolean =
         destinationScope.isNotBlank() && destinationScope != "default" && destinationScope == activeScope
+
+    val hasConfirmedRemoteAbsence: Boolean
+        get() = blocksPush && serverRevision == 0L && remoteJson == CONFIRMED_ABSENCE
+
+    internal companion object {
+        const val CONFIRMED_ABSENCE = "{\"absent\":true}"
+    }
 }
 
 class SyncPayloadTooLargeException(
@@ -171,7 +179,8 @@ object SyncConflictPresentation {
         val remoteMap = SyncWireCodec.parseJsonObject(conflict.remoteJson) ?: emptyMap()
         val remoteDeleted = remoteMap["deleted"] == true
         val remotePayload = remoteMap["payload"] as? Map<String, Any?>
-        val hasRemoteVersion = remoteMap["deleted"] is Boolean && remotePayload != null
+        val hasRemoteVersion = remotePayload != null && (remoteDeleted ||
+            (remoteMap["deleted"] == false && (remotePayload["noteText"] is String || remotePayload["quote"] is String)))
 
         val resolutions = buildList {
             if (hasRemoteVersion) add(SyncConflictResolution.KEEP_REMOTE)
@@ -209,7 +218,14 @@ sealed class SyncRunResult {
         val pulled: Int,
         val latestSeq: Long,
     ) : SyncRunResult()
-    data class Offline(val reason: String) : SyncRunResult()
+    data class RecoveryRequired(val reason: String) : SyncRunResult()
+
+    data class Offline(
+        val reason: String,
+        val pulled: Int = 0,
+        val conflicts: Int = 0,
+        val latestSeq: Long = 0L,
+    ) : SyncRunResult()
 }
 
 object SyncWireCodec {
@@ -381,23 +397,28 @@ object SyncWireCodec {
         deviceLabel: String,
         events: List<SyncOutboxEvent>,
     ): String = buildString(512) {
-        append("{\"deviceId\":").append(jsonStr(deviceId))
-        append(",\"deviceLabel\":").append(jsonStr(deviceLabel.take(128)))
-        append(",\"events\":[")
+        append(pushBatchPrefix(deviceId, deviceLabel))
         events.forEachIndexed { idx, ev ->
             if (idx > 0) append(',')
-            append("{\"eventId\":").append(jsonStr(ev.eventId))
-            append(",\"entityType\":").append(jsonStr(ev.entityType.wire))
-            append(",\"syncId\":").append(jsonStr(ev.syncId))
-            if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(jsonStr(ev.bookSha256))
-            append(",\"editionGroupId\":").append(jsonStr(ev.editionGroupId))
-            append(",\"baseRevision\":").append(ev.baseRevision)
-            append(",\"op\":").append(jsonStr(ev.op.wire))
-            append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
-            append(",\"payload\":").append(ev.payloadJson.ifBlank { "{}" })
-            append('}')
+            append(encodePushEvent(ev))
         }
         append("]}")
+    }
+
+    internal fun pushBatchPrefix(deviceId: String, deviceLabel: String): String =
+        "{\"deviceId\":${jsonStr(deviceId)},\"deviceLabel\":${jsonStr(deviceLabel.take(128))},\"events\":["
+
+    internal fun encodePushEvent(ev: SyncOutboxEvent): String = buildString {
+        append("{\"eventId\":").append(jsonStr(ev.eventId))
+        append(",\"entityType\":").append(jsonStr(ev.entityType.wire))
+        append(",\"syncId\":").append(jsonStr(ev.syncId))
+        if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(jsonStr(ev.bookSha256))
+        append(",\"editionGroupId\":").append(jsonStr(ev.editionGroupId))
+        append(",\"baseRevision\":").append(ev.baseRevision)
+        append(",\"op\":").append(jsonStr(ev.op.wire))
+        append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
+        append(",\"payload\":").append(ev.payloadJson.ifBlank { "{}" })
+        append('}')
     }
 
     fun parseJsonObject(raw: String): Map<String, Any?>? =
