@@ -2,13 +2,13 @@
 
 This document defines the portable archive contract (`#190`) and local annotation export/anchoring behavior (`#215`).
 
-## 1. Portable Library Backup Schema (`schemaVersion = 1`)
+## 1. Portable Library Backup Schema
 
-Archives are standard ZIP files (`format = "holos-library-backup"`, `schemaVersion = 1`) exported and imported via Android Storage Access Framework (`ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT`).
+Archives are standard ZIP files (`format = "holos-library-backup"`) exported and imported through Android's document picker. Reader exports schema v2 and can still restore schema v1. Older Reader versions that support only v1 cannot open a v2 backup.
 
 ### Archive Layout
 - `manifest.json`:
-  - `schemaVersion`: `1`
+  - `schemaVersion`: `2` for new exports; `1` remains readable
   - `format`: `"holos-library-backup"`
   - `createdAt`: ISO-8601 UTC timestamp
   - `appVersion`: exporting app version
@@ -20,7 +20,7 @@ Archives are standard ZIP files (`format = "holos-library-backup"`, `schemaVersi
 - `library.json`:
   - `books`: book metadata, `contentSha256`, reading progress (`lastChapterIndex`, `lastBlockIndex`, `lastReadAtMs`), `status`, `tags`, `readingTimeSec`, `spineHrefs`
   - `bookmarks`: book-scoped bookmarks with revision-safe `locatorJson`
-  - `annotations`: highlights and notes with `kind`, `colorHex`, `noteText`, `quote`, `spineIndex`, `blockIndex`, UTF-16 `startOffset`/`endOffset`, `locatorJson`, `createdAtMs`, `updatedAtMs`
+  - `annotations`: highlights and notes with `kind`, `colorHex`, `noteText`, `quote`, `spineIndex`, `blockIndex`, UTF-16 `startOffset`/`endOffset`, `locatorJson`, `createdAtMs`, `updatedAtMs`. A v2 entry whose identity was verified by Reading Sync can also contain `syncIdentity: { ownerScope, syncId }`; these are opaque account-scoped IDs, not credentials, server URLs, or revisions.
   - `readingActivity`: daily `{ dayKey, seconds, pages }` aggregates
   - `preferences`: strictly allowlisted non-sensitive reader preferences (`PortableLibraryBackup.SAFE_PREFERENCE_KEYS`)
 - `publications/<bookId>.epub`: optional original EPUB files included **only** when the user checks "Include original EPUB files".
@@ -34,13 +34,14 @@ The following categories are **never** included in portable backups (and are als
 
 ## 2. Transactional Restore & Conflict Policy
 
-1. **Pre-flight Validation & Preview**: Before mutating any local data, `inspectArchive` verifies ZIP integrity, path-traversal safety, `format`, `schemaVersion == 1`, `payloadSha256`, and every declared publication entry's presence, size, and SHA-256 checksum. Missing, truncated, or partial archives are rejected with `BackupValidationException`.
+1. **Pre-flight Validation & Preview**: Before mutating any local data, `inspectArchive` verifies ZIP integrity, path-traversal safety, `format`, the supported schema version, `payloadSha256`, and every declared publication entry's presence, size, and SHA-256 checksum. Missing, truncated, or partial archives are rejected with `BackupValidationException`.
 2. **Crash-Recoverable Atomic Restore**: Included EPUB files are staged to `restore-<gen>-<idx>.stage`, fsynced, SHA-256 verified on disk, and published to immutable generation-versioned filenames (`pub-<gen>-<stem>.epub`) **before** SQLite commits; pre-existing publication files are never deleted or overwritten before commit. All book rows (referencing the verified immutable filenames), spine/TOC, bookmarks, annotations, reading activity, and a `backup_restore_state` commit journal (pending safe preferences and superseded filenames) commit in a single SQLite transaction. On cancellation (`BackupCancelledException`) or any error before commit, SQLite rolls back and all newly created generation files are deleted, leaving the prior library and preferences intact. After commit—or idempotently on restart via `BookDatabase.onOpen`—pending safe preferences are committed synchronously and superseded/orphaned files are removed, guaranteeing the reader always opens either the consistent old generation or the fully verified new generation.
 3. **Duplicate Import & Conflict Handling (Never Silently Overwrite Newer Notes)**:
-   - Books match by `contentSha256` (or `id`), merging tags, max reading time, and newest progress without duplicating rows. Books restored without embedded EPUBs remain detached and ready for original-book reattachment (`relinkBookFile`).
+   - Books match by content SHA-256 (including the verified EPUB checksum when book metadata has no hash) or archive book ID, merging tags, max reading time, and newest progress without duplicating rows. Books restored without embedded EPUBs remain detached and ready for original-book reattachment (`relinkBookFile`).
    - Bookmarks deduplicate by `(bookId, chapterIndex, blockIndex, excerpt)`.
    - Reading activity merges per `dayKey` with `MAX(local, backup)` so duplicate imports never double-count.
-   - Annotations match by stable anchor (`spineIndex`/`spineHref`, `blockIndex`, UTF-16 offsets, `quote`):
+   - Annotations with a v2 sync identity can match only the same account scope and note ID. Restoring does not approve a server or create a server revision; Reading Sync verifies the identity with that account. An already confirmed deletion for that account is not resurrected.
+   - Local annotations without sync identity match only other unlinked local annotations by stable anchor (`spineIndex`/`spineHref`, `blockIndex`, UTF-16 offsets, `quote`). A v1 backup cannot identify its original sync account. Review any local copies alongside synced notes in Annotations; Reader does not silently link or delete them:
      - Identical note & color → `SKIPPED_DUPLICATE`.
      - Local `updatedAtMs > backup.updatedAtMs` → `KEPT_LOCAL_NEWER` (never overwritten).
      - Backup `updatedAtMs > local.updatedAtMs` → `UPDATED_FROM_BACKUP`.

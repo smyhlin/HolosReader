@@ -651,9 +651,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private var syncNetworkCallback: Any? = null
+
     override fun onStart() {
         super.onStart()
         isUiVisible = true
+        syncNetworkCallback = ReaderSyncController.registerNetworkRetryCallback(this)
         registerFullscreenStatusReceiver()
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
@@ -672,14 +675,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val drained = sessionTracker.setTrackingEnabled(prefs.readingTimeTrackingEnabled)
         val b = book
         if (drained > 0L && b != null) {
-            val scope = if (contentCommitted) captureMovedPositionScope(viewportBlockIndex) else null
             db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
-            ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, viewportBlockIndex, scope)
+            syncMovedPosition(b, viewportBlockIndex)
         }
     }
 
     override fun onResume() {
         super.onResume()
+        ReaderSyncController.retryPendingIfOnline(this)
         isUiVisible = true
         syncReadingTimePolicy()
         sessionTracker.setForeground(true)
@@ -702,6 +705,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStop() {
         isUiVisible = false
         unregisterFullscreenStatusReceiver()
+        ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
+        syncNetworkCallback = null
         wordAnimator?.cancel()
         wordAnimator = null
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
@@ -2534,9 +2539,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay)
     }
 
-    private fun captureMovedPositionScope(blockIndex: Int): String? =
-        if (readingSyncCheckpoint.moveTo(chapterIndex, blockIndex)) ReaderSyncController.captureDestinationScope(applicationContext)
-        else null
+    private fun syncMovedPosition(book: BookRecord, blockIndex: Int) {
+        if (contentCommitted && readingSyncCheckpoint.moveTo(chapterIndex, blockIndex)) {
+            ReaderSyncController.onPositionUpdated(applicationContext, book, chapterIndex, blockIndex)
+        }
+    }
 
     private fun saveProgress(
         blockIdx: Int = currentAnchorBlock(),
@@ -2554,9 +2561,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             lastBlockIndex = currentBlocks.lastIndex,
             isFinalLinearChapter = isFinalLinear,
         )
-        val scope = captureMovedPositionScope(blockIdx)
         db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
-        ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, blockIdx, scope)
+        syncMovedPosition(b, blockIdx)
     }
 
     // --- TtsPlaybackController.Listener ---
@@ -3280,10 +3286,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun toggleCurrentBookmark() {
         val b = book ?: return
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
-        val scope = ReaderSyncController.captureDestinationScope(applicationContext)
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
-            ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId, scope)
+            ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId)
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
@@ -3294,9 +3299,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 b.id, b.contentSha256, spine, chapterIndex, currentBlocks, blk.index, 0, excerpt.length,
             ) else null
             db.addBookmark(b.id, chapterIndex, idx, excerpt, capturedLoc?.toJson())
-            val newBmId = if (scope != null) db.findBookmarkId(b.id, chapterIndex, idx) else null
+            val newBmId = db.findBookmarkId(b.id, chapterIndex, idx)
             if (newBmId != null) {
-                ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc, scope)
+                ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
             }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
@@ -4379,7 +4384,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                         prefs = prefs,
                                         quote = quote,
                                         onSave = { hex, note ->
-                                            val scope = ReaderSyncController.captureDestinationScope(applicationContext)
                                             val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
                                             val loc = PublicationLocatorResolver.capture(
                                                 b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
@@ -4393,7 +4397,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                             val insertedId = db.addAnnotation(created)
                                             if (insertedId > 0L) {
                                                 ReaderSyncController.onAnnotationSaved(
-                                                    this@ReaderActivity, b, created.copy(id = insertedId), scope,
+                                                    applicationContext, b, created.copy(id = insertedId),
                                                 )
                                             }
                                             refreshChapterAnnotations()

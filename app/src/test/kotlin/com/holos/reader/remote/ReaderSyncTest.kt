@@ -134,6 +134,7 @@ class ReaderSyncTest {
         val annotations = LinkedHashMap<String, BookAnnotation>() // syncId -> ann
         val annotationRevs = HashMap<String, Long>()
         val annIdToSyncId = HashMap<Long, String>()
+        val tombstoneRevs = HashMap<Pair<SyncEntityType, String>, Long>()
 
         fun addBook(ref: SyncBookRef, spine: List<SpineItem>, chapterMap: Map<Int, List<ReaderBlock>>) {
             books[ref.bookId] = ref
@@ -188,20 +189,34 @@ class ReaderSyncTest {
             val sid = annIdToSyncId.getOrPut(annotationId) { "ann-$annotationId" }
             return sid to (annotationRevs[sid] ?: 0L)
         }
+        override fun getAnnotationRevision(syncId: String): Long = annotationRevs[syncId] ?: 0L
+        override fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? = annotations[syncId]
+        override fun getDeletedEntityRevision(entityType: SyncEntityType, syncId: String): Long =
+            tombstoneRevs[entityType to syncId] ?: 0L
+
+        override fun recordDeletedEntityRevision(entityType: SyncEntityType, syncId: String, revision: Long) {
+            tombstoneRevs[entityType to syncId] = revision
+        }
+
         override fun updateAnnotationRevision(syncId: String, revision: Long) { annotationRevs[syncId] = revision }
         override fun upsertSyncedAnnotation(
             syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String, quote: String,
             spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?, revision: Long, updatedAtMs: Long,
         ) {
+            val id = annotations[syncId]?.id ?: syncId.hashCode().toLong()
+            annIdToSyncId[id] = syncId
             annotations[syncId] = BookAnnotation(
-                id = syncId.hashCode().toLong(), bookId = bookId, kind = kind, colorHex = colorHex,
+                id = id, bookId = bookId, kind = kind, colorHex = colorHex,
                 noteText = noteText, quote = quote, spineIndex = spineIndex, blockIndex = blockIndex,
                 startOffset = startOffset, endOffset = endOffset, locatorJson = locatorJson,
                 createdAtMs = updatedAtMs, updatedAtMs = updatedAtMs,
             )
             annotationRevs[syncId] = revision
         }
-        override fun deleteSyncedAnnotation(syncId: String) { annotations.remove(syncId) }
+        override fun deleteSyncedAnnotation(syncId: String) {
+            annotations.remove(syncId)
+            annotationRevs.remove(syncId)
+        }
     }
 
     @Test
@@ -266,10 +281,15 @@ class ReaderSyncTest {
             coordB.syncNow()
             assertEquals("Original", storeB.annotations["ann-10"]?.noteText)
 
-            // Offline divergence: B deletes (earlier clock), A edits (skewed +24h future clock).
+            // Offline divergence: both changes are based on rev 1, regardless of clock skew.
+            val bBase = storeB.getAnnotationRevision("ann-10")
             storeB.deleteSyncedAnnotation("ann-10")
-            coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = 1L, clientUpdatedAtMs = 1_700_000_001_000L)
-            coordA.queueAnnotationUpsert(bookA, ann1.copy(noteText = "A offline +24h"), clientUpdatedAtMs = 1_700_086_400_000L)
+            val deleted = coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = bBase, clientUpdatedAtMs = 1_700_000_001_000L)
+            val edited = ann1.copy(noteText = "A offline +24h")
+            storeA.annotations["ann-10"] = edited
+            val edit = coordA.queueAnnotationUpsert(bookA, edited, clientUpdatedAtMs = 1_700_086_400_000L)
+            assertEquals(1L, deleted.baseRevision)
+            assertEquals(1L, edit.baseRevision)
 
             // B reconnects first -> delete commits at rev 2.
             val bSync = coordB.syncNow() as SyncRunResult.Synced
@@ -279,9 +299,11 @@ class ReaderSyncTest {
             val aSync = coordA.syncNow() as SyncRunResult.Synced
             assertEquals(1, aSync.conflicts)
             assertFalse(storeA.annotations.containsKey("ann-10"))
-            val openConflicts = storeA.listUnresolvedConflicts()
-            assertEquals(1, openConflicts.size)
-            assertTrue(openConflicts[0].localJson.contains("A offline +24h"))
+            val conflict = storeA.listUnresolvedConflicts().single()
+            assertEquals(2L, conflict.serverRevision)
+            assertTrue(conflict.localJson.contains("A offline +24h"))
+            assertTrue(SyncConflictPresentation.describeAnnotationConflict(conflict).remoteDeleted)
+            assertEquals(2L, storeA.getDeletedEntityRevision(SyncEntityType.ANNOTATION, "ann-10"))
         }
 
         // Order 2: A reconnects first (rev 2), then B reconnects with delete (baseRevision=1) -> conflict detected on B!
@@ -303,9 +325,14 @@ class ReaderSyncTest {
             coordB.syncNow()
 
             // Offline divergence: A edits (skewed -24h past clock!), B deletes (+24h future clock!).
-            coordA.queueAnnotationUpsert(bookA, ann1.copy(noteText = "A offline -24h"), clientUpdatedAtMs = 1_699_913_600_000L)
+            val edited = ann1.copy(noteText = "A offline -24h")
+            storeA.annotations["ann-10"] = edited
+            val edit = coordA.queueAnnotationUpsert(bookA, edited, clientUpdatedAtMs = 1_699_913_600_000L)
+            val bBase = storeB.getAnnotationRevision("ann-10")
             storeB.deleteSyncedAnnotation("ann-10")
-            coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = 1L, clientUpdatedAtMs = 1_700_086_400_000L)
+            val deleted = coordB.queueAnnotationDelete(bookB, "ann-10", baseRevision = bBase, clientUpdatedAtMs = 1_700_086_400_000L)
+            assertEquals(1L, edit.baseRevision)
+            assertEquals(1L, deleted.baseRevision)
 
             // A reconnects first -> commits at rev 2.
             val aSync = coordA.syncNow() as SyncRunResult.Synced
@@ -315,7 +342,11 @@ class ReaderSyncTest {
             val bSync = coordB.syncNow() as SyncRunResult.Synced
             assertEquals(1, bSync.conflicts)
             assertEquals("A offline -24h", storeB.annotations["ann-10"]?.noteText)
-            assertEquals(1, storeB.listUnresolvedConflicts().size)
+            val conflict = storeB.listUnresolvedConflicts().single()
+            assertEquals(2L, conflict.serverRevision)
+            val versions = SyncConflictPresentation.describeAnnotationConflict(conflict)
+            assertEquals(SyncOp.DELETE, versions.localOp)
+            assertEquals("A offline -24h", versions.remoteNoteText)
         }
     }
 

@@ -127,6 +127,10 @@ jobs:
             'PortableBackupRecoveryInstrumentedTests#replaceInterruptedByCancellation'
             'PortableBackupRecoveryInstrumentedTests#replaceFailsOnControlledLocalStorageError'
             'PortableBackupRecoveryInstrumentedTests#mergeMatchFromPublicationHashKeepsLocalId'
+            'BookDatabaseInstrumentedTests#scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen'
+            'BookDatabaseInstrumentedTests#ordinaryEpubImportReplaysDeferredNoteWithoutNetwork'
+            'PortableBackupRecoveryInstrumentedTests#restoredSyncedAnnotationTracksOnlyItsOriginalOwner'
+            'PortableBackupRecoveryInstrumentedTests#legacyRestoredNotesStayUnlinkedThroughAnEditAndTombstone'
 
       - name: Upload Android regression logs
         if: always()

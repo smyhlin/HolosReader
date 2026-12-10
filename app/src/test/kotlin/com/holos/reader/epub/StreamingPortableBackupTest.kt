@@ -119,9 +119,16 @@ class StreamingPortableBackupTest {
 
                     override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = emptyList()
                     override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) = Unit
-                    override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
-                    override fun insertAnnotation(ann: BookAnnotation): Long = 1L
-                    override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) = Unit
+                    override fun listUnlinkedAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
+                    override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? = null
+                    override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean = false
+                    override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) {
+                        error("Streaming publication fixtures have no annotations")
+                    }
+
+                    override fun updateAnnotation(ann: BookAnnotation) {
+                        error("Streaming publication fixtures have no annotations")
+                    }
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) = Unit
                 })
             } catch (e: Throwable) {
@@ -161,7 +168,6 @@ class StreamingPortableBackupTest {
         }
         val archive = tmp.newFile("large.zip")
         val manifest = archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
-        assertEquals(1, manifest.schemaVersion)
         assertEquals(6, manifest.bookCount)
         assertEquals(expected, manifest.publications.mapValues { (_, ref) -> ref.sizeBytes to ref.sha256 })
 
@@ -206,13 +212,12 @@ class StreamingPortableBackupTest {
     }
 
     @Test
-    fun r459_metadataOnlySchemaV1RoundTripLeavesBookDetached() {
+    fun r459_metadataOnlyRoundTripLeavesBookDetached() {
         val src = StreamingFileStore(tmp.newFolder())
         src.addGeneratedBook(1, GeneratedPublication(128 * 1024, 1))
         val archive = tmp.newFile("metadata-only.zip")
         archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
         val preview = PortableLibraryBackup.inspectArchive(archive)
-        assertEquals(1, preview.manifest.schemaVersion)
         assertFalse(preview.manifest.includePublications)
         assertTrue(preview.manifest.publications.isEmpty())
         assertEquals(listOf("Book 1"), preview.bookTitles)
