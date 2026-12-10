@@ -29,6 +29,29 @@ jobs:
       - name: Run Unit Tests & Android Lint
         run: ./gradlew :app:testDiagnosticUnitTest :app:lintDebug
 
+      - name: Upload Diagnostic Unit Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-unit-test-results
+          path: app/build/test-results/testDiagnosticUnitTest/TEST-*.xml
+          if-no-files-found: error
+
+      - name: Verify Portable Backup with a 256 MiB heap
+        id: portable_backup
+        run: >-
+          ./gradlew :app:testDiagnosticUnitTest
+          --tests com.holos.reader.epub.StreamingPortableBackupTest
+          -PreaderUnitTestMaxHeap=256m
+
+      - name: Upload Portable Backup Test Results
+        if: ${{ !cancelled() && steps.portable_backup.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable-backup-test-results
+          path: app/build/test-results/testDiagnosticUnitTest/TEST-*.xml
+          if-no-files-found: error
+
       - name: Upload Android Lint Report
         if: always()
         uses: actions/upload-artifact@v7
@@ -66,3 +89,49 @@ jobs:
         with:
           name: HolosReader-EPUB3-HolosTTS-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  android-regressions:
+    name: Android SQLite regressions
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: "17"
+          distribution: "temurin"
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Enable hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Assemble Diagnostic app and instrumentation
+        run: ./gradlew :app:assembleDiagnostic :app:assembleDiagnosticAndroidTest
+
+      - name: Run SQLite upgrade and restore regression cases
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
+          script: >-
+            bash .github/scripts/android-regressions.sh
+            'BookDatabaseInstrumentedTests#version16SyncConflictsKeepLegacyDataAndPersistVerifiedDestination'
+            'BookDatabaseInstrumentedTests#syncConflictResolutionRollsBackWhenCopyCannotQueue'
+            'PortableBackupRecoveryInstrumentedTests#replaceInterruptedByCancellation'
+            'PortableBackupRecoveryInstrumentedTests#replaceFailsOnControlledLocalStorageError'
+            'PortableBackupRecoveryInstrumentedTests#mergeMatchFromPublicationHashKeepsLocalId'
+
+      - name: Upload Android regression logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-sqlite-regression-logs
+          path: ${{ runner.temp }}/holos-android/
+          if-no-files-found: warn

@@ -532,13 +532,16 @@ object PortableLibraryBackup {
                 val idMap = HashMap<String, String>()
                 val shaMap = HashMap<String, String>()
 
-                for (incoming in parsed.books) {
+                for (book in parsed.books) {
                     if (isCancelled()) throw BackupCancelledException()
+                    val pubRef = parsed.manifest.publications[book.id]
+                    // Older backups can omit the book hash even when they include the EPUB.
+                    val incoming = if (book.contentSha256 == null && pubRef != null) {
+                        book.copy(contentSha256 = pubRef.sha256.lowercase(Locale.US))
+                    } else book
                     val existing = if (mode == RestoreMode.MERGE) {
                         txn.findBookBySha256OrId(incoming.contentSha256, incoming.id)
                     } else null
-
-                    val pubRef = parsed.manifest.publications[incoming.id]
                     val targetId: String
                     if (existing == null) {
                         targetId = incoming.id

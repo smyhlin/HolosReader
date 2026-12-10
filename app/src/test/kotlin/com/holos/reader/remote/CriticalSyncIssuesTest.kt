@@ -8,10 +8,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.security.cert.Certificate
 import java.util.concurrent.Executor
+import javax.net.ssl.HttpsURLConnection
 
 class CriticalSyncIssuesTest {
 
@@ -78,6 +83,9 @@ class CriticalSyncIssuesTest {
             return id
         }
         override fun listUnresolvedConflicts(): List<SyncConflictRecord> = conflicts.filter { !it.resolved }
+        override fun findLatestConflict(entityType: SyncEntityType, syncId: String, destinationScope: String): SyncConflictRecord? =
+            conflicts.asSequence().filter { it.entityType == entityType && it.syncId == syncId && it.destinationScope == destinationScope }
+                .maxWithOrNull(compareBy(SyncConflictRecord::serverRevision, SyncConflictRecord::id))
         override fun markConflictResolved(conflictId: Long) {
             val idx = conflicts.indexOfFirst { it.id == conflictId }
             if (idx >= 0) conflicts[idx] = conflicts[idx].copy(resolved = true)
@@ -135,6 +143,7 @@ class CriticalSyncIssuesTest {
         }
         override fun deleteSyncedAnnotation(syncId: String) {
             annotations.remove(syncId)
+            annotationRevs.remove(syncId)
         }
         override fun setAnnotationOversizedBytes(syncId: String, payloadBytes: Int?) {
             if (payloadBytes == null) oversizedAnnBytes.remove(syncId) else oversizedAnnBytes[syncId] = payloadBytes
@@ -170,7 +179,7 @@ class CriticalSyncIssuesTest {
                 val current = entities[key]
                 val currentRev = current?.first ?: 0L
                 if (baseRev != currentRev) {
-                    val serverEntity = current?.second ?: mapOf("deleted" to false, "payload" to emptyMap<String, Any?>())
+                    val serverEntityJson = current?.second?.let(SyncWireCodec::encodeAny)
                     results.add(
                         SyncPushResultItem(
                             eventId = eventId,
@@ -179,7 +188,7 @@ class CriticalSyncIssuesTest {
                             status = "conflict",
                             serverSeq = seq,
                             revision = currentRev,
-                            serverEntityJson = SyncWireCodec.encodeAny(serverEntity),
+                            serverEntityJson = serverEntityJson,
                         ),
                     )
                     continue
@@ -256,11 +265,16 @@ class CriticalSyncIssuesTest {
         assertTrue(bridge.enqueueAnnotationUpsert(sampleBook(), ann))
         assertTrue(bridge.enqueueBookmarkUpsert(sampleBook(), 20L, 1, 3, "Закладка А"))
         assertTrue(bridge.enqueuePositionUpdate(sampleBook(), 2, 5))
-        assertTrue(bridge.enqueueBookmarkDelete(sampleBook(), "bm-old", 1L))
-        assertTrue(bridge.enqueueAnnotationDelete(sampleBook(), "ann-old", 1L))
+        assertTrue(bridge.delete(sampleBook(), SyncEntityType.BOOKMARK,
+            readIdentity = { "bm-old" to 1L }, deleteLocally = {}))
+        assertTrue(bridge.delete(sampleBook(), SyncEntityType.ANNOTATION,
+            readIdentity = {
+                // Settings change while the pre-delete lookup is reading the sync ID and base revision.
+                activeScope = scopeB
+                "ann-old" to 1L
+            }, deleteLocally = {}))
 
-        // Switch to destination B BEFORE the worker executes!
-        activeScope = scopeB
+        // The lookup changed the destination to B before the worker executes.
         executor.drainAll()
 
         // Zero traffic to B, and all 5 rows remain scoped strictly to A.
@@ -334,8 +348,8 @@ class CriticalSyncIssuesTest {
             presentation.availableResolutions,
         )
 
-        // 4. Switch active destination to B before resolving conflict -> retry must stay bound to scopeA!
-        var activeScope: String? = scopeB
+        // 4. Lose approval for the original account after opening the conflict, before executing the choice.
+        var activeScope: String? = scopeA
         val exec = PausableExecutor()
         val bridge = ReaderSyncMutationBridge(
             executor = exec,
@@ -353,15 +367,20 @@ class CriticalSyncIssuesTest {
             },
         )
         bridge.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+        activeScope = scopeB
         exec.drainAll()
 
-        assertTrue(storeB.listUnresolvedConflicts().isEmpty())
+        assertEquals(conflict, storeB.listUnresolvedConflicts().single())
+        assertEquals("Версія планшета A", storeB.annotations[syncId]?.noteText)
         assertTrue("Switched destination B must receive zero traffic", transportB.pushedBodies.isEmpty())
-        assertEquals(1, storeB.listOutbox(64, scopeA).size)
-        assertEquals(0, storeB.listOutbox(64, scopeB).size)
+        assertTrue(storeB.outbox.isEmpty())
 
-        // 5. Switch back to A -> retry pushes rev 3 and both devices converge on Phone B's chosen edit.
-        coordB.syncNow()
+        // 5. Restore the original approval, explicitly choose again, and both devices converge.
+        activeScope = scopeA
+        bridge.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+        exec.drainAll()
+        assertTrue(storeB.listUnresolvedConflicts().isEmpty())
+        assertTrue(storeB.outbox.isEmpty())
         coordA.syncNow()
         assertEquals("Локальна версія телефона B", storeA.annotations[syncId]?.noteText)
         assertEquals("Локальна версія телефона B", storeB.annotations[syncId]?.noteText)
@@ -518,21 +537,26 @@ class CriticalSyncIssuesTest {
     @Test
     fun r439_doubleResolveConflictIsNoOp() {
         val store = MemoryStore().apply { books["b1"] = sampleBook() }
-        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { null })
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }, { RecordingServerTransport() })
         val localEnvelope = """{"op":"upsert","editionGroupId":"${sampleBook().editionGroupId}","payload":{"kind":"note","colorHex":"#FDE047","noteText":"Mine","quote":"Q","spineIndex":0,"blockIndex":0,"startOffset":0,"endOffset":1}}"""
         val id = store.recordConflict(
             SyncConflictRecord(
                 entityType = SyncEntityType.ANNOTATION, syncId = "ann-dup", bookId = "b1",
-                localJson = localEnvelope, remoteJson = "{}", remoteDeviceLabel = "B",
+                localJson = localEnvelope,
+                remoteJson = """{"deleted":false,"payload":{"kind":"note","noteText":"Remote"}}""",
+                remoteDeviceLabel = "B",
                 remoteUpdatedAtMs = 100L, serverRevision = 2L, destinationScope = "s1",
             ),
         )
         val conflict = store.listUnresolvedConflicts().single { it.id == id }
-        coord.resolveConflict(conflict, SyncConflictResolution.KEEP_BOTH)
-        assertEquals(1, store.listOutbox(64, "s1").size)
+        store.annotations[conflict.syncId] = note("Remote").copy(quote = "")
+        assertTrue(coord.resolveConflict(conflict, SyncConflictResolution.KEEP_BOTH))
+        assertEquals("Remote", store.annotations.getValue(conflict.syncId).noteText)
         // Second click must not create a duplicate annotation or outbox entry.
-        coord.resolveConflict(conflict, SyncConflictResolution.KEEP_BOTH)
-        assertEquals(1, store.listOutbox(64, "s1").size)
+        assertFalse(coord.resolveConflict(conflict, SyncConflictResolution.KEEP_BOTH))
+        val copy = store.listOutbox(64, "s1").single()
+        assertEquals("Mine", store.annotations.getValue(copy.syncId).noteText)
+        assertEquals(2, store.annotations.size)
     }
 
     @Test
@@ -600,5 +624,228 @@ class CriticalSyncIssuesTest {
         val pullRes2 = coordA.syncNow() as SyncRunResult.Synced
         assertEquals(1, pullRes2.conflicts)
         assertEquals(hugeNote, storeA.annotations[syncId]?.noteText)
+
+        val (oldUpdate, deletion) = storeA.listUnresolvedConflicts().sortedBy { it.serverRevision }
+        assertFalse(coordA.resolveConflict(oldUpdate, SyncConflictResolution.KEEP_REMOTE))
+        assertEquals(hugeNote, storeA.annotations[syncId]?.noteText)
+        val choice = SyncConflictPresentation.describeAnnotationConflict(deletion)
+        assertTrue(choice.remoteDeleted)
+        assertTrue(SyncConflictResolution.KEEP_BOTH in choice.availableResolutions)
+        assertTrue(coordA.resolveConflict(deletion, SyncConflictResolution.KEEP_BOTH))
+        assertNull(storeA.annotations[syncId])
+        assertNull(storeA.getAnnotationOversizedBytes(syncId))
+        assertEquals(deletion.serverRevision, storeA.getDeletedEntityRevision(SyncEntityType.ANNOTATION, syncId))
+        val (copyId, copy) = storeA.annotations.entries.single()
+        assertEquals(hugeNote, copy.noteText)
+        assertTrue(storeA.getAnnotationOversizedBytes(copyId)!! > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES)
+        assertTrue(storeA.outbox.isEmpty())
+        assertFalse("An older conflict cannot resurrect an accepted deletion",
+            coordA.resolveConflict(oldUpdate, SyncConflictResolution.KEEP_REMOTE))
     }
+
+    @Test
+    fun r439_unboundLegacyConflictStaysReadOnlyWithAnActiveAccount() {
+        val store = MemoryStore().apply { books["b1"] = sampleBook() }
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }, { RecordingServerTransport() })
+        val local = note("Unsent private edit")
+        store.annotations["ann-1"] = local
+        store.recordConflict(
+            SyncConflictRecord(entityType = SyncEntityType.ANNOTATION, syncId = "ann-1", bookId = "b1",
+                localJson = """{"op":"upsert","payload":{"noteText":"Unsent private edit"}}""",
+                remoteJson = """{"deleted":true,"payload":{}}""", serverRevision = 2L),
+        )
+        val conflict = store.listUnresolvedConflicts().single()
+        for (choice in SyncConflictResolution.entries) {
+            assertFalse(coord.resolveConflict(conflict, choice))
+        }
+        assertTrue(store.outbox.isEmpty())
+        assertEquals(local, store.annotations["ann-1"])
+        assertEquals(conflict, store.listUnresolvedConflicts().single())
+    }
+
+    @Test
+    fun r439_olderConflictCannotOverwriteANewerLocalOnlyEdit() {
+        val store = MemoryStore().apply { books["b1"] = sampleBook() }
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "known-owner" }, { RecordingServerTransport() })
+        val newerEdit = note("New edit made while reading sync was off")
+        store.annotations["ann-1"] = newerEdit
+        store.recordConflict(
+            SyncConflictRecord(entityType = SyncEntityType.ANNOTATION, syncId = "ann-1", bookId = "b1",
+                localJson = """{"op":"upsert","payload":{"kind":"note","noteText":"Previous edit","quote":"Q"}}""",
+                remoteJson = """{"deleted":false,"payload":{"kind":"note","noteText":"Server edit","quote":"Q"}}""",
+                serverRevision = 2L, destinationScope = "known-owner"),
+        )
+        val displayed = store.listUnresolvedConflicts().single()
+        assertFalse(coord.resolveConflict(displayed, SyncConflictResolution.KEEP_BOTH))
+        assertEquals(newerEdit, store.annotations.values.single())
+        assertEquals(displayed, store.listUnresolvedConflicts().single())
+        assertTrue(store.outbox.isEmpty())
+    }
+
+    @Test
+    fun r433_keepRemoteAndKeepBothApplyDeferredRemoteEditsOrDeletions() {
+        for (deleted in listOf(false, true)) {
+            for (choice in listOf(SyncConflictResolution.KEEP_REMOTE, SyncConflictResolution.KEEP_BOTH)) {
+                val server = RecordingServerTransport()
+                val local = MemoryStore().apply { books["b1"] = sampleBook() }
+                val other = MemoryStore().apply { books["b1"] = sampleBook() }
+                val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }, { server })
+                val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }, { server })
+                val initial = localSync.queueAnnotationUpsert(sampleBook(), note("Shared text"))
+                localSync.syncNow()
+                otherSync.syncNow()
+                val syncId = initial.syncId
+                val fullText = "ї".repeat(20_000) + " unabridged"
+                val oversized = note(fullText)
+                local.annotations[syncId] = oversized
+                assertThrows(SyncPayloadTooLargeException::class.java) {
+                    localSync.queueAnnotationUpsert(sampleBook(), oversized)
+                }
+
+                if (deleted) {
+                    otherSync.queueAnnotationDelete(sampleBook(), syncId, other.getAnnotationRevision(syncId))
+                } else {
+                    otherSync.queueAnnotationUpsert(sampleBook(), other.annotations.getValue(syncId).copy(noteText = "Server edit"))
+                }
+                otherSync.syncNow()
+                localSync.syncNow()
+                assertEquals(fullText, local.annotations.getValue(syncId).noteText)
+
+                val conflict = local.listUnresolvedConflicts().single()
+                assertTrue(localSync.resolveConflict(conflict, choice))
+                if (deleted) {
+                    assertNull(local.annotations[syncId])
+                    assertEquals(conflict.serverRevision, local.getDeletedEntityRevision(SyncEntityType.ANNOTATION, syncId))
+                } else {
+                    assertEquals("Server edit", local.annotations.getValue(syncId).noteText)
+                }
+                assertNull(local.getAnnotationOversizedBytes(syncId))
+                val copies = local.annotations.filterKeys { it != syncId }
+                if (choice == SyncConflictResolution.KEEP_BOTH) {
+                    val (copyId, copy) = copies.entries.single()
+                    assertEquals(fullText, copy.noteText)
+                    assertTrue(local.getAnnotationOversizedBytes(copyId)!! > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES)
+                } else {
+                    assertTrue(copies.isEmpty())
+                }
+                assertTrue(local.outbox.isEmpty())
+                assertTrue(local.listUnresolvedConflicts().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun r433_submittedShortEditConflictPreservesTheCurrentOversizedNote() {
+        val server = RecordingServerTransport()
+        var failNextPush = false
+        val unreliable = object : SyncTransport by server {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                if (failNextPush) throw IOException("connection lost before delivery")
+                return server.pushEvents(bodyJson)
+            }
+        }
+        val local = MemoryStore().apply { books["b1"] = sampleBook() }
+        val other = MemoryStore().apply { books["b1"] = sampleBook() }
+        val localSync = ReaderSyncCoordinator("local", "Local", local, { "owner-a" }, { unreliable })
+        val otherSync = ReaderSyncCoordinator("other", "Other", other, { "owner-a" }, { server })
+        val initial = localSync.queueAnnotationUpsert(sampleBook(), note("Shared text"))
+        localSync.syncNow()
+        otherSync.syncNow()
+
+        failNextPush = true
+        localSync.queueAnnotationUpsert(sampleBook(), note("Short edit"))
+        assertTrue(localSync.syncNow() is SyncRunResult.Offline)
+        failNextPush = false
+        val oversized = note("ї".repeat(20_000) + " newest unsent text")
+        local.annotations[initial.syncId] = oversized
+        assertThrows(SyncPayloadTooLargeException::class.java) {
+            localSync.queueAnnotationUpsert(sampleBook(), oversized)
+        }
+        otherSync.queueAnnotationUpsert(sampleBook(),
+            other.annotations.getValue(initial.syncId).copy(noteText = "Concurrent remote edit"))
+        otherSync.syncNow()
+
+        localSync.syncNow()
+        val conflict = local.listUnresolvedConflicts().single()
+        assertEquals(oversized.noteText, SyncConflictPresentation.describeAnnotationConflict(conflict).localNoteText)
+        assertEquals(oversized.noteText, local.annotations.getValue(initial.syncId).noteText)
+        assertTrue(localSync.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        assertEquals(oversized.noteText, local.annotations.getValue(initial.syncId).noteText)
+        assertTrue(local.outbox.isEmpty())
+    }
+
+    @Test
+    fun r441_revocationDuringRequestSetupPreventsGetAndPostFromConnecting() {
+        val origin = ReaderOrigin.parse("https://sync.example")
+        for (post in listOf(false, true)) {
+            var allowed = true
+            var connections = 0
+            val api = ReaderApiV1(origin, "fixture-token", connect = { request ->
+                // The connection object is configured before any socket operation.
+                allowed = false
+                object : HttpsURLConnection(request.toURL()) {
+                    override fun getOutputStream() = ByteArrayOutputStream().also { connections++ }
+                    override fun getResponseCode(): Int { connections++; return 200 }
+                    override fun connect() { connections++ }
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getCipherSuite(): String = "fixture"
+                    override fun getLocalCertificates(): Array<Certificate>? = null
+                    override fun getServerCertificates(): Array<Certificate>? = null
+                }
+            })
+            assertThrows(SyncDestinationChanged::class.java) {
+                if (post) api.pushSyncEvents("{}", maySync = { allowed })
+                else api.pullSyncEvents(0L, maySync = { allowed })
+            }
+            assertEquals(0, connections)
+        }
+    }
+
+    @Test
+    fun r441_credentialRotationDuringPushDoesNotConsumeOriginalOutbox() {
+        val store = MemoryStore().apply { books["b1"] = sampleBook() }
+        val server = RecordingServerTransport()
+        var credential = 1
+        val changingTransport = object : SyncTransport by server {
+            override fun pushEvents(bodyJson: String): SyncPushResponse =
+                server.pushEvents(bodyJson).also { credential++ }
+        }
+        val coord = ReaderSyncCoordinator.withBindingProvider("dev-a", "A", store) {
+            val verified = credential
+            SyncTransportBinding("same-owner", changingTransport) { credential == verified }
+        }
+        val event = coord.queuePositionUpdate(sampleBook(), 1, 2)
+        assertEquals(SyncRunResult.Disabled, coord.syncNow(expectedScope = "same-owner"))
+        assertEquals(event.eventId, store.listOutbox(64, "same-owner").single().eventId)
+        assertEquals(0L, store.getPositionRevisionForSyncId(event.bookId, event.syncId))
+    }
+
+    @Test
+    fun r441_unchangedOpenAndRepeatedLifecycleCheckpointsDoNotReplaceReadingPosition() {
+        val checkpoint = ReadingSyncCheckpoint()
+        val store = MemoryStore().apply { books["b1"] = sampleBook() }
+        val server = RecordingServerTransport()
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "owner-a" }, { server })
+        fun checkpointAt(chapter: Int, block: Int) {
+            if (checkpoint.moveTo(chapter, block)) {
+                coord.queuePositionUpdate(sampleBook(), chapter, block)
+                coord.syncNow()
+            }
+        }
+        checkpoint.restore(1, 12)
+        repeat(3) { checkpointAt(1, 12) }
+        assertTrue(server.pushedBodies.isEmpty())
+
+        checkpointAt(1, 13)
+        repeat(3) { checkpointAt(1, 13) }
+        assertEquals(1, server.pushedBodies.size)
+        checkpointAt(2, 13)
+        assertEquals(2, server.pushedBodies.size)
+    }
+
+    private fun note(text: String) = BookAnnotation(
+        id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
+        quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,
+    )
 }

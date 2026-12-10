@@ -166,12 +166,18 @@ class LaneBSyncTest {
             serverRevision = 2L,
             createdAtMs = 1000L,
             resolved = false,
+            destinationScope = "verified-owner",
         )
         val conflictId = store.recordConflict(conflict)
         val saved = store.listUnresolvedConflicts().single { it.id == conflictId }
 
-        val coord = ReaderSyncCoordinator("dev-a", "A", store) { null }
-        coord.resolveConflict(saved, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "verified-owner" }) {
+            object : SyncTransport {
+                override fun pushEvents(bodyJson: String): SyncPushResponse = error("Resolving must not send")
+                override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = error("Resolving must not send")
+            }
+        }
+        assertTrue(coord.resolveConflict(saved, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
 
         val queued = store.outbox.values.single()
         assertEquals(SyncOp.DELETE, queued.op)

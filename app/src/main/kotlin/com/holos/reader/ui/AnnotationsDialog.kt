@@ -18,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.holos.reader.epub.AnnotationColor
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
@@ -103,11 +104,20 @@ object AnnotationsDialog {
         fun d(v: Int) = (v * dp).toInt()
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
-        fun loadConflicts(): List<SyncConflictRecord> {
+        fun loadConflicts(): List<Pair<SyncConflictRecord, Boolean>> {
             val db = BookDatabase(activity.applicationContext)
             return try {
-                SyncLocalStore.listUnresolvedConflicts(db.readableDatabase).filter {
-                    it.entityType == SyncEntityType.ANNOTATION && (bookId == null || it.bookId == bookId)
+                val sqlite = db.readableDatabase
+                SyncLocalStore.listUnresolvedConflicts(sqlite).mapNotNull { conflict ->
+                    if (conflict.entityType != SyncEntityType.ANNOTATION || (bookId != null && conflict.bookId != bookId)) {
+                        return@mapNotNull null
+                    }
+                    val latest = SyncLocalStore.findLatestConflict(sqlite, conflict.entityType, conflict.syncId, conflict.destinationScope)
+                    val revision = maxOf(
+                        SyncLocalStore.getAnnotationSyncRevision(sqlite, conflict.syncId),
+                        SyncLocalStore.getDeletedEntityRevision(sqlite, conflict.entityType, conflict.syncId),
+                    )
+                    conflict to (latest?.id == conflict.id && revision <= conflict.serverRevision)
                 }
             } finally {
                 runCatching { db.close() }
@@ -122,10 +132,14 @@ object AnnotationsDialog {
         val scroll = ScrollView(activity).apply { addView(container) }
         lateinit var dialog: AlertDialog
 
-        fun renderConflicts() {
+        fun renderConflicts(dismissIfEmpty: Boolean = false) {
             container.removeAllViews()
             val conflicts = loadConflicts()
             if (conflicts.isEmpty()) {
+                if (dismissIfEmpty) {
+                    dialog.dismiss()
+                    return
+                }
                 container.addView(TextView(activity).apply {
                     text = tr("Невирішених конфліктів нотаток немає.", "No unresolved note conflicts.")
                     textSize = 14f
@@ -134,7 +148,8 @@ object AnnotationsDialog {
                 })
                 return
             }
-            for (conflict in conflicts) {
+            val activeScope = ReaderSyncController.captureDestinationScope(activity.applicationContext)
+            for ((conflict, isLatest) in conflicts) {
                 val view = SyncConflictPresentation.describeAnnotationConflict(conflict)
                 val card = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -160,23 +175,48 @@ object AnnotationsDialog {
                 } else {
                     view.localNoteText.ifBlank { tr("(без тексту)", "(empty note)") }
                 }
-                val remoteText = if (view.remoteDeleted) {
-                    tr("[Видалено на сервері]", "[Deleted on server]")
-                } else {
-                    view.remoteNoteText.ifBlank { tr("(без тексту)", "(empty note)") }
+                val remoteText = when {
+                    !view.hasRemoteVersion -> tr("[Версія сервера недоступна]", "[Server version unavailable]")
+                    view.remoteDeleted -> tr("[Видалено на сервері]", "[Deleted on server]")
+                    else -> view.remoteNoteText.ifBlank { tr("(без тексту)", "(empty note)") }
                 }
+                fun shownColor(hex: String): String =
+                    if (hex.isBlank() || view.localColorHex == view.remoteColorHex) ""
+                    else "\n" + tr("Колір: $hex", "Color: $hex")
                 card.addView(TextView(activity).apply {
-                    text = tr("Ваша версія:", "Your edit:") + " $localText"
+                    text = tr("Ваша версія:", "Your edit:") + " $localText" + shownColor(view.localColorHex)
+                    setTextIsSelectable(true)
                     textSize = 13f
                     setTextColor(p.primaryText)
                     setPadding(0, d(6), 0, 0)
                 })
                 card.addView(TextView(activity).apply {
-                    text = tr("Версія сервера ($remoteLabel):", "Server version ($remoteLabel):") + " $remoteText"
+                    text = tr("Версія сервера ($remoteLabel):", "Server version ($remoteLabel):") + " $remoteText" + shownColor(view.remoteColorHex)
+                    setTextIsSelectable(true)
                     textSize = 13f
                     setTextColor(p.secondaryText)
                     setPadding(0, d(4), 0, d(8))
                 })
+                val unavailable = when {
+                    !isLatest -> tr("Існує новіша версія. Цей конфлікт доступний лише для перегляду.",
+                        "A newer version exists. This conflict is read-only.")
+                    conflict.destinationScope.isBlank() || conflict.destinationScope == "default" ->
+                        tr("Початковий акаунт невідомий. Версії можна переглянути й скопіювати.",
+                            "The original account is unknown. You can review and copy these versions.")
+                    !conflict.matchesDestination(activeScope) ->
+                        tr("Щоб прийняти рішення, увімкніть синхронізацію для початкового акаунта.",
+                            "To resolve this conflict, enable sync for the original account.")
+                    else -> null
+                }
+                if (unavailable != null) {
+                    card.addView(TextView(activity).apply {
+                        text = unavailable
+                        textSize = 13f
+                        setTextColor(p.secondaryText)
+                    })
+                    container.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+                    continue
+                }
                 val actions = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
                 val actionButtons = ArrayList<Button>(view.availableResolutions.size)
                 for (res in view.availableResolutions) {
@@ -188,22 +228,23 @@ object AnnotationsDialog {
                             if (view.localOp == SyncOp.DELETE) tr("Видалити (моя зміна)", "Delete (my change)")
                             else tr("Залишити мою версію", "Keep my edit")
                         SyncConflictResolution.KEEP_BOTH ->
-                            tr("Залишити обидві версії", "Keep both versions")
+                            if (view.remoteDeleted) tr("Прийняти видалення й зберегти копію", "Accept deletion and keep a copy")
+                            else tr("Залишити обидві версії", "Keep both versions")
                     }
                     val btn = Button(activity).apply {
                         text = btnLabel
                         setOnClickListener {
                             actionButtons.forEach { it.isEnabled = false }
-                            ReaderSyncController.resolveConflictAsync(activity.applicationContext, conflict, res) {
+                            ReaderSyncController.resolveConflictAsync(activity.applicationContext, conflict, res) { resolved ->
                                 activity.runOnUiThread {
-                                    if (!activity.isFinishing && !activity.isDestroyed) {
-                                        onResolved()
-                                        if (loadConflicts().isEmpty()) {
-                                            if (dialog.isShowing) dialog.dismiss()
-                                        } else {
-                                            renderConflicts()
-                                        }
+                                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                                    if (resolved) onResolved()
+                                    if (!dialog.isShowing) return@runOnUiThread
+                                    if (!resolved) {
+                                        Toast.makeText(activity, tr("Не вдалося вирішити конфлікт. Перевірте стан синхронізації.",
+                                            "Could not resolve the conflict. Check reading sync."), Toast.LENGTH_SHORT).show()
                                     }
+                                    renderConflicts(dismissIfEmpty = resolved)
                                 }
                             }
                         }
@@ -323,14 +364,15 @@ object AnnotationsDialog {
             val ann = items.getOrNull(pos) ?: return@setOnItemLongClickListener true
             showEditor(activity, prefs, ann.quote, ann.colorHex, ann.noteText, isEditing = true,
                 onSave = { hex, note ->
-                    db.updateAnnotation(ann.id, hex, note)
-                    val updated = db.listAnnotations(book.id).firstOrNull { it.id == ann.id }
-                    if (updated != null) ReaderSyncController.onAnnotationSaved(activity.applicationContext, book, updated)
+                    if (hex != ann.colorHex || note != ann.noteText) {
+                        val scope = ReaderSyncController.captureDestinationScope(activity.applicationContext)
+                        db.updateAnnotation(ann.id, hex, note)
+                        ReaderSyncController.onAnnotationSaved(activity.applicationContext, book, ann.copy(colorHex = hex, noteText = note), scope)
+                    }
                     items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; refreshConflictBanner(); adapter.notifyDataSetChanged(); onChanged()
                 },
                 onDelete = {
-                    ReaderSyncController.onAnnotationDeleted(activity.applicationContext, book, ann.id)
-                    db.deleteAnnotation(ann.id)
+                    ReaderSyncController.deleteAnnotation(activity.applicationContext, db, book, ann.id)
                     items.clear(); items.addAll(db.listAnnotations(book.id)); emptyTv.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE; refreshConflictBanner(); adapter.notifyDataSetChanged(); onChanged()
                 },
             ); true

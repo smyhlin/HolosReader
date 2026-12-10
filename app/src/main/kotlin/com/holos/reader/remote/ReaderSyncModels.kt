@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import com.holos.reader.util.BoundedJson
+import java.io.IOException
 import java.util.Locale
 
 internal data class ReaderSyncCapability(
@@ -26,6 +27,7 @@ internal data class ReaderSyncCapability(
             val maxBytes = parts[4].toIntOrNull() ?: return null
             if (v != 1 || parts[1].isBlank() || parts[2].isBlank() || maxEv !in 1..256 || maxBytes < 1024) return null
             val ownerId = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
+            if (parts[2] == "multi-owner-v1" && ownerId == null) return null
             return ReaderSyncCapability(v, parts[1], parts[2], maxEv, maxBytes, ownerId)
         }
     }
@@ -134,7 +136,10 @@ data class SyncConflictRecord(
     val resolved: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val destinationScope: String = "default",
-)
+) {
+    internal fun matchesDestination(activeScope: String?): Boolean =
+        destinationScope.isNotBlank() && destinationScope != "default" && destinationScope == activeScope
+}
 
 class SyncPayloadTooLargeException(
     val payloadBytes: Int,
@@ -145,6 +150,7 @@ data class SyncAnnotationConflictView(
     val conflict: SyncConflictRecord,
     val localOp: SyncOp,
     val remoteDeleted: Boolean,
+    val hasRemoteVersion: Boolean,
     val localNoteText: String,
     val remoteNoteText: String,
     val localQuote: String,
@@ -163,13 +169,14 @@ object SyncConflictPresentation {
         val localPayload = (localMap["payload"] as? Map<String, Any?>) ?: localMap
 
         val remoteMap = SyncWireCodec.parseJsonObject(conflict.remoteJson) ?: emptyMap()
-        val remoteDeleted = remoteMap["deleted"] as? Boolean ?: false
-        val remotePayload = (remoteMap["payload"] as? Map<String, Any?>) ?: remoteMap
+        val remoteDeleted = remoteMap["deleted"] == true
+        val remotePayload = remoteMap["payload"] as? Map<String, Any?>
+        val hasRemoteVersion = remoteMap["deleted"] is Boolean && remotePayload != null
 
         val resolutions = buildList {
-            add(SyncConflictResolution.KEEP_REMOTE)
+            if (hasRemoteVersion) add(SyncConflictResolution.KEEP_REMOTE)
             add(SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
-            if (localOp == SyncOp.UPSERT && !remoteDeleted) {
+            if (hasRemoteVersion && localOp == SyncOp.UPSERT) {
                 add(SyncConflictResolution.KEEP_BOTH)
             }
         }
@@ -177,17 +184,20 @@ object SyncConflictPresentation {
             conflict = conflict,
             localOp = localOp,
             remoteDeleted = remoteDeleted,
+            hasRemoteVersion = hasRemoteVersion,
             localNoteText = (localPayload["noteText"] as? String).orEmpty(),
-            remoteNoteText = (remotePayload["noteText"] as? String).orEmpty(),
+            remoteNoteText = (remotePayload?.get("noteText") as? String).orEmpty(),
             localQuote = (localPayload["quote"] as? String).orEmpty(),
-            remoteQuote = (remotePayload["quote"] as? String).orEmpty(),
+            remoteQuote = (remotePayload?.get("quote") as? String).orEmpty(),
             localColorHex = (localPayload["colorHex"] as? String).orEmpty(),
-            remoteColorHex = (remotePayload["colorHex"] as? String).orEmpty(),
+            remoteColorHex = (remotePayload?.get("colorHex") as? String).orEmpty(),
             remoteDeviceLabel = conflict.remoteDeviceLabel,
             availableResolutions = resolutions,
         )
     }
 }
+
+internal class SyncDestinationChanged : IOException("Sync destination is no longer approved")
 
 sealed class SyncRunResult {
     data object Disabled : SyncRunResult()

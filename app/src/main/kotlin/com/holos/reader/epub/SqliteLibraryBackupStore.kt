@@ -2,10 +2,12 @@ package com.holos.reader.epub
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import com.holos.reader.tts.ReaderPreferences
-import java.io.File
 import org.json.JSONArray
-import java.io.FileInputStream
+import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
@@ -16,9 +18,9 @@ import java.util.UUID
  *
  * Guarantees transactional restore:
  * - All database mutations execute inside a single `SQLiteDatabase.beginTransaction()` block.
- * - Any included EPUB publications are written to temporary `.stage` files first and only moved
- *   into `books/` after the SQLite transaction commits; on cancellation or failure all staged
- *   files are deleted and the SQLite transaction rolls back, leaving the prior library intact.
+ * - Any included EPUB publications are staged and moved to new, immutable filenames before
+ *   the SQLite commit. A rollback removes those files without touching the prior library;
+ *   superseded files are removed only after commit.
  * - Only allowlisted non-sensitive preferences from [ReaderPreferences] are exported/imported;
  *   `reader_server.xml` (tokens/URLs) and `custom_voices/` are never read or touched.
  */
@@ -188,7 +190,7 @@ class SqliteLibraryBackupStore internal constructor(
         val stageFiles = ArrayList<File>()
         val createdGenFiles = ArrayList<File>()
         val allocatedNames = HashSet<String>()
-        var committed = false
+        var markedSuccessful = false
 
         db.beginTransaction()
         try {
@@ -215,14 +217,20 @@ class SqliteLibraryBackupStore internal constructor(
                 )
             }
 
+            if (createdGenFiles.isNotEmpty()) syncPublicationDirectory(booksDir)
             faultHook.beforeSqliteCommit()
             db.setTransactionSuccessful()
-            committed = true
+            markedSuccessful = true
         } finally {
-            db.endTransaction()
-            if (!committed) {
-                for (f in stageFiles) runCatching { f.delete() }
-                for (f in createdGenFiles) runCatching { f.delete() }
+            var committed = false
+            try {
+                db.endTransaction()
+                committed = markedSuccessful
+            } finally {
+                if (!committed) {
+                    for (f in stageFiles) runCatching { f.delete() }
+                    for (f in createdGenFiles) runCatching { f.delete() }
+                }
             }
         }
         faultHook.afterSqliteCommitBeforePostCommit()
@@ -275,7 +283,7 @@ class SqliteLibraryBackupStore internal constructor(
             db.insertWithOnConflict("books", null, bookValues(entry), SQLiteDatabase.CONFLICT_REPLACE)
             db.delete("spine", "book_id=?", arrayOf(entry.id))
             entry.spineHrefs.forEachIndexed { idx, href ->
-                db.insert("spine", null, ContentValues().apply {
+                db.insertOrThrow("spine", null, ContentValues().apply {
                     put("book_id", entry.id)
                     put("idx", idx)
                     put("item_id", "s$idx")
@@ -328,36 +336,32 @@ class SqliteLibraryBackupStore internal constructor(
 
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(64 * 1024)
-            var writtenBytes = 0L
-            openStream().use { input ->
+            val streamSha = openStream().use { input ->
                 FileOutputStream(tmp).use { fos ->
+                    var writtenBytes = 0L
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
-                        if (n > 0) {
-                            fos.write(buf, 0, n)
-                            md.update(buf, 0, n)
-                            writtenBytes += n
+                        writtenBytes += n
+                        if (writtenBytes > expectedSizeBytes) {
+                            throw IOException("Publication stream exceeded expected size for $bookId")
                         }
+                        fos.write(buf, 0, n)
+                        md.update(buf, 0, n)
                     }
-                    fos.flush()
-                    runCatching { fos.fd.sync() }
+                    val sha = PortableLibraryBackup.digestToHex(md.digest())
+                    if (writtenBytes != expectedSizeBytes || !sha.equals(expectedSha256, ignoreCase = true)) {
+                        throw IOException("Publication stream verification failed for $bookId")
+                    }
+                    fos.fd.sync()
+                    sha
                 }
             }
-            val streamSha = PortableLibraryBackup.digestToHex(md.digest())
-            val diskLen = tmp.length()
-            val diskSha = sha256File(tmp)
-            if (writtenBytes != expectedSizeBytes ||
-                diskLen != expectedSizeBytes ||
-                !streamSha.equals(expectedSha256, ignoreCase = true) ||
-                !diskSha.equals(expectedSha256, ignoreCase = true)
-            ) {
-                runCatching { tmp.delete() }
+            if (tmp.length() != expectedSizeBytes || sha256File(tmp, md, buf) != streamSha) {
                 throw IOException("Staged publication verification failed for $bookId")
             }
             val dest = File(booksDir, immutableName)
             if (!tmp.renameTo(dest)) {
-                runCatching { tmp.delete() }
                 throw IOException("Failed to publish staged publication $immutableName")
             }
             createdGenFiles.add(dest)
@@ -368,36 +372,36 @@ class SqliteLibraryBackupStore internal constructor(
                 put("content_sha256", streamSha)
             }, "id=?", arrayOf(bookId))
 
-            runCatching {
-                val meta = EpubStreamingParser.parsePackage(dest)
-                if (meta.spine.isNotEmpty()) {
-                    db.delete("spine", "book_id=?", arrayOf(bookId))
-                    meta.spine.forEach { sp ->
-                        db.insert("spine", null, ContentValues().apply {
-                            put("book_id", bookId)
-                            put("idx", sp.index)
-                            put("item_id", sp.id)
-                            put("href", sp.href)
-                            put("media_type", sp.mediaType)
-                            put("linear", if (sp.linear) 1 else 0)
-                        })
-                    }
-                    db.delete("toc", "book_id=?", arrayOf(bookId))
-                    meta.toc.forEachIndexed { ord, t ->
-                        db.insert("toc", null, ContentValues().apply {
-                            put("book_id", bookId)
-                            put("ord", ord)
-                            put("title", t.title)
-                            put("href", t.href)
-                            put("spine_idx", t.spineIndex)
-                            put("depth", t.depth)
-                            if (t.fragment != null) put("fragment", t.fragment)
-                        })
-                    }
-                    db.update("books", ContentValues().apply {
-                        put("chapter_count", meta.spine.size)
-                    }, "id=?", arrayOf(bookId))
+            // Keep the archived spine if the EPUB package cannot be parsed. Database
+            // writes are outside that fallback so storage errors abort the restore.
+            val meta = runCatching { EpubStreamingParser.parsePackage(dest) }.getOrNull()
+            if (meta != null && meta.spine.isNotEmpty()) {
+                db.delete("spine", "book_id=?", arrayOf(bookId))
+                meta.spine.forEach { sp ->
+                    db.insertOrThrow("spine", null, ContentValues().apply {
+                        put("book_id", bookId)
+                        put("idx", sp.index)
+                        put("item_id", sp.id)
+                        put("href", sp.href)
+                        put("media_type", sp.mediaType)
+                        put("linear", if (sp.linear) 1 else 0)
+                    })
                 }
+                db.delete("toc", "book_id=?", arrayOf(bookId))
+                meta.toc.forEachIndexed { ord, t ->
+                    db.insertOrThrow("toc", null, ContentValues().apply {
+                        put("book_id", bookId)
+                        put("ord", ord)
+                        put("title", t.title)
+                        put("href", t.href)
+                        put("spine_idx", t.spineIndex)
+                        put("depth", t.depth)
+                        if (t.fragment != null) put("fragment", t.fragment)
+                    })
+                }
+                db.update("books", ContentValues().apply {
+                    put("chapter_count", meta.spine.size)
+                }, "id=?", arrayOf(bookId))
             }
         }
 
@@ -422,7 +426,7 @@ class SqliteLibraryBackupStore internal constructor(
         }
 
         override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) {
-            db.insert("bookmarks", null, ContentValues().apply {
+            db.insertOrThrow("bookmarks", null, ContentValues().apply {
                 put("book_id", bookId)
                 put("chapter_idx", entry.chapterIndex)
                 put("block_idx", entry.blockIndex)
@@ -580,17 +584,28 @@ class SqliteLibraryBackupStore internal constructor(
             return candidate
         }
 
-        private fun sha256File(file: File): String {
-            val md = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(64 * 1024)
-            FileInputStream(file).use { fis ->
+        private fun sha256File(file: File, md: MessageDigest, buf: ByteArray): String {
+            file.inputStream().use { input ->
                 while (true) {
-                    val n = fis.read(buf)
+                    val n = input.read(buf)
                     if (n < 0) break
                     md.update(buf, 0, n)
                 }
             }
-            return md.digest().joinToString("") { "%02x".format(it) }
+            return PortableLibraryBackup.digestToHex(md.digest())
+        }
+
+        private fun syncPublicationDirectory(booksDir: File) {
+            try {
+                val fd = Os.open(booksDir.absolutePath, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+                try {
+                    Os.fsync(fd)
+                } finally {
+                    Os.close(fd)
+                }
+            } catch (e: ErrnoException) {
+                throw IOException("Failed to sync staged publications", e)
+            }
         }
 
         private data class PendingState(val generationId: String, val pendingPrefsJson: String?, val supersededFiles: List<String>)
