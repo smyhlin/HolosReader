@@ -841,6 +841,7 @@ internal class ReaderApiV1(
                 sampleRate = voice.sampleRate,
                 bitrateBps = null,
                 policy = activePolicy,
+                networkCost = pcmNetworkCost,
                 fellBackToPcm = pcmFellBack,
                 userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
             )
