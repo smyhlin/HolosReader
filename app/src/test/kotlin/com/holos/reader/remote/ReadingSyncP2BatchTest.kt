@@ -150,6 +150,17 @@ class ReadingSyncP2BatchTest {
             list.add(event)
         }
 
+        override fun listDeferredEventsForScope(logScope: String): List<SyncRemoteEvent> =
+            deferred[logScope]?.toList().orEmpty()
+
+        override fun resetScopeRevisionsOnRollback(logScope: String) {
+            posRevsByScope.keys.removeAll { it.first == logScope }
+            deferred.remove(logScope)
+            annotations.forEach { if (!it.syncId.isNullOrBlank()) it.revision = 0L }
+            bookmarkRevs.keys.forEach { bookmarkRevs[it] = 0L }
+            deletedRevs.clear()
+        }
+
         override fun listDeferredEventsForBook(
             logScope: String,
             bookSha256: String?,
@@ -631,80 +642,60 @@ class ReadingSyncP2BatchTest {
     // ── #447: Reconcile restored unlinked annotations with remote sync records ──────────────
 
     @Test
-    fun r447_reconcilesUniqueUnlinkedRestoredAnnotationWithoutMergingDistinctOrAmbiguousRows() {
+    fun r447_unlinkedRestoredAnnotationIsNeverBoundWithoutOwnerProofOrDeletedByRemoteTombstone() {
         val store = FullScopedMemoryStore()
         val book = SyncBookRef("b1", "e".repeat(64), "Book", "Author", 0, 0)
         store.books[book.bookId] = book
 
-        // Unique restored unlinked annotation matching remote "ann-remote-1".
+        // Restored unlinked local annotation (no syncId / no owner proof).
         val restored = store.insertLocalAnnotation(
             bookId = book.bookId, syncId = null, revision = 0L,
             kind = AnnotationKind.NOTE, colorHex = "#FDE047", noteText = "My restored note",
             quote = "Selected passage", spineIndex = 2, blockIndex = 7, startOffset = 10, endOffset = 26,
         )
-        // Distinct note at the exact same anchor -> must NOT be merged.
-        store.insertLocalAnnotation(
-            bookId = book.bookId, syncId = null, revision = 0L,
-            kind = AnnotationKind.NOTE, colorHex = "#FDE047", noteText = "Second distinct note",
-            quote = "Selected passage", spineIndex = 2, blockIndex = 7, startOffset = 10, endOffset = 26,
-        )
-        // Ambiguous pair of identical unlinked rows -> must NOT merge blindly.
-        store.insertLocalAnnotation(
-            bookId = book.bookId, syncId = null, revision = 0L,
-            kind = AnnotationKind.HIGHLIGHT, colorHex = "#93C5FD", noteText = "",
-            quote = "Ambiguous", spineIndex = 3, blockIndex = 1, startOffset = 0, endOffset = 9,
-        )
-        store.insertLocalAnnotation(
-            bookId = book.bookId, syncId = null, revision = 0L,
-            kind = AnnotationKind.HIGHLIGHT, colorHex = "#93C5FD", noteText = "",
-            quote = "Ambiguous", spineIndex = 3, blockIndex = 1, startOffset = 0, endOffset = 9,
-        )
 
+        val events = mutableListOf(
+            SyncRemoteEvent(
+                serverSeq = 1L, eventId = "ev-ann-1", deviceId = "dev-other", deviceLabel = "Other",
+                entityType = SyncEntityType.ANNOTATION, syncId = "ann-remote-1",
+                bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
+                op = SyncOp.UPSERT, revision = 3L, clientUpdatedAtMs = 2000L, serverReceivedAtMs = 2000L,
+                payloadJson = SyncWireCodec.encodeAnnotationPayload(
+                    "note", "#FDE047", "My restored note", "Selected passage", 2, 7, 10, 26, null,
+                ),
+            ),
+        )
         val transport = object : SyncTransport {
-            override fun pushEvents(bodyJson: String) = SyncPushResponse(2L, emptyList())
+            override fun pushEvents(bodyJson: String) = SyncPushResponse(events.size.toLong(), emptyList())
             override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(
                 since = sinceSeq,
-                latestSeq = 2L,
+                latestSeq = events.size.toLong(),
                 hasMore = false,
-                events = listOf(
-                    SyncRemoteEvent(
-                        serverSeq = 1L, eventId = "ev-ann-1", deviceId = "dev-other", deviceLabel = "Other",
-                        entityType = SyncEntityType.ANNOTATION, syncId = "ann-remote-1",
-                        bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                        op = SyncOp.UPSERT, revision = 3L, clientUpdatedAtMs = 2000L, serverReceivedAtMs = 2000L,
-                        payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                            "note", "#FDE047", "My restored note", "Selected passage", 2, 7, 10, 26, null,
-                        ),
-                    ),
-                    SyncRemoteEvent(
-                        serverSeq = 2L, eventId = "ev-ann-2", deviceId = "dev-other", deviceLabel = "Other",
-                        entityType = SyncEntityType.ANNOTATION, syncId = "ann-remote-ambig",
-                        bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
-                        op = SyncOp.UPSERT, revision = 1L, clientUpdatedAtMs = 2100L, serverReceivedAtMs = 2100L,
-                        payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                            "highlight", "#93C5FD", "", "Ambiguous", 3, 1, 0, 9, null,
-                        ),
-                    ),
-                ),
+                events = events.filter { it.serverSeq > sinceSeq },
             )
         }
 
         val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
         val res = coord.syncNow() as SyncRunResult.Synced
-        assertEquals(2, res.pulled)
+        assertEquals(1, res.pulled)
 
-        // Unique restored row bound in-place (not duplicated).
-        val bound = store.annotations.filter { it.syncId == "ann-remote-1" }
-        assertEquals(1, bound.size)
-        assertEquals(restored.id, bound.single().id)
-        assertEquals(3L, bound.single().revision)
+        // Unlinked local row must remain untouched (syncId == null); remote row inserted separately.
+        assertTrue(store.annotations.any { it.id == restored.id && it.syncId == null })
+        assertEquals(1, store.annotations.count { it.syncId == "ann-remote-1" })
 
-        // Distinct note at same anchor remains untouched and unlinked.
-        assertEquals(1, store.annotations.count { it.noteText == "Second distinct note" && it.syncId == null })
-
-        // Ambiguous pair was NOT merged; incoming remote row inserted separately (total 3 "Ambiguous" rows).
-        assertEquals(2, store.annotations.count { it.quote == "Ambiguous" && it.syncId == null })
-        assertEquals(1, store.annotations.count { it.syncId == "ann-remote-ambig" })
+        // Subsequent remote tombstone for ann-remote-1 must NEVER delete the unlinked local restored note.
+        events.add(
+            SyncRemoteEvent(
+                serverSeq = 2L, eventId = "ev-ann-del", deviceId = "dev-other", deviceLabel = "Other",
+                entityType = SyncEntityType.ANNOTATION, syncId = "ann-remote-1",
+                bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
+                op = SyncOp.DELETE, revision = 4L, clientUpdatedAtMs = 3000L, serverReceivedAtMs = 3000L,
+                payloadJson = "{}",
+            ),
+        )
+        coord.syncNow()
+        assertTrue(store.annotations.any { it.id == restored.id && it.noteText == "My restored note" && it.syncId == null })
+        assertEquals(0, store.annotations.count { it.syncId == "ann-remote-1" })
     }
 
     // ── #446: Coalesced bounded-backoff retry scheduler ──────────────────────────────────────
@@ -887,6 +878,100 @@ class ReadingSyncP2BatchTest {
         assertEquals(1, afterRollback.pulled)
         assertEquals("Older 1", store.bookmarks["bm-older-1"]?.third)
         assertEquals(1L, store.getLastServerSeq("default"))
+    }
+
+    @Test
+    fun r437_normalGenerationIncrementOnAppendDoesNotResetCursor() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "2".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+
+        var serverGen = 10L
+        val serverEvents = mutableListOf(
+            SyncRemoteEvent(
+                1L, "ev-1", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-1",
+                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 1000L, 1000L,
+                """{"chapterIndex":0,"blockIndex":1,"excerpt":"First"}""",
+            ),
+        )
+        val requestedSince = ArrayList<Long>()
+        val transport = object : SyncTransport {
+            override fun syncStatus(): SyncServerStatus = SyncServerStatus(serverGen, serverEvents.size.toLong())
+            override fun pushEvents(bodyJson: String) = SyncPushResponse(serverEvents.size.toLong(), emptyList())
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+                requestedSince.add(sinceSeq)
+                return SyncPullResponse(sinceSeq, serverEvents.size.toLong(), false, serverEvents.filter { it.serverSeq > sinceSeq })
+            }
+        }
+
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        coord.syncNow()
+        assertEquals(1L, store.getLastServerSeq("default"))
+
+        // Normal append increments both latestSeq AND server generation (matching HolosReaderServer).
+        serverGen = 11L
+        serverEvents.add(
+            SyncRemoteEvent(
+                2L, "ev-2", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-2",
+                book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 2000L, 2000L,
+                """{"chapterIndex":0,"blockIndex":2,"excerpt":"Second"}""",
+            ),
+        )
+        val res = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, res.pulled)
+        assertEquals(2L, store.getLastServerSeq("default"))
+        // Must only request anchor (sinceSeq=0 for cursor=1) once, NOT reset cursor to 0 and re-pull ev-1.
+        assertEquals("Second", store.bookmarks["bm-2"]?.third)
+    }
+
+    @Test
+    fun r463_successorIsNotRebasedOntoRemoteConflictRevision() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "3".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val ann = store.insertLocalAnnotation(book.bookId, syncId = "ann-c", revision = 1L, noteText = "A1")
+
+        // Queue a submitted edit + an unsubmitted successor for the same annotation.
+        store.enqueueOutbox(
+            SyncOutboxEvent(
+                eventId = "ev-a1", entityType = SyncEntityType.ANNOTATION, syncId = "ann-c",
+                bookId = book.bookId, bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
+                baseRevision = 1L, op = SyncOp.UPSERT,
+                payloadJson = SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", "A1", "Q", 0, 1, 0, 5, null),
+                clientUpdatedAtMs = 100L, submitted = true,
+            ),
+        )
+        store.enqueueOutbox(
+            SyncOutboxEvent(
+                eventId = "ev-a2", entityType = SyncEntityType.ANNOTATION, syncId = "ann-c",
+                bookId = book.bookId, bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
+                baseRevision = 1L, op = SyncOp.UPSERT,
+                payloadJson = SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", "A2", "Q", 0, 1, 0, 5, null),
+                clientUpdatedAtMs = 200L, submitted = false,
+            ),
+        )
+
+        val pushedIds = ArrayList<String>()
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                val root = SyncWireCodec.parseJsonObject(bodyJson)!!
+                @Suppress("UNCHECKED_CAST")
+                val evs = root["events"] as List<Map<String, Any?>>
+                pushedIds.addAll(evs.map { it["eventId"] as String })
+                val remoteJson = """{"deleted":false,"deviceLabel":"B","clientUpdatedAtMs":150,"payload":{"kind":"note","colorHex":"#FDE047","noteText":"Remote B","quote":"Q","spineIndex":0,"blockIndex":1,"startOffset":0,"endOffset":5}}"""
+                return SyncPushResponse(2L, listOf(SyncPushResultItem("ev-a1", "conflict", 2L, 0L, remoteJson)))
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, 2L, false, emptyList())
+        }
+
+        val coord = ReaderSyncCoordinator("dev-1", "Phone", store) { transport }
+        val res = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, res.conflicts)
+        // Only ev-a1 was pushed; ev-a2 was NOT rebased onto B's rev 2 or pushed to overwrite B!
+        assertEquals(listOf("ev-a1"), pushedIds)
+        assertEquals(1, store.outbox.size)
+        assertEquals("ev-a2", store.outbox.single().eventId)
+        assertEquals(1L, store.outbox.single().baseRevision)
     }
 
     // ── #435: Replay deferred events immediately after importing an EPUB (even offline) ──────

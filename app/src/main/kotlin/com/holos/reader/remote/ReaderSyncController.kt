@@ -10,6 +10,8 @@ import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.SyncLocalStore
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Coalescing, bounded-backoff retry gate for automatic reading-sync outbox flushes (#446).
@@ -67,6 +69,19 @@ internal class SyncRetryScheduler(
     }
 
     @Synchronized
+    fun retryDelayMs(fromReconnect: Boolean = false): Long? {
+        val now = nowMs()
+        if (inFlight) return null
+        val target = if (fromReconnect) {
+            if (lastAttemptAtMs > 0L) lastAttemptAtMs + reconnectCooldownMs else 0L
+        } else {
+            nextAllowedAtMs
+        }
+        val delay = target - now
+        return if (delay > 0L) delay else null
+    }
+
+    @Synchronized
     fun reset() {
         inFlight = false
         rerunPending = false
@@ -90,6 +105,23 @@ object ReaderSyncController {
     }
 
     private val retryScheduler = SyncRetryScheduler()
+    private val retryTimer = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "holos-sync-retry-timer").apply { isDaemon = true }
+    }
+    private val retryTimerLock = Any()
+    private var scheduledRetry: ScheduledFuture<*>? = null
+
+    private fun scheduleDelayedRetry(appCtx: Context, delayMs: Long) {
+        if (delayMs <= 0L) return
+        synchronized(retryTimerLock) {
+            val existing = scheduledRetry
+            if (existing != null && !existing.isDone) return
+            scheduledRetry = retryTimer.schedule({
+                synchronized(retryTimerLock) { scheduledRetry = null }
+                retryPendingIfOnline(appCtx, fromReconnect = false)
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
 
     private fun isOnline(context: Context): Boolean = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
@@ -107,7 +139,10 @@ object ReaderSyncController {
         val settings = ReaderServerSettings(appCtx)
         val ep = settings.forSync() ?: return
         if (!isOnline(appCtx)) return
-        if (!retryScheduler.tryAcquire(fromReconnect)) return
+        if (!retryScheduler.tryAcquire(fromReconnect)) {
+            retryScheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, it) }
+            return
+        }
         val syncCap = settings.overview()?.sync
         val activeScope = ReaderSyncCoordinator.computeLogScope(
             ep.origin.address,
@@ -130,6 +165,8 @@ object ReaderSyncController {
             }
             if (retryScheduler.complete(result)) {
                 retryPendingIfOnline(appCtx, fromReconnect = false)
+            } else if (result is SyncRunResult.Offline) {
+                retryScheduler.retryDelayMs(fromReconnect = false)?.let { scheduleDelayedRetry(appCtx, it) }
             }
         }
     }
