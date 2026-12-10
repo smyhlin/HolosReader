@@ -412,22 +412,36 @@ class LocalDictionaryEngine(
         )
         val seenKeys = HashSet<EntryDedupKey>()
 
-        for (cand in candidates) {
-            for (pack in matchingPacks) {
-                val hits = pack.lookupExact(cand.lemma)
-                for (hit in hits) {
-                    val dedupKey = EntryDedupKey(
-                        packId = hit.packId,
-                        lemma = hit.lemma,
-                        stressedHeadword = hit.stressedHeadword,
-                        partOfSpeech = hit.partOfSpeech,
-                        definition = hit.definition,
-                        translation = hit.translation,
-                    )
-                    if (seenKeys.add(dedupKey)) {
-                        matchedEntries.add(hit.copy(matchKind = cand.matchKind))
+        fun collectMatches(targetPacks: List<DictionaryPackSource>) {
+            for (cand in candidates) {
+                for (pack in targetPacks) {
+                    val hits = pack.lookupExact(cand.lemma)
+                    for (hit in hits) {
+                        val dedupKey = EntryDedupKey(
+                            packId = hit.packId,
+                            lemma = hit.lemma,
+                            stressedHeadword = hit.stressedHeadword,
+                            partOfSpeech = hit.partOfSpeech,
+                            definition = hit.definition,
+                            translation = hit.translation,
+                        )
+                        if (seenKeys.add(dedupKey)) {
+                            matchedEntries.add(hit.copy(matchKind = cand.matchKind))
+                        }
                     }
                 }
+            }
+        }
+
+        collectMatches(matchingPacks)
+        // R464: When same-language lookup (e.g. UK -> UK) misses across all exact-direction packs,
+        // fall back to compatible same-source packs (such as bundled UK -> EN) while keeping each
+        // returned entry's own language pair intact.
+        if (matchedEntries.isEmpty() && resolvedSource == targetLang) {
+            val primarySet = matchingPacks.toHashSet()
+            val fallbackPacks = packs.filter { it.metadata.sourceLang == resolvedSource && it !in primarySet }
+            if (fallbackPacks.isNotEmpty()) {
+                collectMatches(fallbackPacks)
             }
         }
 

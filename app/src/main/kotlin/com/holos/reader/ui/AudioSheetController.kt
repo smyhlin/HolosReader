@@ -1673,6 +1673,10 @@ class AudioSheetController(
     }
 
     fun onPrivateVoiceSample(uri: android.net.Uri?) = privateVoiceUi.picked(uri)
+    fun savePendingPrivateVoicePickerState(): String? = privateVoiceUi.savePendingPickerState()
+
+    fun restorePendingPrivateVoicePickerState(raw: String?) = privateVoiceUi.restorePendingPickerState(raw)
+
 
     fun cancelPrivateVoiceTransfer() = privateVoiceUi.close()
 

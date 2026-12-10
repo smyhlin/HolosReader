@@ -21,6 +21,30 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         val flashNarrationControls: ReaderNarrationControlsCapability? = null,
         val narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap())
 
+    /** The only part of a pending WAV selection that may survive Activity recreation. */
+    data class VoiceEnrollmentSelection(
+        val originAddress: String,
+        val epoch: Long,
+        val capability: ReaderVoiceEnrollment,
+    ) {
+        private val capabilityRecord = capability.encode()
+
+        fun encode(): String = "$epoch\n$originAddress\n$capabilityRecord"
+
+        fun matchesCapability(record: String?): Boolean = record == capabilityRecord
+
+        companion object {
+            fun decode(raw: String?): VoiceEnrollmentSelection? {
+                val fields = raw?.split('\n', limit = 3) ?: return null
+                if (fields.size != 3) return null
+                val epoch = fields[0].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+                val origin = fields[1].takeIf(String::isNotEmpty) ?: return null
+                val capability = ReaderVoiceEnrollment.decode(fields[2]) ?: return null
+                return VoiceEnrollmentSelection(origin, epoch, capability)
+            }
+        }
+    }
+
     fun configured(): Endpoint? = endpoint(prefs.all)
 
     fun matchesSavedEndpoint(expected: Endpoint?): Boolean = sameEndpoint(configured(), expected)
@@ -37,6 +61,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
     fun overview(): Overview? {
         val snapshot = prefs.all
         val endpoint = endpoint(snapshot) ?: return null
+        val sync = ReaderSyncCapability.decode(snapshot["verified_sync"] as? String)
         val voice = (snapshot["verified_voice"] as? String)?.let { name ->
             (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
         }
@@ -50,9 +75,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_adaptive"] as? String),
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_mixed_flash"] as? String),
             ReaderVoiceEnrollment.decode(snapshot["verified_voice_enrollment"] as? String),
-            ReaderSyncCapability.decode(snapshot["verified_sync"] as? String),
-            snapshot["sync_origin"] == endpoint.origin.address &&
-                ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) != null,
+            sync,
+            !endpoint.token.isNullOrBlank() && snapshot["sync_origin"] == endpoint.origin.address &&
+                syncApprovalMatches(snapshot, sync),
             ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
             ReaderNarrationControlsCapability.decode(snapshot["verified_flash_narration_controls"] as? String),
             decodeNarrationControlsMap(snapshot["verified_live_narration_controls_by_profile"] as? String))
@@ -70,10 +95,36 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return Endpoint(origin, token, confirmedPlainLan && origin.isPrivateLanHttp)
     }
 
-    fun forNarration(): Endpoint? {
-        val snapshot = prefs.all
+    fun forNarration(): Endpoint? = narrationEndpoint(prefs.all)
+
+    private fun narrationEndpoint(snapshot: Map<String, *>): Endpoint? {
         val endpoint = endpoint(snapshot) ?: return null
         return endpoint.takeIf { snapshot["narration_origin"] == endpoint.origin.address }
+    }
+
+    fun selectVoiceEnrollment(expected: Endpoint, capability: ReaderVoiceEnrollment): VoiceEnrollmentSelection? {
+        val snapshot = prefs.all
+        val current = narrationEndpoint(snapshot) ?: return null
+        if (!sameEndpoint(current, expected) || current.origin.isPrivateLanHttp || current.token.isNullOrBlank() ||
+            snapshot["verified_voice_enrollment"] != capability.encode()
+        ) return null
+        return VoiceEnrollmentSelection(current.origin.address, configEpoch(snapshot), capability)
+    }
+
+    fun resolveVoiceEnrollment(selection: VoiceEnrollmentSelection): Endpoint? =
+        matchingVoiceEnrollment(selection)?.let(::endpoint)
+
+    fun isVoiceEnrollmentAllowed(selection: VoiceEnrollmentSelection): Boolean =
+        matchingVoiceEnrollment(selection) != null
+
+    private fun matchingVoiceEnrollment(selection: VoiceEnrollmentSelection): Map<String, *>? {
+        val snapshot = prefs.all
+        return snapshot.takeIf {
+            configEpoch(it) == selection.epoch && it["origin"] == selection.originAddress &&
+                it["narration_origin"] == selection.originAddress &&
+                !(it["token"] as? String).isNullOrBlank() &&
+                selection.matchesCapability(it["verified_voice_enrollment"] as? String)
+        }
     }
 
     fun isAllowed(endpoint: Endpoint): Boolean {
@@ -83,12 +134,14 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             endpoint.confirmedPlainLan && snapshot["plaintext_lan_origin"] == endpoint.origin.address)
     }
 
-    fun save(endpoint: Endpoint) = save(endpoint, null, null, null, null, null, null, null)
+    fun save(endpoint: Endpoint) = synchronized(prefs) {
+        save(endpoint, null, null, null, null, null, null, null, previous = prefs.all)
+    }
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
     fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
         val voice = capabilities.live
-        if (!voice.acceptsPreparedText || !matchesSavedEndpoint(replacing)) return false
+        if (!voice.acceptsPreparedText) return false
         val adaptive = capabilities.adaptive?.choices()?.let { catalog ->
             catalog.voices.filter { entry ->
                 val sample = catalog.plan(List(3) { entry.id })
@@ -122,17 +175,24 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         val defaultControls = voice.narrationControls
         val flashControls = capabilities.flashSr?.liveDescriptor(capabilities)?.narrationControls
         val perProfileControls = collectLiveNarrationControls(capabilities)
-        save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, capabilities.flashSr?.takeIf {
+        val flashSr = capabilities.flashSr?.takeIf {
             runCatching {
                 it.verify(capabilities, offline = false)
                 if (it.supportsOffline) it.verify(capabilities, offline = true)
             }.isSuccess
-        }, combined, emotion, emotionPrimary, capabilities.contextualStress,
-            capabilities.mixedVoices?.choices(), capabilities.mixedFlashVoices?.choices(),
-            capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && endpoint.token != null },
-            capabilities.sync.takeIf { endpoint.token != null },
-            defaultControls, flashControls, perProfileControls)
-        return true
+        }
+        val mixedVoices = capabilities.mixedVoices?.choices()
+        val mixedFlashVoices = capabilities.mixedFlashVoices?.choices()
+        return synchronized(prefs) {
+            val previous = prefs.all
+            if (!sameEndpoint(this.endpoint(previous), replacing)) return@synchronized false
+            save(endpoint, verifiedVoice(voice.voice, voice.sampleRate), adaptive, flashSr, combined, emotion,
+                emotionPrimary, capabilities.contextualStress, mixedVoices, mixedFlashVoices,
+                capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && !endpoint.token.isNullOrBlank() },
+                capabilities.sync.takeIf { endpoint.token != null },
+                defaultControls, flashControls, perProfileControls, previous)
+            true
+        }
     }
 
     private fun save(
@@ -145,9 +205,11 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         narrationControls: ReaderNarrationControlsCapability? = null,
         flashNarrationControls: ReaderNarrationControlsCapability? = null,
         narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
+        previous: Map<String, *>,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
-        val previous = configured()
+        val endpointChanged = !sameEndpoint(this.endpoint(previous), endpoint)
+        val enrollment = voiceEnrollment?.encode()
         prefs.edit()
             .putString("origin", endpoint.origin.address)
             .putString("token", endpoint.token)
@@ -161,7 +223,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .putString("verified_contextual_stress", contextualStress?.encode())
             .putString("verified_mixed_adaptive", mixedVoices?.encode())
             .putString("verified_mixed_flash", mixedFlashVoices?.encode())
-            .putString("verified_voice_enrollment", voiceEnrollment?.encode())
+            .putString("verified_voice_enrollment", enrollment)
             .putString("verified_sync", sync?.encode())
             .putString("verified_narration_controls", narrationControls?.encode())
             .putString("verified_flash_narration_controls", flashNarrationControls?.encode())
@@ -169,7 +231,10 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .remove("verified_narration_controls_by_voice")
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
-                if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
+                if (endpointChanged || previous["verified_voice_enrollment"] != enrollment) {
+                    putLong(CONFIG_EPOCH, Math.incrementExact(configEpoch(previous)))
+                }
+                if (endpointChanged) {
                     remove("narration_origin")
                     remove("single_remote_voice")
                     remove("adaptive_remote_requested")
@@ -178,38 +243,64 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                     remove("emotion_remote_approved")
                     remove("contextual_stress_remote_approved")
                     remove("sync_origin")
+                    remove("sync_approved_capability")
                     remove("narration_controls_remote_approved")
-                } else if (sync == null) {
+                } else if (!syncApprovalMatches(previous, sync)) {
                     remove("sync_origin")
+                    remove("sync_approved_capability")
                 }
             }
             .apply()
     }
 
-    fun enableSync(expected: Endpoint): Boolean {
-        val current = configured() ?: return false
-        if (!sameEndpoint(current, expected)) return false
-        if (current.token.isNullOrBlank()) return false
-        if (ReaderSyncCapability.decode(prefs.getString("verified_sync", null)) == null) return false
-        return prefs.edit().putString("sync_origin", current.origin.address).commit()
+    private fun configEpoch(snapshot: Map<String, *>): Long = snapshot[CONFIG_EPOCH] as? Long ?: 0L
+
+    fun enableSync(expected: Endpoint): Boolean = synchronized(prefs) {
+        val snapshot = prefs.all
+        val current = endpoint(snapshot) ?: return@synchronized false
+        if (!sameEndpoint(current, expected) || current.token.isNullOrBlank()) return@synchronized false
+        val capability = snapshot["verified_sync"] as? String ?: return@synchronized false
+        if (ReaderSyncCapability.decode(capability) == null) return@synchronized false
+        prefs.edit().putString("sync_origin", current.origin.address)
+            .putString("sync_approved_capability", capability).commit()
     }
 
     fun disableSync() {
-        prefs.edit().remove("sync_origin").commit()
+        synchronized(prefs) {
+            prefs.edit().remove("sync_origin").remove("sync_approved_capability").commit()
+        }
     }
 
-    fun forSync(): Endpoint? {
+    fun forSync(): Endpoint? = currentSyncBinding()?.first
+
+    /**
+     * R441: Atomically snapshots the currently approved sync destination scope (no credentials)
+     * so queued mutations remain bound to the destination authorized when the edit was accepted.
+     */
+    fun currentSyncBinding(): Pair<Endpoint, String>? {
         val snapshot = prefs.all
         val endpoint = endpoint(snapshot) ?: return null
         if (endpoint.token.isNullOrBlank()) return null
         if (snapshot["sync_origin"] != endpoint.origin.address) return null
-        if (ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) == null) return null
-        return endpoint
+        val syncCap = ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) ?: return null
+        if (!syncApprovalMatches(snapshot, syncCap)) return null
+        val scope = ReaderSyncCoordinator.computeLogScope(endpoint.origin.address, syncCap.ownerScope, syncCap.ownerId)
+        return endpoint to scope
     }
 
-    fun isSyncAllowed(expected: Endpoint): Boolean {
-        val active = forSync() ?: return false
-        return sameEndpoint(active, expected)
+    private fun syncApprovalMatches(snapshot: Map<String, *>, current: ReaderSyncCapability?): Boolean {
+        if (current == null) return false
+        val previous = ReaderSyncCapability.decode(
+            (snapshot["sync_approved_capability"] ?: snapshot["verified_sync"]) as? String,
+        ) ?: return false
+        return current.ownerScope == previous.ownerScope && current.ownerId == previous.ownerId
+    }
+
+    fun currentSyncDestinationScope(): String? = currentSyncBinding()?.second
+
+    fun isSyncBindingAllowed(expectedEndpoint: Endpoint, expectedScope: String): Boolean {
+        val (activeEndpoint, activeScope) = currentSyncBinding() ?: return false
+        return sameEndpoint(activeEndpoint, expectedEndpoint) && activeScope == expectedScope
     }
 
     fun syncDeviceId(): String {
@@ -220,24 +311,29 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return created
     }
 
-    fun enableNarration(expected: Endpoint): Boolean {
-        val current = configured() ?: return false
-        if (!sameEndpoint(current, expected)) return false
+    fun enableNarration(expected: Endpoint): Boolean = synchronized(prefs) {
+        val current = configured() ?: return@synchronized false
+        if (!sameEndpoint(current, expected)) return@synchronized false
         prefs.edit().putString("narration_origin", current.origin.address).apply()
-        return true
+        true
     }
 
-    fun disableNarration() {
+    fun disableNarration() = synchronized(prefs) {
+        val previous = prefs.all
         prefs.edit().remove("narration_origin").remove("single_remote_voice")
             .remove("adaptive_remote_requested").remove("adaptive_remote_approved_plan").remove("flashsr_remote_approved")
             .remove("emotion_remote_approved").remove("contextual_stress_remote_approved")
-            .remove("narration_controls_remote_approved").apply()
+            .remove("narration_controls_remote_approved")
+            .apply {
+                if (previous["narration_origin"] != null) putLong(CONFIG_EPOCH, Math.incrementExact(configEpoch(previous)))
+            }
+            .apply()
     }
 
-    fun disableNarrationIfAllowed(expected: Endpoint): Boolean {
-        if (!isAllowed(expected)) return false
+    fun disableNarrationIfAllowed(expected: Endpoint): Boolean = synchronized(prefs) {
+        if (!isAllowed(expected)) return@synchronized false
         disableNarration()
-        return true
+        true
     }
 
     fun chooseSingleVoice(expected: Endpoint): Boolean {
@@ -311,6 +407,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
     }
 
     companion object {
+        // Part of the same preference transaction as the approved endpoint and enrollment capability.
+        private const val CONFIG_EPOCH = "credential_generation"
+
         internal fun legacyAdaptiveFingerprintFor(
             approved: ReaderAdaptivePlan,
             current: ReaderAdaptivePlan,
@@ -578,14 +677,16 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         prefs.edit().putString("live_transport_policy", policy.name).apply()
     }
 
-    fun remove() {
-        prefs.edit().clear().apply()
+    fun remove() = synchronized(prefs) {
+        // Keep advancing across removal so re-adding even the identical configuration cannot
+        // authorize a WAV chosen under the deleted configuration.
+        prefs.edit().clear().putLong(CONFIG_EPOCH, Math.incrementExact(prefs.getLong(CONFIG_EPOCH, 0L))).apply()
     }
 
-    fun removeExpected(expected: Endpoint): Boolean {
-        if (!sameEndpoint(configured(), expected)) return false
+    fun removeExpected(expected: Endpoint): Boolean = synchronized(prefs) {
+        if (!sameEndpoint(configured(), expected)) return@synchronized false
         remove()
-        return true
+        true
     }
 
     private fun sameEndpoint(first: Endpoint?, second: Endpoint?): Boolean =

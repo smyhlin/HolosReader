@@ -2272,7 +2272,9 @@ class LibraryActivity : Activity() {
                         Toast.LENGTH_LONG,
                     ).show()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
+                runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
                 runOnUiThread {
                     Toast.makeText(this, tr("Помилка: ${e.message}", "Backup failed: ${e.message}"), Toast.LENGTH_LONG).show()
                 }
@@ -2292,7 +2294,8 @@ class LibraryActivity : Activity() {
                     if (isFinishing || isDestroyed) { tmp.delete(); return@runOnUiThread }
                     showRestorePreviewDialog(tmp, preview)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
                 tmp.delete()
                 runOnUiThread {
                     Toast.makeText(this, tr("Недійсний архів: ${e.message}", "Invalid backup: ${e.message}"), Toast.LENGTH_LONG).show()
@@ -2354,7 +2357,8 @@ class LibraryActivity : Activity() {
                     if (dlg.isShowing) dlg.dismiss()
                     Toast.makeText(this, tr("Відновлення скасовано; бібліотеку збережено", "Restore cancelled; prior library intact"), Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
                 runOnUiThread {
                     if (dlg.isShowing) dlg.dismiss()
                     Toast.makeText(this, tr("Помилка відновлення: ${e.message}", "Restore failed (rolled back): ${e.message}"), Toast.LENGTH_LONG).show()

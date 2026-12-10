@@ -1,12 +1,14 @@
 package com.holos.reader.epub
 
 import android.content.ContentValues
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import com.holos.reader.remote.SyncConflictRecord
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncOp
 import com.holos.reader.remote.SyncOutboxEvent
 import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncWireCodec
 import java.util.UUID
 
 /**
@@ -72,7 +74,8 @@ object SyncLocalStore {
                 remote_updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 server_revision INTEGER NOT NULL DEFAULT 0,
                 resolved INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                destination_scope TEXT NOT NULL DEFAULT 'default'
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved, created_at_ms)")
@@ -120,6 +123,21 @@ object SyncLocalStore {
         }
         if (outboxCols.isNotEmpty() && "submitted" !in outboxCols) {
             db.execSQL("ALTER TABLE sync_outbox ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0")
+        }
+        val conflictCols = cols("sync_conflicts")
+        if (conflictCols.isNotEmpty() && "destination_scope" !in conflictCols) {
+            db.execSQL("ALTER TABLE sync_conflicts ADD COLUMN destination_scope TEXT NOT NULL DEFAULT 'default'")
+        }
+    }
+
+    internal fun <T> inTransaction(db: SQLiteDatabase, action: () -> T): T {
+        db.beginTransactionNonExclusive()
+        try {
+            val result = action()
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -208,6 +226,16 @@ object SyncLocalStore {
             }
         }
         return out
+    }
+
+    internal fun removeUnsubmittedOutboxFor(
+        db: SQLiteDatabase, entityType: SyncEntityType, syncId: String, destinationScope: String,
+    ) {
+        db.delete(
+            "sync_outbox",
+            "entity_type = ? AND sync_id = ? AND destination_scope = ? AND submitted = 0",
+            arrayOf(entityType.wire, syncId, destinationScope),
+        )
     }
 
     fun removeOutbox(db: SQLiteDatabase, eventId: String) {
@@ -319,48 +347,80 @@ object SyncLocalStore {
             put("server_revision", conflict.serverRevision)
             put("resolved", if (conflict.resolved) 1 else 0)
             put("created_at_ms", conflict.createdAtMs)
+            put("destination_scope", conflict.destinationScope.ifBlank { "default" })
         }
         return db.insert("sync_conflicts", null, cv)
+    }
+
+    private const val CONFLICT_COLUMNS = """
+        id, entity_type, sync_id, book_id, local_json, remote_json, remote_device_label,
+        remote_updated_at_ms, server_revision, resolved, created_at_ms, destination_scope
+    """
+
+    private fun Cursor.readConflict(): SyncConflictRecord? {
+        val type = SyncEntityType.fromWire(getString(1)) ?: return null
+        return SyncConflictRecord(
+            id = getLong(0),
+            entityType = type,
+            syncId = getString(2),
+            bookId = getString(3),
+            localJson = getString(4),
+            remoteJson = getString(5),
+            remoteDeviceLabel = getString(6),
+            remoteUpdatedAtMs = getLong(7),
+            serverRevision = getLong(8),
+            resolved = getInt(9) != 0,
+            createdAtMs = getLong(10),
+            destinationScope = getString(11)?.ifBlank { "default" } ?: "default",
+        )
     }
 
     fun listUnresolvedConflicts(db: SQLiteDatabase): List<SyncConflictRecord> {
         val out = ArrayList<SyncConflictRecord>()
         db.rawQuery(
-            """
-            SELECT id, entity_type, sync_id, book_id, local_json, remote_json,
-                   remote_device_label, remote_updated_at_ms, server_revision, resolved, created_at_ms
-            FROM sync_conflicts
-            WHERE resolved = 0
-            ORDER BY created_at_ms ASC, id ASC
-            """.trimIndent(),
+            "SELECT $CONFLICT_COLUMNS FROM sync_conflicts WHERE resolved = 0 ORDER BY created_at_ms ASC, id ASC",
             null,
         ).use { c ->
-            while (c.moveToNext()) {
-                val type = SyncEntityType.fromWire(c.getString(1)) ?: continue
-                out.add(
-                    SyncConflictRecord(
-                        id = c.getLong(0),
-                        entityType = type,
-                        syncId = c.getString(2),
-                        bookId = c.getString(3),
-                        localJson = c.getString(4),
-                        remoteJson = c.getString(5),
-                        remoteDeviceLabel = c.getString(6),
-                        remoteUpdatedAtMs = c.getLong(7),
-                        serverRevision = c.getLong(8),
-                        resolved = c.getInt(9) != 0,
-                        createdAtMs = c.getLong(10),
-                    ),
-                )
-            }
+            while (c.moveToNext()) c.readConflict()?.let(out::add)
         }
         return out
     }
 
+    internal fun findUnresolvedConflict(db: SQLiteDatabase, conflictId: Long): SyncConflictRecord? =
+        db.rawQuery(
+            "SELECT $CONFLICT_COLUMNS FROM sync_conflicts WHERE id = ? AND resolved = 0",
+            arrayOf(conflictId.toString()),
+        ).use { c -> if (c.moveToFirst()) c.readConflict() else null }
+
+    internal fun findLatestConflict(
+        db: SQLiteDatabase, entityType: SyncEntityType, syncId: String, destinationScope: String,
+    ): SyncConflictRecord? =
+        db.rawQuery(
+            """
+            SELECT $CONFLICT_COLUMNS FROM sync_conflicts
+            WHERE entity_type = ? AND sync_id = ? AND destination_scope = ?
+            ORDER BY server_revision DESC, id DESC LIMIT 1
+            """.trimIndent(),
+            arrayOf(entityType.wire, syncId, destinationScope),
+        ).use { c -> if (c.moveToFirst()) c.readConflict() else null }
+
+
     fun markConflictResolved(db: SQLiteDatabase, conflictId: Long) {
         val cv = ContentValues().apply { put("resolved", 1) }
-        db.update("sync_conflicts", cv, "id = ?", arrayOf(conflictId.toString()))
+        check(db.update("sync_conflicts", cv, "id = ? AND resolved = 0", arrayOf(conflictId.toString())) == 1)
     }
+
+    fun setAnnotationOversizedBytes(db: SQLiteDatabase, syncId: String, payloadBytes: Int?) {
+        val key = "oversized_ann:$syncId"
+        if (payloadBytes == null) {
+            db.delete("sync_state", "key = ?", arrayOf(key))
+        } else {
+            setState(db, key, payloadBytes.toString())
+        }
+    }
+
+    fun getAnnotationOversizedBytes(db: SQLiteDatabase, syncId: String): Int? =
+        getState(db, "oversized_ann:$syncId")?.toIntOrNull()
 
     fun ensureBookmarkSyncId(db: SQLiteDatabase, bookmarkId: Long): Pair<String, Long> {
         db.rawQuery(
@@ -428,7 +488,7 @@ object SyncLocalStore {
             put("sync_id", syncId)
             put("sync_revision", revision)
         }
-        return db.insert("bookmarks", null, cv)
+        return db.insertOrThrow("bookmarks", null, cv)
     }
 
     fun deleteBookmarkBySyncId(db: SQLiteDatabase, syncId: String): Int =
@@ -486,8 +546,8 @@ object SyncLocalStore {
                     put("book_id", bookId)
                     put("kind", kind.code)
                     put("color_hex", colorHex)
-                    put("note_text", noteText.take(8192))
-                    put("quote", quote.take(512))
+                    put("note_text", noteText)
+                    put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -504,8 +564,8 @@ object SyncLocalStore {
             put("book_id", bookId)
             put("kind", kind.code)
             put("color_hex", colorHex)
-            put("note_text", noteText.take(8192))
-            put("quote", quote.take(512))
+            put("note_text", noteText)
+            put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
             put("spine_idx", spineIndex)
             put("block_idx", blockIndex)
             put("start_offset", startOffset)
@@ -516,11 +576,39 @@ object SyncLocalStore {
             put("sync_id", syncId)
             put("sync_revision", revision)
         }
-        return db.insert("annotations", null, cv)
+        return db.insertOrThrow("annotations", null, cv)
     }
 
     fun deleteAnnotationBySyncId(db: SQLiteDatabase, syncId: String): Int =
         db.delete("annotations", "sync_id = ?", arrayOf(syncId))
+
+    fun getAnnotationBySyncId(db: SQLiteDatabase, syncId: String): BookAnnotation? {
+        db.rawQuery(
+            """
+            SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx,
+                   start_offset, end_offset, locator_json, created_at, updated_at
+            FROM annotations WHERE sync_id = ? LIMIT 1
+            """.trimIndent(),
+            arrayOf(syncId),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return BookAnnotation(
+                id = c.getLong(0),
+                bookId = c.getString(1),
+                kind = AnnotationKind.fromCode(c.getString(2)),
+                colorHex = c.getString(3),
+                noteText = c.getString(4),
+                quote = c.getString(5),
+                spineIndex = c.getInt(6),
+                blockIndex = c.getInt(7),
+                startOffset = c.getInt(8),
+                endOffset = c.getInt(9),
+                locatorJson = if (c.isNull(10)) null else c.getString(10),
+                createdAtMs = c.getLong(11),
+                updatedAtMs = c.getLong(12),
+            )
+        }
+    }
 
     fun getBookPositionSyncRevision(db: SQLiteDatabase, bookId: String): Long {
         db.rawQuery(

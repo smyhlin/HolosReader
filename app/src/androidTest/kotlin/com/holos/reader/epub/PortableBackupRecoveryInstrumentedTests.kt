@@ -13,10 +13,9 @@ import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -41,6 +40,7 @@ object PortableBackupRecoveryInstrumentedTests {
             case("replaceInterruptedBetweenStagingPub1AndPub2", ::replaceInterruptedBetweenStagingPub1AndPub2),
             case("replaceInterruptedByCancellation", ::replaceInterruptedByCancellation),
             case("replaceFailsOnControlledLocalStorageError", ::replaceFailsOnControlledLocalStorageError),
+            case("mergeMatchFromPublicationHashKeepsLocalId", ::mergeMatchFromPublicationHashKeepsLocalId),
             case("replaceHandlesObstructedLegacyFileNameWithImmutableGeneration", ::replaceHandlesObstructedLegacyFileNameWithImmutableGeneration),
             case("mergeModeCrashBeforeAndAfterCommit", ::mergeModeCrashBeforeAndAfterCommit),
             case("replaceWithRestorePreferencesFalsePreservesOldPreferences", ::replaceWithRestorePreferencesFalsePreservesOldPreferences),
@@ -97,12 +97,12 @@ object PortableBackupRecoveryInstrumentedTests {
         val oldGen = f.seedOldGeneration()
         val newGen = f.createNewGenerationArchive(reuseFirstFileName = oldGen.book1FileName)
 
-        val cancelFlag = AtomicBoolean(false)
-        val checks = AtomicInteger(0)
+        var firstInstalled = false
+        var partiallyStaged = false
         val err = runCatching {
             val store = SqliteLibraryBackupStore(f.db, f.prefs, object : RestoreFaultHook {
                 override fun afterStagePublication(index: Int, bookId: String, stagedFile: File) {
-                    if (index == 0) cancelFlag.set(true)
+                    if (index == 0) firstInstalled = true
                 }
             })
             PortableLibraryBackup.restoreArchive(
@@ -111,12 +111,15 @@ object PortableBackupRecoveryInstrumentedTests {
                 mode = RestoreMode.REPLACE,
                 restorePreferences = true,
                 isCancelled = {
-                    checks.incrementAndGet()
-                    cancelFlag.get()
+                    partiallyStaged = firstInstalled && f.books.listFiles().orEmpty().any {
+                        it.extension == "stage" && it.length() > 0L
+                    }
+                    partiallyStaged
                 },
             )
         }.exceptionOrNull()
-        ensure(err is BackupCancelledException, "Expected BackupCancelledException, got $err")
+        ensure(partiallyStaged && err is BackupCancelledException, "Expected cancellation during second stage, got $err")
+        assertMatchesOldGeneration(f.inspectLibraryState("case_c_cancelled_before_restart"), oldGen)
 
         f.simulateRestart()
         val diag = f.inspectLibraryState("case_c_cancelled")
@@ -162,10 +165,39 @@ object PortableBackupRecoveryInstrumentedTests {
             f.books.setWritable(true)
         }
 
+        assertMatchesOldGeneration(f.inspectLibraryState("case_d1_storage_error_before_restart"), oldGen)
         f.simulateRestart()
         val diag = f.inspectLibraryState("case_d1_storage_error")
         Log.i(TAG, diag.report)
         assertMatchesOldGeneration(diag, oldGen)
+    }
+
+    private fun mergeMatchFromPublicationHashKeepsLocalId(f: Fixture) {
+        val oldGen = f.seedOldGeneration()
+        val store = SqliteLibraryBackupStore(f.db, f.prefs)
+        val original = store.snapshotBooks().first { it.id == oldGen.books.first().id }
+        val archivedId = "other-device-id"
+        val source = object : LibraryBackupStore by store {
+            override fun snapshotBooks() = listOf(original.copy(id = archivedId, contentSha256 = null))
+            override fun snapshotAnnotations() = emptyList<BackupAnnotationEntry>()
+            override fun snapshotBookmarks() = listOf(
+                BackupBookmarkEntry(archivedId, null, 1, 4, "Other device bookmark", 2_500L),
+            )
+            override fun openPublicationStream(bookId: String): InputStream? = store.openPublicationStream(original.id)
+        }
+        val archive = File(f.books.parentFile, "missing-metadata-hash.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(source, it, includePublications = true) }
+
+        val report = PortableLibraryBackup.restoreArchive(store, archive, RestoreMode.MERGE, restorePreferences = false)
+        ensure(
+            report.booksCreated == 0 && report.booksMerged == 1 && report.booksReattached == 0,
+            "Expected the existing EPUB to be reused: $report",
+        )
+        ensure(
+            store.snapshotBookmarks().any { it.bookId == original.id && it.excerpt == "Other device bookmark" },
+            "The backup bookmark did not follow the EPUB to its local book ID",
+        )
+        assertMatchesOldGeneration(f.inspectLibraryState("case_merge_match_from_publication_hash"), oldGen)
     }
 
     /** (d2) Obstructed legacy destination name & colliding existing filename succeed via immutable generation files. */
