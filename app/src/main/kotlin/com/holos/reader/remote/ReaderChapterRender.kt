@@ -23,6 +23,30 @@ internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes
         if (this == WAV && audioFormat == LiveAudioFormat.OGG_OPUS) "chapter.ogg" else nameOnServer
 }
 
+// Native terminal jobs can expire while a large audio response still holds its download lease.
+internal val readerRequiredArtifactOrder = listOf(ReaderChapterArtifact.INDEX, ReaderChapterArtifact.READY, ReaderChapterArtifact.WAV)
+
+private fun verifyOfflineNarrationControl(
+    capabilities: ReaderCapabilities,
+    offline: ReaderOfflineVoice,
+    adaptivePlan: ReaderAdaptivePlan?,
+    flashSr: ReaderFlashSrProfile?,
+    control: ReaderNarrationControl?,
+) {
+    if (control?.isActive != true) return
+    val plan = flashSr?.combinedPlan ?: adaptivePlan
+    if (plan != null) {
+        val catalog = checkNotNull(plan.catalog(capabilities, flash = flashSr != null, offline = true))
+        for (voice in plan.voiceIds) verifyNarrationControlSupport(catalog.offline.getValue(voice), control)
+    } else {
+        val voice = if (flashSr != null) capabilities.flashSrOfflineVoice else offline.voice
+        verifyNarrationControlSupport(
+            voice ?: throw ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+            control,
+        )
+    }
+}
+
 internal enum class ReaderJobFailure(val wireValue: String) {
     STAGE_UNAVAILABLE("stage_unavailable"),
     SYNTHESIS_FAILED("synthesis_failed"),
@@ -91,19 +115,23 @@ internal class ReaderChapterJob(
         require(adaptivePlan == null || flashSr == null)
         adaptivePlan?.verify(capabilities, offline = true)
         flashSr?.verify(capabilities, offline = true)
+        verifyOfflineNarrationControl(capabilities, offline, adaptivePlan, flashSr, narrationControl)
         if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
             throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
         val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
         val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
-        val defaultOfflineVoice = (if (flashSr != null) capabilities.flashSrOfflineVoice else null) ?: offline.voice
+        val defaultOfflineVoice = if (flashSr != null) capabilities.flashSrOfflineVoice else offline.voice
         val maxSegCp = capabilities.maxTextCodePoints
         var anyActiveControl = false
         var baseControlRecipe: String? = null
-        fun resolveControl(blockId: Int, segIdx: Int, text: String, voice: ReaderVoice): ReaderNarrationControl? {
-            val ctrl = (segmentControlResolver?.invoke(blockId, segIdx, text, voice) ?: narrationControl)
+        fun resolveControl(blockId: Int, segIdx: Int, text: String, voice: ReaderVoice?): ReaderNarrationControl? {
+            val ctrl = (segmentControlResolver?.invoke(blockId, segIdx, text, voice ?: offline.voice) ?: narrationControl)
                 ?.takeIf { it.isActive }
-            verifyNarrationControlSupport(voice, ctrl)
             if (ctrl != null) {
+                verifyNarrationControlSupport(
+                    voice ?: throw ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+                    ctrl,
+                )
                 anyActiveControl = true
                 if (baseControlRecipe == null) baseControlRecipe = ctrl.recipe
                 else if (baseControlRecipe != ctrl.recipe) throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
@@ -120,11 +148,10 @@ internal class ReaderChapterJob(
                     out.add(item)
                 } else {
                     val (prevText, prevCtrl) = out[out.lastIndex]
-                    val combined = "$prevText $seg"
                     if (prevCtrl == ctrl && (prevCtrl?.breakMs ?: 0) == 0 &&
-                        combined.codePointCount(0, combined.length) <= maxSegCp
+                        prevText.codePointCount(0, prevText.length) + 1 + seg.codePointCount(0, seg.length) <= maxSegCp
                     ) {
-                        out[out.lastIndex] = combined to ctrl
+                        out[out.lastIndex] = "$prevText $seg" to ctrl
                     } else {
                         out.add(item)
                     }
@@ -143,12 +170,12 @@ internal class ReaderChapterJob(
                     out.add(item)
                 } else {
                     val (prevSeg, prevCtrl) = out[out.lastIndex]
-                    val combined = "${prevSeg.text} ${seg.text}"
                     if (prevSeg.voice == seg.voice && prevSeg.recipe == seg.recipe &&
                         prevCtrl == ctrl && (prevCtrl?.breakMs ?: 0) == 0 &&
-                        combined.codePointCount(0, combined.length) <= maxSegCp
+                        prevSeg.text.codePointCount(0, prevSeg.text.length) + 1 +
+                            seg.text.codePointCount(0, seg.text.length) <= maxSegCp
                     ) {
-                        out[out.lastIndex] = prevSeg.copy(text = combined) to ctrl
+                        out[out.lastIndex] = prevSeg.copy(text = "${prevSeg.text} ${seg.text}") to ctrl
                     } else {
                         out.add(item)
                     }
@@ -265,6 +292,126 @@ internal class ReaderChapterJob(
 
 internal fun ByteArray.readerHex(): String = joinToString("") { "%02x".format(it) }
 private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).readerHex()
+
+internal val ReaderChapterArtifact.saveStage: ReaderSaveStage
+    get() = when (this) {
+        ReaderChapterArtifact.WAV -> ReaderSaveStage.WAV
+        ReaderChapterArtifact.INDEX -> ReaderSaveStage.INDEX
+        ReaderChapterArtifact.READY -> ReaderSaveStage.READY
+    }
+
+internal fun verifyPcmSavePolicy(policy: LiveTransportPolicy, cost: NetworkCost) {
+    if (ReaderOpusNegotiator.chooseLiveFormat(policy, false, false, cost) is LiveFormatDecision.Blocked) {
+        throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+    }
+}
+
+internal fun retryReaderSaveArtifact(
+    artifact: ReaderChapterArtifact,
+    checkActive: () -> Unit,
+    sleepMs: (Long) -> Unit,
+    download: () -> Unit,
+) {
+    var busy = 0
+    var network = 0
+    while (true) {
+        checkActive()
+        try {
+            download()
+            return
+        } catch (_: ReaderLocalStorageException) {
+            throw ReaderSaveException(artifact.saveStage, ReaderSaveProblem.STORAGE)
+        } catch (error: ReaderApiException) {
+            if (error.httpStatus == 404) throw ReaderSaveException(artifact.saveStage, ReaderSaveProblem.JOB_LOST, api = error)
+            val delayMs = when {
+                error.problem == ReaderApiProblem.BUSY && ++busy <= 6 ->
+                    (error.retryAfterSeconds ?: 1).coerceIn(1, 5) * 1000L
+                error.problem == ReaderApiProblem.NETWORK && ++network <= 2 -> 1000L
+                else -> throw error
+            }
+            checkActive()
+            sleepMs(delayMs)
+        }
+    }
+}
+
+internal fun launchReaderSaveRelease(task: () -> Unit) {
+    Thread(task, "ReaderSaveDeferredRelease").apply { isDaemon = true }.start()
+}
+
+private enum class ReleaseStep { CANCEL, CONFIRM_TERMINAL, DELETE_TERMINAL, DONE }
+
+internal fun releaseReaderSaveJob(
+    knownTerminal: Boolean,
+    delete: () -> Unit,
+    isTerminal: () -> Boolean,
+    launchDeferred: (() -> Unit) -> Unit,
+    sleepMs: (Long) -> Unit,
+) {
+    var step = if (knownTerminal) ReleaseStep.DELETE_TERMINAL else ReleaseStep.CANCEL
+    fun advance(): Boolean {
+        try {
+            when (step) {
+                ReleaseStep.CANCEL -> {
+                    delete()
+                    step = ReleaseStep.CONFIRM_TERMINAL
+                }
+                ReleaseStep.CONFIRM_TERMINAL -> if (isTerminal()) step = ReleaseStep.DELETE_TERMINAL
+                ReleaseStep.DELETE_TERMINAL -> {
+                    delete()
+                    step = ReleaseStep.DONE
+                }
+                ReleaseStep.DONE -> Unit
+            }
+        } catch (error: ReaderApiException) {
+            if (error.httpStatus == 404 ||
+                (error.problem != ReaderApiProblem.NETWORK && error.problem != ReaderApiProblem.BUSY)
+            ) step = ReleaseStep.DONE
+            return false
+        } catch (_: InterruptedIOException) {
+            return false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        } catch (_: Exception) {
+            step = ReleaseStep.DONE
+        }
+        return true
+    }
+
+    // Transport cancellation of the Save itself must not cancel independent server cleanup.
+    val interrupted = Thread.interrupted()
+    try {
+        if (!advance() || step == ReleaseStep.DONE) return
+        repeat(3) { attempt ->
+            if (attempt > 0) sleepMs(200L)
+            if (!advance() || step == ReleaseStep.DONE) return
+            if (step == ReleaseStep.DELETE_TERMINAL) {
+                advance()
+                return
+            }
+        }
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
+        if (step != ReleaseStep.DONE) {
+            runCatching {
+                launchDeferred {
+                    runCatching retry@{
+                        var delayMs = 500L
+                        repeat(20) {
+                            sleepMs(delayMs)
+                            advance()
+                            if (step == ReleaseStep.DONE) return@retry
+                            delayMs = (delayMs * 2).coerceAtMost(2_000L)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** Private immutable generations within the same directory as the local audio cache. */
 internal class ReaderChapterCache(
@@ -412,14 +559,15 @@ internal class ReaderChapterCache(
                     }
                 }
                 checkActive()
-                if (onCommit != null) {
-                    if (!onCommit { check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady)) }) {
-                        throw InterruptedIOException()
-                    }
-                } else {
+                val publishReady = {
                     check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
+                    published = true
                 }
-                published = true
+                if (onCommit != null) {
+                    if (!onCommit(publishReady)) throw InterruptedIOException()
+                } else {
+                    publishReady()
+                }
             } finally {
                 if (!published) {
                     targetReady.delete()
@@ -449,10 +597,10 @@ internal class ReaderChapterRender(
     private val decodeOggToWav: (File, File, Int, ReaderRequestCancellation) -> Unit = { ogg, wav, rate, cancel ->
         OggOpusLiveDecoder.decodeToWavFile(ogg, wav, rate, cancel, api::createOpusDecoderInstance)
     },
-    private val deferredReleaseLauncher: (() -> Unit) -> Unit = { task ->
-        Thread(task, "ReaderChapterDeferredRelease").apply { isDaemon = true }.start()
-    },
-    private val deferredReleaseSleepMs: (Long) -> Unit = { Thread.sleep(it) },
+    private val deferredReleaseLauncher: (() -> Unit) -> Unit = ::launchReaderSaveRelease,
+    private val deferredReleaseSleepMs: (Long) -> Unit = Thread::sleep,
+    private val sleepMs: (Long) -> Unit = Thread::sleep,
+    private val artifactNanoTime: () -> Long = System::nanoTime,
     private val stressify: (String) -> String,
 ) {
     enum class Phase { RENDERING, DOWNLOADING }
@@ -468,6 +616,7 @@ internal class ReaderChapterRender(
         var stagingDir: File? = null
         var stagingLease: OfflineStorageManager.Lease? = null
         var submitted: ReaderChapterJob? = null
+        var terminalJob = false
         val total = cache.spoken.size
         fun trace(result: ReaderSaveOutcome, failure: ReaderSaveException? = null) {
             if (TtsDiagnostics.ENABLED && collectDiagnostics) {
@@ -499,6 +648,7 @@ internal class ReaderChapterRender(
                 )
                 cache.flashSr?.verify(capabilities, offline = true)
                 cache.adaptivePlan?.verify(capabilities, offline = true)
+                verifyOfflineNarrationControl(capabilities, offline, cache.adaptivePlan, cache.flashSr, cache.narrationControl)
                 cache.spoken.associate { block ->
                     checkActive()
                     block.index to session.resolve(block.index, block.text, capabilities.maxTextCodePoints,
@@ -542,86 +692,40 @@ internal class ReaderChapterRender(
                     s
                 } catch (e: ReaderApiException) {
                     // R356: 404 after job acceptance means server restarted or job expired.
-                    if (e.httpStatus == 404) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = e)
+                    if (e.httpStatus == 404) {
+                        submitted = null
+                        throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = e)
+                    }
                     // R362: Give acknowledged jobs a bounded reconnect window through brief disconnects.
                     val retryable = e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY
                     if (!retryable || ++consecutivePollErrors > maxPollReconnectAttempts) throw e
                     val waitMs = ((e.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
                     cancel.check()
-                    Thread.sleep(waitMs)
+                    sleepMs(waitMs)
                     cancel.check()
                     continue
                 }
-                check(state.completed >= completed)
+                if (state.completed < completed) throw ReaderSaveException(stage, ReaderSaveProblem.INVALID_ARTIFACT)
                 completed = state.completed
+                terminalJob = state.terminal
                 progress(Phase.RENDERING, completed, job.blockIds.size)
                 if (state.ready) break
                 if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
-                Thread.sleep(700)
+                sleepMs(700L)
             }
-            // R380 / R442: Recheck Data Saver before downloading uncompressed PCM Save Audio
-            // (both before metadata fetch and immediately before every WAV GET / retry).
-            fun checkDataSaverForPcmDownload() {
-                if (job.audioFormat != LiveAudioFormat.PCM_S16LE) return
-                val dlCost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
-                    ?: networkCost()
-                val dlDecision = ReaderOpusNegotiator.chooseLiveFormat(
-                    policy = transportPolicy(),
-                    serverSupportsOpus = false,
-                    deviceHasOpusDecoder = deviceHasOpusDecoder(),
-                    networkCost = dlCost,
-                )
-                if (dlDecision is LiveFormatDecision.Blocked) {
-                    throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-                }
-            }
-            checkDataSaverForPcmDownload()
-            // R390: Fetch required small metadata (INDEX, READY) before the large chapter audio file (WAV/OGG).
-            val orderedArtifacts = listOf(
-                ReaderChapterArtifact.INDEX,
-                ReaderChapterArtifact.READY,
-                ReaderChapterArtifact.WAV,
-            )
-            for ((i, artifact) in orderedArtifacts.withIndex()) {
-                enter(when (artifact) {
-                    ReaderChapterArtifact.WAV -> ReaderSaveStage.WAV
-                    ReaderChapterArtifact.INDEX -> ReaderSaveStage.INDEX
-                    ReaderChapterArtifact.READY -> ReaderSaveStage.READY
-                })
+            for ((i, artifact) in readerRequiredArtifactOrder.withIndex()) {
+                enter(artifact.saveStage)
                 checkActive()
-                progress(Phase.DOWNLOADING, i, orderedArtifacts.size)
-                val maxBusyRetries = 6
-                val maxNetworkRetries = 2
-                var busyAttempts = 0
-                var netAttempts = 0
-                while (true) {
-                    if (artifact == ReaderChapterArtifact.WAV) {
-                        checkDataSaverForPcmDownload()
+                progress(Phase.DOWNLOADING, i, readerRequiredArtifactOrder.size)
+                retryReaderSaveArtifact(artifact, ::checkActive, sleepMs) {
+                    if (artifact == ReaderChapterArtifact.WAV && job.audioFormat == LiveAudioFormat.PCM_S16LE) {
+                        val costNow = isMeteredNetwork?.let {
+                            if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI
+                        } ?: networkCost()
+                        verifyPcmSavePolicy(transportPolicy(), costNow)
                     }
-                    try {
-                        api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)), cancel)
-                        break
-                    } catch (e: ReaderLocalStorageException) {
-                        // R361: Local destination open/write/sync failure is a device storage error; do not retry transfer.
-                        throw ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
-                    } catch (e: ReaderApiException) {
-                        if (e.httpStatus == 404) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = e)
-                        // R392: Honor server Retry-After for 503 downloads_busy without releasing ready job.
-                        if (e.problem == ReaderApiProblem.BUSY && ++busyAttempts <= maxBusyRetries) {
-                            val waitMs = ((e.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
-                            cancel.check()
-                            Thread.sleep(waitMs)
-                            checkActive()
-                            continue
-                        }
-                        if (e.problem == ReaderApiProblem.NETWORK && ++netAttempts <= maxNetworkRetries) {
-                            cancel.check()
-                            Thread.sleep(1000L)
-                            checkActive()
-                            continue
-                        }
-                        throw e
-                    }
+                    api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)),
+                        cancel, nanoTime = artifactNanoTime)
                 }
             }
             // Optional timing sidecar: fetch if advertised; 404 or sidecar error never fails Save Audio.
@@ -684,134 +788,16 @@ internal class ReaderChapterRender(
             trace(ReaderSaveOutcome.FAILED, failure)
             throw failure
         } finally {
-            try {
-                stagingDir?.deleteRecursively()
-            } finally {
-                stagingLease?.close()
-            }
-            submitted?.let { release(it, cancelled = runCatching { cancel.check() }.isFailure) }
-        }
-    }
-
-    private fun release(job: ReaderChapterJob, cancelled: Boolean) {
-        // Finishing and stopped jobs share DELETE. If the worker was rendering, it can
-        // acknowledge asynchronously and a terminal job may still need releasing.
-        // R455: Transient NETWORK/BUSY errors on initial DELETE, foreground polls, or final DELETE
-        // must hand off to the bounded deferred cleanup loop instead of stranding the server job.
-        val interrupted = Thread.interrupted()
-        var needsDeferredRelease = false
-        var initialDeleteSent = false
-        try {
-            val initialOk = try {
-                api.release(job)
-                initialDeleteSent = true
-                true
-            } catch (e: ReaderApiException) {
-                if (e.httpStatus == 404) {
-                    return
-                }
-                if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
-                    needsDeferredRelease = true
-                }
-                false
-            } catch (_: Exception) {
-                false
-            }
-            if (initialOk && cancelled) {
-                var terminal = false
-                var pollFailed = false
-                for (attempt in 0 until 3) {
-                    try {
-                        val progress = api.chapterProgress(job, ReaderRequestCancellation())
-                        if (progress.terminal) {
-                            terminal = true
-                            break
-                        }
-                        deferredReleaseSleepMs(200L)
-                    } catch (e: ReaderApiException) {
-                        if (e.httpStatus == 404) {
-                            return
-                        }
-                        if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
-                            needsDeferredRelease = true
-                        }
-                        pollFailed = true
-                        break
-                    } catch (_: Exception) {
-                        pollFailed = true
-                        break
-                    }
-                }
-                if (terminal) {
-                    try {
-                        api.release(job)
-                    } catch (e: ReaderApiException) {
-                        if (e.httpStatus != 404 &&
-                            (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY)
-                        ) {
-                            needsDeferredRelease = true
-                        }
-                    } catch (_: Exception) {
-                    }
-                } else if (!pollFailed) {
-                    needsDeferredRelease = true
-                }
-            }
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt()
-        }
-        // R341 / R455: Continue bounded background cleanup when a cancelled or transient-failed job
-        // still needs initial DELETE, terminal polling, or final DELETE.
-        if (needsDeferredRelease) {
-            val deleteAlreadySent = initialDeleteSent
-            runCatching {
-                deferredReleaseLauncher {
-                    runCatching {
-                        var deleteSent = deleteAlreadySent
-                        var delayMs = 500L
-                        repeat(20) {
-                            deferredReleaseSleepMs(delayMs)
-                            if (!deleteSent) {
-                                try {
-                                    api.release(job)
-                                    deleteSent = true
-                                    if (!cancelled) return@runCatching
-                                } catch (e: ReaderApiException) {
-                                    if (e.httpStatus == 404) return@runCatching
-                                    if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
-                                        delayMs = (delayMs * 2L).coerceAtMost(2_000L)
-                                        return@repeat
-                                    }
-                                    return@runCatching
-                                }
-                            }
-                            val progress = try {
-                                api.chapterProgress(job, ReaderRequestCancellation())
-                            } catch (e: ReaderApiException) {
-                                if (e.httpStatus == 404) return@runCatching
-                                if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
-                                    delayMs = (delayMs * 2L).coerceAtMost(2_000L)
-                                    return@repeat
-                                }
-                                return@runCatching
-                            }
-                            if (progress.terminal) {
-                                try {
-                                    api.release(job)
-                                    return@runCatching
-                                } catch (e: ReaderApiException) {
-                                    if (e.httpStatus == 404) return@runCatching
-                                    if (e.problem == ReaderApiProblem.NETWORK || e.problem == ReaderApiProblem.BUSY) {
-                                        delayMs = (delayMs * 2L).coerceAtMost(2_000L)
-                                        return@repeat
-                                    }
-                                    return@runCatching
-                                }
-                            }
-                            delayMs = (delayMs * 2L).coerceAtMost(2_000L)
-                        }
-                    }
-                }
+            runCatching { stagingDir?.deleteRecursively() }
+            runCatching { stagingLease?.close() }
+            submitted?.let { job ->
+                releaseReaderSaveJob(
+                    knownTerminal = terminalJob,
+                    delete = { api.release(job) },
+                    isTerminal = { api.chapterProgress(job, ReaderRequestCancellation()).terminal },
+                    launchDeferred = deferredReleaseLauncher,
+                    sleepMs = deferredReleaseSleepMs,
+                )
             }
         }
     }
@@ -822,7 +808,7 @@ internal class ReaderChapterRender(
         } catch (error: ReaderApiException) {
             if (error.problem != ReaderApiProblem.NETWORK && error.problem != ReaderApiProblem.BUSY) throw error
             cancel.check()
-            Thread.sleep(1000)
+            sleepMs(1000L)
             cancel.check()
             return action()
         }

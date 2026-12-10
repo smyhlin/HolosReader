@@ -485,8 +485,10 @@ class AudioSheetController(
                 applyRemoteSaveStatus(remoteStatus)
                 return
             }
-            val narrationControlsBlocked = server.needsNarrationControlsChoice(remote)
+            val requestedControl = remote?.let(server::requestedNarrationControl)
             val narrationControl = remote?.let(server::narrationControlFor)
+            val preparedConflict = emotion?.paragraphPacing == false && requestedControl != null
+            val narrationControlsBlocked = preparedConflict || requestedControl != narrationControl
             if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
@@ -494,6 +496,7 @@ class AudioSheetController(
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
                     flashBlocked -> tr("Серверний FlashSR недоступний.", "Server FlashSR is unavailable.")
+                    preparedConflict -> tr("Параметри дикції несумісні з поблочними емоціями.", "Narration controls conflict with prepared-block Dynamic Emotions.")
                     narrationControlsBlocked -> tr("Параметри дикції сервера недоступні.", "Server narration controls are unavailable.")
                     else -> tr("Адаптивні голоси сервера недоступні.", "Adaptive server voices are unavailable.")
                 }
@@ -2174,6 +2177,13 @@ class AudioSheetController(
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         if (remote != null) {
+            if (server.hasPreparedBlockNarrationConflict(remote)) {
+                showNarrationSettingsRecovery(activity, prefs.effectiveReaderTheme, tr(
+                    "Параметри дикції несумісні з поблочними «Динамічними емоціями». Вимкніть один із цих режимів перед збереженням.",
+                    "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option before saving.",
+                ))
+                return
+            }
             if (server.needsExplicitSingleVoice(remote)) {
                 openVoicePage()
                 return

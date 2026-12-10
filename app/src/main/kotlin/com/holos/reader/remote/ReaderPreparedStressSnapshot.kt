@@ -8,8 +8,6 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Collections
 
-internal const val MAX_STRESS_SEGMENT_UTF8_BYTES = 4096
-
 /** Internal research acceptance only. No API request, capability, or model invocation. */
 internal data class PreparedStressPart(val role: VoiceRole, val raw: String)
 
@@ -54,6 +52,7 @@ internal class PreparedStressSnapshot private constructor(
         }
     }
     val eligibleSlots: List<PreparedStressSlot> = immutable(candidates.keys.toList())
+
     val digest: String = run {
         val digest = MessageDigest.getInstance("SHA-256")
         fun field(value: Int) = digest.update(ByteBuffer.allocate(4).putInt(value).array())
@@ -84,6 +83,8 @@ internal class PreparedStressSnapshot private constructor(
         digest.digest().readerHex()
     }
 
+    fun allowedVariants(slot: PreparedStressSlot): List<String> = candidates.getValue(slot).allowed
+
     fun validate(proposal: PreparedStressProposal): PreparedStressDecision {
         if (proposal.digest != digest) return PreparedStressDecision.Rejected
         val span = candidates[PreparedStressSlot(proposal.segment, proposal.byteStart, proposal.byteEnd)]
@@ -102,7 +103,7 @@ internal class PreparedStressSnapshot private constructor(
     fun validateBatch(snapshotDigest: String, choices: List<PreparedStressBatchChoice>): PreparedStressBatchResult {
         if (snapshotDigest != digest || choices.size != eligibleSlots.size) return PreparedStressBatchResult.Rejected
         val seen = HashSet<PreparedStressSlot>(candidates.size)
-        val frozen = segments.map { it.utf8() }
+        val sourceBytes = arrayOfNulls<ByteArray>(segments.size)
         val edits = HashMap<PreparedStressSlot, ByteArray>()
         for ((slot, replacement) in choices) {
             // Exact membership in the disjoint, snapshot-derived index denies partial,
@@ -110,15 +111,18 @@ internal class PreparedStressSnapshot private constructor(
             val span = candidates[slot] ?: return PreparedStressBatchResult.Rejected
             if (!seen.add(slot)) return PreparedStressBatchResult.Rejected
             if (replacement == null) continue
-            edits[slot] = authorizedAccent(span, frozen[slot.segment], replacement)
+            val source = sourceBytes[slot.segment] ?: segments[slot.segment].utf8().also {
+                sourceBytes[slot.segment] = it
+            }
+            edits[slot] = authorizedAccent(span, source, replacement)
                 ?: return PreparedStressBatchResult.Rejected
         }
         if (seen.size != candidates.size) return PreparedStressBatchResult.Rejected
-        // The accepted set is complete and unique; apply by byte order, never server ordering.
-        for (slot in eligibleSlots) edits[slot]?.copyInto(frozen[slot.segment], slot.byteStart)
+        // All edits are authorized, disjoint and fixed-width; they cannot shift another slot.
+        for ((slot, bytes) in edits) bytes.copyInto(sourceBytes[slot.segment]!!, slot.byteStart)
         return PreparedStressBatchResult.Accepted(partRoles, segments.mapIndexed { index, segment ->
-            PreparedStressOutputSegment(segment.partIndex, segment.role,
-                frozen[index].decodeToString(throwOnInvalidSequence = true))
+            val text = sourceBytes[index]?.decodeToString(throwOnInvalidSequence = true) ?: segment.text
+            PreparedStressOutputSegment(segment.partIndex, segment.role, text)
         }, edits.size)
     }
 
@@ -136,19 +140,10 @@ internal class PreparedStressSnapshot private constructor(
             val preparation = stressifier.withoutContextualResolver()
             val final = source.flatMapIndexed { index, part ->
                 var trace = "" to emptyList<StressTraceSpan>()
-                // R456: Probe stress spans first; enforce the 4096-byte contextual-stress segment cap
-                // only when eligible stress slots exist so valid non-stress CJK paragraphs are never rejected.
-                val rawSegments = readerNarrationSegments(part.raw, maxPoints) { normalized ->
+                val segments = readerNarrationSegments(part.raw, maxPoints) { normalized ->
                     preparation.stressifyWithProvenance(normalized).also { trace = it }.first
                 }
-                val text = if (trace.second.isNotEmpty() && rawSegments.any { it.encodeToByteArray().size > MAX_STRESS_SEGMENT_UTF8_BYTES }) {
-                    readerNarrationSegments(part.raw, maxPoints, MAX_STRESS_SEGMENT_UTF8_BYTES) { normalized ->
-                        preparation.stressifyWithProvenance(normalized).also { trace = it }.first
-                    }
-                } else {
-                    rawSegments
-                }
-                alignPrepared(index, part.role, trace.first, trace.second, text)
+                alignPrepared(index, part.role, trace.first, trace.second, segments)
             }
             return PreparedStressSnapshot(blockId, source, final)
         }

@@ -240,8 +240,7 @@ internal class ReaderApiV1(
         allowMeteredPcmFallback: Boolean = false,
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
-        onRoleSwitchPause: (() -> Unit)? = null,
-        onRoleSwitchPauseMs: ((Int) -> Unit)? = null,
+        onRoleSwitchPauseFrames: ((Int) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
         segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
         traceId: String? = null,
@@ -385,14 +384,10 @@ internal class ReaderApiV1(
                 if (prevVoice.voice != voice.voice || prevVoice.recipe != voice.recipe) {
                     // R452: Credit any explicit trailing breakMs already emitted on the previous segment.
                     val shortfallMs = (135 - prevBreakMs).coerceAtLeast(0)
-                    if (shortfallMs > 0) {
-                        if (onRoleSwitchPauseMs != null) {
-                            onRoleSwitchPauseMs.invoke(shortfallMs)
-                            blockFramesEmitted += (prevVoice.sampleRate * shortfallMs.toLong()) / 1000L
-                        } else if (onRoleSwitchPause != null) {
-                            onRoleSwitchPause.invoke()
-                            blockFramesEmitted += (prevVoice.sampleRate * shortfallMs.toLong()) / 1000L
-                        }
+                    if (shortfallMs > 0 && onRoleSwitchPauseFrames != null) {
+                        val pauseFrames = prevVoice.sampleRate * shortfallMs / 1000
+                        onRoleSwitchPauseFrames(pauseFrames)
+                        blockFramesEmitted += pauseFrames
                     }
                 }
             }
@@ -425,6 +420,7 @@ internal class ReaderApiV1(
             val segmentSpeed = if (ctrl?.rateMilli != null) speed else emotionSpeed
             val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, countingOnPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
+                awaitPlayback = awaitPlayback,
                 liveTransportPolicy = liveTransportPolicy,
                 liveTransportPolicyProvider = liveTransportPolicyProvider,
                 blockNetworkCost = blockNetworkCost,
@@ -667,6 +663,7 @@ internal class ReaderApiV1(
         voice: ReaderVoice,
         adaptive: Boolean,
         flash: Boolean = false,
+        awaitPlayback: () -> Boolean,
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
         liveTransportPolicyProvider: (() -> LiveTransportPolicy)? = null,
         blockNetworkCost: NetworkCost = defaultNetworkCost(context),
@@ -700,8 +697,17 @@ internal class ReaderApiV1(
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             is LiveFormatDecision.Selected -> decision
         }
+        fun retrySynthesisBusy(error: ReaderApiException, retries: Int): Boolean {
+            if (error.problem != ReaderApiProblem.BUSY || error.errorCode != "synthesis_busy" ||
+                retries >= MAX_PRE_START_BUSY_RETRIES || !maySendText()) return false
+            val waitSeconds = (error.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
+            sleepCancellable(waitSeconds * 1000L, cancel)
+            if (!awaitPlayback()) throw InterruptedIOException()
+            cancel.check()
+            return maySendText()
+        }
+
         var pcmFellBack = selected.fellBackToPcm
-        var pcmApprovedMeteredFallback = selected.userApprovedMeteredFallback
         if (selected.format == LiveAudioFormat.OGG_OPUS) {
             var emittedFrames = 0L
             var postStartRetries = 0
@@ -785,37 +791,19 @@ internal class ReaderApiV1(
                     }
                     // Fail-before-audio (emittedFrames == 0L):
                     // R460: Honor server Retry-After for transient 503 synthesis_busy before audio starts.
-                    if (e.problem == ReaderApiProblem.BUSY && (e.errorCode == null || e.errorCode == "synthesis_busy")) {
-                        if (preStartBusyRetries < MAX_PRE_START_BUSY_RETRIES && maySendText()) {
-                            preStartBusyRetries++
-                            val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
-                            sleepCancellable(waitSeconds * 1000L, cancel)
-                            cancel.check()
-                            if (!maySendText()) throw e
-                            continue
-                        }
-                        throw e
+                    if (retrySynthesisBusy(e, preStartBusyRetries)) {
+                        preStartBusyRetries++
+                        continue
                     }
-                    val meteredNow = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
+                    if (e.problem != ReaderApiProblem.INCOMPATIBLE) throw e
+                    val metered = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
                         liveNetworkCost() != NetworkCost.UNMETERED_WIFI
-                    val blockedByDataSaver = e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        liveTransportPolicy == LiveTransportPolicy.DATA_SAVER && meteredNow && !allowMeteredPcmFallback
-                    if (blockedByDataSaver) {
+                    if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER && metered && !allowMeteredPcmFallback) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
                     }
-                    val canFallback = allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER || !meteredNow || allowMeteredPcmFallback)
-                    if (canFallback) {
-                        pcmFellBack = true
-                        pcmApprovedMeteredFallback = liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
-                            meteredNow && allowMeteredPcmFallback
-                        break
-                    }
-                    throw if (!allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE) {
-                        ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
-                    } else {
-                        e
-                    }
+                    if (!allowPcmFallback) throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
+                    pcmFellBack = true
+                    break
                 }
             }
         }
@@ -824,36 +812,42 @@ internal class ReaderApiV1(
         var pcmPreStartBusyRetries = 0
         while (true) {
             cancel.check()
-            val pcmNetworkCost = liveNetworkCost()
-            val activePolicy = liveTransportPolicyProvider?.invoke() ?: liveTransportPolicy
-            if (activePolicy == LiveTransportPolicy.DATA_SAVER &&
-                pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-                !allowMeteredPcmFallback
-            ) {
-                throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-            }
-            val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
-                (activePolicy == LiveTransportPolicy.DATA_SAVER &&
-                    pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-                    allowMeteredPcmFallback)
-            val pcmTransport = EffectiveLiveTransport(
-                format = LiveAudioFormat.PCM_S16LE,
-                sampleRate = voice.sampleRate,
-                bitrateBps = null,
-                policy = activePolicy,
-                networkCost = pcmNetworkCost,
-                fellBackToPcm = pcmFellBack,
-                userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
-            )
-            var reportedPcmTransport = false
+            var pcmNetworkCost = blockNetworkCost
+            var activePolicy = liveTransportPolicy
+            var meteredDataSaver = false
+            var pcmStarted = false
             if (requestLiveTiming) onLiveAttemptStart?.invoke()
             try {
                 streamWithFormat(
-                    capabilities, text, speed, cancel, maySendText,
+                    capabilities, text, speed, cancel,
+                    maySendText = {
+                        // The request checks this before connecting and again before writing.
+                        // Preserve the chosen codec on retry, but never bypass current policy.
+                        if (!maySendText()) false else {
+                            pcmNetworkCost = liveNetworkCost()
+                            activePolicy = liveTransportPolicyProvider?.invoke() ?: liveTransportPolicy
+                            meteredDataSaver = activePolicy == LiveTransportPolicy.DATA_SAVER &&
+                                pcmNetworkCost != NetworkCost.UNMETERED_WIFI
+                            if (meteredDataSaver && !allowMeteredPcmFallback) {
+                                throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+                            }
+                            true
+                        }
+                    },
                     onPcm = { chunk ->
-                        if (!reportedPcmTransport) {
-                            reportedPcmTransport = true
-                            onEffectiveTransport?.invoke(pcmTransport)
+                        if (!pcmStarted && chunk.isNotEmpty()) {
+                            pcmStarted = true
+                            onEffectiveTransport?.invoke(
+                                EffectiveLiveTransport(
+                                    format = LiveAudioFormat.PCM_S16LE,
+                                    sampleRate = voice.sampleRate,
+                                    bitrateBps = null,
+                                    policy = activePolicy,
+                                    networkCost = pcmNetworkCost,
+                                    fellBackToPcm = pcmFellBack,
+                                    userApprovedMeteredFallback = meteredDataSaver,
+                                )
+                            )
                         }
                         onPcm(chunk)
                     },
@@ -870,17 +864,8 @@ internal class ReaderApiV1(
                 return false
             } catch (e: ReaderApiException) {
                 cancel.check()
-                if (!reportedPcmTransport &&
-                    e.problem == ReaderApiProblem.BUSY &&
-                    (e.errorCode == null || e.errorCode == "synthesis_busy") &&
-                    pcmPreStartBusyRetries < MAX_PRE_START_BUSY_RETRIES &&
-                    maySendText()
-                ) {
+                if (!pcmStarted && retrySynthesisBusy(e, pcmPreStartBusyRetries)) {
                     pcmPreStartBusyRetries++
-                    val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
-                    sleepCancellable(waitSeconds * 1000L, cancel)
-                    cancel.check()
-                    if (!maySendText()) throw e
                     continue
                 }
                 throw e
@@ -1287,7 +1272,7 @@ internal class ReaderApiV1(
     fun release(job: ReaderChapterJob) {
         request(
             job.path, "application/json", null, ReaderRequestCancellation(),
-            method = "DELETE", successCode = 202, allowMissing = true,
+            method = "DELETE", successCode = 202,
         ) { _, _ -> Unit }
     }
 

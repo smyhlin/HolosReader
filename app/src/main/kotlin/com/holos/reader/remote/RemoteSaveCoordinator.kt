@@ -1,5 +1,7 @@
 package com.holos.reader.remote
 
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -55,13 +57,6 @@ internal class RemoteSaveHandle(
 
     fun canCommit(maySendText: () -> Boolean): Boolean =
         !cancelled.get() && !timedOut.get() && !terminated.get() && maySendText()
-
-    /** Atomically marks the chapter audio as committed so a late Stop cannot relabel it CANCELLED. */
-    fun tryMarkCommitted(maySendText: () -> Boolean): Boolean = synchronized(commitLock) {
-        if (cancelled.get() || timedOut.get() || terminated.get() || !maySendText()) return false
-        committed.set(true)
-        true
-    }
 
     /** Atomically executes the final visibility publish under [commitLock] and marks committed only if it succeeds (#461). */
     fun commitWith(maySendText: () -> Boolean, publishReady: () -> Unit): Boolean = synchronized(commitLock) {
@@ -246,11 +241,33 @@ internal class RemoteSaveCoordinator {
         return deliverTerminal(terminalStatus, snapshot)
     }
 
+    fun finishWorker(
+        handle: RemoteSaveHandle,
+        result: Result<*>,
+        message: (RemoteSaveTerminal, ReaderSaveException?) -> String,
+    ): FinishResult? {
+        val error = result.exceptionOrNull()
+        val outcome = when {
+            handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
+            handle.cancelled.get() || (error is InterruptedIOException && error !is SocketTimeoutException) ->
+                RemoteSaveTerminal.CANCELLED
+            else -> RemoteSaveTerminal.FAILED
+        }
+        return finish(handle.operationId, outcome, error as? ReaderSaveException, message)
+    }
+
     fun finish(
         operationId: String,
         outcome: RemoteSaveTerminal,
         message: String,
         failure: ReaderSaveException? = null,
+    ): FinishResult? = finish(operationId, outcome, failure) { _, _ -> message }
+
+    private fun finish(
+        operationId: String,
+        outcome: RemoteSaveTerminal,
+        failure: ReaderSaveException?,
+        message: (RemoteSaveTerminal, ReaderSaveException?) -> String,
     ): FinishResult? {
         val terminalStatus: RemoteSaveStatus
         val snapshot: List<Observer>
@@ -259,7 +276,7 @@ internal class RemoteSaveCoordinator {
             if (!current.terminated.compareAndSet(false, true)) return null
             activeHandle = null
             val effectiveOutcome = when {
-                current.committed.get() && outcome == RemoteSaveTerminal.SUCCEEDED -> RemoteSaveTerminal.SUCCEEDED
+                current.committed.get() -> RemoteSaveTerminal.SUCCEEDED
                 current.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
                 current.cancelled.get() && outcome == RemoteSaveTerminal.SUCCEEDED -> RemoteSaveTerminal.CANCELLED
                 else -> outcome
@@ -267,18 +284,19 @@ internal class RemoteSaveCoordinator {
             if (effectiveOutcome == RemoteSaveTerminal.SUCCEEDED) {
                 completedRevision++
             }
+            val effectiveFailure = failure.takeUnless { effectiveOutcome == RemoteSaveTerminal.SUCCEEDED }
             terminalStatus = RemoteSaveStatus(
                 operationId = current.operationId,
                 bookId = current.bookId,
                 chapterIndex = current.chapterIndex,
                 title = current.title,
-                message = message,
+                message = message(effectiveOutcome, effectiveFailure),
                 phase = null,
                 percent = null,
                 running = false,
                 cancelling = false,
                 terminal = effectiveOutcome,
-                failure = failure,
+                failure = effectiveFailure,
                 emotion = current.emotion,
             )
             status = terminalStatus

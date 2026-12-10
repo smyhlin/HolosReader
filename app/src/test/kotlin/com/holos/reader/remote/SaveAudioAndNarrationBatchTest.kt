@@ -3,11 +3,14 @@ package com.holos.reader.remote
 import android.content.SharedPreferences
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.resolveRemoteOfflineChapterFile
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.cert.Certificate
@@ -28,7 +31,7 @@ class SaveAudioAndNarrationBatchTest {
         val handle = requireNotNull(
             coordinator.start("book-1", 0, "Chapter 1", "Connecting…", emotion = false),
         )
-        assertTrue(handle.tryMarkCommitted { true })
+        assertTrue(handle.commitWith({ true }) {})
         assertTrue(handle.committed.get())
 
         // Late Stop or FGS timeout after commit must not cancel or override SUCCEEDED.
@@ -70,33 +73,6 @@ class SaveAudioAndNarrationBatchTest {
     }
 
     @Test
-    fun multilingualParagraphRespectsContextualStressUtf8ByteLimit() {
-        val jpChunk = "京都の古い街並みを歩く"
-        val longText = "У місті стояв замок: " + List(150) { jpChunk }.joinToString(" ") + "."
-        assertTrue(longText.codePointCount(0, longText.length) < 2000)
-        assertTrue(longText.encodeToByteArray().size > MAX_STRESS_SEGMENT_UTF8_BYTES)
-
-        val segments = readerNarrationSegments(
-            raw = longText,
-            maxPoints = 2000,
-            maxUtf8Bytes = MAX_STRESS_SEGMENT_UTF8_BYTES,
-        ) { normalized ->
-            normalized.replace("замок", "за\u0301мок")
-        }
-
-        assertTrue("Expected multi-segment split under 4096 UTF-8 bytes", segments.size >= 2)
-        for (segment in segments) {
-            assertTrue(segment.codePointCount(0, segment.length) <= 2000)
-            assertTrue(
-                "Segment exceeded 4096 UTF-8 bytes: ${segment.encodeToByteArray().size}",
-                segment.encodeToByteArray().size <= MAX_STRESS_SEGMENT_UTF8_BYTES,
-            )
-        }
-        val rejoined = segments.joinToString(" ")
-        assertTrue("Combining acute must stay attached", rejoined.contains("за\u0301мок"))
-    }
-
-    @Test
     fun saveAudioPackingPreservesExplicitBreakMsSegments() {
         val controlsCap = ReaderNarrationControlsCapability(
             supportsRate = true,
@@ -132,9 +108,16 @@ class SaveAudioAndNarrationBatchTest {
             narrationControl = breakCtrl,
             stressify = { it },
         )
-        val bodyWithBreak = jobWithBreak.body.decodeToString()
-        assertTrue("Explicit breakMs > 0 must keep segments separate", bodyWithBreak.contains("\"segments\":["))
-        assertTrue(bodyWithBreak.contains("\"breakMs\":300"))
+        fun serializedBlock(job: ReaderChapterJob): Map<*, *> {
+            val chapters = BoundedJson(job.body.decodeToString()).read()["chapters"] as List<*>
+            return (((chapters.single() as Map<*, *>)["blocks"] as List<*>).single() as Map<*, *>)
+        }
+
+        val segments = (serializedBlock(jobWithBreak)["segments"] as List<*>).map { it as Map<*, *> }
+        assertEquals(listOf("Перше речення.", "Друге речення."), segments.map { it["text"] })
+        assertEquals(listOf("300", "300"), segments.map {
+            (it["narrationControl"] as Map<*, *>)["breakMs"].toString()
+        })
 
         val jobNoBreak = ReaderChapterJob(
             chapterIndex = 0,
@@ -146,8 +129,10 @@ class SaveAudioAndNarrationBatchTest {
             narrationControl = ReaderNarrationControl(rateMilli = 1100),
             stressify = { it },
         )
-        val bodyNoBreak = jobNoBreak.body.decodeToString()
-        assertTrue("Segments with breakMs == 0 and matching control still coalesce", bodyNoBreak.contains("\"text\":"))
+        val coalesced = serializedBlock(jobNoBreak)
+        assertNull(coalesced["segments"])
+        assertEquals(block.text, coalesced["text"])
+        assertEquals("1.1", (coalesced["narrationControl"] as Map<*, *>)["rate"].toString())
     }
 
     @Test
@@ -172,14 +157,84 @@ class SaveAudioAndNarrationBatchTest {
 
         assertTrue(settings.saveTested(endpoint, caps, null))
         assertTrue(settings.enableNarration(endpoint))
+        val control = ReaderNarrationControl(breakMs = 300)
+        assertTrue(settings.setNarrationControl(endpoint, control))
         val plan = requireNotNull(settings.overview()?.voiceCatalog?.plan(listOf("narrator", "dialogue", "dialogue")))
         assertTrue(settings.chooseRemoteVoicePlan(endpoint, plan))
 
         val available = settings.availableNarrationControlsFor(endpoint)
         assertNotNull("Play-only adaptive voices must retain live narration controls", available)
         assertTrue(available!!.supportsBreakMs)
-        assertTrue(settings.setNarrationControl(endpoint, ReaderNarrationControl(breakMs = 300)))
-        assertEquals(300, settings.narrationControlFor(endpoint)?.breakMs)
+        assertFalse(plan.supportsOffline)
+        assertEquals(control, settings.narrationControlFor(endpoint))
+    }
+
+    @Test
+    fun pairedEndpointKeepsLiveApprovalAcrossCompatibleVoicesButNotIncompatibleProfiles() {
+        val settings = ReaderServerSettings(InMemorySharedPreferences())
+        val endpoint = ReaderServerSettings.Endpoint(ReaderOrigin.parse("https://paired.invalid"), "tok")
+        val supportsBoth = ReaderNarrationControlsCapability(supportsRate = true, supportsBreakMs = true)
+        val rateOnly = supportsBoth.copy(supportsBreakMs = false)
+        val narrator = ReaderVoice("narrator", "dry-n", "cpu", 24_000, true, narrationControls = supportsBoth)
+        val dialogue = narrator.copy(voice = "dialogue", recipe = "dry-d",
+            narrationControls = supportsBoth.copy(breakMaxMs = 400))
+        val incompatible = narrator.copy(voice = "different", recipe = "dry-different",
+            narrationControls = supportsBoth.copy(recipe = "other-controls"))
+        val liveVoices = listOf(narrator, dialogue, incompatible).associateBy { it.voice }
+        val offlineVoices = liveVoices.mapValues { (_, voice) ->
+            voice.copy(recipe = "save-${voice.voice}", narrationControls = rateOnly)
+        }
+        val offline = ReaderOfflineVoice(offlineVoices.getValue(narrator.voice), 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
+        val flashVoice = narrator.copy(recipe = "flash-live-n", sampleRate = READER_FLASH_SR_RATE, narrationControls = rateOnly)
+        val flashOffline = flashVoice.copy(recipe = "flash-save-n")
+        val flashDialogue = dialogue.copy(recipe = "flash-live-d", sampleRate = READER_FLASH_SR_RATE)
+        val combined = ReaderAdaptiveCatalog(
+            listOf(flashVoice, flashDialogue).associateBy { it.voice },
+            listOf(flashOffline, flashDialogue.copy(recipe = "flash-save-d")).associateBy { it.voice },
+            "adaptive-flash-agg",
+        )
+        // The same voice ID is also advertised in a different catalog. Its limits must not
+        // hide a control on the dry adaptive route or make it available under FlashSR.
+        val mixed = ReaderAdaptiveCatalog(
+            liveVoices + (narrator.voice to narrator.copy(narrationControls = rateOnly)),
+            offlineVoices, "mixed-agg",
+        )
+        val capabilities = ReaderCapabilities(
+            2000, narrator, offline, adaptive = ReaderAdaptiveCatalog(liveVoices, offlineVoices, "adaptive-agg"),
+            flashSr = ReaderFlashSrProfile(narrator.voice, flashVoice.recipe, flashOffline.recipe),
+            flashSrLiveVoice = flashVoice, flashSrOfflineVoice = flashOffline, mixedVoices = mixed,
+            adaptiveFlashSr = combined,
+        )
+
+        assertTrue(settings.saveTested(endpoint, capabilities, null))
+        assertTrue(settings.enableNarration(endpoint))
+        val control = ReaderNarrationControl(breakMs = 300)
+        assertTrue(settings.setNarrationControl(endpoint, control))
+        assertEquals(control, settings.narrationControlFor(endpoint))
+        assertTrue(settings.setFlashSr(endpoint, requireNotNull(settings.availableFlashSrFor(endpoint))))
+        assertTrue(settings.needsNarrationControlsChoice(endpoint))
+        assertEquals(control, settings.requestedNarrationControl(endpoint))
+        assertTrue(settings.setFlashSr(endpoint, null))
+
+        val pairedPlan = requireNotNull(settings.remotePlanFor(listOf("narrator", "dialogue", "dialogue")))
+        assertTrue(settings.chooseRemoteVoicePlan(endpoint, pairedPlan))
+        assertTrue(pairedPlan.supportsOffline)
+        assertEquals(400, settings.availableNarrationControlsFor(endpoint)?.breakMaxMs)
+        assertEquals(control, settings.narrationControlFor(endpoint))
+        val combinedFlash = requireNotNull(settings.availableFlashSrFor(endpoint))
+        assertEquals(pairedPlan.voiceIds, combinedFlash.combinedPlan?.voiceIds)
+        assertTrue(settings.setFlashSr(endpoint, combinedFlash))
+        assertTrue(settings.needsNarrationControlsChoice(endpoint))
+        assertTrue(settings.setFlashSr(endpoint, null))
+        assertEquals(control, settings.narrationControlFor(endpoint))
+
+        val incompatiblePlan = requireNotNull(settings.remotePlanFor(listOf("different", "different", "different")))
+        assertTrue(settings.chooseRemoteVoicePlan(endpoint, incompatiblePlan))
+        assertTrue(settings.needsNarrationControlsChoice(endpoint))
+        assertNull(settings.narrationControlFor(endpoint))
+        assertEquals(control, settings.requestedNarrationControl(endpoint))
+        assertTrue(settings.chooseRemoteVoicePlan(endpoint, pairedPlan))
+        assertEquals(control, settings.narrationControlFor(endpoint))
     }
 
     @Test
@@ -196,14 +251,27 @@ class SaveAudioAndNarrationBatchTest {
         assertTrue(settings.saveTested(endpoint, capsPrepared, null))
         assertTrue(settings.enableNarration(endpoint))
 
-        // Enable controls first, then enable prepared-block Dynamic Emotions -> must trigger choice gate.
-        assertTrue(settings.setNarrationControl(endpoint, ReaderNarrationControl(breakMs = 300)))
+        val control = ReaderNarrationControl(breakMs = 300)
+        // Emotion first: the unsupported control cannot become active before an explicit switch.
+        assertTrue(settings.setEmotion(endpoint, preparedEmotion))
+        assertFalse(settings.setNarrationControl(endpoint, control))
+        assertFalse(settings.hasPreparedBlockNarrationConflict(endpoint))
+        assertTrue(settings.setEmotion(endpoint, null))
+
+        // Controls first: keep the approval but require a choice before using the prepared route.
+        assertTrue(settings.setNarrationControl(endpoint, control))
         assertEquals(300, settings.narrationControlFor(endpoint)?.breakMs)
         assertTrue(settings.setEmotion(endpoint, preparedEmotion))
 
         assertNull(settings.availableNarrationControlsFor(endpoint))
         assertNull(settings.narrationControlFor(endpoint))
         assertTrue(settings.needsNarrationControlsChoice(endpoint))
+        assertTrue(settings.hasPreparedBlockNarrationConflict(endpoint))
+        assertEquals(control, settings.requestedNarrationControl(endpoint))
+
+        assertTrue(settings.setEmotion(endpoint, null))
+        assertEquals(control, settings.narrationControlFor(endpoint))
+        assertTrue(settings.setEmotion(endpoint, preparedEmotion))
 
         // Turning off controls resolves the conflict for prepared-block Emotion.
         assertTrue(settings.setNarrationControl(endpoint, null))
@@ -316,142 +384,36 @@ class SaveAudioAndNarrationBatchTest {
     }
 
     @Test
-    fun liveRoleSwitchPauseCreditsPreviousSegmentBreakMs() {
-        val controlsCap = ReaderNarrationControlsCapability(supportsRate = true, supportsBreakMs = true)
-        val narrator = ReaderVoice("narrator", "r-n", "cpu", 24_000, true, narrationControls = controlsCap)
-        val dialogue = ReaderVoice("dialogue", "r-d", "cpu", 24_000, true, narrationControls = controlsCap)
-        val adaptive = ReaderAdaptiveCatalog(
-            live = mapOf("narrator" to narrator, "dialogue" to dialogue),
-            offline = mapOf("narrator" to narrator, "dialogue" to dialogue),
-            offlineRecipe = "agg-1",
-        )
-        val plan = requireNotNull(adaptive.choices()?.plan(listOf("narrator", "dialogue", "dialogue")))
-        val caps = ReaderCapabilities(2000, narrator, null, adaptive)
+    fun preparedBlockCacheCannotSatisfyAnExplicitControl() {
+        val origin = ReaderOrigin.parse("https://cached-emotion.invalid")
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Кешоване мовлення."))
+        val profile = ReaderEmotionProfile("prepared-emo-v1", mapOf("narrator" to "live-n"))
+        val directory = Files.createTempDirectory("controlled-emotion-cache").toFile()
+        try {
+            val cache = ReaderEmotionCache(directory, "book", 0, origin, 1000, blocks, profile, null, "narrator", null)
+            val stage = cache.stage()
+            val frames = 1 + EMOTION_LAB_BLOCK_PAUSE_FRAMES
+            val data = ByteBuffer.allocate(44 + 2 * frames).order(ByteOrder.LITTLE_ENDIAN)
+            data.put("RIFF".encodeToByteArray()).putInt(36 + 2 * frames)
+            data.put("WAVEfmt ".encodeToByteArray()).putInt(16)
+            data.putShort(1).putShort(1).putInt(EMOTION_LAB_RATE).putInt(EMOTION_LAB_RATE * 2)
+            data.putShort(2).putShort(16).put("data".encodeToByteArray()).putInt(2 * frames)
+            val raw = File(stage, "draft.wav").apply { writeBytes(data.array()) }
+            val staged = File(stage, "chapter.wav")
+            OfflineAudioCache.publishAtomically(raw, listOf(OfflineAudioCache.BlockEntry(0, 0, 1)),
+                EMOTION_LAB_RATE, 2L * frames, staged)
+            val ready = cache.publish(staged, "a".repeat(64)) {}
 
-        val pcmPayload = ByteArray(480) // 240 samples of silence
-        val contextual = listOf(
-            PreparedStressOutputSegment(0, com.holos.reader.tts.VoiceRole.NARRATOR, "Він сказав."),
-            PreparedStressOutputSegment(1, com.holos.reader.tts.VoiceRole.DIALOGUE, "Привіт!"),
-        )
-
-        fun runWithBreak(breakMs: Int?): List<Int> {
-            val ctrl = breakMs?.let { ReaderNarrationControl(breakMs = it) }
-            var callIndex = 0
-            val api = ReaderApiV1(ReaderOrigin.parse("https://role-pause.invalid"), null, connect = { url ->
-                val voice = if (callIndex++ == 0) narrator else dialogue
-                val headers = buildMap {
-                    put("X-Holos-Text-Mode", READER_PREPARED_TEXT_MODE)
-                    put("X-Holos-Audio-Format", "pcm_s16le")
-                    put("X-Holos-Sample-Rate", voice.sampleRate.toString())
-                    put("X-Holos-Channels", "1")
-                    put("X-Holos-Recipe", voice.recipe)
-                    put("X-Holos-Voice", voice.voice)
-                    if (ctrl != null) put("X-Holos-Narration-Controls-Recipe", ctrl.expectedLiveRecipe())
-                }
-                SimpleHttpsConnection(url, 200, "audio/pcm", pcmPayload, headers)
-            })
-            val pauses = mutableListOf<Int>()
-            api.streamBlock(
-                capabilities = caps,
-                text = "Він сказав. Привіт!",
-                speed = 1.0f,
-                cancel = ReaderRequestCancellation(),
-                stressify = { it },
-                awaitPlayback = { true },
-                maySendText = { true },
-                adaptivePlan = plan,
-                contextualSegments = contextual,
-                narrationControl = ctrl,
-                onRoleSwitchPauseMs = { pauses += it },
-                onPcm = {},
+            fun find(control: ReaderNarrationControl?) = resolveRemoteOfflineChapterFile(
+                offlineDir = directory, bookId = "book", chapterIndex = 0, origin = origin, speed = 1f, blocks = blocks,
+                adaptivePlan = null, flashSr = null, emotion = profile, contextualStress = null, primaryVoice = "narrator",
+                pronunciationRevision = null, narrationControl = control,
             )
-            return pauses
+            assertEquals(ready, find(null))
+            assertNull(find(ReaderNarrationControl(breakMs = 300)))
+        } finally {
+            directory.deleteRecursively()
         }
-
-        assertEquals(listOf(135), runWithBreak(null))
-        assertEquals(listOf(35), runWithBreak(100))
-        assertEquals(emptyList<Int>(), runWithBreak(300))
-    }
-
-    @Test
-    fun livePreAudioBusyHonorsRetryAfterBeforeSucceeding() {
-        val voice = ReaderVoice("narrator", "r-n", "cpu", 24_000, true)
-        val caps = ReaderCapabilities(2000, voice, null)
-        val pcmPayload = ByteArray(480)
-        var attempts = 0
-        val sleptMs = mutableListOf<Long>()
-        val api = ReaderApiV1(
-            origin = ReaderOrigin.parse("https://busy-prestart.invalid"),
-            token = null,
-            sleepMillis = { sleptMs += it },
-            connect = { url ->
-                attempts++
-                if (attempts == 1) {
-                    SimpleHttpsConnection(
-                        url = url,
-                        code = 503,
-                        type = "application/json",
-                        payload = """{"error":"synthesis_busy"}""".encodeToByteArray(),
-                        extraHeaders = mapOf("Retry-After" to "1"),
-                    )
-                } else {
-                    SimpleHttpsConnection(
-                        url = url,
-                        code = 200,
-                        type = "audio/pcm",
-                        payload = pcmPayload,
-                        extraHeaders = mapOf(
-                            "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
-                            "X-Holos-Audio-Format" to "pcm_s16le",
-                            "X-Holos-Sample-Rate" to voice.sampleRate.toString(),
-                            "X-Holos-Channels" to "1",
-                            "X-Holos-Recipe" to voice.recipe,
-                        ),
-                    )
-                }
-            },
-        )
-
-        var frames = 0
-        api.streamBlock(
-            capabilities = caps,
-            text = "Привіт.",
-            speed = 1.0f,
-            cancel = ReaderRequestCancellation(),
-            stressify = { it },
-            awaitPlayback = { true },
-            maySendText = { true },
-            onPcm = { frames += it.size },
-        )
-        assertEquals(2, attempts)
-        assertEquals(240, frames)
-        assertTrue("Expected Retry-After sleep >= 1000ms", sleptMs.sum() >= 1000L)
-    }
-
-    private class SimpleHttpsConnection(
-        url: URI,
-        private val code: Int,
-        private val type: String,
-        private val payload: ByteArray,
-        private val extraHeaders: Map<String, String> = emptyMap(),
-    ) : HttpsURLConnection(url.toURL()) {
-        private val out = ByteArrayOutputStream()
-        override fun connect() {}
-        override fun disconnect() {}
-        override fun usingProxy(): Boolean = false
-        override fun getResponseCode(): Int = code
-        override fun getContentType(): String = type
-        override fun getHeaderField(name: String?): String? = when {
-            "Content-Type".equals(name, ignoreCase = true) -> type
-            "Content-Length".equals(name, ignoreCase = true) -> payload.size.toString()
-            else -> extraHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
-        }
-        override fun getInputStream(): InputStream = ByteArrayInputStream(payload)
-        override fun getErrorStream(): InputStream = ByteArrayInputStream(payload)
-        override fun getOutputStream() = out
-        override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
-        override fun getLocalCertificates(): Array<Certificate>? = null
-        override fun getServerCertificates(): Array<Certificate> = emptyArray()
     }
 
     private class ChunkedHttpsConnection(

@@ -104,28 +104,26 @@ internal class ReaderEmotionCache(
         val lease = OfflineStorageManager.acquireWrite(target) ?: throw IOException("Emotion cache in use")
         lease.use {
             if (targets.any { it.exists() }) throw IOException("Emotion cache generation already exists")
-            val moved = mutableListOf<File>()
+            var moved = 0
             try {
-                // The ready sidecar is the visibility barrier for users, playback and storage.
-                // Remote download verified all artifacts before this separate publication step.
-                for ((idx, pair) in sourceFiles.zip(targets).withIndex()) {
-                    val (src, dst) = pair
+                // Moving the ready sidecar is the last operation in the commit decision.
+                for (idx in sourceFiles.indices) {
                     checkActive()
+                    val move = {
+                        Files.move(sourceFiles[idx].toPath(), targets[idx].toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        moved++
+                        Unit
+                    }
                     if (idx == targets.lastIndex && onCommit != null) {
-                        if (!onCommit {
-                            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                            moved += dst
-                        }) {
-                            throw InterruptedIOException()
-                        }
+                        if (!onCommit(move)) throw InterruptedIOException()
                     } else {
-                        Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                        moved += dst
+                        move()
                     }
                 }
-            } catch (failure: Exception) {
-                for (dest in moved.asReversed()) dest.delete()
-                throw failure
+            } finally {
+                if (moved != targets.size) {
+                    for (idx in moved - 1 downTo 0) targets[idx].delete()
+                }
             }
         }
         return target
@@ -148,19 +146,10 @@ internal class ReaderEmotionSave(
     private val contextualStress: ReaderContextualStressSession? = null,
     private val transportPolicy: () -> LiveTransportPolicy = { LiveTransportPolicy.AUTOMATIC },
     private val networkCost: () -> NetworkCost = { NetworkCost.UNMETERED_WIFI },
+    private val releaseLauncher: (() -> Unit) -> Unit = ::launchReaderSaveRelease,
+    private val sleepMs: (Long) -> Unit = Thread::sleep,
     private val stressifier: () -> UkrainianStressifier,
 ) {
-    private fun checkDataSaverForPcm() {
-        val decision = ReaderOpusNegotiator.chooseLiveFormat(
-            policy = transportPolicy(),
-            serverSupportsOpus = false,
-            deviceHasOpusDecoder = false,
-            networkCost = networkCost(),
-        )
-        if (decision is LiveFormatDecision.Blocked) {
-            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-        }
-    }
     fun render(
         cache: ReaderEmotionCache,
         cancel: ReaderRequestCancellation,
@@ -170,6 +159,7 @@ internal class ReaderEmotionSave(
     ): File {
         var stage = ReaderSaveStage.DISCOVER
         var submitted: ReaderEmotionJob? = null
+        var terminalJob = false
         var scratch: File? = null
         var scratchLease: OfflineStorageManager.Lease? = null
         fun stop(problem: ReaderSaveProblem, limit: Int = 0): Nothing = throw ReaderSaveException(stage, problem, limit)
@@ -189,8 +179,8 @@ internal class ReaderEmotionSave(
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
             }
             // R381: Enforce Data Saver before preparing or submitting PCM-only emotion Save Audio jobs.
-            checkDataSaverForPcm()
             stage = ReaderSaveStage.PREPARE
+            verifyPcmSavePolicy(transportPolicy(), networkCost())
             val size = cache.spoken.size
             if (size == 0) stop(ReaderSaveProblem.EMPTY)
             if (size > 64) stop(ReaderSaveProblem.BLOCK_LIMIT, 64)
@@ -221,6 +211,7 @@ internal class ReaderEmotionSave(
                         client.progress(job, cancel, mayContinue).also { transientPollFailures = 0 }
                     } catch (error: ReaderApiException) {
                         if (error.httpStatus == 404) {
+                            submitted = null
                             throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = error)
                         }
                         if ((error.problem == ReaderApiProblem.BUSY || error.problem == ReaderApiProblem.NETWORK) &&
@@ -232,69 +223,48 @@ internal class ReaderEmotionSave(
                                 (1000L * transientPollFailures).coerceAtMost(5_000L)
                             }
                             cancel.check()
-                            Thread.sleep(waitMs)
+                            sleepMs(waitMs)
                             checkActive()
                             continue
                         }
                         throw error
                     }
                     when (current) {
-                        is ReaderEmotionClient.Status.Finished -> return@run current
-                        is ReaderEmotionClient.Status.Stopped -> stop(ReaderSaveProblem.JOB_STOPPED)
+                        is ReaderEmotionClient.Status.Finished -> {
+                            terminalJob = true
+                            return@run current
+                        }
+                        is ReaderEmotionClient.Status.Stopped -> {
+                            terminalJob = true
+                            stop(ReaderSaveProblem.JOB_STOPPED)
+                        }
                         is ReaderEmotionClient.Status.Processing -> {
                             if (completed > current.completedBlocks) stop(ReaderSaveProblem.INVALID_ARTIFACT)
                             completed = current.completedBlocks
                             progress(ReaderChapterRender.Phase.RENDERING, completed, size)
                         }
                     }
-                    Thread.sleep(700)
+                    sleepMs(700)
                 }
                 @Suppress("UNREACHABLE_CODE") error("Unreachable")
             }
-            // R381 / R440: Recheck Data Saver before each uncompressed PCM WAV download attempt
-            // and apply ordinary Save Audio retry/JOB_LOST recovery semantics.
-            checkDataSaverForPcm()
-            stage = ReaderSaveStage.WAV
-            progress(ReaderChapterRender.Phase.DOWNLOADING, 0, ReaderChapterArtifact.entries.size)
             val (temporary, lease) = cache.stageWithLease()
             scratch = temporary
             scratchLease = lease
-            val generation = run {
-                val maxBusyRetries = 6
-                val maxNetworkRetries = 2
-                var busyAttempts = 0
-                var netAttempts = 0
-                while (true) {
-                    checkActive()
-                    checkDataSaverForPcm()
-                    try {
-                        return@run client.download(ready, temporary, cancel, mayContinue)
-                    } catch (error: ReaderApiException) {
-                        if (error.httpStatus == 404) {
-                            throw ReaderSaveException(stage, ReaderSaveProblem.JOB_LOST, api = error)
-                        }
-                        if (error.problem == ReaderApiProblem.BUSY && ++busyAttempts <= maxBusyRetries) {
-                            val waitMs = ((error.retryAfterSeconds ?: 1).coerceIn(1, 5)) * 1000L
-                            cancel.check()
-                            Thread.sleep(waitMs)
-                            checkActive()
-                            continue
-                        }
-                        if (error.problem == ReaderApiProblem.NETWORK && ++netAttempts <= maxNetworkRetries) {
-                            cancel.check()
-                            Thread.sleep(1000L)
-                            checkActive()
-                            continue
-                        }
-                        throw error
-                    }
+            var downloaded = 0
+            val generation = client.download(ready, temporary, cancel, transfer = { artifact, download ->
+                stage = artifact.saveStage
+                progress(ReaderChapterRender.Phase.DOWNLOADING, downloaded, readerRequiredArtifactOrder.size)
+                retryReaderSaveArtifact(artifact, ::checkActive, sleepMs) {
+                    if (artifact == ReaderChapterArtifact.WAV) verifyPcmSavePolicy(transportPolicy(), networkCost())
+                    download()
                 }
-                @Suppress("UNREACHABLE_CODE") error("Unreachable")
-            }
+                downloaded++
+            }, beforeValidate = { stage = ReaderSaveStage.VALIDATE }, mayContinue = mayContinue)
             stage = ReaderSaveStage.PUBLISH
             val wav = File(File(generation, cache.chapterIndex.toString()), ReaderChapterArtifact.WAV.nameOnServer)
             val published = cache.publish(wav, ready.receipt.sha256, onCommit = onCommit, checkActive = ::checkActive)
-            progress(ReaderChapterRender.Phase.DOWNLOADING, ReaderChapterArtifact.entries.size, ReaderChapterArtifact.entries.size)
+            progress(ReaderChapterRender.Phase.DOWNLOADING, downloaded, readerRequiredArtifactOrder.size)
             return published
         } catch (cancelled: InterruptedIOException) {
             throw cancelled
@@ -305,19 +275,26 @@ internal class ReaderEmotionSave(
             throw when {
                 failure is ReaderSaveException -> failure
                 !mayContinue() -> ReaderSaveException(stage, ReaderSaveProblem.CONSENT)
-                failure is ReaderApiException -> ReaderSaveException(stage, ReaderSaveProblem.API, api = failure)
+                failure is ReaderApiException -> ReaderSaveException(stage,
+                    if (stage == ReaderSaveStage.VALIDATE) ReaderSaveProblem.INVALID_ARTIFACT else ReaderSaveProblem.API,
+                    api = failure)
                 failure is IOException -> ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
                 else -> ReaderSaveException(stage, ReaderSaveProblem.INVALID_CHAPTER)
             }
         } finally {
-            try {
-                scratch?.deleteRecursively()
-            } finally {
-                scratchLease?.close()
+            runCatching { scratch?.deleteRecursively() }
+            runCatching { scratchLease?.close() }
+            submitted?.let { job ->
+                releaseReaderSaveJob(
+                    knownTerminal = terminalJob,
+                    delete = { client.release(job, ReaderRequestCancellation()) },
+                    isTerminal = {
+                        client.progress(job, ReaderRequestCancellation()) { true } !is ReaderEmotionClient.Status.Processing
+                    },
+                    launchDeferred = releaseLauncher,
+                    sleepMs = sleepMs,
+                )
             }
-            val interrupted = Thread.interrupted()
-            try { submitted?.let { releasePreparedJob(client, it) } }
-            finally { if (interrupted) Thread.currentThread().interrupt() }
         }
     }
 
@@ -328,23 +305,9 @@ internal class ReaderEmotionSave(
         } catch (error: ReaderApiException) {
             if (error.problem !in setOf(ReaderApiProblem.BUSY, ReaderApiProblem.NETWORK)) throw error
             cancel.check()
-            Thread.sleep(1000)
+            sleepMs(1000)
             checkActive()
             action()
-        }
-    }
-
-    /** R440: Bounded cancel -> terminal poll -> final release retry loop so prepared jobs don't leak server slots. */
-    private fun releasePreparedJob(client: ReaderEmotionClient, job: ReaderEmotionJob) {
-        for (attempt in 0 until 3) {
-            val released = runCatching {
-                client.release(job, ReaderRequestCancellation())
-                true
-            }.getOrDefault(false)
-            if (released) return
-            if (attempt < 2) {
-                runCatching { Thread.sleep(500L * (attempt + 1)) }
-            }
         }
     }
 }

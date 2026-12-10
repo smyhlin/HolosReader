@@ -25,7 +25,6 @@ import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.TtsPlaybackController
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.ReaderActivity
-import java.io.InterruptedIOException
 
 /**
  * Foreground dataSync service that owns remote chapter Save Audio end-to-end
@@ -250,26 +249,18 @@ class RemoteSaveService : Service() {
         if (pendingRun === run) {
             pendingRun = null
         }
-        val error = result.exceptionOrNull()
-        val saveFailure = error as? ReaderSaveException
-        val outcome = when {
-            handle.committed.get() && result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
-            handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
-            handle.cancelled.get() || (error is InterruptedIOException && error !is java.net.SocketTimeoutException) -> RemoteSaveTerminal.CANCELLED
-            result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
-            else -> RemoteSaveTerminal.FAILED
+        val finished = coordinator.finishWorker(handle, result) { outcome, failure ->
+            when (outcome) {
+                RemoteSaveTerminal.SUCCEEDED ->
+                    text("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
+                RemoteSaveTerminal.CANCELLED ->
+                    text("Збереження скасовано", "Save cancelled")
+                RemoteSaveTerminal.TIMED_OUT ->
+                    text("Час фонового збереження вичерпано. Спробуйте ще раз.", "Background save timed out. Try again.")
+                RemoteSaveTerminal.FAILED ->
+                    errorMessage(this, failure, run.request.emotion != null)
+            }
         }
-        val message = when (outcome) {
-            RemoteSaveTerminal.SUCCEEDED ->
-                text("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
-            RemoteSaveTerminal.CANCELLED ->
-                text("Збереження скасовано", "Save cancelled")
-            RemoteSaveTerminal.TIMED_OUT ->
-                text("Час фонового збереження вичерпано. Спробуйте ще раз.", "Background save timed out. Try again.")
-            RemoteSaveTerminal.FAILED ->
-                errorMessage(this, saveFailure, run.request.emotion != null)
-        }
-        val finished = coordinator.finish(handle.operationId, outcome, message, saveFailure)
         if (ownedRun == null && pendingRun == null) {
             foregroundReady = false
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -295,8 +286,8 @@ class RemoteSaveService : Service() {
             "Час фонового збереження вичерпано. Спробуйте ще раз.",
             "Background save timed out. Try again.",
         )
-        val finished = coordinator.timeoutActive(run?.handle?.operationId, timeoutMessage)
-        thread?.interrupt()
+        val finished = run?.let { coordinator.timeoutActive(it.handle.operationId, timeoutMessage) }
+        if (finished != null) thread?.interrupt()
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (finished != null && !finished.presentedByUi) {
             postNotification(RESULT_NOTIFICATION_ID, finished.status)
@@ -312,17 +303,15 @@ class RemoteSaveService : Service() {
         workerThread = null
         if (run != null) {
             if (pendingRun === run) pendingRun = null
-            if (!run.handle.terminated.get() && !run.handle.committed.get()) {
-                if (run.handle.requestCancel(byUser = false)) {
-                    coordinator.finish(
-                        run.handle.operationId,
-                        RemoteSaveTerminal.CANCELLED,
-                        text("Збереження скасовано", "Save cancelled"),
-                    )
-                }
+            if (run.handle.requestCancel(byUser = false)) {
+                coordinator.finish(
+                    run.handle.operationId,
+                    RemoteSaveTerminal.CANCELLED,
+                    text("Збереження скасовано", "Save cancelled"),
+                )
             }
+            if (!run.handle.committed.get()) thread?.interrupt()
         }
-        thread?.interrupt()
         if (service === this) service = null
         super.onDestroy()
     }
