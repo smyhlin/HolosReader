@@ -102,7 +102,7 @@ class SaveNarrationBoundaryTest {
                         val controlSha = readerNarrationControlsPlanSha(0, listOf(7 to controls))
                         val voiceReceipt = if (adaptive == null) "" else {
                             val voices = segments.map { ReaderAdaptiveSegment(it.text, requireNotNull(it.voice), requireNotNull(it.recipe)) }
-                            ""","adaptiveVoiceVersion":1,"voicePlanSha256":"${readerVoicePlanSha(0, listOf(7 to voices))}"""
+                            ""","adaptiveVoiceVersion":1,"voicePlanSha256":"${readerVoicePlanSha(0, listOf(7 to voices))}""""
                         }
                         identity = """"id":"$id","recipe":"$jobRecipe","requestSha256":"$requestHash","textMode":"$READER_PREPARED_TEXT_MODE",
                             "narrationControlsVersion":1,"narrationControlsSource":"$READER_NARRATION_CONTROLS_SOURCE",
