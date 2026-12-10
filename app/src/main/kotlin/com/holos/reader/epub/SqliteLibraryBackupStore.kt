@@ -597,7 +597,7 @@ class SqliteLibraryBackupStore internal constructor(
 
         private fun syncPublicationDirectory(booksDir: File) {
             try {
-                val fd = Os.open(booksDir.absolutePath, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+                val fd = Os.open(booksDir.absolutePath, OsConstants.O_RDONLY, 0)
                 try {
                     Os.fsync(fd)
                 } finally {
