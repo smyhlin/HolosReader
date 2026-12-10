@@ -272,6 +272,7 @@ internal class ReaderServerDialog(
                     )
                 }
                 overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
+            } else if (editing != null) {
                 address.isEnabled = !testing
                 token.isEnabled = !testing && !removeSavedToken.isChecked
                 plainLanMode.isEnabled = !testing
