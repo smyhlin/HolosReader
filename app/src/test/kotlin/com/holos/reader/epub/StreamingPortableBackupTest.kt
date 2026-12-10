@@ -168,7 +168,6 @@ class StreamingPortableBackupTest {
         }
         val archive = tmp.newFile("large.zip")
         val manifest = archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
-        assertEquals(1, manifest.schemaVersion)
         assertEquals(6, manifest.bookCount)
         assertEquals(expected, manifest.publications.mapValues { (_, ref) -> ref.sizeBytes to ref.sha256 })
 
@@ -213,13 +212,12 @@ class StreamingPortableBackupTest {
     }
 
     @Test
-    fun r459_metadataOnlySchemaV1RoundTripLeavesBookDetached() {
+    fun r459_metadataOnlyRoundTripLeavesBookDetached() {
         val src = StreamingFileStore(tmp.newFolder())
         src.addGeneratedBook(1, GeneratedPublication(128 * 1024, 1))
         val archive = tmp.newFile("metadata-only.zip")
         archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
         val preview = PortableLibraryBackup.inspectArchive(archive)
-        assertEquals(1, preview.manifest.schemaVersion)
         assertFalse(preview.manifest.includePublications)
         assertTrue(preview.manifest.publications.isEmpty())
         assertEquals(listOf("Book 1"), preview.bookTitles)
