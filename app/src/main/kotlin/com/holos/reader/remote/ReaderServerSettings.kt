@@ -167,6 +167,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (previous?.origin?.address != endpoint.origin.address || previous?.token != endpoint.token) {
+                    putLong("credential_generation", prefs.getLong("credential_generation", 0L) + 1L)
                     remove("narration_origin")
                     remove("single_remote_voice")
                     remove("adaptive_remote_requested")
@@ -182,6 +183,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             }
             .apply()
     }
+
+    /** Non-secret monotonic generation incremented whenever server origin or bearer token changes (#454). */
+    fun credentialGeneration(): Long = prefs.getLong("credential_generation", 0L)
 
     fun enableSync(expected: Endpoint): Boolean {
         val current = configured() ?: return false

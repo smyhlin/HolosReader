@@ -2115,7 +2115,8 @@ internal class OpdsLibraryDialog(
 internal fun isOpdsStaleEditionAcquisitionError(clientOrigin: java.net.URI, error: Throwable): Boolean {
     val httpErr = error as? com.holos.reader.opds.OpdsHttpException ?: return false
     if (httpErr.status != 410) return false
-    val respUrl = httpErr.responseUrl ?: return true
+    if (httpErr.errorCode != "opds_edition_changed") return false
+    val respUrl = httpErr.responseUrl ?: return false
     return com.holos.reader.opds.isSameOrigin(clientOrigin, respUrl)
 }
 

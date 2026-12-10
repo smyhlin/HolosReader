@@ -18,7 +18,14 @@ internal class OpdsHttpException(
     val authDocument: OpdsAuthDocument? = null,
     val retryAfterMillis: Long? = null,
     val responseUrl: URI? = null,
+    val errorCode: String? = null,
 ) : IOException("Catalog HTTP status $status")
+
+internal fun extractOpdsErrorCode(bodyText: String?): String? {
+    if (bodyText.isNullOrBlank()) return null
+    val parsed = runCatching { com.holos.reader.util.BoundedJson.parseObject(bodyText) }.getOrNull() ?: return null
+    return ((parsed["error"] as? String) ?: (parsed["code"] as? String))?.trim()?.takeIf { it.isNotEmpty() }
+}
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
 internal class OpdsChecksumMismatchException(
     val expectedSha256: String,
@@ -175,7 +182,10 @@ internal class OpdsClient(
             } catch (error: InterruptedIOException) {
                 throw error
             } catch (error: OpdsHttpException) {
-                if (error.status == 401 || error.status == 403 || index == urls.lastIndex) throw error
+                if (error.status == 401 || error.status == 403 ||
+                    (error.status == 410 && error.errorCode == "opds_edition_changed") ||
+                    index == urls.lastIndex
+                ) throw error
                 lastError = error
             } catch (error: IOException) {
                 if (index == urls.lastIndex) throw error
@@ -252,18 +262,21 @@ internal class OpdsClient(
                     )
                     if (status == 304 && conditional) return consume(java.io.ByteArrayInputStream(byteArrayOf()), url, response)
                     if (status != 200) {
-                        val authDoc = if (status == 401 && response.contentType == OpdsAuthDocument.MIME) {
+                        val errorBody = if ((status == 401 && response.contentType == OpdsAuthDocument.MIME) || status == 410) {
                             runCatching {
                                 connection.errorStream?.use { err ->
-                                    val text = BoundedInput(err, 64L * 1024, deadline, request).readBytes().toString(Charsets.UTF_8)
-                                    OpdsAuthDocument.parse(text)
+                                    BoundedInput(err, 64L * 1024, deadline, request).readBytes().toString(Charsets.UTF_8)
                                 }
                             }.getOrNull()
                         } else null
+                        val authDoc = if (status == 401 && response.contentType == OpdsAuthDocument.MIME && errorBody != null) {
+                            runCatching { OpdsAuthDocument.parse(errorBody) }.getOrNull()
+                        } else null
+                        val errorCode = if (status == 410) extractOpdsErrorCode(errorBody) else null
                         val retryAfter = if (status == 429 || status == 503) {
                             parseRetryAfterMillis(connection.getHeaderField("Retry-After"))
                         } else null
-                        throw OpdsHttpException(status, authDoc, retryAfter, url)
+                        throw OpdsHttpException(status, authDoc, retryAfter, url, errorCode)
                     }
                     val expectedLength = connection.contentLengthLong
                     if (expectedLength > maxBytes) throw OpdsLimitException()

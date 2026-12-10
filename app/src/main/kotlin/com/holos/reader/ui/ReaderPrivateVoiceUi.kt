@@ -104,19 +104,26 @@ internal class PendingPrivateVoiceUpload(val key: String) {
  */
 internal data class PendingPrivateVoicePickerState(
     val originAddress: String,
+    val credentialGeneration: Long,
     val enrollmentCapability: ReaderVoiceEnrollment,
 ) {
-    fun encode(): String = "$originAddress\n${enrollmentCapability.encode()}"
+    fun encode(): String = "$originAddress\n$credentialGeneration\n${enrollmentCapability.encode()}"
+
+    fun matches(originAddress: String, credentialGeneration: Long, capability: ReaderVoiceEnrollment?): Boolean =
+        this.originAddress == originAddress &&
+            this.credentialGeneration == credentialGeneration &&
+            this.enrollmentCapability == capability
 
     companion object {
         fun decode(raw: String?): PendingPrivateVoicePickerState? {
             if (raw.isNullOrBlank()) return null
-            val idx = raw.indexOf('\n')
-            if (idx <= 0 || idx >= raw.lastIndex) return null
-            val origin = raw.substring(0, idx).trim()
-            val cap = ReaderVoiceEnrollment.decode(raw.substring(idx + 1).trim()) ?: return null
-            if (origin.isEmpty()) return null
-            return PendingPrivateVoicePickerState(origin, cap)
+            val parts = raw.split('\n', limit = 3)
+            if (parts.size != 3) return null
+            val origin = parts[0].trim()
+            val generation = parts[1].trim().toLongOrNull() ?: return null
+            val cap = ReaderVoiceEnrollment.decode(parts[2].trim()) ?: return null
+            if (origin.isEmpty() || generation < 0L) return null
+            return PendingPrivateVoicePickerState(origin, generation, cap)
         }
     }
 }
@@ -128,7 +135,11 @@ internal class ReaderPrivateVoiceUi(
     private val refresh: () -> Unit,
 ) {
     private val settings = ReaderServerSettings(activity)
-    private data class Selection(val endpoint: ReaderServerSettings.Endpoint, val capability: ReaderVoiceEnrollment)
+    private data class Selection(
+        val endpoint: ReaderServerSettings.Endpoint,
+        val credentialGeneration: Long,
+        val capability: ReaderVoiceEnrollment,
+    )
     private var pending: Selection? = null
     private var restoredPending: PendingPrivateVoicePickerState? = null
     private var activeUpload: PendingPrivateVoiceUpload? = null
@@ -137,7 +148,9 @@ internal class ReaderPrivateVoiceUi(
     private fun tr(uk: String, en: String): String = AppStrings.t(activity, uk, en)
 
     fun savePendingPickerState(): String? {
-        pending?.let { return PendingPrivateVoicePickerState(it.endpoint.origin.address, it.capability).encode() }
+        pending?.let {
+            return PendingPrivateVoicePickerState(it.endpoint.origin.address, it.credentialGeneration, it.capability).encode()
+        }
         return restoredPending?.encode()
     }
 
@@ -147,7 +160,7 @@ internal class ReaderPrivateVoiceUi(
 
     fun pick(endpoint: ReaderServerSettings.Endpoint, capability: ReaderVoiceEnrollment) {
         if (cancelActive != null || !settings.isAllowed(endpoint)) return
-        pending = Selection(endpoint, capability)
+        pending = Selection(endpoint, settings.credentialGeneration(), capability)
         restoredPending = null
         try {
             chooseFile()
@@ -163,16 +176,28 @@ internal class ReaderPrivateVoiceUi(
         pending = null
         restoredPending = null
         if (uri == null) return
-        val selection = direct ?: restored?.let { state ->
+        val selection = direct?.let { sel ->
+            if (settings.credentialGeneration() == sel.credentialGeneration && settings.isAllowed(sel.endpoint)) {
+                sel
+            } else {
+                notify(
+                    tr(
+                        "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
+                        "Server settings changed. Open Voices and select the WAV file again.",
+                    ),
+                )
+                return
+            }
+        } ?: restored?.let { state ->
             val current = settings.forNarration()
             val overview = settings.overview()
+            val currentGen = settings.credentialGeneration()
             if (
                 current != null &&
-                current.origin.address == state.originAddress &&
                 settings.isAllowed(current) &&
-                overview?.voiceEnrollment == state.enrollmentCapability
+                state.matches(current.origin.address, currentGen, overview?.voiceEnrollment)
             ) {
-                Selection(current, state.enrollmentCapability)
+                Selection(current, currentGen, state.enrollmentCapability)
             } else {
                 notify(
                     tr(
