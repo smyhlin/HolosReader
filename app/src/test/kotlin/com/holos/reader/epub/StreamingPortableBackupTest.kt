@@ -119,9 +119,16 @@ class StreamingPortableBackupTest {
 
                     override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = emptyList()
                     override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) = Unit
-                    override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
-                    override fun insertAnnotation(ann: BookAnnotation): Long = 1L
-                    override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) = Unit
+                    override fun listUnlinkedAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
+                    override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? = null
+                    override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean = false
+                    override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) {
+                        error("Streaming publication fixtures have no annotations")
+                    }
+
+                    override fun updateAnnotation(ann: BookAnnotation) {
+                        error("Streaming publication fixtures have no annotations")
+                    }
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) = Unit
                 })
             } catch (e: Throwable) {

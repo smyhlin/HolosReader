@@ -809,7 +809,8 @@ class ReadingSyncP2BatchTest {
             override fun pushEvents(bodyJson: String) = SyncPushResponse(serverEvents.size.toLong(), emptyList())
             override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
                 requestedSince.add(sinceSeq)
-                return SyncPullResponse(sinceSeq, serverEvents.size.toLong(), false, serverEvents.filter { it.serverSeq > sinceSeq })
+                val next = serverEvents.filter { it.serverSeq > sinceSeq }
+                return SyncPullResponse(sinceSeq, serverEvents.size.toLong(), next.size > limit, next.take(limit))
             }
         }
 
@@ -964,7 +965,7 @@ class ReadingSyncP2BatchTest {
         val conflict = store.listUnresolvedConflicts().single()
         assertTrue(conflict.localJson.contains("\"blockIndex\":4"))
         assertTrue(conflict.remoteJson.contains("\"blockIndex\":9"))
-        restarted.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
+        assertTrue(restarted.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
         assertEquals(1, (restarted.syncNow() as SyncRunResult.Synced).applied)
         assertEquals(listOf(pending), store.outbox)
         assertTrue(store.listOutbox(1, scope).isEmpty())
