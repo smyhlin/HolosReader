@@ -8,6 +8,8 @@ import com.holos.reader.tts.TimingCapability
 import com.holos.reader.tts.TimingGranularity
 import com.holos.reader.tts.TimingSource
 import com.holos.reader.tts.UkrainianTextSpanMapper
+import com.holos.reader.tts.VoiceRole
+import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -467,71 +469,183 @@ class LiveNarrationTimingTest {
     }
 
     @Test
-    fun mixedVoicesAccountForRoleSwitchPauseAcrossSegments() {
-        val original = "Автор пише. [СИСТЕМА] Нагорода 3."
-        val narrator = timedVoice(voice = "holos-uk", recipe = "holos-fp32-speaker84-r4", supportsOpus = false)
-        val dialogue = timedVoice(voice = "holos-uk-speaker43", recipe = "holos-fp32-speaker43-r4", supportsOpus = false)
-        val caps = capsFor(narrator, adaptiveLive = listOf(narrator, dialogue))
-        val plan = ReaderAdaptivePlan(
-            voiceIds = listOf(narrator.voice, dialogue.voice, dialogue.voice),
-            liveRecipes = listOf(narrator.recipe, dialogue.recipe, dialogue.recipe),
-            offlineRecipes = listOf(narrator.recipe, dialogue.recipe, dialogue.recipe),
-            offlineRecipe = "holos-adaptive-r4",
-            liveRate = 24000,
-            offlineRate = 24000,
+    fun mixedVoicesAccountForRoleSwitchShortfallInPcmAndTimingAtBothRates() {
+        val original = "Він сказав. Привіт!"
+        val segments = listOf(
+            PreparedStressOutputSegment(0, VoiceRole.NARRATOR, "Він сказав."),
+            PreparedStressOutputSegment(1, VoiceRole.DIALOGUE, "Привіт!"),
         )
-        val segs = plan.segments(original, 2000, offline = false) { it }
-        assertTrue("expected mixed voice segments with distinct voices", segs.map { it.voice }.distinct().size >= 2)
+        for (rate in listOf(24000, 48000)) {
+            val narrator = timedVoice(voice = "holos-uk", recipe = "speaker84-r4", rate = rate, supportsOpus = false)
+            val dialogue = timedVoice(voice = "holos-uk-speaker43", recipe = "speaker43-r4", rate = rate, supportsOpus = false)
+            val capabilities = capsFor(narrator, adaptiveLive = listOf(narrator, dialogue))
+            for (sameVoice in listOf(false, true)) {
+                val selectedDialogue = if (sameVoice) narrator else dialogue
+                val plan = requireNotNull(capabilities.adaptive?.choices()?.plan(listOf(narrator.voice, narrator.voice, selectedDialogue.voice)))
+                // Without an explicit break, identical segments can be coalesced.
+                for (breakMs in if (sameVoice) listOf(100, 300) else listOf(0, 100, 300)) {
+                    val control = ReaderNarrationControl(breakMs = breakMs)
+                    val speech = rate / 10
+                    val explicitSilence = rate * breakMs / 1000
+                    var calls = 0
+                    val api = ReaderApiV1(origin, "tok") {
+                        val index = calls++
+                        val segment = segments[index]
+                        val voice = if (index == 0) narrator else selectedDialogue
+                        val pcm = pcmBytes(speech, if (index == 0) 1000 else 2000) + ByteArray(explicitSilence * 2)
+                        val body = frameBytes(TimingCapability.LIVE_FRAME_AUDIO, pcm) + frameBytes(
+                            TimingCapability.LIVE_FRAME_TIMING_SPAN,
+                            """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":$rate,"utf16Start":0,"utf16End":${segment.text.length},"startFrame":0,"endFrame":$speech}""".toByteArray(),
+                        ) + frameBytes(
+                            TimingCapability.LIVE_FRAME_TIMING_END,
+                            """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":$rate,"speechFrames":$speech,"breakFrames":$explicitSilence,"totalFrames":${speech + explicitSilence},"spanCount":1}""".toByteArray(),
+                        )
+                        mockTimedReply(body, voice, isOpus = false, controlRecipe = control.expectedLiveRecipe())
+                    }
 
-        val rolePauseFrames = (24000 * 135) / 1000 // 3240 frames
-        var callIdx = 0
-        val api = ReaderApiV1(origin, "tok") {
-            val seg = segs[callIdx++]
-            val v = if (seg.voice == narrator.voice) narrator else dialogue
-            val segFrames = 7200
-            val body = ByteArrayOutputStream().apply {
-                write(frameBytes(TimingCapability.LIVE_FRAME_AUDIO, pcmBytes(segFrames)))
-                write(
-                    frameBytes(
-                        TimingCapability.LIVE_FRAME_TIMING_SPAN,
-                        """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"utf16Start":0,"utf16End":${seg.text.length},"startFrame":0,"endFrame":$segFrames}""".toByteArray(),
-                    )
-                )
-                write(
-                    frameBytes(
-                        TimingCapability.LIVE_FRAME_TIMING_END,
-                        """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"speechFrames":$segFrames,"breakFrames":0,"totalFrames":$segFrames,"spanCount":1}""".toByteArray(),
-                    )
-                )
-            }.toByteArray()
-            mockTimedReply(body, v, isOpus = false)
+                    var lastTrack: BlockTimingTrack? = null
+                    val samples = ArrayList<Float>()
+                    assertTrue(api.streamBlock(
+                        capabilities, original, 1f, ReaderRequestCancellation(),
+                        stressify = { it }, awaitPlayback = { true }, maySendText = { true },
+                        adaptivePlan = plan, contextualSegments = segments, narrationControl = control,
+                        liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+                        onRoleSwitchPauseFrames = { frames -> repeat(frames) { samples.add(0f) } },
+                        onLiveBlockTiming = { lastTrack = it },
+                        onPcm = { chunk -> for (sample in chunk) samples.add(sample) },
+                    ))
+
+                    val expectedGapMs = if (sameVoice) breakMs else maxOf(135, breakMs)
+                    val nextSpeech = speech + rate * expectedGapMs / 1000
+                    assertEquals(2, calls)
+                    assertEquals(nextSpeech, samples.indexOf(2000 / 32768f))
+                    assertTrue(samples.subList(speech, nextSpeech).all { it == 0f })
+                    assertEquals(nextSpeech + speech + explicitSilence, samples.size)
+                    val timings = requireNotNull(lastTrack)
+                    assertEquals(TimingGranularity.SENTENCE, timings.granularity)
+                    assertEquals(listOf(0L, nextSpeech.toLong()), timings.spans.map { it.startFrame })
+                    assertEquals(listOf(speech.toLong(), (nextSpeech + speech).toLong()), timings.spans.map { it.endFrame })
+                }
+            }
         }
-
-        var lastTrack: BlockTimingTrack? = null
-        var emittedFrames = 0L
-        api.streamBlock(
-            capabilities = caps,
-            text = original,
-            speed = 1.0f,
-            cancel = ReaderRequestCancellation { false },
-            stressify = { it },
-            awaitPlayback = { true },
-            maySendText = { true },
-            adaptivePlan = plan,
-            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
-            onRoleSwitchPause = { emittedFrames += rolePauseFrames },
-            onLiveBlockTiming = { lastTrack = it },
-            onPcm = { emittedFrames += it.size },
-        )
-
-        val tr = requireNotNull(lastTrack)
-        assertEquals(TimingGranularity.SENTENCE, tr.granularity)
-        assertEquals(segs.size, tr.spans.size)
-        assertEquals(0L, tr.spans[0].startFrame)
-        assertEquals(7200L, tr.spans[0].endFrame)
-        assertEquals(7200L + rolePauseFrames, tr.spans[1].startFrame)
-        assertEquals(7200L + rolePauseFrames + 7200L, tr.spans[1].endFrame)
     }
+
+    @Test
+    fun preAudioSynthesisBusyRetriesIdenticalPcmAndOpusSegmentsWithoutReplayingPreviousAudio() {
+        val segments = listOf(
+            PreparedStressOutputSegment(0, VoiceRole.NARRATOR, "Перший."),
+            PreparedStressOutputSegment(1, VoiceRole.NARRATOR, "Другий."),
+        )
+        val voice = timedVoice()
+        // Each prepared segment fits, but merging them would exceed the server's limit.
+        val caps = ReaderCapabilities(12, voice, null)
+        for (useOpus in listOf(false, true)) {
+            for (busySegment in 0..1) {
+                val connections = mutableListOf<MockHttpsReply>()
+                val framesAtRequest = mutableListOf<Int>()
+                val sleeps = mutableListOf<Long>()
+                var emittedFrames = 0
+                val payload = if (useOpus) buildSyntheticOggOpus(0, 24000, 480) else pcmBytes(480)
+                val api = ReaderApiV1(
+                    origin, "tok", createOpusPacketDecoder = ::syntheticOpusPacketDecoder, sleepMillis = { sleeps += it },
+                ) {
+                    framesAtRequest += emittedFrames
+                    val reply = if (connections.size == busySegment) synthesisBusyReply()
+                    else mockTimedReply(payload, voice, isOpus = useOpus, timed = false)
+                    connections += reply
+                    reply
+                }
+                assertTrue(api.streamBlock(
+                    caps, "Перший. Другий.", 1f, ReaderRequestCancellation(),
+                    stressify = { it }, awaitPlayback = { true }, maySendText = { true }, contextualSegments = segments,
+                    liveTransportPolicy = if (useOpus) LiveTransportPolicy.DATA_SAVER else LiveTransportPolicy.HIGH_QUALITY,
+                    networkCost = { NetworkCost.METERED }, deviceHasOpusDecoder = { true },
+                    onPcm = { emittedFrames += it.size },
+                ))
+
+                val expectedFrames = if (busySegment == 0) listOf(0, 0, 480) else listOf(0, 480, 480)
+                assertEquals(expectedFrames, framesAtRequest)
+                assertEquals(960, emittedFrames)
+                assertEquals(1000L, sleeps.sum())
+                assertEquals(connections[busySegment].sentBody(), connections[busySegment + 1].sentBody())
+                val requests = connections.map { BoundedJson(it.sentBody()).read() }
+                val expectedTexts = if (busySegment == 0) listOf("Перший.", "Перший.", "Другий.")
+                    else listOf("Перший.", "Другий.", "Другий.")
+                assertEquals(expectedTexts, requests.map { it["text"] })
+                assertEquals(List(3) { if (useOpus) "ogg_opus" else null }, requests.map { it["audioFormat"] })
+            }
+        }
+    }
+
+    @Test
+    fun preAudioBusyOnlyRetriesSynthesizerContentionAndStopsAtItsBudget() {
+        val voice = timedVoice()
+        for (useOpus in listOf(false, true)) {
+            for (errorCode in listOf(null, "contextual_busy", "synthesis_busy")) {
+                val posted = mutableListOf<MockHttpsReply>()
+                var slept = 0L
+                val api = ReaderApiV1(origin, "tok", sleepMillis = { slept += it }) {
+                    synthesisBusyReply(errorCode).also(posted::add)
+                }
+                val failure = assertThrows(ReaderApiException::class.java) {
+                    api.streamBlock(
+                        ReaderCapabilities(2000, voice, null), "Привіт.", 1f, ReaderRequestCancellation(),
+                        stressify = { it }, awaitPlayback = { true }, maySendText = { true },
+                        liveTransportPolicy = if (useOpus) LiveTransportPolicy.DATA_SAVER else LiveTransportPolicy.HIGH_QUALITY,
+                        networkCost = { NetworkCost.METERED }, deviceHasOpusDecoder = { true },
+                        onPcm = { error("Busy attempts must not emit samples") },
+                    )
+                }
+                val retries = if (errorCode == "synthesis_busy") ReaderApiV1.MAX_PRE_START_BUSY_RETRIES else 0
+                assertEquals(ReaderApiProblem.BUSY, failure.problem)
+                assertEquals(errorCode, failure.errorCode)
+                assertEquals(retries + 1, posted.count { it.sentBody().isNotEmpty() })
+                assertEquals(1000L * retries, slept)
+            }
+        }
+    }
+
+    @Test
+    fun preAudioBusyRetryRechecksConsentCancellationAndCurrentPcmPolicyBeforePosting() {
+        val caps = ReaderCapabilities(2000, timedVoice(supportsOpus = false), null)
+        for (change in listOf("revoke-consent", "cancel", "metered", "data-saver")) {
+            var hasConsent = true
+            var cancelled = false
+            var cost = if (change == "data-saver") NetworkCost.METERED else NetworkCost.UNMETERED_WIFI
+            var policy = if (change == "metered") LiveTransportPolicy.DATA_SAVER else LiveTransportPolicy.HIGH_QUALITY
+            val connections = mutableListOf<MockHttpsReply>()
+            val cancellation = ReaderRequestCancellation { cancelled }
+            val api = ReaderApiV1(origin, "tok", sleepMillis = {
+                when (change) {
+                    "revoke-consent" -> hasConsent = false
+                    "cancel" -> cancelled = true
+                    "metered" -> cost = NetworkCost.METERED
+                    "data-saver" -> policy = LiveTransportPolicy.DATA_SAVER
+                }
+            }) {
+                synthesisBusyReply().also(connections::add)
+            }
+            val failure = assertThrows(IOException::class.java) {
+                api.streamBlock(
+                    caps, "Привіт.", 1f, cancellation, stressify = { it }, awaitPlayback = { true },
+                    maySendText = { hasConsent }, liveTransportPolicy = policy, liveTransportPolicyProvider = { policy },
+                    networkCost = { cost }, deviceHasOpusDecoder = { true },
+                    onPcm = { error("A blocked retry must not emit samples") },
+                )
+            }
+            when (change) {
+                "revoke-consent" -> assertEquals(ReaderApiProblem.BUSY, (failure as ReaderApiException).problem)
+                "cancel" -> assertTrue(failure is InterruptedIOException)
+                else -> assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, (failure as ReaderApiException).problem)
+            }
+            assertEquals(change, 1, connections.count { it.sentBody().isNotEmpty() })
+        }
+    }
+
+    private fun synthesisBusyReply(errorCode: String? = "synthesis_busy") = MockHttpsReply(
+        503, (errorCode?.let { """{"error":"$it"}""" } ?: "{}").toByteArray(),
+        mapOf("Content-Type" to "application/json", "Retry-After" to "1"),
+    )
 
     @Test
     fun invalidOutOfOrderOrMismatchedTimingDowngradesToBlockOnlyWithoutDroppingAudio() {
@@ -714,7 +828,7 @@ class LiveNarrationTimingTest {
         override fun getResponseCode(): Int = code
         override fun getOutputStream() = sent
         override fun getInputStream() = ByteArrayInputStream(body)
-        override fun getErrorStream() = ByteArrayInputStream(ByteArray(0))
+        override fun getErrorStream() = ByteArrayInputStream(body)
         override fun getContentLengthLong(): Long = -1L
         override fun getHeaderField(name: String?): String? =
             headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value

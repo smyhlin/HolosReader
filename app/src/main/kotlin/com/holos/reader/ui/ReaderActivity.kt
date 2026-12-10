@@ -3197,14 +3197,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    override fun onError(message: String) {
+    override fun onError(message: String) = showNarrationPlaybackError(message, openSettings = false)
+    
+    override fun onPreparedBlockNarrationConflict(message: String) = showNarrationPlaybackError(message, openSettings = true)
+
+    private fun showNarrationPlaybackError(message: String, openSettings: Boolean) {
         sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
         runOnUiThread {
             ReaderAudioService.stop(this)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
             miniPlayBtn.contentDescription = tr("Відтворити", "Play")
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            if (openSettings) showNarrationSettingsRecovery(this, prefs.effectiveReaderTheme, message)
+            else Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -4809,17 +4814,33 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var pendingNarrationExport: com.holos.reader.tts.NarrationExporter.ExportRequest? = null
     private var activeNarrationExportCancel: java.util.concurrent.atomic.AtomicBoolean? = null
 
+    private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
+        if (!settings.needsNarrationControlsChoice(endpoint)) return false
+        val message = if (settings.hasPreparedBlockNarrationConflict(endpoint)) tr(
+            "Параметри дикції несумісні з поблочними «Динамічними емоціями». Вимкніть один із цих режимів перед експортом.",
+            "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option before exporting.",
+        ) else tr(
+            "Вибраний профіль не підтримує збережені параметри дикції. Перевірте налаштування перед експортом.",
+            "The selected profile does not support the saved narration controls. Review Audio Settings before exporting.",
+        )
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) showNarrationSettingsRecovery(this, prefs.effectiveReaderTheme, message)
+        }
+        return true
+    }
+
     private fun openNarrationExportDialog() {
         val b = book ?: return
         val currentChIdx = chapterIndex
         val currentChBlocks = currentBlocks.toList()
         bgExecutor.execute {
+            val remoteSettings = ReaderServerSettings(this)
+            val remoteEndpoint = remoteSettings.forNarration()
+            if (exportNarrationBlocked(remoteSettings, remoteEndpoint)) return@execute
             val tocBySpine = db.queryToc(b.id)
                 .groupBy { it.spineIndex }
                 .mapValues { (_, entries) -> entries.first().title }
             val totalChapters = b.chapterCount.coerceAtLeast(1)
-            val remoteSettings = com.holos.reader.remote.ReaderServerSettings(this)
-            val remoteEndpoint = remoteSettings.forNarration()
             val snapshot = TtsPlaybackController.resolveOfflineSnapshot(this, prefs)
             val baseProfile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
             val sourceDisplayLabel = if (remoteEndpoint != null) {
@@ -4839,7 +4860,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remotePronRev = if (remoteEndpoint != null) {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
-            val remotePrivateCache = remoteEndpoint?.let(remoteSettings::privateCacheSelection)
+            val requestedControl = remoteEndpoint?.let(remoteSettings::requestedNarrationControl)
+            val remotePrivateCache = if (requestedControl == null) remoteSettings.privateCacheSelection(remoteEndpoint) else null
             val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
             val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
@@ -4847,9 +4869,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
-            } else null
-            val remoteNarrationControl = if (remoteEndpoint != null && remotePrivateCache == null) {
-                remoteSettings.narrationControlFor(remoteEndpoint)
             } else null
             val offlineDir = TtsPlaybackController.offlineDir(this)
 
@@ -4883,7 +4902,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         primaryVoice = remotePrimaryVoice,
                         pronunciationRevision = remotePronRev,
                         legacyAdaptiveFingerprint = remoteLegacyFp,
-                        narrationControl = remoteNarrationControl,
+                        narrationControl = requestedControl,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
@@ -5059,7 +5078,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             pendingNarrationExport = null
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null && req != null) {
-                executeNarrationExport(req, uri)
+                val settings = ReaderServerSettings(this)
+                if (!exportNarrationBlocked(settings, settings.forNarration())) executeNarrationExport(req, uri)
             } else {
                 Toast.makeText(this, tr("Експорт скасовано", "Export cancelled"), Toast.LENGTH_SHORT).show()
             }

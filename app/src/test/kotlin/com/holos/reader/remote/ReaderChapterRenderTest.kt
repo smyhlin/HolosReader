@@ -81,7 +81,8 @@ class ReaderChapterRenderTest {
                 if (phase == ReaderChapterRender.Phase.DOWNLOADING && done == 1) stopping = true
             }
         }
-        assertEquals(2, cancelled.deletes) // Cancel followed by release of the terminal job.
+        assertEquals("The ready job only needs a release, not a cancellation", 1, cancelled.deletes)
+        assertEquals("Cancellation must stop the WAV request", 0, cancelled.wavRequests)
         assertEquals(original, cache.find())
         assertEquals(3, directory.listFiles().orEmpty().size)
     }

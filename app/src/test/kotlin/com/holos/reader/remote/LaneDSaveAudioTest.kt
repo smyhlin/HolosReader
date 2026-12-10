@@ -272,6 +272,7 @@ class LaneDSaveAudioTest {
     @Test
     fun r380_rechecksDataSaverBeforeDownloadingPendingPcmJob() {
         val metered = AtomicBoolean(false)
+        val wav = SaveWav(blockId = 0)
         var lastReqSha = ""
         val fixture = FakeHttpsFixture { method, path, reqBody ->
             when {
@@ -282,7 +283,11 @@ class LaneDSaveAudioTest {
                     Triple(202, mapOf("Content-Type" to "application/json"),
                         """{"id":"$jid","recipe":"holos-r1","textMode":"reader-prepared-v1","requestSha256":"$lastReqSha"}""".toByteArray())
                 }
-                method == "GET" && path.startsWith("/v1/jobs/") -> {
+                method == "GET" && (path.endsWith("/chapter.wav.idx") || path.endsWith("/chapter.wav.ready")) -> {
+                    val bytes = if (path.endsWith(".idx")) wav.index else wav.ready
+                    Triple(200, mapOf("X-Holos-Content-SHA256" to sha256(bytes)), bytes)
+                }
+                method == "GET" && path.startsWith("/v1/jobs/") && !path.contains("/chapters/") -> {
                     metered.set(true)
                     Triple(
                         200,
@@ -290,7 +295,8 @@ class LaneDSaveAudioTest {
                         """{"state":"ready","completedBlocks":1,"totalBlocks":1,"recipe":"holos-r1","textMode":"reader-prepared-v1","requestSha256":"$lastReqSha","speed":1.0,"chapters":[{"id":0,"ready":true}]}""".toByteArray(),
                     )
                 }
-                else -> Triple(202, mapOf("Content-Type" to "application/json"), "{}".toByteArray())
+                method == "DELETE" -> Triple(202, mapOf("Content-Type" to "application/json"), "{}".toByteArray())
+                else -> throw AssertionError("Unexpected request: $method $path")
             }
         }
         val dir = Files.createTempDirectory("lane-d-r380").toFile()
@@ -308,6 +314,7 @@ class LaneDSaveAudioTest {
                 renderer.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
                 fail("Expected OPUS_DATA_SAVER_BLOCKED before downloading PCM")
             } catch (e: ReaderSaveException) {
+                assertEquals(ReaderSaveStage.WAV, e.stage)
                 assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, e.api?.problem)
                 val wavGets = fixture.requests.count { it.first == "GET" && it.second.endsWith("/chapter.wav") }
                 assertEquals("Must NOT start PCM WAV download when metered Data Saver activates", 0, wavGets)

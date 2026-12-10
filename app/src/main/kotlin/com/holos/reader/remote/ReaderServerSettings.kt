@@ -18,7 +18,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         val sync: ReaderSyncCapability? = null,
         val isSyncActive: Boolean = false,
         val narrationControls: ReaderNarrationControlsCapability? = null,
-        val narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap())
+        val flashNarrationControls: ReaderNarrationControlsCapability? = null,
+        val narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap())
 
     /** The only part of a pending WAV selection that may survive Activity recreation. */
     data class VoiceEnrollmentSelection(
@@ -78,7 +79,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             !endpoint.token.isNullOrBlank() && snapshot["sync_origin"] == endpoint.origin.address &&
                 syncApprovalMatches(snapshot, sync),
             ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
-            decodeNarrationControlsMap(snapshot["verified_narration_controls_by_voice"] as? String))
+            ReaderNarrationControlsCapability.decode(snapshot["verified_flash_narration_controls"] as? String),
+            decodeNarrationControlsMap(snapshot["verified_live_narration_controls_by_profile"] as? String))
     }
 
     fun endpointForTest(
@@ -170,11 +172,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                     offline.sampleRate == EMOTION_LAB_RATE && offline.acceptsPreparedText
             }
         }
-        val defaultControls = effectiveNarrationControlsCapability(
-            capabilities,
-            includeOffline = capabilities.offline != null,
-        )
-        val perVoiceControls = collectVoiceNarrationControls(capabilities)
+        val defaultControls = voice.narrationControls
+        val flashControls = capabilities.flashSr?.liveDescriptor(capabilities)?.narrationControls
+        val perProfileControls = collectLiveNarrationControls(capabilities)
         val flashSr = capabilities.flashSr?.takeIf {
             runCatching {
                 it.verify(capabilities, offline = false)
@@ -190,7 +190,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                 emotionPrimary, capabilities.contextualStress, mixedVoices, mixedFlashVoices,
                 capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && !endpoint.token.isNullOrBlank() },
                 capabilities.sync.takeIf { endpoint.token != null },
-                defaultControls, perVoiceControls, previous)
+                defaultControls, flashControls, perProfileControls, previous)
             true
         }
     }
@@ -203,7 +203,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         voiceEnrollment: ReaderVoiceEnrollment? = null,
         sync: ReaderSyncCapability? = null,
         narrationControls: ReaderNarrationControlsCapability? = null,
-        narrationControlsByVoice: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
+        flashNarrationControls: ReaderNarrationControlsCapability? = null,
+        narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
         previous: Map<String, *>,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
@@ -225,7 +226,9 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .putString("verified_voice_enrollment", enrollment)
             .putString("verified_sync", sync?.encode())
             .putString("verified_narration_controls", narrationControls?.encode())
-            .putString("verified_narration_controls_by_voice", encodeNarrationControlsMap(narrationControlsByVoice))
+            .putString("verified_flash_narration_controls", flashNarrationControls?.encode())
+            .putString("verified_live_narration_controls_by_profile", encodeNarrationControlsMap(narrationControlsByProfile))
+            .remove("verified_narration_controls_by_voice")
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
                 if (endpointChanged || previous["verified_voice_enrollment"] != enrollment) {
@@ -560,22 +563,38 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
     }
 
     fun availableNarrationControlsFor(expected: Endpoint): ReaderNarrationControlsCapability? {
-        if (!isAllowed(expected)) return null
+        if (!isAllowed(expected) || emotionFor(expected)?.paragraphPacing == false) return null
         val current = overview() ?: return null
         val selected = remoteVoicePlan(expected)
         if (adaptiveVoiceWasRequested(expected) && selected == null) return null
-        if (selected != null) {
-            val ids = selected.voiceIds.distinct()
-            if (ids.isEmpty()) return null
-            var acc = current.narrationControlsByVoice[ids.first()] ?: return null
-            for (i in 1 until ids.size) {
-                val next = current.narrationControlsByVoice[ids[i]] ?: return null
-                acc = acc.intersect(next) ?: return null
-            }
-            return acc
+        val flash = flashSrFor(expected)
+        if (flashSrWasRequested(expected) && flash == null) return null
+        val plan = if (flash == null) selected else flash.combinedPlan
+        if (plan == null) return if (flash == null) current.narrationControls else current.flashNarrationControls
+
+        val candidates = if (flash == null) {
+            listOf("adaptive" to current.voiceCatalog, "mixed" to current.mixedVoices)
+        } else {
+            listOf("adaptive-flash" to current.flashVoiceCatalog, "mixed-flash" to current.mixedFlashVoices)
         }
-        return current.narrationControls
+        // Mirror live catalog selection: exact aggregate recipe first, then live identities for
+        // Play-only plans. Never borrow control support from a different catalog or offline mode.
+        val profile = (if (plan.supportsOffline) candidates.firstOrNull { (_, it) -> it?.offlineRecipe == plan.offlineRecipe }
+            else null) ?: candidates.firstOrNull { (_, catalog) ->
+            val candidate = catalog?.plan(plan.voiceIds)
+            candidate != null && candidate.liveRecipes == plan.liveRecipes && candidate.liveRate == plan.liveRate
+        } ?: return null
+        val ids = plan.voiceIds.distinct()
+        var effective = current.narrationControlsByProfile["${profile.first}/${ids.first()}"] ?: return null
+        for (i in 1 until ids.size) {
+            val next = current.narrationControlsByProfile["${profile.first}/${ids[i]}"] ?: return null
+            effective = effective.intersect(next) ?: return null
+        }
+        return effective
     }
+
+    fun hasPreparedBlockNarrationConflict(expected: Endpoint?): Boolean =
+        expected != null && narrationControlWasRequested(expected) && emotionFor(expected)?.paragraphPacing == false
 
     fun narrationControlWasRequested(expected: Endpoint): Boolean =
         isAllowed(expected) && requestedNarrationControl(expected) != null
@@ -609,23 +628,19 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return true
     }
 
-    private fun collectVoiceNarrationControls(capabilities: ReaderCapabilities): Map<String, ReaderNarrationControlsCapability> {
-        val out = LinkedHashMap<String, ReaderNarrationControlsCapability>()
-        fun mergeCatalog(catalog: ReaderAdaptiveCatalog?) {
-            catalog ?: return
-            for (voiceId in catalog.live.keys.intersect(catalog.offline.keys)) {
-                val liveCap = catalog.live[voiceId]?.narrationControls ?: continue
-                val offCap = catalog.offline[voiceId]?.narrationControls ?: continue
-                val shared = liveCap.intersect(offCap) ?: continue
-                out[voiceId] = out[voiceId]?.intersect(shared) ?: shared
+    private fun collectLiveNarrationControls(capabilities: ReaderCapabilities): Map<String, ReaderNarrationControlsCapability> =
+        buildMap {
+            for ((profile, catalog) in listOf(
+                "adaptive" to capabilities.adaptive,
+                "mixed" to capabilities.mixedVoices,
+                "adaptive-flash" to capabilities.adaptiveFlashSr,
+                "mixed-flash" to capabilities.mixedFlashVoices,
+            )) {
+                for ((id, voice) in catalog?.live.orEmpty()) {
+                    voice.narrationControls?.let { put("$profile/$id", it) }
+                }
             }
         }
-        mergeCatalog(capabilities.adaptive)
-        mergeCatalog(capabilities.mixedVoices)
-        mergeCatalog(capabilities.adaptiveFlashSr)
-        mergeCatalog(capabilities.mixedFlashVoices)
-        return out
-    }
 
     private fun encodeNarrationControlsMap(map: Map<String, ReaderNarrationControlsCapability>): String? {
         if (map.isEmpty()) return null

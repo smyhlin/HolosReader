@@ -48,6 +48,19 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+internal fun showNarrationSettingsRecovery(activity: Activity, theme: ReaderTheme, message: String) {
+    fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
+    UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, theme)
+        .setTitle(tr("Налаштування озвучення", "Audio Settings"))
+        .setMessage(message)
+        .setNegativeButton(tr("Скасувати", "Cancel"), null)
+        .setPositiveButton(tr("Налаштування", "Settings")) { _, _ ->
+            activity.startActivity(Intent(activity, ReaderSettingsActivity::class.java)
+                .putExtra(ReaderSettingsActivity.EXTRA_TAB_INDEX, 4)
+                .putExtra(ReaderSettingsActivity.EXTRA_AS_SHEET, true))
+        }, theme)
+}
+
 /**
  * Unified 5-tab Reader & TTS Settings screen (v5.1):
  * - Crash-proof initialization & drag-down-to-close top handle (`—`)
@@ -2004,6 +2017,7 @@ class ReaderSettingsActivity : Activity() {
             val emotionLabel = tr("Динамічні емоції", "Dynamic Emotions")
             val emotionRequested = remoteSettings.emotionWasRequested(remote)
             val emotionActive = remoteSettings.emotionFor(remote) != null
+            val preparedConflict = remoteSettings.hasPreparedBlockNarrationConflict(remote)
             val emotion = remoteSettings.availableEmotionFor(remote)
                 ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote) }
             addonRows += when {
@@ -2019,11 +2033,14 @@ class ReaderSettingsActivity : Activity() {
                 )
                 emotionRequested -> actionRow(
                     label = emotionLabel,
-                    subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
+                    subtitle = if (preparedConflict) tr(
+                        "Несумісно з вибраними параметрами дикції. Вимкніть один із цих режимів.",
+                        "Incompatible with the selected narration controls. Turn off either option.",
+                    ) else if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
                         "FP16 speed and pauses for short passages.") else tr(
                         "Збережений режим або голос недоступний. Reader не перемкнеться автоматично.",
                         "The saved profile or voice is unavailable. Reader will not switch automatically."),
-                    trailing = if (emotionActive) tr("Увімкнено ›", "On ›")
+                    trailing = if (emotionActive && !preparedConflict) tr("Увімкнено ›", "On ›")
                         else tr("Недоступно · варіанти ›", "Unavailable · options ›"),
                     onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
                 )
@@ -2074,14 +2091,16 @@ class ReaderSettingsActivity : Activity() {
 
             val controlsTitle = tr("Керування дикцією (v1)", "Narration controls (v1)")
             val availableControls = remoteSettings.availableNarrationControlsFor(remote)
-            val activeControl = remoteSettings.narrationControlFor(remote)
             val controlsBlocked = remoteSettings.needsNarrationControlsChoice(remote)
             if (controlsBlocked) {
                 addonRows += toggleRow(
                     label = controlsTitle,
-                    subtitle = tr(
-                        "Збережені параметри дикції більше не підтримуються сервером або рецепт змінився. Вимкніть їх, щоб продовжити без прихованої зміни озвучення.",
-                        "Saved narration controls are no longer supported by the server or the recipe changed. Turn them off to continue without an unannounced downgrade.",
+                    subtitle = if (preparedConflict) tr(
+                        "Вимкніть параметри дикції, щоб залишити поблочні «Динамічні емоції», або вимкніть емоції в рядку вище, щоб зберегти параметри дикції.",
+                        "Turn off narration controls to keep prepared-block Dynamic Emotions, or turn off Dynamic Emotions above to keep your controls.",
+                    ) else tr(
+                        "Збережені параметри дикції не підтримуються вибраним голосом або профілем. Повторно перевірте сервер, виберіть сумісний голос або вимкніть параметри.",
+                        "The selected voice or profile does not support the saved narration controls. Test the server again, choose a compatible voice, or turn the controls off.",
                     ),
                     initial = true,
                     onChanged = { on ->
@@ -2168,6 +2187,14 @@ class ReaderSettingsActivity : Activity() {
                         tr("Недоступно", "Unavailable"),
                     )
                 }
+            } else if (remoteSettings.emotionFor(remote)?.paragraphPacing == false) {
+                addonRows += actionRow(
+                    label = controlsTitle,
+                    subtitle = tr("Вимкніть поблочні «Динамічні емоції», щоб керувати дикцією.",
+                        "Turn off prepared-block Dynamic Emotions to use narration controls."),
+                    trailing = tr("Варіанти ›", "Options ›"),
+                    onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
             } else {
                 addonRows += remoteOptionStatus(
                     controlsTitle,

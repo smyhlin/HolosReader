@@ -22,7 +22,10 @@ class ReaderRemoteFeaturesTest {
     }
 
     @Test fun formatsServerModelInventoryWithCapabilities() {
-        val holos = ReaderVoice("holos-uk", "holos-fp32-speaker84-r4", "ort-cpu", 24000, true, "holos-tts", supportsOggOpus = true)
+        val holos = ReaderVoice(
+            "holos-uk", "holos-fp32-speaker84-r4", "ort-cpu", 24000, true, "holos-tts", supportsOggOpus = true,
+            narrationControls = ReaderNarrationControlsCapability(supportsRate = false, supportsBreakMs = true),
+        )
         val supertonic = ReaderVoice("supertonic-3-m1", "supertonic-3-m1-uk-5step-prepared-r2", "supertonic-3-ort-cpu", 44100, true, "supertonic-3")
         val catalog = ReaderAdaptiveCatalog(
             live = mapOf(holos.voice to holos, supertonic.voice to supertonic),
@@ -32,7 +35,7 @@ class ReaderRemoteFeaturesTest {
         val caps = ReaderCapabilities(
             maxTextCodePoints = 2000,
             live = holos,
-            offline = ReaderOfflineVoice(holos, 2, 260, 2 * 1024 * 1024, 256, 1024, 16),
+            offline = ReaderOfflineVoice(holos.copy(narrationControls = null), 2, 260, 2 * 1024 * 1024, 256, 1024, 16),
             adaptive = catalog,
             mixedVoices = catalog,
             mixedFlashVoices = catalog,
@@ -51,6 +54,7 @@ class ReaderRemoteFeaturesTest {
         assertTrue(en.contains("Dynamic Emotions: INT8 (paragraph)"))
         assertTrue(en.contains("Contextual Stress: available"))
         assertTrue(en.contains("Ogg Opus (live stream): available"))
+        assertTrue(en.contains("Live narration controls (v1): breakMs"))
 
         val uk = formatServerModelInventory(caps, isEnglish = false)
         assertTrue(uk.contains("Можливості сервера"))

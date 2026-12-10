@@ -25,7 +25,6 @@ import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.TtsPlaybackController
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.ReaderActivity
-import java.io.InterruptedIOException
 
 /**
  * Foreground dataSync service that owns remote chapter Save Audio end-to-end
@@ -176,6 +175,13 @@ class RemoteSaveService : Service() {
             val contextualSession = req.contextualStress?.let { ReaderContextualStressSession(api, it) { stressifier } }
             val revision = contextualPronunciationRevision(pronunciations.revision, req.contextualStress)
             if (req.emotion != null && !req.emotion.paragraphPacing) {
+                if (req.narrationControl?.isActive == true) {
+                    throw ReaderSaveException(
+                        ReaderSaveStage.PREPARE,
+                        ReaderSaveProblem.API,
+                        api = ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+                    )
+                }
                 val cache = ReaderEmotionCache(
                     directory,
                     req.bookId,
@@ -194,7 +200,11 @@ class RemoteSaveService : Service() {
                         contextualSession,
                         transportPolicy = { settings.liveTransportPolicy() },
                         networkCost = { api.networkCost() },
-                    ) { stressifier }.render(cache, handle.cancellation, ::stillAllowed, progress)
+                    ) { stressifier }.render(
+                        cache, handle.cancellation, ::stillAllowed,
+                        onCommit = { publishReady -> handle.commitWith(::stillAllowed, publishReady) },
+                        progress = progress,
+                    )
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
                         failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED &&
@@ -220,7 +230,11 @@ class RemoteSaveService : Service() {
                 )
                 ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                     stressifier.stressify(it)
-                }.render(cache, handle.cancellation, ::stillAllowed, progress)
+                }.render(
+                    cache, handle.cancellation, ::stillAllowed,
+                    onCommit = { publishReady -> handle.commitWith(::stillAllowed, publishReady) },
+                    progress = progress,
+                )
             }
         }
         main.post { finishRun(run, result) }
@@ -235,25 +249,18 @@ class RemoteSaveService : Service() {
         if (pendingRun === run) {
             pendingRun = null
         }
-        val error = result.exceptionOrNull()
-        val saveFailure = error as? ReaderSaveException
-        val outcome = when {
-            handle.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
-            handle.cancelled.get() || (error is InterruptedIOException && error !is java.net.SocketTimeoutException) -> RemoteSaveTerminal.CANCELLED
-            result.isSuccess -> RemoteSaveTerminal.SUCCEEDED
-            else -> RemoteSaveTerminal.FAILED
+        val finished = coordinator.finishWorker(handle, result) { outcome, failure ->
+            when (outcome) {
+                RemoteSaveTerminal.SUCCEEDED ->
+                    text("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
+                RemoteSaveTerminal.CANCELLED ->
+                    text("Збереження скасовано", "Save cancelled")
+                RemoteSaveTerminal.TIMED_OUT ->
+                    text("Час фонового збереження вичерпано. Спробуйте ще раз.", "Background save timed out. Try again.")
+                RemoteSaveTerminal.FAILED ->
+                    errorMessage(this, failure, run.request.emotion != null)
+            }
         }
-        val message = when (outcome) {
-            RemoteSaveTerminal.SUCCEEDED ->
-                text("Аудіо розділу збережено на пристрої", "Chapter audio saved on this device")
-            RemoteSaveTerminal.CANCELLED ->
-                text("Збереження скасовано", "Save cancelled")
-            RemoteSaveTerminal.TIMED_OUT ->
-                text("Час фонового збереження вичерпано. Спробуйте ще раз.", "Background save timed out. Try again.")
-            RemoteSaveTerminal.FAILED ->
-                errorMessage(this, saveFailure, run.request.emotion != null)
-        }
-        val finished = coordinator.finish(handle.operationId, outcome, message, saveFailure)
         if (ownedRun == null && pendingRun == null) {
             foregroundReady = false
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -279,8 +286,8 @@ class RemoteSaveService : Service() {
             "Час фонового збереження вичерпано. Спробуйте ще раз.",
             "Background save timed out. Try again.",
         )
-        val finished = coordinator.timeoutActive(run?.handle?.operationId, timeoutMessage)
-        thread?.interrupt()
+        val finished = run?.let { coordinator.timeoutActive(it.handle.operationId, timeoutMessage) }
+        if (finished != null) thread?.interrupt()
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (finished != null && !finished.presentedByUi) {
             postNotification(RESULT_NOTIFICATION_ID, finished.status)
@@ -296,16 +303,15 @@ class RemoteSaveService : Service() {
         workerThread = null
         if (run != null) {
             if (pendingRun === run) pendingRun = null
-            if (!run.handle.terminated.get()) {
-                run.handle.requestCancel(byUser = false)
+            if (run.handle.requestCancel(byUser = false)) {
                 coordinator.finish(
                     run.handle.operationId,
                     RemoteSaveTerminal.CANCELLED,
                     text("Збереження скасовано", "Save cancelled"),
                 )
             }
+            if (!run.handle.committed.get()) thread?.interrupt()
         }
-        thread?.interrupt()
         if (service === this) service = null
         super.onDestroy()
     }
@@ -568,6 +574,11 @@ class RemoteSaveService : Service() {
                         tr("Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.", "The server does not support the selected narration controls. Check the server or reset them in Settings.")
                     ReaderApiProblem.NARRATION_CONTROLS_INVALID ->
                         tr("Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.", "Narration controls are outside the server limits. Review narration settings.")
+                    ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ->
+                        tr(
+                            "Завантаження заблоковано режимом економії трафіку в мобільній мережі. Підключіться до Wi-Fi або змініть політику трафіку.",
+                            "Blocked by Data Saver on a metered network. Connect to Wi-Fi or adjust your Data Saver policy.",
+                        )
                     else -> when {
                         failure.api?.httpStatus == 413 ->
                             tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
