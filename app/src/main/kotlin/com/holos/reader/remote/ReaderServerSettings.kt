@@ -204,6 +204,19 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return endpoint
     }
 
+    /**
+     * R441: Atomically snapshots the currently approved sync destination scope (no credentials)
+     * so queued mutations remain bound to the destination authorized when the edit was accepted.
+     */
+    fun currentSyncDestinationScope(): String? {
+        val snapshot = prefs.all
+        val endpoint = endpoint(snapshot) ?: return null
+        if (endpoint.token.isNullOrBlank()) return null
+        if (snapshot["sync_origin"] != endpoint.origin.address) return null
+        val syncCap = ReaderSyncCapability.decode(snapshot["verified_sync"] as? String) ?: return null
+        return ReaderSyncCoordinator.computeLogScope(endpoint.origin.address, syncCap.ownerScope, syncCap.ownerId)
+    }
+
     fun isSyncAllowed(expected: Endpoint): Boolean {
         val active = forSync() ?: return false
         return sameEndpoint(active, expected)

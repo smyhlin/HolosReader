@@ -170,6 +170,13 @@ class SqliteLibraryBackupStore internal constructor(
         return file.readBytes()
     }
 
+    override fun openPublicationStream(bookId: String): java.io.InputStream? {
+        val rec = bookDb.getBook(bookId) ?: return null
+        val file = bookDb.getBookFile(rec)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return file.inputStream()
+    }
+
     override fun runInTransaction(block: (LibraryBackupTxn) -> Unit) {
         val db = bookDb.writableDatabase
         val booksDir = bookDb.booksDirectory()
@@ -300,21 +307,51 @@ class SqliteLibraryBackupStore internal constructor(
         }
 
         override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) {
+            val expectedSha = PortableLibraryBackup.sha256Hex(epubBytes)
+            installPublicationStream(bookId, fileName, epubBytes.size.toLong(), expectedSha) {
+                epubBytes.inputStream()
+            }
+        }
+
+        override fun installPublicationStream(
+            bookId: String,
+            fileName: String,
+            expectedSizeBytes: Long,
+            expectedSha256: String,
+            openStream: () -> java.io.InputStream,
+        ) {
             val idx = createdGenFiles.size
             faultHook.beforeStagePublication(idx, bookId)
-            val expectedSha = PortableLibraryBackup.sha256Hex(epubBytes)
             val immutableName = allocateImmutableFileName(booksDir, genId, bookId, fileName, allocatedNames)
             val tmp = File(booksDir, "$STAGE_PREFIX$genId-$idx$STAGE_SUFFIX")
             stageFiles.add(tmp)
 
-            FileOutputStream(tmp).use { fos ->
-                fos.write(epubBytes)
-                fos.flush()
-                runCatching { fos.fd.sync() }
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            var writtenBytes = 0L
+            openStream().use { input ->
+                FileOutputStream(tmp).use { fos ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            fos.write(buf, 0, n)
+                            md.update(buf, 0, n)
+                            writtenBytes += n
+                        }
+                    }
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
             }
+            val streamSha = PortableLibraryBackup.digestToHex(md.digest())
             val diskLen = tmp.length()
             val diskSha = sha256File(tmp)
-            if (diskLen != epubBytes.size.toLong() || !diskSha.equals(expectedSha, ignoreCase = true)) {
+            if (writtenBytes != expectedSizeBytes ||
+                diskLen != expectedSizeBytes ||
+                !streamSha.equals(expectedSha256, ignoreCase = true) ||
+                !diskSha.equals(expectedSha256, ignoreCase = true)
+            ) {
                 runCatching { tmp.delete() }
                 throw IOException("Staged publication verification failed for $bookId")
             }
@@ -328,7 +365,7 @@ class SqliteLibraryBackupStore internal constructor(
 
             db.update("books", ContentValues().apply {
                 put("file_name", immutableName)
-                put("content_sha256", expectedSha)
+                put("content_sha256", expectedSha256)
             }, "id=?", arrayOf(bookId))
 
             runCatching {

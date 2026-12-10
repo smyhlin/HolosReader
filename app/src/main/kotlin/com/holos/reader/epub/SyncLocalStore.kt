@@ -7,6 +7,7 @@ import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncOp
 import com.holos.reader.remote.SyncOutboxEvent
 import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncWireCodec
 import java.util.UUID
 
 /**
@@ -72,7 +73,8 @@ object SyncLocalStore {
                 remote_updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 server_revision INTEGER NOT NULL DEFAULT 0,
                 resolved INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                destination_scope TEXT NOT NULL DEFAULT 'default'
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved, created_at_ms)")
@@ -120,6 +122,10 @@ object SyncLocalStore {
         }
         if (outboxCols.isNotEmpty() && "submitted" !in outboxCols) {
             db.execSQL("ALTER TABLE sync_outbox ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0")
+        }
+        val conflictCols = cols("sync_conflicts")
+        if (conflictCols.isNotEmpty() && "destination_scope" !in conflictCols) {
+            db.execSQL("ALTER TABLE sync_conflicts ADD COLUMN destination_scope TEXT NOT NULL DEFAULT 'default'")
         }
     }
 
@@ -319,6 +325,7 @@ object SyncLocalStore {
             put("server_revision", conflict.serverRevision)
             put("resolved", if (conflict.resolved) 1 else 0)
             put("created_at_ms", conflict.createdAtMs)
+            put("destination_scope", conflict.destinationScope.ifBlank { "default" })
         }
         return db.insert("sync_conflicts", null, cv)
     }
@@ -328,7 +335,8 @@ object SyncLocalStore {
         db.rawQuery(
             """
             SELECT id, entity_type, sync_id, book_id, local_json, remote_json,
-                   remote_device_label, remote_updated_at_ms, server_revision, resolved, created_at_ms
+                   remote_device_label, remote_updated_at_ms, server_revision, resolved, created_at_ms,
+                   destination_scope
             FROM sync_conflicts
             WHERE resolved = 0
             ORDER BY created_at_ms ASC, id ASC
@@ -350,6 +358,7 @@ object SyncLocalStore {
                         serverRevision = c.getLong(8),
                         resolved = c.getInt(9) != 0,
                         createdAtMs = c.getLong(10),
+                        destinationScope = c.getString(11)?.ifBlank { "default" } ?: "default",
                     ),
                 )
             }
@@ -361,6 +370,18 @@ object SyncLocalStore {
         val cv = ContentValues().apply { put("resolved", 1) }
         db.update("sync_conflicts", cv, "id = ?", arrayOf(conflictId.toString()))
     }
+
+    fun setAnnotationOversizedBytes(db: SQLiteDatabase, syncId: String, payloadBytes: Int?) {
+        val key = "oversized_ann:$syncId"
+        if (payloadBytes == null) {
+            db.delete("sync_state", "key = ?", arrayOf(key))
+        } else {
+            setState(db, key, payloadBytes.toString())
+        }
+    }
+
+    fun getAnnotationOversizedBytes(db: SQLiteDatabase, syncId: String): Int? =
+        getState(db, "oversized_ann:$syncId")?.toIntOrNull()
 
     fun ensureBookmarkSyncId(db: SQLiteDatabase, bookmarkId: Long): Pair<String, Long> {
         db.rawQuery(
@@ -486,8 +507,8 @@ object SyncLocalStore {
                     put("book_id", bookId)
                     put("kind", kind.code)
                     put("color_hex", colorHex)
-                    put("note_text", noteText.take(8192))
-                    put("quote", quote.take(512))
+                    put("note_text", noteText)
+                    put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -504,8 +525,8 @@ object SyncLocalStore {
             put("book_id", bookId)
             put("kind", kind.code)
             put("color_hex", colorHex)
-            put("note_text", noteText.take(8192))
-            put("quote", quote.take(512))
+            put("note_text", noteText)
+            put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
             put("spine_idx", spineIndex)
             put("block_idx", blockIndex)
             put("start_offset", startOffset)

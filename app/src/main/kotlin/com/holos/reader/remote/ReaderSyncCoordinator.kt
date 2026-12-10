@@ -110,6 +110,8 @@ interface SyncBookStore {
         updatedAtMs: Long,
     )
     fun deleteSyncedAnnotation(syncId: String)
+    fun setAnnotationOversizedBytes(syncId: String, payloadBytes: Int?) = Unit
+    fun getAnnotationOversizedBytes(syncId: String): Int? = null
 }
 
 internal class ReaderApiSyncTransport(
@@ -288,6 +290,11 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
     override fun deleteSyncedAnnotation(syncId: String) {
         SyncLocalStore.deleteAnnotationBySyncId(bookDb.writableDatabase, syncId)
     }
+    override fun setAnnotationOversizedBytes(syncId: String, payloadBytes: Int?) {
+        SyncLocalStore.setAnnotationOversizedBytes(bookDb.writableDatabase, syncId, payloadBytes)
+    }
+    override fun getAnnotationOversizedBytes(syncId: String): Int? =
+        SyncLocalStore.getAnnotationOversizedBytes(bookDb.readableDatabase, syncId)
 }
 
 /**
@@ -313,8 +320,9 @@ class ReaderSyncCoordinator(
         locator: PublicationLocator? = null,
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
     ): SyncOutboxEvent {
-        val scope = logScopeProvider().ifBlank { "default" }
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
         val group = book.editionGroupId
         val syncId = SyncWireCodec.positionSyncId(group)
         val baseRev = store.getPositionRevisionForSyncId(book.bookId, syncId)
@@ -353,7 +361,9 @@ class ReaderSyncCoordinator(
         locator: PublicationLocator? = null,
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
     ): SyncOutboxEvent {
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
         val (syncId, baseRev) = store.ensureBookmarkSyncId(bookmarkId)
         val payload = SyncWireCodec.encodeBookmarkPayload(chapterIndex, blockIndex, excerpt, locator?.toJson())
         val ev = SyncOutboxEvent(
@@ -367,7 +377,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = logScopeProvider().ifBlank { "default" },
+            destinationScope = scope,
         )
         store.enqueueOutbox(ev)
         return ev
@@ -379,7 +389,9 @@ class ReaderSyncCoordinator(
         baseRevision: Long,
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
     ): SyncOutboxEvent {
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.BOOKMARK,
@@ -391,7 +403,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.DELETE,
             payloadJson = "{}",
             clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = logScopeProvider().ifBlank { "default" },
+            destinationScope = scope,
         )
         store.enqueueOutbox(ev)
         return ev
@@ -403,7 +415,9 @@ class ReaderSyncCoordinator(
         locator: PublicationLocator? = annotation.locator(),
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
     ): SyncOutboxEvent {
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
         val (syncId, baseRev) = store.ensureAnnotationSyncId(annotation.id)
         val payload = SyncWireCodec.encodeAnnotationPayload(
             kind = annotation.kind.code,
@@ -416,6 +430,18 @@ class ReaderSyncCoordinator(
             endOffset = annotation.endOffset,
             locatorJson = locator?.toJson() ?: annotation.locatorJson,
         )
+        val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+        if (payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES) {
+            // R433: Never publish a shortened revision as if it contained the complete note.
+            val stalePending = store.listOutbox(256, scope)
+                .filter { it.entityType == SyncEntityType.ANNOTATION && it.syncId == syncId && !it.submitted }
+            for (stale in stalePending) {
+                store.removeOutbox(stale.eventId)
+            }
+            store.setAnnotationOversizedBytes(syncId, payloadBytes)
+            throw SyncPayloadTooLargeException(payloadBytes, SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES)
+        }
+        store.setAnnotationOversizedBytes(syncId, null)
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.ANNOTATION,
@@ -427,7 +453,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.UPSERT,
             payloadJson = payload,
             clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = logScopeProvider().ifBlank { "default" },
+            destinationScope = scope,
         )
         store.enqueueOutbox(ev)
         return ev
@@ -439,7 +465,10 @@ class ReaderSyncCoordinator(
         baseRevision: Long,
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
     ): SyncOutboxEvent {
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
+        store.setAnnotationOversizedBytes(syncId, null)
         val ev = SyncOutboxEvent(
             eventId = eventId,
             entityType = SyncEntityType.ANNOTATION,
@@ -451,7 +480,7 @@ class ReaderSyncCoordinator(
             op = SyncOp.DELETE,
             payloadJson = "{}",
             clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = logScopeProvider().ifBlank { "default" },
+            destinationScope = scope,
         )
         store.enqueueOutbox(ev)
         return ev
@@ -578,6 +607,7 @@ class ReaderSyncCoordinator(
 
     @Suppress("UNCHECKED_CAST")
     fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, nowMs: Long = System.currentTimeMillis()) {
+        val targetScope = conflict.destinationScope.takeIf { it.isNotBlank() } ?: logScopeProvider().ifBlank { "default" }
         when (conflict.entityType) {
             SyncEntityType.POSITION -> {
                 if (resolution == SyncConflictResolution.KEEP_REMOTE) {
@@ -606,6 +636,7 @@ class ReaderSyncCoordinator(
                             op = SyncOp.UPSERT,
                             payloadJson = SyncWireCodec.encodePositionPayload(ch, blk, locJson),
                             clientUpdatedAtMs = nowMs,
+                            destinationScope = targetScope,
                         ),
                     )
                 }
@@ -623,6 +654,7 @@ class ReaderSyncCoordinator(
                         if (localOp == SyncOp.DELETE) {
                             // R345: Preserve DELETE intent when retrying against authoritative serverRevision.
                             store.deleteSyncedAnnotation(conflict.syncId)
+                            store.setAnnotationOversizedBytes(conflict.syncId, null)
                             store.enqueueOutbox(
                                 SyncOutboxEvent(
                                     eventId = "ev-" + UUID.randomUUID().toString(),
@@ -635,6 +667,7 @@ class ReaderSyncCoordinator(
                                     op = SyncOp.DELETE,
                                     payloadJson = "{}",
                                     clientUpdatedAtMs = nowMs,
+                                    destinationScope = targetScope,
                                 ),
                             )
                         } else {
@@ -643,29 +676,37 @@ class ReaderSyncCoordinator(
                             val color = (payload["colorHex"] as? String) ?: "#FDE047"
                             val note = (payload["noteText"] as? String).orEmpty()
                             val quote = (payload["quote"] as? String).orEmpty()
+                            val encodedPayload = SyncWireCodec.encodeAnnotationPayload(
+                                kind.code, color, note, quote,
+                                resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
+                                resolved.remappedLocatorJson,
+                            )
+                            val payloadBytes = encodedPayload.toByteArray(Charsets.UTF_8).size
                             store.upsertSyncedAnnotation(
                                 conflict.syncId, conflict.bookId, kind, color, note, quote,
                                 resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
                                 resolved.remappedLocatorJson, conflict.serverRevision, nowMs,
                             )
-                            store.enqueueOutbox(
-                                SyncOutboxEvent(
-                                    eventId = "ev-" + UUID.randomUUID().toString(),
-                                    entityType = SyncEntityType.ANNOTATION,
-                                    syncId = conflict.syncId,
-                                    bookId = conflict.bookId,
-                                    bookSha256 = bookSha,
-                                    editionGroupId = editionGroup,
-                                    baseRevision = conflict.serverRevision,
-                                    op = SyncOp.UPSERT,
-                                    payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                                        kind.code, color, note, quote,
-                                        resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                                        resolved.remappedLocatorJson,
+                            if (payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES) {
+                                store.setAnnotationOversizedBytes(conflict.syncId, payloadBytes)
+                            } else {
+                                store.setAnnotationOversizedBytes(conflict.syncId, null)
+                                store.enqueueOutbox(
+                                    SyncOutboxEvent(
+                                        eventId = "ev-" + UUID.randomUUID().toString(),
+                                        entityType = SyncEntityType.ANNOTATION,
+                                        syncId = conflict.syncId,
+                                        bookId = conflict.bookId,
+                                        bookSha256 = bookSha,
+                                        editionGroupId = editionGroup,
+                                        baseRevision = conflict.serverRevision,
+                                        op = SyncOp.UPSERT,
+                                        payloadJson = encodedPayload,
+                                        clientUpdatedAtMs = nowMs,
+                                        destinationScope = targetScope,
                                     ),
-                                    clientUpdatedAtMs = nowMs,
-                                ),
-                            )
+                                )
+                            }
                         }
                     }
                     SyncConflictResolution.KEEP_BOTH -> {
@@ -675,29 +716,37 @@ class ReaderSyncCoordinator(
                         val color = (payload["colorHex"] as? String) ?: "#FDE047"
                         val note = (payload["noteText"] as? String).orEmpty()
                         val quote = (payload["quote"] as? String).orEmpty()
+                        val encodedPayload = SyncWireCodec.encodeAnnotationPayload(
+                            kind.code, color, note, quote,
+                            resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
+                            resolved.remappedLocatorJson,
+                        )
+                        val payloadBytes = encodedPayload.toByteArray(Charsets.UTF_8).size
                         store.upsertSyncedAnnotation(
                             newSyncId, conflict.bookId, kind, color, note, quote,
                             resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
                             resolved.remappedLocatorJson, 0L, nowMs,
                         )
-                        store.enqueueOutbox(
-                            SyncOutboxEvent(
-                                eventId = "ev-" + UUID.randomUUID().toString(),
-                                entityType = SyncEntityType.ANNOTATION,
-                                syncId = newSyncId,
-                                bookId = conflict.bookId,
-                                bookSha256 = bookSha,
-                                editionGroupId = editionGroup,
-                                baseRevision = 0L,
-                                op = SyncOp.UPSERT,
-                                payloadJson = SyncWireCodec.encodeAnnotationPayload(
-                                    kind.code, color, note, quote,
-                                    resolved.spineIndex, resolved.blockIndex, resolved.startOffset, resolved.endOffset,
-                                    resolved.remappedLocatorJson,
+                        if (payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES) {
+                            store.setAnnotationOversizedBytes(newSyncId, payloadBytes)
+                        } else {
+                            store.setAnnotationOversizedBytes(newSyncId, null)
+                            store.enqueueOutbox(
+                                SyncOutboxEvent(
+                                    eventId = "ev-" + UUID.randomUUID().toString(),
+                                    entityType = SyncEntityType.ANNOTATION,
+                                    syncId = newSyncId,
+                                    bookId = conflict.bookId,
+                                    bookSha256 = bookSha,
+                                    editionGroupId = editionGroup,
+                                    baseRevision = 0L,
+                                    op = SyncOp.UPSERT,
+                                    payloadJson = encodedPayload,
+                                    clientUpdatedAtMs = nowMs,
+                                    destinationScope = targetScope,
                                 ),
-                                clientUpdatedAtMs = nowMs,
-                            ),
-                        )
+                            )
+                        }
                     }
                 }
                 store.markConflictResolved(conflict.id)
@@ -746,6 +795,7 @@ class ReaderSyncCoordinator(
                 remoteDeviceLabel = remoteDeviceLabel,
                 remoteUpdatedAtMs = remoteUpdatedAtMs,
                 serverRevision = res.revision,
+                destinationScope = orig.destinationScope.ifBlank { "default" },
             ),
         )
         if (serverEntityMap != null && orig.entityType != SyncEntityType.POSITION) {
@@ -800,6 +850,7 @@ class ReaderSyncCoordinator(
                             remoteDeviceLabel = ev.deviceLabel,
                             remoteUpdatedAtMs = ev.clientUpdatedAtMs,
                             serverRevision = ev.revision,
+                            destinationScope = logScope.ifBlank { "default" },
                         ),
                     )
                     true
@@ -997,13 +1048,7 @@ class ReaderSyncCoordinator(
                 deviceLabel = label,
                 store = SqliteSyncBookStore(bookDb),
                 logScopeProvider = {
-                    val ep = settings.forSync() ?: return@ReaderSyncCoordinator "default"
-                    val syncCap = settings.overview()?.sync
-                    computeLogScope(
-                        ep.origin.address,
-                        syncCap?.ownerScope ?: "default",
-                        syncCap?.ownerId,
-                    )
+                    settings.currentSyncDestinationScope() ?: "default"
                 },
                 transportProvider = {
                     val endpoint = settings.forSync() ?: return@ReaderSyncCoordinator null
