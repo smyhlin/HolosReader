@@ -108,6 +108,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     @Volatile
     private var activeCancel: AtomicBoolean? = null
     @Volatile private var activeRemote: ReaderRequestCancellation? = null
+    @Volatile private var activeFlashSrPipeline: PipelinedFlashSrStream? = null
     private val pausedFlag = AtomicBoolean(false)
     private val pauseLock = ReentrantLock()
     private val pauseChanged = pauseLock.newCondition()
@@ -553,9 +554,61 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     }
                 }
             } else null
+            val queue = LinkedBlockingQueue<PlaybackPacket>(48)
+            val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
+            val holosInputRate = (engine as? HolosTtsEngine.Holos)?.sampleRate
+                ?: VoiceRole.entries.firstNotNullOfOrNull { (roleEngines.route(it).engine as? HolosTtsEngine.Holos)?.sampleRate }
+                ?: 24_000
+            val flashSrPipeline = if (flashSr != null) {
+                LiveProducerLoop.createPipelinedStream(
+                    inputRate = holosInputRate,
+                    outputSampleRate = outputSampleRate,
+                    isCurrent = { isCurrent(gen, sessionCancel) },
+                    enhanceWithDry = { samples, dry ->
+                        traceTts(TtsTraceStage.FLASHSR) {
+                            flashSr.enhanceTo48k(samples, holosInputRate, { !isCurrent(gen, sessionCancel) }, dryReference = dry)
+                        }
+                    },
+                    counters = genCounters,
+                    onProducedDelta = { delta ->
+                        if (isCurrent(gen, sessionCancel)) {
+                            producedSamplesAtomic.addAndGet(delta)
+                        }
+                    },
+                    offerPacket = { packet -> offerBlocking(queue, packet, gen, sessionCancel) },
+                    onWorkerBlockComplete = { blockIdx, workerBlockSpeechFrames, startedAtMs ->
+                        blockSpeechFrames[blockIdx] = workerBlockSpeechFrames
+                        val synthMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)
+                        val audioMs = (workerBlockSpeechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
+                        if (audioMs > 0L) {
+                            val rtf = synthMs.toDouble() / audioMs.toDouble()
+                            Log.i(
+                                PERF_TAG,
+                                String.format(
+                                    java.util.Locale.US,
+                                    "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
+                                    blockIdx, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                                ),
+                            )
+                        }
+                    },
+                    onWorkerEnter = {
+                        if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession)
+                    },
+                    onWorkerExit = {
+                        if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
+                        flashSrLease.close()
+                    },
+                )
+            } else null
             val releaseAllLeases = {
                 liveEmotion?.close()
-                flashSrLease?.close()
+                if (flashSrPipeline != null) {
+                    if (activeFlashSrPipeline === flashSrPipeline) activeFlashSrPipeline = null
+                    flashSrPipeline.close()
+                } else {
+                    flashSrLease?.close()
+                }
                 roleEngines.close()
                 engineLease.close()
             }
@@ -569,9 +622,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 }
                 return@Thread
             }
+            if (isCurrent(gen, sessionCancel)) {
+                activeFlashSrPipeline = flashSrPipeline
+            }
 
-            val queue = LinkedBlockingQueue<PlaybackPacket>(48)
-            val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
             listener?.onPlaybackStateChanged(
                 isPlaying = true,
                 isPaused = false,
@@ -604,77 +658,132 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             add(startIdx)
                         }
                     }
-                    var blockSynthStartMs = 0L
-                    LiveProducerLoop.run(
-                        blocks = blocks,
-                        startIdx = startIdx,
-                        allowedSpokenIds = allowedSpokenIds,
-                        engine = engine,
-                        stressifier = stressifier,
-                        voicePlan = voicePlan,
-                        roleEngines = roleEngines,
-                        customDir = customDir,
-                        speed = speed,
-                        supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
-                        supertonicSteps = prefs.supertonicSteps,
-                        flashSr = flashSr,
-                        outputSampleRate = outputSampleRate,
-                        bookLanguage = bookLanguage,
-                        liveEmotion = liveEmotion,
-                        abLoopBounds = { abLoopStart to abLoopEnd },
-                        clearAbLoop = ::clearAbLoop,
-                        isCurrent = { isCurrent(gen, sessionCancel) },
-                        cancelled = sessionCancel,
-                        counters = genCounters,
-                        onProducedDelta = { delta ->
-                            if (isCurrent(gen, sessionCancel)) {
-                                producedSamplesAtomic.addAndGet(delta)
-                            }
-                        },
-                        onBlockBegin = { blockIdx ->
-                            blockSynthStartMs = SystemClock.elapsedRealtime()
-                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(blockIdx)
-                        },
-                        onEmotionDecision = { blockIdx, emotionId, unavailable, effectiveSpeed, pauseMs ->
-                            if (TtsDiagnostics.ENABLED) {
-                                val decision = emotionId?.toLong() ?: if (unavailable) -2L else -1L
-                                TtsDiagnostics.event(
-                                    TtsTraceStage.EMOTION_PACING,
-                                    blockIdx,
-                                    a = decision,
-                                    b = (effectiveSpeed * 1000).toLong(),
-                                    c = pauseMs.toLong(),
+                    if (flashSrPipeline != null) {
+                        LiveProducerLoop.runPipelined(
+                            blocks = blocks,
+                            startIdx = startIdx,
+                            allowedSpokenIds = allowedSpokenIds,
+                            engine = engine,
+                            stressifier = stressifier,
+                            voicePlan = voicePlan,
+                            roleEngines = roleEngines,
+                            customDir = customDir,
+                            speed = speed,
+                            supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                            supertonicSteps = prefs.supertonicSteps,
+                            flashSr = flashSr,
+                            flashSrPipeline = flashSrPipeline,
+                            outputSampleRate = outputSampleRate,
+                            bookLanguage = bookLanguage,
+                            liveEmotion = liveEmotion,
+                            abLoopBounds = { abLoopStart to abLoopEnd },
+                            clearAbLoop = ::clearAbLoop,
+                            isCurrent = { isCurrent(gen, sessionCancel) },
+                            cancelled = sessionCancel,
+                            counters = genCounters,
+                            elapsedRealtimeMs = { SystemClock.elapsedRealtime() },
+                            onBlockBegin = { blockIdx ->
+                                if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(blockIdx)
+                            },
+                            onEmotionDecision = { blockIdx, emotionId, unavailable, effectiveSpeed, pauseMs ->
+                                if (TtsDiagnostics.ENABLED) {
+                                    val decision = emotionId?.toLong() ?: if (unavailable) -2L else -1L
+                                    TtsDiagnostics.event(
+                                        TtsTraceStage.EMOTION_PACING,
+                                        blockIdx,
+                                        a = decision,
+                                        b = (effectiveSpeed * 1000).toLong(),
+                                        c = pauseMs.toLong(),
+                                    )
+                                }
+                            },
+                            onBlockFailed = { blockIdx, blockErr ->
+                                Log.w(TAG, "Skipping failed block #$blockIdx: ${blockErr.message}", blockErr)
+                            },
+                            onSubmittedBlockEnd = { _, speechFrames ->
+                                if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(speechFrames, outputSampleRate)
+                            },
+                            offerPacket = { packet -> offerBlocking(queue, packet, gen, sessionCancel) },
+                            onNoSpeechProduced = {
+                                sessionCancel.set(true)
+                                listener?.onError(
+                                    AppStrings.t(appContext, "Не вдалося синтезувати жодного абзацу розділу", "Failed to synthesize any paragraph in this chapter")
                                 )
-                            }
-                        },
-                        onBlockFailed = { blockIdx, blockErr ->
-                            Log.w(TAG, "Skipping failed block #$blockIdx: ${blockErr.message}", blockErr)
-                        },
-                        onBlockComplete = { summary ->
-                            blockSpeechFrames[summary.blockIndex] = summary.speechFrames
-                            val synthMs = (SystemClock.elapsedRealtime() - blockSynthStartMs).coerceAtLeast(1L)
-                            val audioMs = (summary.speechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
-                            if (audioMs > 0L) {
-                                val rtf = synthMs.toDouble() / audioMs.toDouble()
-                                Log.i(
-                                    PERF_TAG,
-                                    String.format(
-                                        java.util.Locale.US,
-                                        "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
-                                        summary.blockIndex, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
-                                    ),
+                            },
+                        )
+                    } else {
+                        var blockSynthStartMs = 0L
+                        LiveProducerLoop.run(
+                            blocks = blocks,
+                            startIdx = startIdx,
+                            allowedSpokenIds = allowedSpokenIds,
+                            engine = engine,
+                            stressifier = stressifier,
+                            voicePlan = voicePlan,
+                            roleEngines = roleEngines,
+                            customDir = customDir,
+                            speed = speed,
+                            supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                            supertonicSteps = prefs.supertonicSteps,
+                            flashSr = null,
+                            outputSampleRate = outputSampleRate,
+                            bookLanguage = bookLanguage,
+                            liveEmotion = liveEmotion,
+                            abLoopBounds = { abLoopStart to abLoopEnd },
+                            clearAbLoop = ::clearAbLoop,
+                            isCurrent = { isCurrent(gen, sessionCancel) },
+                            cancelled = sessionCancel,
+                            counters = genCounters,
+                            onProducedDelta = { delta ->
+                                if (isCurrent(gen, sessionCancel)) {
+                                    producedSamplesAtomic.addAndGet(delta)
+                                }
+                            },
+                            onBlockBegin = { blockIdx ->
+                                blockSynthStartMs = SystemClock.elapsedRealtime()
+                                if (TtsDiagnostics.ENABLED) TtsDiagnostics.beginBlock(blockIdx)
+                            },
+                            onEmotionDecision = { blockIdx, emotionId, unavailable, effectiveSpeed, pauseMs ->
+                                if (TtsDiagnostics.ENABLED) {
+                                    val decision = emotionId?.toLong() ?: if (unavailable) -2L else -1L
+                                    TtsDiagnostics.event(
+                                        TtsTraceStage.EMOTION_PACING,
+                                        blockIdx,
+                                        a = decision,
+                                        b = (effectiveSpeed * 1000).toLong(),
+                                        c = pauseMs.toLong(),
+                                    )
+                                }
+                            },
+                            onBlockFailed = { blockIdx, blockErr ->
+                                Log.w(TAG, "Skipping failed block #$blockIdx: ${blockErr.message}", blockErr)
+                            },
+                            onBlockComplete = { summary ->
+                                blockSpeechFrames[summary.blockIndex] = summary.speechFrames
+                                val synthMs = (SystemClock.elapsedRealtime() - blockSynthStartMs).coerceAtLeast(1L)
+                                val audioMs = (summary.speechFrames * 1000L) / outputSampleRate.coerceAtLeast(1)
+                                if (audioMs > 0L) {
+                                    val rtf = synthMs.toDouble() / audioMs.toDouble()
+                                    Log.i(
+                                        PERF_TAG,
+                                        String.format(
+                                            java.util.Locale.US,
+                                            "synth block=%d synthMs=%d audioMs=%d rtf=%.2f screenOn=%b emotion=%b flashSr=%b ep=%s",
+                                            summary.blockIndex, synthMs, audioMs, rtf, isScreenInteractive(), perfEmotionOn, perfFlashSrOn, HolosEngineHolder.activeAccelerator,
+                                        ),
+                                    )
+                                }
+                                if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(summary.speechFrames, outputSampleRate)
+                            },
+                            offerPacket = { packet -> offerBlocking(queue, packet, gen, sessionCancel) },
+                            onNoSpeechProduced = {
+                                sessionCancel.set(true)
+                                listener?.onError(
+                                    AppStrings.t(appContext, "Не вдалося синтезувати жодного абзацу розділу", "Failed to synthesize any paragraph in this chapter")
                                 )
-                            }
-                            if (TtsDiagnostics.ENABLED) TtsDiagnostics.endBlock(summary.speechFrames, outputSampleRate)
-                        },
-                        offerPacket = { packet -> offerBlocking(queue, packet, gen, sessionCancel) },
-                        onNoSpeechProduced = {
-                            sessionCancel.set(true)
-                            listener?.onError(
-                                AppStrings.t(appContext, "Не вдалося синтезувати жодного абзацу розділу", "Failed to synthesize any paragraph in this chapter")
-                            )
-                        },
-                    )
+                            },
+                        )
+                    }
                 } catch (t: Throwable) {
                     if (isCurrent(gen, sessionCancel)) {
                         sessionCancel.set(true)
@@ -1888,6 +1997,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         activeRemote?.disconnect()
         activeRemote = null
         queuedNextBlockAtomic.set(-1)
+        activeFlashSrPipeline?.cancel()
+        activeFlashSrPipeline = null
         if (TtsDiagnostics.ENABLED) {
             TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
             diagnosticSystemSession = 0L

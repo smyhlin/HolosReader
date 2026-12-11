@@ -88,6 +88,264 @@ internal object LiveProducerLoop {
         val pauseMs: Int,
     )
 
+    private fun scheduleEmotionPrefetch(
+        liveEmotion: LiveEmotionPacing,
+        blocks: List<ReaderBlock>,
+        currentIndex: Int,
+        allowedSpokenIds: Set<Int>,
+        hasHolos: Boolean,
+        hasProducedAudio: Boolean,
+        abLoopBounds: () -> Pair<Int, Int>,
+    ) {
+        val (loopStart, loopEnd) = abLoopBounds()
+        val end = loopEnd.takeIf { loopStart >= 0 && it >= currentIndex } ?: blocks.lastIndex
+        val stillRelevant = { abLoopBounds() == (loopStart to loopEnd) }
+        if (!hasHolos) {
+            val nextIdx = ((currentIndex + 1)..end.coerceAtMost(blocks.lastIndex))
+                .firstOrNull { it in allowedSpokenIds && blocks[it].isSpeakable }
+            if (nextIdx != null) {
+                liveEmotion.prefetch(listOf(blocks[nextIdx].text), stillRelevant)
+            }
+        } else if (hasProducedAudio) {
+            // Aim past the next block so slow inference has time to finish.
+            val upcoming = ((currentIndex + 1)..end.coerceAtMost(blocks.lastIndex))
+                .asSequence()
+                .filter { it in allowedSpokenIds && blocks[it].isSpeakable }
+                .take(2)
+                .map { blocks[it].text }
+                .toList()
+            if (upcoming.isNotEmpty()) {
+                liveEmotion.prefetch(upcoming.asReversed(), stillRelevant)
+            }
+        }
+    }
+
+    private inline fun nextBlockIndex(
+        current: Int,
+        blocks: List<ReaderBlock>,
+        allowedSpokenIds: Set<Int>,
+        loopIterationsWithoutSpeech: Int,
+        abLoopBounds: () -> Pair<Int, Int>,
+        clearAbLoop: () -> Unit,
+        onLoopAdvance: (Int) -> Unit,
+    ): Int {
+        val (loopA, loopB) = abLoopBounds()
+        if (loopA >= 0 && loopB >= loopA && current >= loopB) {
+            val hasSpeakableInLoop = (loopA.coerceIn(0, blocks.lastIndex)..loopB.coerceIn(0, blocks.lastIndex))
+                .any { it in allowedSpokenIds && blocks[it].isSpeakable }
+            if (hasSpeakableInLoop && loopIterationsWithoutSpeech < 2) {
+                onLoopAdvance(loopIterationsWithoutSpeech + 1)
+                return loopA.coerceIn(0, blocks.lastIndex)
+            }
+            clearAbLoop()
+        }
+        return current + 1
+    }
+
+    internal fun createPipelinedStream(
+        inputRate: Int,
+        outputSampleRate: Int,
+        isCurrent: () -> Boolean,
+        enhanceWithDry: (FloatArray, FloatArray) -> FloatArray,
+        counters: GenerationCounters,
+        onProducedDelta: (Long) -> Unit = {},
+        offerPacket: (PlaybackPacket) -> Unit,
+        onWorkerBlockComplete: (blockIndex: Int, speechFrames: Long, startedAtMs: Long) -> Unit = { _, _, _ -> },
+        onWorkerEnter: () -> Unit = {},
+        onWorkerExit: () -> Unit = {},
+    ): PipelinedFlashSrStream {
+        var workerBlockIndex = -1
+        var workerBlockSpeechFrames = 0L
+        fun emitToQueue(blockIndex: Int, samples: FloatArray) {
+            if (!isCurrent() || samples.isEmpty()) return
+            workerBlockSpeechFrames += samples.size.toLong()
+            counters.producedFrames.addAndGet(samples.size.toLong())
+            onProducedDelta(samples.size.toLong())
+            offerPacket(PlaybackPacket.Audio(blockIndex, samples))
+        }
+        return PipelinedFlashSrStream(
+            inputRate = inputRate,
+            isCancelled = { !isCurrent() },
+            enhanceWithDry = enhanceWithDry,
+            onOutput = { pcm, final ->
+                if (final) HolosSafeSynthesizer.softClampAndFadeTail(pcm, fadeSamples = minOf(144, pcm.size))
+                emitToQueue(workerBlockIndex, pcm)
+            },
+            onPassthrough = { samples ->
+                emitToQueue(workerBlockIndex, samples)
+            },
+            onBlockBegin = { blockIdx, _ ->
+                workerBlockIndex = blockIdx
+                workerBlockSpeechFrames = 0L
+            },
+            onBlockBoundary = { blockIdx, startedAtMs ->
+                val blockSpeech = workerBlockSpeechFrames
+                if (isCurrent() && blockSpeech > 0L) {
+                    val paraPause = FloatArray((outputSampleRate * PARAGRAPH_PAUSE_MS) / 1000)
+                    counters.producedFrames.addAndGet(paraPause.size.toLong())
+                    onProducedDelta(paraPause.size.toLong())
+                    onWorkerBlockComplete(blockIdx, blockSpeech, startedAtMs)
+                    offerPacket(PlaybackPacket.Audio(blockIdx, paraPause))
+                    offerPacket(PlaybackPacket.BlockEnd(blockIdx, blockSpeech))
+                }
+                workerBlockSpeechFrames = 0L
+            },
+            onWorkerEnter = onWorkerEnter,
+            onWorkerExit = onWorkerExit,
+        )
+    }
+
+    internal fun runPipelined(
+        blocks: List<ReaderBlock>,
+        startIdx: Int,
+        allowedSpokenIds: Set<Int>,
+        engine: HolosTtsEngine,
+        stressifier: UkrainianStressifier,
+        voicePlan: AdaptiveVoicePlan,
+        roleEngines: AdaptiveEngineSet,
+        customDir: File?,
+        speed: Float,
+        supertonicEnglishPronunciation: Boolean,
+        supertonicSteps: Int,
+        flashSr: FlashSrOnnx?,
+        flashSrPipeline: PipelinedFlashSrStream,
+        outputSampleRate: Int,
+        bookLanguage: String?,
+        liveEmotion: LiveEmotionPacing?,
+        abLoopBounds: () -> Pair<Int, Int>,
+        clearAbLoop: () -> Unit,
+        isCurrent: () -> Boolean,
+        cancelled: AtomicBoolean,
+        counters: GenerationCounters,
+        elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        onBlockBegin: (Int) -> Unit = {},
+        onEmotionDecision: (blockIndex: Int, emotionId: Int?, unavailable: Boolean, effectiveSpeed: Float, pauseMs: Int) -> Unit = { _, _, _, _, _ -> },
+        onBlockFailed: (Int, Throwable) -> Unit = { _, _ -> },
+        onSubmittedBlockEnd: (blockIndex: Int, speechFrames: Long) -> Unit = { _, _ -> },
+        offerPacket: (PlaybackPacket) -> Unit,
+        onNoSpeechProduced: () -> Unit,
+    ): Long {
+        val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
+        var i = startIdx
+        var submittedAnySpeech = false
+        var loopIterationsWithoutSpeech = 0
+
+        while (i < blocks.size && isCurrent()) {
+            val block = blocks[i]
+            if (block.isSpeakable && i in allowedSpokenIds) {
+                val blockSynthStartMs = elapsedRealtimeMs()
+                onBlockBegin(i)
+                val pacing = liveEmotion?.readyEmotion(block.text)
+                val effectiveSpeed = HolosSafeSynthesizer.paceSpeed(speed, pacing)
+                val pauseMs = pacing?.pauseMs ?: HolosSafeSynthesizer.INTER_SENTENCE_PAUSE_MS
+                if (liveEmotion != null) {
+                    onEmotionDecision(i, pacing?.id, liveEmotion.isUnavailable(), effectiveSpeed, pauseMs)
+                    scheduleEmotionPrefetch(
+                        liveEmotion = liveEmotion,
+                        blocks = blocks,
+                        currentIndex = i,
+                        allowedSpokenIds = allowedSpokenIds,
+                        hasHolos = roleEngines.hasHolos,
+                        hasProducedAudio = submittedAnySpeech || counters.producedFrames.get() > 0L,
+                        abLoopBounds = abLoopBounds,
+                    )
+                }
+                var speechFrames = 0L
+                flashSrPipeline.beginBlock(i, blockSynthStartMs)
+                try {
+                    if (voicePlan.enabled) {
+                        val segments = AdaptiveVoiceRouter.segmentParagraphWithSpans(block.text, block.langSpans)
+                        for ((segIdx, seg) in segments.withIndex()) {
+                            if (!isCurrent()) return counters.producedFrames.get()
+                            val route = roleEngines.route(seg.role)
+                            val useFlash = route.engine is HolosTtsEngine.Holos
+                            HolosSafeSynthesizer.synthesizeParagraphPipelined(
+                                engine = route.engine,
+                                stressifier = stressifier,
+                                rawParagraph = seg.text,
+                                voice = route.voice,
+                                speed = speed,
+                                cancelled = cancelled,
+                                customVoicesDir = customDir,
+                                supertonicEnglishPronunciation = supertonicEnglishPronunciation,
+                                supertonicSteps = supertonicSteps,
+                                flashSr = if (useFlash) flashSr else null,
+                                readyEmotion = pacing,
+                                flashSrPipeline = if (useFlash) flashSrPipeline else null,
+                                onPipelinedOutputFrames = { speechFrames += it },
+                                blockLang = block.lang,
+                                inlineLangSpans = seg.langSpans,
+                                bookLang = bookLanguage,
+                            ) { chunk ->
+                                val output = roleEngines.toOutput(chunk, route, false, outputSampleRate)
+                                speechFrames += output.size.toLong()
+                                flashSrPipeline.passthrough(output)
+                            }
+                            if (segIdx < segments.lastIndex && isCurrent()) {
+                                val rolePause = FloatArray((outputSampleRate * ROLE_SWITCH_PAUSE_MS) / 1000)
+                                speechFrames += rolePause.size.toLong()
+                                flashSrPipeline.passthrough(rolePause)
+                            }
+                        }
+                    } else {
+                        HolosSafeSynthesizer.synthesizeParagraphPipelined(
+                            engine = engine,
+                            stressifier = stressifier,
+                            rawParagraph = block.text,
+                            voice = defaultVoice,
+                            speed = speed,
+                            cancelled = cancelled,
+                            customVoicesDir = customDir,
+                            supertonicEnglishPronunciation = supertonicEnglishPronunciation,
+                            supertonicSteps = supertonicSteps,
+                            flashSr = flashSr,
+                            readyEmotion = pacing,
+                            flashSrPipeline = flashSrPipeline,
+                            onPipelinedOutputFrames = { speechFrames += it },
+                            blockLang = block.lang,
+                            inlineLangSpans = block.langSpans,
+                            bookLang = bookLanguage,
+                        ) { chunk ->
+                            speechFrames += chunk.size.toLong()
+                            flashSrPipeline.passthrough(chunk)
+                        }
+                    }
+                } catch (blockErr: Throwable) {
+                    if (!isCurrent()) return counters.producedFrames.get()
+                    if (flashSrPipeline.hasFailed()) throw blockErr
+                    onBlockFailed(i, blockErr)
+                }
+
+                if (isCurrent() && speechFrames > 0L) {
+                    submittedAnySpeech = true
+                    loopIterationsWithoutSpeech = 0
+                    flashSrPipeline.markBlockEnd(i, blockSynthStartMs)
+                }
+                onSubmittedBlockEnd(i, speechFrames)
+            }
+
+            i = nextBlockIndex(
+                current = i,
+                blocks = blocks,
+                allowedSpokenIds = allowedSpokenIds,
+                loopIterationsWithoutSpeech = loopIterationsWithoutSpeech,
+                abLoopBounds = abLoopBounds,
+                clearAbLoop = clearAbLoop,
+                onLoopAdvance = { loopIterationsWithoutSpeech = it },
+            )
+        }
+
+        if (isCurrent()) {
+            flashSrPipeline.finish()
+            if (counters.producedFrames.get() > 0L) {
+                offerPacket(PlaybackPacket.ChapterEnd)
+            } else {
+                onNoSpeechProduced()
+            }
+        }
+        return counters.producedFrames.get()
+    }
+
     fun run(
         blocks: List<ReaderBlock>,
         startIdx: Int,
@@ -131,27 +389,15 @@ internal object LiveProducerLoop {
                 val pauseMs = pacing?.pauseMs ?: HolosSafeSynthesizer.INTER_SENTENCE_PAUSE_MS
                 if (liveEmotion != null) {
                     onEmotionDecision(i, pacing?.id, liveEmotion.isUnavailable(), effectiveSpeed, pauseMs)
-                    val (loopStart, loopEnd) = abLoopBounds()
-                    val end = loopEnd.takeIf { loopStart >= 0 && it >= i } ?: blocks.lastIndex
-                    val stillRelevant = { abLoopBounds() == (loopStart to loopEnd) }
-                    if (!roleEngines.hasHolos) {
-                        val nextIdx = ((i + 1)..end.coerceAtMost(blocks.lastIndex))
-                            .firstOrNull { it in allowedSpokenIds && blocks[it].isSpeakable }
-                        if (nextIdx != null) {
-                            liveEmotion.prefetch(listOf(blocks[nextIdx].text), stillRelevant)
-                        }
-                    } else if (totalProducedFrames > 0L) {
-                        // Aim past the next block so slow inference has time to finish.
-                        val upcoming = ((i + 1)..end.coerceAtMost(blocks.lastIndex))
-                            .asSequence()
-                            .filter { it in allowedSpokenIds && blocks[it].isSpeakable }
-                            .take(2)
-                            .map { blocks[it].text }
-                            .toList()
-                        if (upcoming.isNotEmpty()) {
-                            liveEmotion.prefetch(upcoming.asReversed(), stillRelevant)
-                        }
-                    }
+                    scheduleEmotionPrefetch(
+                        liveEmotion = liveEmotion,
+                        blocks = blocks,
+                        currentIndex = i,
+                        allowedSpokenIds = allowedSpokenIds,
+                        hasHolos = roleEngines.hasHolos,
+                        hasProducedAudio = totalProducedFrames > 0L,
+                        abLoopBounds = abLoopBounds,
+                    )
                 }
 
                 var speechFrames = 0L
@@ -242,20 +488,15 @@ internal object LiveProducerLoop {
             }
 
             // True A-B loop check
-            val (loopA, loopB) = abLoopBounds()
-            if (loopA >= 0 && loopB >= loopA && i >= loopB) {
-                val hasSpeakableInLoop = (loopA.coerceIn(0, blocks.lastIndex)..loopB.coerceIn(0, blocks.lastIndex))
-                    .any { it in allowedSpokenIds && blocks[it].isSpeakable }
-                if (hasSpeakableInLoop && loopIterationsWithoutSpeech < 2) {
-                    loopIterationsWithoutSpeech++
-                    i = loopA.coerceIn(0, blocks.lastIndex)
-                } else {
-                    clearAbLoop()
-                    i++
-                }
-            } else {
-                i++
-            }
+            i = nextBlockIndex(
+                current = i,
+                blocks = blocks,
+                allowedSpokenIds = allowedSpokenIds,
+                loopIterationsWithoutSpeech = loopIterationsWithoutSpeech,
+                abLoopBounds = abLoopBounds,
+                clearAbLoop = clearAbLoop,
+                onLoopAdvance = { loopIterationsWithoutSpeech = it },
+            )
         }
 
         if (isCurrent()) {
