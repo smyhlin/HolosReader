@@ -168,6 +168,13 @@ class ReadingSyncP2BatchTest {
             setLastServerSeq(logScope, 0L)
             setLastServerEventId(logScope, null)
             posRevsByScope.keys.removeAll { it.first == logScope }
+            if (divergent) {
+                // The fixture has unscoped note/bookmark rows but must reset their revision
+                // baseline as SQLite does, without discarding the displayed contents.
+                for (annotation in annotations) annotation.revision = 0L
+                bookmarkRevs.clear()
+                deletedRevs.clear()
+            }
             return true
         }
 
@@ -686,6 +693,7 @@ class ReadingSyncP2BatchTest {
         assertFalse(scheduler.complete(SyncRunResult.Offline("503")))
         clock += 5_000L
         assertFalse("Must stay in backoff before 15s", scheduler.tryAcquire(fromReconnect = false))
+        assertEquals(10_000L, scheduler.retryDelayMs(fromReconnect = false))
 
         // Reconnect bypasses backoff once reconnect cooldown (5s) has elapsed.
         assertTrue("Reconnect after 5s cooldown must retry immediately", scheduler.tryAcquire(fromReconnect = true))
@@ -694,6 +702,7 @@ class ReadingSyncP2BatchTest {
         // Rapid reconnect flap within 5s cooldown is suppressed.
         clock += 2_000L
         assertFalse("Rapid network flap within cooldown must be suppressed", scheduler.tryAcquire(fromReconnect = true))
+        assertEquals(3_000L, scheduler.retryDelayMs(fromReconnect = true))
 
         // After second failure backoff (30s) expires, normal resume retry is allowed and clean sync resets backoff.
         clock += 30_000L
@@ -786,6 +795,157 @@ class ReadingSyncP2BatchTest {
         otherCoord.queuePositionUpdate(book, 0, 6)
         assertEquals(1, (otherCoord.syncNow() as SyncRunResult.Synced).applied)
         assertEquals(2L, other.events.last().revision)
+    }
+
+    @Test
+    fun r473_divergentReplayRestoresOwnNoteUpsertAndTombstoneWithoutJumpingPosition() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "b".repeat(64), "Novel", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val server = BatchLog()
+        fun note(eventId: String, device: String, id: String, text: String) =
+            server.append(book, eventId, device, SyncEntityType.ANNOTATION, id, notePayload(text))
+        val coord = ReaderSyncCoordinator("local", "Phone", store) { server }
+
+        note("peer-create", "peer", "edited", "Peer original")
+        note("peer-create-deleted", "peer", "deleted", "Later deleted")
+        server.append(
+            book, "peer-position", "peer", SyncEntityType.POSITION,
+            SyncWireCodec.positionSyncId(book.editionGroupId), """{"spineIndex":0,"blockIndex":9}""",
+        )
+        coord.syncNow() as SyncRunResult.Synced
+        store.annotations.first { it.syncId == "edited" }.noteText = "Acknowledged local edit"
+        store.deleteSyncedAnnotation("deleted")
+        note("own-edit", "local", "edited", "Acknowledged local edit")
+        server.append(book, "own-delete", "local", SyncEntityType.ANNOTATION, "deleted", "{}", SyncOp.DELETE)
+        val restoredThrough = server.events.size
+        val obsolete = server.append(book, "obsolete", "peer", SyncEntityType.BOOKMARK, "obsolete", """{"excerpt":"Obsolete"}""")
+        coord.syncNow() as SyncRunResult.Synced
+        assertEquals(2L, store.getAnnotationRevision("edited"))
+        assertEquals(2L, store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, "deleted"))
+        assertEquals(0 to 9, store.getBookProgress(book.bookId))
+        store.progress[book.bookId] = 0 to 4
+
+        server.events.remove(obsolete)
+        assertTrue(coord.syncNow() is SyncRunResult.RecoveryRequired)
+        val result = coord.recoverLog() as SyncRunResult.Synced
+        assertEquals(0, result.conflicts)
+        assertEquals(restoredThrough.toLong(), result.latestSeq)
+        assertEquals("Acknowledged local edit", store.annotations.single().noteText)
+        assertEquals(2L, store.getAnnotationRevision("edited"))
+        assertEquals(2L, store.getDeletedEntityRevision(SyncEntityType.ANNOTATION, "deleted"))
+        assertEquals(0 to 4, store.getBookProgress(book.bookId))
+        assertEquals(0, (coord.syncNow() as SyncRunResult.Synced).pulled)
+
+        note("peer-after-recovery", "peer", "edited", "New peer update")
+        assertEquals(1, (coord.syncNow() as SyncRunResult.Synced).pulled)
+        assertEquals("New peer update", store.annotations.single().noteText)
+        assertEquals(3L, store.getAnnotationRevision("edited"))
+        assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun r473_rebuildKeepsPendingAndBlockedEditsForReviewAgainstLatestRetainedPayloads() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "c".repeat(64), "Novel", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val pending = store.insertLocalAnnotation(book.bookId, syncId = "pending", revision = 2L, noteText = "Unsent edit")
+        store.insertLocalAnnotation(book.bookId, syncId = "blocked", revision = 2L, noteText = "Blocked edit")
+        val server = BatchLog()
+        for (id in listOf("pending", "blocked")) {
+            server.append(book, "peer-$id", "peer", SyncEntityType.ANNOTATION, id, notePayload("Older $id"))
+            server.append(book, "own-$id", "local", SyncEntityType.ANNOTATION, id, notePayload("Retained $id"))
+        }
+        store.savePullCheckpoint("default", 5L, "missing-anchor")
+        val coord = ReaderSyncCoordinator("local", "Phone", store) { server }
+        val queued = coord.queueAnnotationUpsert(book, pending, eventId = "local-unsent")
+        store.recordConflict(
+            SyncConflictRecord(
+                entityType = SyncEntityType.ANNOTATION, syncId = "blocked", bookId = book.bookId,
+                localJson = """{"op":"upsert","payload":${notePayload("Blocked edit")}}""",
+                remoteJson = """{"deleted":false,"payload":${notePayload("Abandoned history")}}""",
+                remoteDeviceLabel = "Other", remoteUpdatedAtMs = 1L, serverRevision = 3L,
+                destinationScope = "default", blocksPush = true,
+            ),
+        )
+
+        assertTrue(coord.syncNow() is SyncRunResult.RecoveryRequired)
+        assertEquals(2, (coord.recoverLog() as SyncRunResult.Synced).conflicts)
+        assertEquals(mapOf("pending" to "Unsent edit", "blocked" to "Blocked edit"),
+            store.annotations.associate { it.syncId to it.noteText })
+        val review = store.listUnresolvedConflicts().associateBy { it.syncId }
+        assertEquals(setOf("pending", "blocked"), review.keys)
+        for ((id, conflict) in review) {
+            assertEquals(2L, conflict.serverRevision)
+            assertTrue(conflict.remoteJson.contains("Retained $id"))
+            assertTrue(conflict.blocksPush)
+        }
+        assertTrue(review.getValue("pending").localJson.contains("Unsent edit"))
+        assertTrue(review.getValue("blocked").localJson.contains("Blocked edit"))
+        assertEquals(listOf(queued), store.outbox)
+        assertEquals(0, (coord.syncNow() as SyncRunResult.Synced).pushed)
+        assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun r473_rebuildAcknowledgesRetainedPositionAfterLostReceiptWithoutJumping() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "a".repeat(64), "Novel", "Author", 0, 4)
+        store.books[book.bookId] = book
+        store.progress[book.bookId] = 0 to 4
+        val server = BatchLog()
+        val coord = ReaderSyncCoordinator("local", "Phone", store) { server }
+        val pending = coord.queuePositionUpdate(book, 0, 4, eventId = "own-position")
+        server.loseNextReceipt = true
+        assertTrue(coord.syncNow() is SyncRunResult.Offline)
+
+        server.append(
+            book, "retained-peer-position", "peer", SyncEntityType.POSITION, pending.syncId,
+            """{"spineIndex":0,"blockIndex":9}""",
+        )
+        val obsolete = server.append(book, "obsolete", "peer", SyncEntityType.BOOKMARK, "obsolete", """{"excerpt":"Obsolete"}""")
+        server.refuseWrites = true
+        assertTrue(coord.syncNow() is SyncRunResult.Offline)
+        assertEquals(obsolete.eventId, store.getLastServerEventId("default"))
+        server.events.remove(obsolete)
+        server.refuseWrites = false
+        assertTrue(coord.syncNow() is SyncRunResult.RecoveryRequired)
+
+        assertEquals(0, (coord.recoverLog() as SyncRunResult.Synced).conflicts)
+        assertEquals(0 to 4, store.getBookProgress(book.bookId))
+        assertEquals(2L, coord.queuePositionUpdate(book, 0, 5, eventId = "next-position").baseRevision)
+    }
+
+    @Test
+    fun r473_rebuiltOwnPayloadStillAppliesOnLaterBookImport() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "d".repeat(64), "Novel", "Author", 0, 0)
+        val server = BatchLog()
+        server.append(book, "peer-note", "peer", SyncEntityType.ANNOTATION, "note", notePayload("Older text"))
+        server.append(book, "own-note", "local", SyncEntityType.ANNOTATION, "note", notePayload("Acknowledged edit"))
+        store.savePullCheckpoint("default", 3L, "missing-anchor")
+        val coord = ReaderSyncCoordinator("local", "Phone", store) { server }
+
+        coord.recoverLog() as SyncRunResult.Synced
+        store.books[book.bookId] = book
+        coord.reconcileDeferredEventsForBook(book)
+        assertEquals("Acknowledged edit", store.annotations.single().noteText)
+        assertEquals(2L, store.getAnnotationRevision("note"))
+    }
+
+    @Test
+    fun r473_ordinaryOwnAnnotationEchoAcknowledgesWithoutOverwritingVisibleText() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "e".repeat(64), "Novel", "Author", 0, 0)
+        store.books[book.bookId] = book
+        store.insertLocalAnnotation(book.bookId, syncId = "note", noteText = "Newer local text")
+        val server = BatchLog()
+        server.append(book, "own-note", "local", SyncEntityType.ANNOTATION, "note", notePayload("Previously sent text"))
+
+        val result = ReaderSyncCoordinator("local", "Phone", store) { server }.syncNow() as SyncRunResult.Synced
+        assertEquals(0, result.pulled)
+        assertEquals("Newer local text", store.annotations.single().noteText)
+        assertEquals(1L, store.getAnnotationRevision("note"))
     }
 
     @Test

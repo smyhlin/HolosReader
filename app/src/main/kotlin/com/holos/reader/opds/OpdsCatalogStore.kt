@@ -3,10 +3,12 @@ package com.holos.reader.opds
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.holos.reader.epub.BookRecord
 import com.holos.reader.util.BoundedJson
 import java.math.BigDecimal
 import java.net.URI
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
@@ -106,6 +108,45 @@ internal class OpdsCredentialSaveException : IllegalStateException("Could not sa
 
 internal fun sameOpdsLogin(oldUrl: String, oldUser: String, url: String, user: String): Boolean =
     oldUser == user && runCatching { isSameOrigin(URI(oldUrl), URI(url)) }.getOrDefault(false)
+
+/**
+ * Keep the original acquisition identity: the configured URL and account, the exact
+ * acquisition URL, and the entry metadata that distinguishes pre-digest editions.
+ */
+internal fun computeOpdsAcquisitionKey(catalogUrl: String, accountName: String, entry: OpdsEntry): String? =
+    entry.epub?.let { computeOpdsAcquisitionKey(catalogUrl, accountName, entry, it) }
+
+private fun computeOpdsAcquisitionKey(
+    catalogUrl: String,
+    accountName: String,
+    entry: OpdsEntry,
+    acquisition: URI,
+): String {
+    val fields = listOf(
+        catalogUrl,
+        accountName,
+        acquisition.toASCIIString(),
+        entry.id.orEmpty(),
+        entry.updated.orEmpty(),
+        entry.title.trim(),
+        entry.summary.orEmpty().trim(),
+        entry.epubLength?.toString().orEmpty(),
+    )
+    val identity = fields.joinToString("") { "${it.length}:$it" }
+    return MessageDigest.getInstance("SHA-256")
+        .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+}
+
+private fun OpdsEntry.holosEditionDigest(acquisition: URI): String? {
+    val bookId = id?.removePrefix("urn:holos:opds:book:") ?: return null
+    if (id == bookId || bookId.length != 32 || !bookId.all(::isLowerHex)) return null
+    if (acquisition.rawPath != "/v1/opds/books/$bookId/download" || acquisition.rawFragment != null) return null
+    val query = acquisition.rawQuery ?: return null
+    if (query.length != "sha256=".length + 64 || !query.startsWith("sha256=")) return null
+    return query.substringAfter('=').takeIf { it.all(::isLowerHex) }
+}
+
+private fun isLowerHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f'
 
 internal class OpdsCatalogStore(
     private val backend: OpdsPrefsBackend,
@@ -224,11 +265,53 @@ internal class OpdsCatalogStore(
 
     fun downloadedBookId(key: String): String? = downloadHistory()[key]
 
-    fun rememberDownload(key: String, bookId: String) {
+    fun rememberDownload(key: String, bookId: String) = synchronized(downloadHistoryLock) {
         val history = downloadHistory().toMutableMap()
         history.remove(key)
         history[key] = bookId
-        val encoded = history.entries.toList().takeLast(512).joinToString(",", "{", "}") {
+        persistDownloadHistory(history)
+    }
+
+    fun findDownloadedBook(
+        catalogUrl: URI,
+        accountName: String,
+        feedUrl: URI?,
+        entry: OpdsEntry,
+        findAvailableBook: (String) -> BookRecord?,
+    ): BookRecord? {
+        val acquisition = entry.epub ?: return null
+        val catalogKey = catalogUrl.toASCIIString()
+        val key = computeOpdsAcquisitionKey(catalogKey, accountName, entry, acquisition)
+        val digest = entry.holosEditionDigest(acquisition)
+        if (digest == null) return downloadedBookId(key)?.let(findAvailableBook)
+        // `rel=self` is feed-supplied. Only trust the URL the client actually fetched.
+        if (feedUrl == null || !isSameOrigin(catalogUrl, feedUrl) || !isSameOrigin(catalogUrl, acquisition)) return null
+
+        return synchronized(downloadHistoryLock) {
+            val history = downloadHistory()
+            val exact = history[key]?.let(findAvailableBook)
+            if (digest.equals(exact?.contentSha256, ignoreCase = true)) return@synchronized exact
+
+            // Recover exactly the key the old feed used; do not search other catalog/account
+            // histories by digest, and do not change the associated local book or its progress.
+            val legacyUrl = URI(acquisition.toASCIIString().substringBefore('?'))
+            val legacyKey = computeOpdsAcquisitionKey(catalogKey, accountName, entry, legacyUrl)
+            val legacyId = history[legacyKey] ?: return@synchronized null
+            val legacyBook = findAvailableBook(legacyId)
+            if (!digest.equals(legacyBook?.contentSha256, ignoreCase = true)) return@synchronized null
+
+            val updated = history.toMutableMap()
+            updated.remove(legacyKey)
+            updated[legacyKey] = legacyId // Keep the legacy key even if the history is full.
+            updated.remove(key)
+            updated[key] = legacyId
+            persistDownloadHistory(updated)
+            legacyBook
+        }
+    }
+
+    private fun persistDownloadHistory(history: Map<String, String>) {
+        val encoded = history.asSequence().drop((history.size - 512).coerceAtLeast(0)).joinToString(",", "{", "}") {
             jsonString(it.key) + ":" + jsonString(it.value)
         }
         backend.putString(KEY_DOWNLOAD_HISTORY, encoded)
@@ -277,6 +360,7 @@ internal class OpdsCatalogStore(
         const val PREFS_NAME = "opds_catalogs"
         const val KEY_CATALOGS_V1 = "catalogs_v1"
         private const val KEY_DOWNLOAD_HISTORY = "acquisitions_v1"
+        private val downloadHistoryLock = Any()
         const val KEY_LEGACY_URLS = "urls"
 
         fun defaultCatalogName(url: String): String = try {

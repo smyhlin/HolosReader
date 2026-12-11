@@ -282,6 +282,10 @@ object PortableLibraryBackup {
     const val MANIFEST_ENTRY = "manifest.json"
     const val PAYLOAD_ENTRY = "library.json"
     internal const val MAX_JSON_BYTES = 16 * 1024 * 1024
+    private const val MAX_INCLUDED_PUBLICATIONS = 10_000
+    // Each v2 publication contributes an object and three values. Reserve space
+    // for the manifest header, counts, exclusions and optional extension fields.
+    private const val MAX_MANIFEST_JSON_VALUES = 4 * MAX_INCLUDED_PUBLICATIONS + 256
     private const val MAX_BACKUP_JSON_VALUES = 500_000
     private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
     private const val STREAM_BUFFER_BYTES = 64 * 1024
@@ -432,6 +436,12 @@ object PortableLibraryBackup {
                     stream.use { input ->
                         val firstRead = input.read(streamBuf)
                         if (firstRead <= 0) return@use
+                        if (pubRefs.size >= MAX_INCLUDED_PUBLICATIONS) {
+                            throw IllegalArgumentException(
+                                "A backup can include at most $MAX_INCLUDED_PUBLICATIONS EPUB files. " +
+                                    "Export without EPUB files to back up library metadata.",
+                            )
+                        }
                         val entryName = "publications/$safeId.epub"
                         val md = MessageDigest.getInstance("SHA-256")
                         var totalBytes = 0L
@@ -924,12 +934,10 @@ object PortableLibraryBackup {
                 ?: throw BackupValidationException("Backup archive is missing $PAYLOAD_ENTRY")
 
             val manifestBytes = readZipEntryBounded(zf, manifestEntry, MAX_JSON_BYTES)
-            val payloadBytes = readZipEntryBounded(zf, payloadEntry, MAX_JSON_BYTES)
-
             val manifestRoot = try {
-                BoundedJson(manifestBytes.toString(Charsets.UTF_8)).read()
-            } catch (e: Exception) {
-                throw BackupValidationException("Malformed $MANIFEST_ENTRY", e)
+                BoundedJson(manifestBytes.toString(Charsets.UTF_8), maxValues = MAX_MANIFEST_JSON_VALUES).read()
+            } catch (e: IllegalArgumentException) {
+                throw BackupValidationException("Malformed $MANIFEST_ENTRY: ${e.message}", e)
             }
             val format = manifestRoot["format"] as? String
             if (format != FORMAT_ID) {
@@ -947,32 +955,41 @@ object PortableLibraryBackup {
             }
             val expectedPayloadSha = manifestRoot["payloadSha256"] as? String
                 ?: throw BackupValidationException("Missing payloadSha256 in manifest")
+            val rawPubs = manifestRoot["publicationFiles"] as? Map<String, Any?> ?: emptyMap()
+            if (rawPubs.size > MAX_INCLUDED_PUBLICATIONS) {
+                throw BackupValidationException("A backup can include at most $MAX_INCLUDED_PUBLICATIONS EPUB files.")
+            }
+            val payloadBytes = readZipEntryBounded(zf, payloadEntry, MAX_JSON_BYTES)
             val actualPayloadSha = sha256Hex(payloadBytes)
             if (!expectedPayloadSha.equals(actualPayloadSha, ignoreCase = true)) {
                 throw BackupValidationException("Backup payload checksum mismatch (partial or corrupted archive)")
             }
 
             val pubRefsMap = LinkedHashMap<String, BackupPublicationRef>()
-            val rawPubs = manifestRoot["publicationFiles"] as? Map<String, Any?> ?: emptyMap()
-            for ((bookId, rawRef) in rawPubs) {
-                if (isCancelled()) throw BackupCancelledException()
-                val m = rawRef as? Map<String, Any?>
-                    ?: throw BackupValidationException("Invalid publication entry metadata for $bookId")
-                val entryName = m["entryName"] as? String
-                    ?: throw BackupValidationException("Missing entryName for publication $bookId")
-                val expectedSha = m["sha256"] as? String
-                    ?: throw BackupValidationException("Missing sha256 for publication $bookId")
-                val expectedSize = (m["sizeBytes"] as? Number)?.toLong() ?: -1L
-                val zEntry = zf.getEntry(entryName)
-                    ?: throw BackupValidationException("Partial archive: missing declared publication entry $entryName")
-                val (actualSize, actualSha) = validateZipEntryStreamBounded(zf, zEntry, MAX_EPUB_BYTES.toLong(), isCancelled)
-                if (expectedSize >= 0L && actualSize != expectedSize) {
-                    throw BackupValidationException("Publication size mismatch for $entryName")
+            if (rawPubs.isNotEmpty()) {
+                val streamBuf = ByteArray(STREAM_BUFFER_BYTES)
+                for ((bookId, rawRef) in rawPubs) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val m = rawRef as? Map<String, Any?>
+                        ?: throw BackupValidationException("Invalid publication entry metadata for $bookId")
+                    val entryName = m["entryName"] as? String
+                        ?: throw BackupValidationException("Missing entryName for publication $bookId")
+                    val expectedSha = m["sha256"] as? String
+                        ?: throw BackupValidationException("Missing sha256 for publication $bookId")
+                    val expectedSize = (m["sizeBytes"] as? Number)?.toLong() ?: -1L
+                    val zEntry = zf.getEntry(entryName)
+                        ?: throw BackupValidationException("Partial archive: missing declared publication entry $entryName")
+                    val (actualSize, actualSha) = validateZipEntryStreamBounded(
+                        zf, zEntry, MAX_EPUB_BYTES.toLong(), streamBuf, isCancelled,
+                    )
+                    if (expectedSize >= 0L && actualSize != expectedSize) {
+                        throw BackupValidationException("Publication size mismatch for $entryName")
+                    }
+                    if (!expectedSha.equals(actualSha, ignoreCase = true)) {
+                        throw BackupValidationException("Publication checksum mismatch for $entryName")
+                    }
+                    pubRefsMap[bookId] = BackupPublicationRef(bookId, entryName, expectedSha, actualSize)
                 }
-                if (!expectedSha.equals(actualSha, ignoreCase = true)) {
-                    throw BackupValidationException("Publication checksum mismatch for $entryName")
-                }
-                pubRefsMap[bookId] = BackupPublicationRef(bookId, entryName, expectedSha, actualSize)
             }
             val payloadRoot = try {
                 BoundedJson(payloadBytes.toString(Charsets.UTF_8), maxValues = MAX_BACKUP_JSON_VALUES).read()
@@ -1056,9 +1073,9 @@ object PortableLibraryBackup {
         zf: ZipFile,
         entry: ZipEntry,
         maxBytes: Long,
+        buf: ByteArray,
         isCancelled: () -> Boolean,
     ): Pair<Long, String> {
-        val buf = ByteArray(STREAM_BUFFER_BYTES)
         val md = MessageDigest.getInstance("SHA-256")
         var total = 0L
         try {

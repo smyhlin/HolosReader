@@ -16,7 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Privacy & Consent Guardrails:
  * - Disabled by default; independent of narration server consent & jobs.
- * - Declined opt-in makes ZERO network requests (neither capabilities nor lookup).
+ * - Disabled integration makes no network requests. Starting a server action may discover
+ *   capabilities without selection data; declining the per-request disclosure makes no lookup.
  * - Requires explicit user disclosure showing the exact selected word/phrase, any independently
  *   approved context, mode (lookup vs translation), provider origin, and whether external
  *   third-party transfer may occur.
@@ -41,6 +42,17 @@ data class OptionalServerLookupConfig(
     val timeoutMs: Int = 5_000,
 )
 
+internal data class DictionaryDirection(val source: String, val target: String) {
+    companion object {
+        fun resolveSource(source: String, text: String): String =
+            if (source.isBlank() || source.equals("auto", ignoreCase = true)) {
+                UkrainianMorphology.detectLanguage(text)
+            } else {
+                source.lowercase(Locale.ROOT)
+            }
+    }
+}
+
 data class ServerDictionaryLanguagePair(
     val source: String,
     val target: String,
@@ -63,10 +75,25 @@ data class ServerDictionaryCapability(
     fun supports(sourceLang: String, targetLang: String, mode: DictionaryLookupMode): Boolean {
         val src = sourceLang.lowercase(Locale.ROOT)
         val tgt = targetLang.lowercase(Locale.ROOT)
-        if (modes.isNotEmpty() && mode.wireValue !in modes) return false
-        if (languagePairs.isEmpty()) return true
-        return languagePairs.any { lp ->
-            lp.source == src && lp.target == tgt && (lp.modes.isEmpty() || mode.wireValue in lp.modes)
+        return mode.wireValue in modes && languagePairs.any { pair ->
+            pair.source == src && pair.target == tgt && mode.wireValue in pair.modes
+        }
+    }
+
+    internal fun selectableDirections(text: String, mode: DictionaryLookupMode): List<DictionaryDirection> {
+        if (mode.wireValue !in modes) return emptyList()
+        val autoSource = DictionaryDirection.resolveSource("auto", text)
+        val directions = languagePairs.asSequence()
+            .filter { mode.wireValue in it.modes }
+            .map { DictionaryDirection(it.source, it.target) }
+            .distinct()
+            .sortedWith(compareBy(DictionaryDirection::source, DictionaryDirection::target))
+            .toList()
+        return buildList {
+            for (direction in directions) {
+                if (direction.source == autoSource) add(direction.copy(source = "auto"))
+            }
+            addAll(directions)
         }
     }
 }
@@ -160,11 +187,7 @@ object OptionalServerDictionaryClient {
         approvedContext: String? = null,
         mode: DictionaryLookupMode = DictionaryLookupMode.LOOKUP,
     ): ServerLookupDisclosure {
-        val resolvedSrc = if (request.sourceLang.equals("auto", ignoreCase = true) || request.sourceLang.isBlank()) {
-            UkrainianMorphology.detectLanguage(request.selectedText)
-        } else {
-            request.sourceLang.lowercase(Locale.ROOT)
-        }
+        val resolvedSrc = DictionaryDirection.resolveSource(request.sourceLang, request.selectedText)
         val effectiveContext = if (config.allowApprovedContext || !approvedContext.isNullOrBlank()) {
             approvedContext?.trim()?.takeIf { it.isNotEmpty() }
         } else {
@@ -180,6 +203,16 @@ object OptionalServerDictionaryClient {
             externalThirdPartyTransfer = config.allowExternalProviderTransfer,
             mode = mode,
         )
+    }
+
+    /** Text-free discovery after the user opens a server dictionary action. */
+    internal fun discoverCapability(
+        config: OptionalServerLookupConfig,
+        cancelled: AtomicBoolean,
+    ): ServerDictionaryCapability? {
+        val origin = config.baseOrigin.trim().trimEnd('/')
+        if (!config.enabled || origin.isEmpty() || cancelled.get()) return null
+        return (fetchCapabilities(origin, config, cancelled) as? CapabilityFetchResult.Found)?.capability
     }
 
     /**
@@ -253,7 +286,10 @@ object OptionalServerDictionaryClient {
             if (cached != null) {
                 val trans = cached.entries.firstOrNull()?.translation.orEmpty()
                 return ServerLookupOutcome.Success(
-                    result = cached,
+                    result = if (cached.query == disclosure.selectedTextToSend) cached else cached.copy(
+                        query = disclosure.selectedTextToSend,
+                        normalizedQuery = UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend),
+                    ),
                     providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
                     mode = mode,
                     fromCache = true,
@@ -429,10 +465,7 @@ object OptionalServerDictionaryClient {
         val dict = root["dictionary"] as? Map<*, *> ?: return null
         val version = (dict["version"] as? Number)?.toInt() ?: 1
         val endpoint = (dict["endpoint"] as? String)?.trim().orEmpty().ifBlank { "/v1/dictionary/lookup" }
-        val modes = (dict["modes"] as? List<*>)
-            ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { s -> s.isNotEmpty() } }
-            ?.toSet()
-            ?: setOf("lookup", "translate")
+        val modes = dictionaryModes(dict, setOf("lookup", "translate"))
         val sourceId = (dict["sourceId"] as? String)?.trim().orEmpty()
         val sourceVersion = (dict["sourceVersion"] as? String)?.trim().orEmpty()
         val sourceNames = (dict["sources"] as? List<*>)
@@ -441,19 +474,18 @@ object OptionalServerDictionaryClient {
                 (obj["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             }
             ?: emptyList()
-        val pairs = (dict["languagePairs"] as? List<*>)
-            ?.mapNotNull { item ->
+        val pairs = if (!dict.containsKey("languagePairs")) {
+            // Legacy dictionary capabilities advertised the conventional bilingual directions only.
+            listOf(ServerDictionaryLanguagePair("uk", "en", modes), ServerDictionaryLanguagePair("en", "uk", modes))
+        } else {
+            (dict["languagePairs"] as? List<*>).orEmpty().mapNotNull { item ->
                 val obj = item as? Map<*, *> ?: return@mapNotNull null
                 val src = (obj["source"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
                 val tgt = (obj["target"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                if (src.isEmpty() || tgt.isEmpty()) return@mapNotNull null
-                val pairModes = (obj["modes"] as? List<*>)
-                    ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf { s -> s.isNotEmpty() } }
-                    ?.toSet()
-                    ?: emptySet()
-                ServerDictionaryLanguagePair(src, tgt, pairModes)
+                if (src.isEmpty() || tgt.isEmpty() || src == "auto" || tgt == "auto") return@mapNotNull null
+                ServerDictionaryLanguagePair(src, tgt, dictionaryModes(obj, modes))
             }
-            ?: emptyList()
+        }
         val externalTransfer = (dict["externalTransfer"] as? Boolean) ?: false
         val privacyPolicy = (dict["privacyPolicy"] as? String)?.trim().orEmpty()
         val maxTextCodePoints = ((dict["maxTextCodePoints"] as? Number)?.toInt() ?: 128).coerceAtLeast(1)
@@ -472,6 +504,11 @@ object OptionalServerDictionaryClient {
             maxContextCodePoints = maxContextCodePoints,
         )
     }
+
+    private fun dictionaryModes(fields: Map<*, *>, defaultModes: Set<String>): Set<String> =
+        if (!fields.containsKey("modes")) defaultModes else (fields["modes"] as? List<*>).orEmpty()
+            .mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty) }
+            .toSet()
 
     private fun buildCacheKey(
         origin: String,

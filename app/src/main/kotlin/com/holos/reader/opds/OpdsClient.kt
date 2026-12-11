@@ -147,6 +147,9 @@ internal class OpdsClient(
         "Basic " + Base64.getEncoder().encodeToString("$it:$password".toByteArray(Charsets.UTF_8))
     }
 
+    fun withCredentials(username: String, password: String): OpdsClient =
+        OpdsClient(origin, username, password, allowLoopbackHttp, connect)
+
     fun feed(url: URI, request: OpdsRequest = OpdsRequest()): OpdsFeed = get(
         url, "application/opds+json, application/atom+xml;q=0.9, application/opds-publication+json;q=0.8, application/xml;q=0.5, text/xml;q=0.5",
         2L * 1024 * 1024, 45, request,

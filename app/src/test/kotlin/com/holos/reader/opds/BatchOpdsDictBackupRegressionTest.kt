@@ -19,7 +19,6 @@ import com.holos.reader.epub.BackupBookmarkEntry
 import com.holos.reader.epub.LibraryBackupStore
 import com.holos.reader.epub.LibraryBackupTxn
 import com.holos.reader.epub.PortableLibraryBackup
-import com.holos.reader.ui.computeOpdsAcquisitionKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -290,7 +289,10 @@ class BatchOpdsDictBackupRegressionTest {
                         "sourceId": "test-dict",
                         "sourceVersion": "sha256:abc",
                         "sources": [{"id": "test-dict", "name": "Bilingual Pack"}],
-                        "languagePairs": ["uk->uk", "uk->en"],
+                        "languagePairs": [
+                          {"source": "uk", "target": "uk", "modes": ["lookup"]},
+                          {"source": "uk", "target": "en", "modes": ["lookup", "translate"]}
+                        ],
                         "externalTransfer": false,
                         "maxTextCodePoints": 128,
                         "maxContextCodePoints": 256

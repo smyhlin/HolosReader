@@ -132,6 +132,11 @@ jobs:
             'BookDatabaseInstrumentedTests#ordinaryEpubImportReplaysDeferredNoteWithoutNetwork'
             'PortableBackupRecoveryInstrumentedTests#restoredSyncedAnnotationTracksOnlyItsOriginalOwner'
             'PortableBackupRecoveryInstrumentedTests#legacyRestoredNotesStayUnlinkedThroughAnEditAndTombstone'
+            'OpdsInstrumentedTests#toolbarRefreshRecoversExpiredPageAfterSignIn'
+            'OpdsInstrumentedTests#editionPinnedFeedReusesPersistedBookHistory'
+            'DictionaryGlossaryInstrumentedTests#cachedServerLookupBindsCurrentSurfaceAndKeepsOfflineOnMiss'
+            'ReaderSyncInstrumentedTests#foregroundReopenAndReconnectPullWithNoLocalEdits'
+            'PrivateVoiceUploadInstrumentedTests#teardownCancelsBlockedProviderBeforeRelease'
 
       - name: Upload Android regression logs
         if: always()

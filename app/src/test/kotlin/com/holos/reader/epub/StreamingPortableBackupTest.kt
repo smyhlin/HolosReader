@@ -13,6 +13,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -143,10 +144,14 @@ class StreamingPortableBackupTest {
             originalFiles.values.forEach { if (it !in active) it.delete() }
         }
 
-        fun addGeneratedBook(index: Int, publication: GeneratedPublication) {
+        fun addBook(index: Int): String {
             val id = "book-$index"
-            generated[id] = publication
             books[id] = BackupBookEntry(id, null, "Book $index", "Author $index", fileName = "$id.epub")
+            return id
+        }
+
+        fun addGeneratedBook(index: Int, publication: GeneratedPublication) {
+            generated[addBook(index)] = publication
         }
 
         fun seedLocalBook(): Pair<BackupBookEntry, File> {
@@ -192,6 +197,99 @@ class StreamingPortableBackupTest {
                 assertEquals(id, info.second, sha256(restored))
             }
         }
+    }
+
+    @Test
+    fun r469_previewsAndRestoresFiveThousandIncludedEpubs() {
+        val sourceDir = tmp.newFolder()
+        val src = StreamingFileStore(sourceDir)
+        val hashBuffer = ByteArray(64 * 1024)
+        val expected = (1..5_000).associate { index ->
+            val id = src.addBook(index)
+            val publication = smallEpub(File(sourceDir, "$id.epub"), id)
+            src.files[id] = publication
+            id to (publication.length() to sha256(publication, hashBuffer))
+        }
+
+        val archive = tmp.newFile("included-epubs.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
+        val preview = PortableLibraryBackup.inspectArchive(archive)
+        assertEquals(5_000, preview.manifest.bookCount)
+        assertEquals((1..5_000).map { "Book $it" }, preview.bookTitles)
+        assertEquals(expected, preview.manifest.publications.mapValues { (_, ref) -> ref.sizeBytes to ref.sha256 })
+
+        val dst = StreamingFileStore(tmp.newFolder())
+        val report = PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE)
+        assertEquals(5_000, report.booksCreated)
+        assertEquals(5_000, report.booksReattached)
+        assertEquals(0, report.booksDetached)
+        assertEquals(expected.keys, dst.books.keys)
+        assertEquals(expected.keys, dst.files.keys)
+        for ((id, info) in expected) {
+            val restored = dst.files.getValue(id)
+            assertEquals(id, info.first, restored.length())
+            assertEquals(id, info.second, sha256(restored, hashBuffer))
+        }
+    }
+
+    @Test
+    fun r469_rejectsTooManyIncludedEpubsOnExportButAllowsMetadataOnly() {
+        val src = StreamingFileStore(tmp.newFolder())
+        val publication = smallEpub(tmp.newFile("source.epub"), "source")
+        for (index in 1..10_001) {
+            src.files[src.addBook(index)] = publication
+        }
+
+        val archive = tmp.newFile("over-limit-export.zip")
+        val failure = assertThrows(IllegalArgumentException::class.java) {
+            archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
+        }
+        assertTrue(failure.message.orEmpty().contains("at most 10000 EPUB files"))
+
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+        val preview = PortableLibraryBackup.inspectArchive(archive)
+        assertFalse(preview.manifest.includePublications)
+        assertTrue(preview.manifest.publications.isEmpty())
+        assertEquals(10_001, preview.bookTitles.size)
+    }
+
+    @Test
+    fun r469_rejectsTooManyDeclaredPublicationsBeforeReplacingLibrary() {
+        val epub = smallEpub(tmp.newFile("publication.epub"), "source").readBytes()
+        val digest = PortableLibraryBackup.sha256Hex(epub)
+        val books = (1..10_001).joinToString(",") { """{"id":"book-$it","fileName":"book-$it.epub"}""" }
+        val payload = """{"schemaVersion":2,"books":[$books]}""".toByteArray()
+        val refs = (1..10_001).joinToString(",") { index ->
+            """"book-$index":{"entryName":"publications/book-$index.epub","sha256":"$digest","sizeBytes":${epub.size}}"""
+        }
+        val manifest = """
+            {"schemaVersion":2,"format":"holos-library-backup","includePublications":true,
+            "payloadSha256":"${PortableLibraryBackup.sha256Hex(payload)}","publicationFiles":{$refs}}
+        """.trimIndent().toByteArray()
+        val archive = tmp.newFile("over-limit-restore.zip")
+        ZipOutputStream(archive.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry(PortableLibraryBackup.MANIFEST_ENTRY))
+            zip.write(manifest)
+            zip.putNextEntry(ZipEntry(PortableLibraryBackup.PAYLOAD_ENTRY))
+            zip.write(payload)
+            for (index in 1..10_001) {
+                zip.putNextEntry(ZipEntry("publications/book-$index.epub"))
+                zip.write(epub)
+            }
+        }
+
+        val root = tmp.newFolder()
+        val dst = StreamingFileStore(root)
+        val (local, localFile) = dst.seedLocalBook()
+        val previewError = assertThrows(BackupValidationException::class.java) {
+            PortableLibraryBackup.inspectArchive(archive)
+        }
+        assertTrue(previewError.message.orEmpty().contains("at most 10000 EPUB files"))
+        val restoreError = assertThrows(BackupValidationException::class.java) {
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.REPLACE)
+        }
+        assertTrue(restoreError.message.orEmpty().contains("at most 10000 EPUB files"))
+        assertLocalLibraryIntact(root, dst, local, localFile)
     }
 
     @Test
@@ -293,6 +391,54 @@ class StreamingPortableBackupTest {
         assertLocalLibraryIntact(root, dst, local, localFile)
     }
 
+    private fun smallEpub(file: File, id: String): File {
+        val mime = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+        // Use a DOS-representable timestamp so the EPUB mimetype has no ZIP extra field.
+        val zipTime = 962_409_600_000L
+        ZipOutputStream(file.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("mimetype").apply {
+                time = zipTime
+                method = ZipEntry.STORED
+                size = mime.size.toLong()
+                compressedSize = size
+                crc = CRC32().apply { update(mime) }.value
+            })
+            zip.write(mime)
+            val entries = mapOf(
+                "META-INF/container.xml" to """
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>
+                """.trimIndent(),
+                "content.opf" to """
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:identifier id="uid">urn:holos:test:$id</dc:identifier>
+                        <dc:title>Fixture $id</dc:title><dc:language>en</dc:language>
+                        <meta property="dcterms:modified">2020-01-01T00:00:00Z</meta>
+                      </metadata>
+                      <manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
+                      <spine><itemref idref="chapter"/></spine>
+                    </package>
+                """.trimIndent(),
+                "chapter.xhtml" to """
+                    <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                      <head><title>Fixture</title></head>
+                      <body>
+                        <nav epub:type="toc"><ol><li><a href="chapter.xhtml#text">Chapter</a></li></ol></nav>
+                        <p id="text">Synthetic publication.</p>
+                      </body>
+                    </html>
+                """.trimIndent(),
+            )
+            for ((path, text) in entries) {
+                zip.putNextEntry(ZipEntry(path).apply { time = zipTime })
+                zip.write(text.toByteArray(Charsets.UTF_8))
+            }
+        }
+        return file
+    }
+
     private fun twoPublicationArchive(): File {
         val src = StreamingFileStore(tmp.newFolder())
         src.addGeneratedBook(1, GeneratedPublication(128 * 1024, 1))
@@ -335,9 +481,8 @@ class StreamingPortableBackupTest {
     }
 
     private companion object {
-        fun sha256(file: File): String {
+        fun sha256(file: File, chunk: ByteArray = ByteArray(64 * 1024)): String {
             val md = MessageDigest.getInstance("SHA-256")
-            val chunk = ByteArray(64 * 1024)
             file.inputStream().use { input ->
                 while (true) {
                     val count = input.read(chunk)

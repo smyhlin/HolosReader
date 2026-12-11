@@ -942,11 +942,12 @@ class ReaderSyncCoordinator(
                                 store.hasParkedOutboxFor(ev.entityType, ev.syncId, scope))
                         ) {
                             store.saveDeferredEvent(scope, ev)
-                        } else if (ev.deviceId == deviceId ||
+                        } else if ((ev.deviceId == deviceId &&
+                                (historicalThrough == null || ev.entityType == SyncEntityType.POSITION)) ||
                             (historicalThrough != null && ev.serverSeq <= historicalThrough && ev.entityType == SyncEntityType.POSITION)
                         ) {
-                            // Learn acknowledged revisions without replaying the reader's own edits
-                            // or moving the current reading position during a historical rebuild.
+                            // Ordinary own echoes only acknowledge edits. A rebuilt baseline needs
+                            // their entity payloads too, but must not replay historical positions.
                             val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId)
                             store.recordEntityRevision(ev.entityType, book?.bookId, ev.syncId, scope, ev.revision, ev.op)
                         } else {
@@ -974,7 +975,7 @@ class ReaderSyncCoordinator(
         }
         if (!binding.stillCurrent()) return SyncRunResult.Disabled
         if (historicalThrough != null) {
-            conflicts += finishRebuild(binding, recoveryConflicts)
+            conflicts += finishRebuild(binding, historicalThrough, recoveryConflicts)
         }
         conflicts += replayDeferred(scope, store.listDeferredEventsForScope(scope)) { binding.stillCurrent() }.second
         if (pushError != null) return SyncRunResult.Offline(pushError, pulled, conflicts, latestSeq)
@@ -1013,6 +1014,7 @@ class ReaderSyncCoordinator(
 
     private fun finishRebuild(
         binding: SyncTransportBinding,
+        historicalThrough: Long,
         recoveryConflicts: Map<Pair<SyncEntityType, String>, List<SyncConflictRecord>>,
     ): Int = binding.withApprovedWrite {
         val scope = binding.scope
@@ -1036,7 +1038,12 @@ class ReaderSyncCoordinator(
                 if (receipt != null && latest != null && previous.isEmpty()) {
                     store.recordEntityRevision(receipt.entityType, latest.bookId, receipt.syncId, scope, receipt.revision, receipt.op)
                     for (ev in history) {
-                        if (ev.serverSeq <= receipt.serverSeq) store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
+                        if (ev.serverSeq <= receipt.serverSeq) {
+                            store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
+                        } else if (ev.entityType == SyncEntityType.POSITION && ev.serverSeq <= historicalThrough) {
+                            store.recordEntityRevision(ev.entityType, latest.bookId, ev.syncId, scope, ev.revision, ev.op)
+                            store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
+                        }
                     }
                     continue
                 }
@@ -1092,7 +1099,11 @@ class ReaderSyncCoordinator(
         var conflicts = 0
         for (ev in events) {
             approvedWrite(isCurrent) {
-                val outcome = if (ev.deviceId == deviceId) RemoteOutcome.HANDLED else applyRemoteEvent(ev, scope)
+                // Ordinary own echoes are never deferred. Same-device annotations and
+                // bookmarks here came from an authenticated rebuild, even on later import.
+                val outcome = if (ev.deviceId == deviceId && ev.entityType == SyncEntityType.POSITION) {
+                    RemoteOutcome.HANDLED
+                } else applyRemoteEvent(ev, scope)
                 if (outcome != RemoteOutcome.DEFERRED) {
                     store.removeDeferredEvent(scope, ev.serverSeq, ev.eventId)
                     replayed++

@@ -2,7 +2,10 @@ package com.holos.reader.remote
 
 import android.app.Instrumentation
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +19,9 @@ import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.SyncLocalStore
 import com.holos.reader.ui.ReaderActivity
 import java.io.File
+import java.nio.file.Files
+import java.util.ArrayDeque
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -113,6 +119,145 @@ object ReaderSyncInstrumentedTests {
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Section $i</title></head><body>$body</body></html>""".toByteArray(Charsets.UTF_8),
                 )
                 zos.closeEntry()
+            }
+        }
+    }
+
+    fun foregroundReopenAndReconnectPullWithNoLocalEdits(instrumentation: Instrumentation) {
+        val base = instrumentation.targetContext
+        for (viaReconnect in listOf(false, true)) {
+            val root = Files.createTempDirectory(base.cacheDir.toPath(), "foreground-sync-").toFile()
+            val ctx = object : ContextWrapper(base) {
+                override fun getApplicationContext(): Context = this
+                override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                    super.getSharedPreferences("${root.name}-$name", mode)
+                override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
+                override fun getCacheDir(): File = root
+                override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
+                override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?): SQLiteDatabase =
+                    SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name), factory)
+                override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?, errorHandler: DatabaseErrorHandler?): SQLiteDatabase =
+                    SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
+                override fun getSystemService(name: String): Any? =
+                    if (name == Context.CONNECTIVITY_SERVICE) null else super.getSystemService(name)
+            }
+            val timer = ScheduledThreadPoolExecutor(1)
+            try {
+                BookDatabase(ctx).use { db ->
+                    val epub = File(root, "foreground.epub")
+                    writeRepeatedHrefEpub(epub, editionShift = false)
+                    val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                    val origin = ReaderOrigin.parse("https://sync.example.invalid")
+                    val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+                    val caps = ReaderCapabilities(
+                        2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, true), offline = null,
+                        sync = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262_144, ownerId = "fixture-owner"),
+                    )
+                    val settings = ReaderServerSettings(ctx)
+                    check(settings.saveTested(endpoint, caps, settings.configured()))
+                    check(settings.enableSync(endpoint))
+                    val target = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx))
+
+                    val requests = mutableListOf<String>()
+                    var latest = 1L
+                    val notes = listOf("Initial note", "Update from another reader").mapIndexed { index, text ->
+                        val seq = index + 1L
+                        SyncRemoteEvent(
+                            seq, "note-event-$seq", "other-reader", "Other reader", SyncEntityType.ANNOTATION,
+                            "ann-foreground", imported.contentSha256, SyncWireCodec.editionGroupId(imported.title, imported.author),
+                            SyncOp.UPSERT, seq, seq * 1000, seq * 1000,
+                            SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", text, "quote", 0, 1, 0, 5, null),
+                        )
+                    }
+                    val transport = object : SyncTransport {
+                        override fun verifiedOwnerMatches(): Boolean {
+                            requests.add("status")
+                            return true
+                        }
+
+                        override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+                            requests.add("pull:$sinceSeq:$limit")
+                            val page = notes.filter { it.serverSeq > sinceSeq && it.serverSeq <= latest }
+                            return SyncPullResponse(sinceSeq, latest, page.size > limit, page.take(limit))
+                        }
+
+                        override fun pushEvents(bodyJson: String): SyncPushResponse {
+                            requests.add("push")
+                            return SyncPushResponse(latest, emptyList())
+                        }
+                    }
+                    fun coordinator(bookDb: BookDatabase, destination: VerifiedSyncDestination, current: () -> Boolean) =
+                        ReaderSyncCoordinator.withBindingProvider(
+                            "fixture-reader", "Fixture", SqliteSyncBookStore(bookDb),
+                        ) { SyncTransportBinding(destination.scope, transport, current) }
+
+                    check(coordinator(db, target) { true }.syncNow() is SyncRunResult.Synced)
+                    check(SyncLocalStore.getLastServerSeq(db.readableDatabase, target.scope) == 1L)
+                    check(db.listAnnotations(imported.id).single().noteText == "Initial note")
+                    check(SyncLocalStore.listOutbox(db.readableDatabase, 1, target.scope).isEmpty())
+                    requests.clear()
+
+                    val queued = ArrayDeque<Runnable>()
+                    val runner = ForegroundReadingSync(
+                        { queued.addLast(it) }, timer, nowMs = { 10_000L },
+                        createCoordinator = { _, bookDb, destination, current -> coordinator(bookDb, destination, current) },
+                    )
+                    val listener = runner.registerNetworkRetryCallback(ctx)
+                    try {
+                        latest = 2L
+                        listener.networkReadinessChanged("network", online = false, validated = false)
+                        check(queued.isEmpty() && requests.isEmpty()) { "An offline callback must not pull" }
+                        if (viaReconnect) {
+                            listener.networkReadinessChanged("network", online = true, validated = true)
+                            listener.networkReadinessChanged("network", online = true, validated = true)
+                        } else {
+                            runner.retryPendingIfOnline(ctx)
+                            runner.retryPendingIfOnline(ctx)
+                        }
+                        check(queued.size == 1)
+                        queued.removeFirst().run()
+                        check(requests == listOf("status", "pull:0:1", "pull:1:100")) { "Unexpected sync requests: $requests" }
+                        check(db.listAnnotations(imported.id).single().noteText == "Update from another reader")
+                        check(SyncLocalStore.getLastServerSeq(db.readableDatabase, target.scope) == 2L)
+                        check(SyncLocalStore.listOutbox(db.readableDatabase, 1, target.scope).isEmpty())
+                        check(queued.isEmpty() && timer.queue.isEmpty()) { "A successful refresh must not retry immediately" }
+
+                        requests.clear()
+                        runner.retryPendingIfOnline(ctx)
+                        queued.removeFirst().run()
+                        check(requests == listOf("status", "pull:1:1", "pull:2:100"))
+                        check(queued.isEmpty() && timer.queue.isEmpty()) { "An empty pull must not start a polling loop" }
+
+                        requests.clear()
+                        runner.requestPending(ctx, target)
+                        queued.removeFirst().run()
+                        check(requests.isEmpty()) { "Outbox-only trigger must not poll when idle" }
+                        runner.retryPendingIfOnline(ctx)
+                        val replacement = ReaderServerSettings.Endpoint(
+                            ReaderOrigin.parse("https://replacement.example.invalid"), "replacement-token",
+                        )
+                        check(settings.saveTested(replacement, caps, endpoint))
+                        check(settings.enableSync(replacement))
+                        queued.removeFirst().run()
+                        check(requests.isEmpty()) { "A queued refresh must not follow a destination change" }
+
+                        settings.disableSync()
+                        runner.retryPendingIfOnline(ctx)
+                        listener.networkReadinessChanged("new-network", online = true, validated = true)
+                        check(queued.isEmpty() && requests.isEmpty()) { "Disabled sync must make no requests" }
+                        check(settings.enableSync(replacement))
+                    } finally {
+                        runner.unregisterNetworkRetryCallback(listener)
+                    }
+                    runner.retryPendingIfOnline(ctx)
+                    listener.networkReadinessChanged("background-network", online = true, validated = true)
+                    check(queued.isEmpty() && requests.isEmpty()) { "Background sync must make no requests" }
+                }
+            } finally {
+                timer.shutdownNow()
+                base.deleteSharedPreferences("${root.name}-reader_server")
+                base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
+                check(root.deleteRecursively())
             }
         }
     }

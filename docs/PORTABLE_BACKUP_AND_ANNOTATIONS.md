@@ -24,6 +24,7 @@ Archives are standard ZIP files (`format = "holos-library-backup"`) exported and
   - `readingActivity`: daily `{ dayKey, seconds, pages }` aggregates
   - `preferences`: strictly allowlisted non-sensitive reader preferences (`PortableLibraryBackup.SAFE_PREFERENCE_KEYS`)
 - `publications/<bookId>.epub`: optional original EPUB files included **only** when the user checks "Include original EPUB files".
+  A backup can include up to 10,000 original EPUB files. For larger libraries, turn off this option to export reading data without the EPUBs.
 
 ### Documented Exclusions
 The following categories are **never** included in portable backups (and are also excluded from Android cloud backup via `data_extraction_rules.xml`):

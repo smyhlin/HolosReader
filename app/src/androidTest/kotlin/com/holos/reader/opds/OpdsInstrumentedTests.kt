@@ -1,5 +1,6 @@
 package com.holos.reader.opds
 
+import android.app.Instrumentation
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -20,13 +21,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-/** Runs against Android's ICU regexes, XML parser and task/main-thread runtime without networking. */
+/** Runs OPDS parser and browser regressions against the Android runtime. */
 object OpdsInstrumentedTests {
     data class Case(val name: String, val run: () -> Unit)
 
-    fun cases(): List<Case> = listOf(
+    fun cases(instrumentation: Instrumentation): List<Case> = listOf(
         Case("coldAtomAndJsonParsersExpandSearchTemplatesOnAndroid", ::coldAtomAndJsonParsersExpandSearchTemplatesOnAndroid),
         Case("parserInitializationFailureReachesMainThreadCompletion", ::parserInitializationFailureReachesMainThreadCompletion),
+        Case("toolbarRefreshRecoversExpiredPageAfterSignIn") {
+            OpdsBrowserInstrumentedTests.toolbarRefreshRecoversExpiredPageAfterSignIn(instrumentation)
+        },
+        Case("editionPinnedFeedReusesPersistedBookHistory") {
+            OpdsBrowserInstrumentedTests.editionPinnedFeedReusesPersistedBookHistory(instrumentation)
+        },
     )
 
     private fun coldAtomAndJsonParsersExpandSearchTemplatesOnAndroid() {
