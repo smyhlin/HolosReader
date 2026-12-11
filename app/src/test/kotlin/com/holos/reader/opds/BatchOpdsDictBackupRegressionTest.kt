@@ -19,7 +19,6 @@ import com.holos.reader.epub.BackupBookmarkEntry
 import com.holos.reader.epub.LibraryBackupStore
 import com.holos.reader.epub.LibraryBackupTxn
 import com.holos.reader.epub.PortableLibraryBackup
-import com.holos.reader.ui.computeOpdsAcquisitionKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull

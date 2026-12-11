@@ -85,6 +85,7 @@ internal data class OpdsFeed(
     val subsections: List<OpdsLink> = emptyList(),
     val start: URI? = null,
     val self: URI? = null,
+    val sourceUrl: URI? = null,
 )
 
 internal sealed interface OpdsSearch {
@@ -225,6 +226,7 @@ internal object OpdsCatalog {
             subsections = subsections,
             start = startLink,
             self = selfLink,
+            sourceUrl = url,
         )
     }
 

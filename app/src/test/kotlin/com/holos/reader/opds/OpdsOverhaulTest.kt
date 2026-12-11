@@ -1,5 +1,7 @@
 package com.holos.reader.opds
 
+import com.holos.reader.epub.BookRecord
+
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -145,6 +147,107 @@ class OpdsOverhaulTest {
         assertEquals("book-1", reopened.downloadedBookId("first-edition"))
         assertEquals("book-2", reopened.downloadedBookId("second-edition"))
         assertNull(reopened.downloadedBookId("third-edition"))
+    }
+
+    @Test
+    fun editionPinReassociatesOnlyTheOriginalHistoryAndSurvivesReopen() {
+        val backend = InMemoryPrefsBackend()
+        val store = OpdsCatalogStore(backend)
+        val sameEdition = "a".repeat(64)
+        val replacement = "b".repeat(64)
+        val book = BookRecord("local-id", "local.epub", "Edition", "", lastBlockIndex = 7, contentSha256 = sameEdition)
+        val lookup: (String) -> BookRecord? = { book.takeIf { b -> b.id == it } }
+        val legacy = editionFeed().entries.single()
+        val pinned = editionFeed(sameEdition)
+        val pinnedEntry = pinned.entries.single()
+        val replaced = editionFeed(replacement)
+        val oldKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", legacy))
+        val pinnedKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", pinnedEntry))
+
+        store.rememberDownload(oldKey, book.id)
+        assertEquals(book, store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, legacy, lookup))
+        assertNull(store.downloadedBookId(pinnedKey))
+        assertEquals(book, store.findDownloadedBook(editionCatalog, "Alice", pinned.sourceUrl, pinnedEntry, lookup))
+
+        val reopened = OpdsCatalogStore(backend)
+        assertEquals(book.id, reopened.downloadedBookId(oldKey))
+        assertEquals(book.id, reopened.downloadedBookId(pinnedKey))
+        assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", pinned.sourceUrl, pinnedEntry, lookup))
+        assertEquals(pinnedEntry.copy(epub = replaced.entries.single().epub), replaced.entries.single())
+        assertNull(reopened.findDownloadedBook(editionCatalog, "Alice", replaced.sourceUrl, replaced.entries.single(), lookup))
+        assertNull(reopened.findDownloadedBook(editionCatalog, "Alice", pinned.sourceUrl, pinnedEntry) {
+            lookup(it)?.copy(contentSha256 = replacement)
+        })
+    }
+
+    @Test
+    fun legacyEditionRecoveryRequiresScopeAndKnownAvailableContentNotSourceHash() {
+        val digest = "a".repeat(64)
+        val pinnedEntry = editionFeed(digest).entries.single()
+        val legacyEntry = editionFeed().entries.single()
+        val store = OpdsCatalogStore(InMemoryPrefsBackend())
+        val book = BookRecord("local-id", "local.epub", "Edition", "", contentSha256 = digest)
+        val lookup: (String) -> BookRecord? = { book.takeIf { b -> b.id == it } }
+        val otherOrigin = URI("https://other.test")
+        val otherPort = URI("https://catalog.test:8443")
+        val oldKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", legacyEntry))
+        val pinnedKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", pinnedEntry))
+        store.rememberDownload(oldKey, book.id)
+        for (account in listOf("alice", "Bob", "")) {
+            assertNull(store.findDownloadedBook(editionCatalog, account, editionCatalog, pinnedEntry, lookup))
+        }
+        for (differentCatalog in listOf(otherOrigin, otherPort, editionCatalog.resolve("/other-catalog"))) {
+            assertNull(store.findDownloadedBook(differentCatalog, "Alice", differentCatalog, pinnedEntry, lookup))
+        }
+        // A redirected feed cannot establish origin by claiming a same-origin rel=self.
+        val redirected = editionFeed(digest, source = otherOrigin, acquisitionOrigin = editionCatalog)
+        assertEquals(editionCatalog, redirected.self)
+        assertNull(store.findDownloadedBook(editionCatalog, "Alice", redirected.sourceUrl, redirected.entries.single(), lookup))
+
+        val foreignLink = editionFeed(digest, acquisitionOrigin = otherOrigin).entries.single()
+        val foreignLegacy = editionFeed(acquisitionOrigin = otherOrigin).entries.single()
+        store.rememberDownload(checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", foreignLegacy)), book.id)
+        assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, foreignLink, lookup))
+
+        assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, pinnedEntry) {
+            book.copy(contentSha256 = null, sourceSha256 = digest)
+        })
+        assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, pinnedEntry) { null })
+        assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, pinnedEntry.copy(summary = "Different synopsis"), lookup))
+        assertNull(store.downloadedBookId(pinnedKey))
+    }
+
+    @Test
+    fun nonHolosAcquisitionsStillOpenByExactLegacyKeyWithoutContentDigest() {
+        val store = OpdsCatalogStore(InMemoryPrefsBackend())
+        val book = BookRecord("third-party", "third-party.epub", "Edition", "")
+        val thirdParty = editionFeed().entries.single().copy(id = "urn:third-party:book", epub = URI("https://cdn.test/edition.epub"))
+        val legacyKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "", thirdParty))
+        store.rememberDownload(legacyKey, book.id)
+        assertEquals(book, store.findDownloadedBook(editionCatalog, "", editionCatalog, thirdParty) { book })
+        val otherUrl = thirdParty.copy(epub = URI("${thirdParty.epub}?sha256=${"a".repeat(64)}"))
+        assertNull(store.findDownloadedBook(editionCatalog, "", editionCatalog, otherUrl) { book.copy(contentSha256 = "a".repeat(64)) })
+    }
+
+    private val editionCatalog = URI("https://catalog.test/v1/opds/catalog.xml?lang=en")
+
+    private fun editionFeed(
+        digest: String? = null,
+        source: URI = editionCatalog,
+        acquisitionOrigin: URI = editionCatalog,
+    ): OpdsFeed {
+        val serverBookId = "0123456789abcdef".repeat(2)
+        val download = acquisitionOrigin.resolve("/v1/opds/books/$serverBookId/download${digest?.let { "?sha256=$it" }.orEmpty()}")
+        return OpdsCatalog.feed("""
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <link rel="self" href="$editionCatalog"/>
+              <entry>
+                <id>urn:holos:opds:book:$serverBookId</id>
+                <title>Edition</title><summary>Synopsis</summary><updated>2026-12-07T10:00:00Z</updated>
+                <link rel="http://opds-spec.org/acquisition" href="$download" type="application/epub+zip" length="1209"/>
+              </entry>
+            </feed>
+        """.trimIndent().byteInputStream(), source)
     }
 
     @Test

@@ -98,6 +98,19 @@ class XRayCoverageAndOpdsSessionTest {
     }
 
     @Test
+    fun expiredPageRecoveryNeverReplaysAnExpiredOrRevisionPinnedStart() {
+        val origin = URI("https://opds.example.test:8443/opds")
+        val expired = URI("$origin?page=2&rev=0123456789abcdef")
+        val pinned = URI("$origin?page=1&rev=0123456789abcdef")
+        val crossOrigin = URI("https://other.example.test:8443/opds")
+
+        assertEquals(origin, resolveExpiredOpdsStartUrl(origin, expired, origin.toString(), expired))
+        assertEquals(origin, resolveExpiredOpdsStartUrl(origin, pinned, origin.toString(), expired))
+        assertNull(resolveExpiredOpdsStartUrl(origin, pinned, crossOrigin.toString(), expired))
+        assertNull(resolveExpiredOpdsStartUrl(origin, origin, origin.toString(), origin))
+    }
+
+    @Test
     fun r428_retainedSessionBuffersDownloadOutcomesAcrossDetachReattachAndBlocksSupersededSession() {
         val session = OpdsRetainedSession()
         val client = OpdsClient(URI("https://opds.example.test"))
