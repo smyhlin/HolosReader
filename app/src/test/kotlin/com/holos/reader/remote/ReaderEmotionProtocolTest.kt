@@ -153,8 +153,13 @@ class ReaderEmotionProtocolTest {
                     }
                     Reply(uri, encode(value).encodeToByteArray(), mapOf("Content-Type" to "application/json"))
                 }
-                uri.path.endsWith("/0/chapter.wav") -> Reply(uri, ByteArray(235004), mapOf("Content-Type" to "audio/wav", "Content-Length" to "235004",
-                    "X-Holos-Content-SHA256" to "02c171fae3cd328f078f3ac6c3ca1068916f13cc0310ad294f1a99cbf05c6f23"))
+                uri.path.endsWith("/0/chapter.wav.idx") -> {
+                    val index = receipt.records("chapterReceipts").first().records("artifacts")
+                        .single { it["name"] == "chapter.wav.idx" }
+                    val size = index.intField("bytes")
+                    Reply(uri, ByteArray(size), mapOf("Content-Type" to "text/plain", "Content-Length" to "$size",
+                        "X-Holos-Content-SHA256" to (index["sha256"] as String)))
+                }
                 else -> error("Artifact requested unexpectedly")
             }
         }
@@ -168,7 +173,7 @@ class ReaderEmotionProtocolTest {
             pending = false
             val ready = client.progress(job, ReaderRequestCancellation()) { true } as ReaderEmotionClient.Status.Finished
             assertThrows(ReaderApiException::class.java) { client.download(ready, dir, ReaderRequestCancellation()) { true } }
-            assertEquals(1, requests.count { "/chapters/" in it })
+            assertEquals(listOf("${job.path}/chapters/0/chapter.wav.idx"), requests.filter { "/chapters/" in it })
             assertTrue(dir.listFiles().orEmpty().isEmpty())
         } finally { dir.deleteRecursively() }
     }
@@ -194,7 +199,7 @@ class ReaderEmotionProtocolTest {
             assertEquals("/v1/capabilities", uri.path)
             Reply(uri, encode(payload).encodeToByteArray(), mapOf("Content-Type" to "application/json")).also { last = it }
         }
-        val client = ReaderEmotionClient(origin, "fixture-token", profile, factory)
+        val client = ReaderEmotionClient(origin, "fixture-token", profile, connect = factory)
         assertThrows(ReaderApiException::class.java) { client.discoverOrdinary(ReaderRequestCancellation()) }
         assertNull(ReaderApiV1(origin, "fixture-token", connect = factory).discover().emotion)
         payload = dry + ("emotionPreparedBlock" to negotiated)

@@ -145,6 +145,7 @@ internal class ReaderApiException(
     val problem: ReaderApiProblem,
     val httpStatus: Int = 0,
     val retryAfterSeconds: Int? = null,
+    val errorCode: String? = null,
 ) : IOException(problem.name)
 
 /** R361: Local filesystem open/write/sync error during Save Audio download (distinct from network I/O). */
@@ -167,11 +168,15 @@ internal class ReaderApiV1(
         internal const val MAX_OPUS_POST_START_RETRIES = 1
         internal const val MAX_OPUS_POST_START_BUSY_RETRIES = 2
         internal const val MAX_OPUS_POST_START_RETRY_AFTER_S = 10
+        internal const val MAX_PRE_START_BUSY_RETRIES = 3
+        internal const val MAX_PRE_START_RETRY_AFTER_S = 5
         internal const val MAX_PREFLIGHT_BUSY_RETRIES = 2
         internal const val MAX_PREFLIGHT_RETRY_AFTER_S = 5
         internal const val MAX_PACING_SEGMENTS = 16
         internal const val MAX_PACING_REQUEST_BYTES = 256 * 1024
         internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
+        internal const val ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS = 90L * 1_000_000_000L
+        internal const val ARTIFACT_DOWNLOAD_MAX_TOTAL_NS = 60L * 60L * 1_000_000_000L
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
 
@@ -228,13 +233,14 @@ internal class ReaderApiV1(
         emotionPacing: ReaderEmotionProfile? = null,
         onPacedPause: (Int) -> Unit = {},
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        liveTransportPolicyProvider: (() -> LiveTransportPolicy)? = null,
         isMeteredNetwork: (() -> Boolean)? = null,
         networkCost: () -> NetworkCost = { defaultNetworkCost(context) },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
         allowMeteredPcmFallback: Boolean = false,
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
-        onRoleSwitchPause: (() -> Unit)? = null,
+        onRoleSwitchPauseFrames: ((Int) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
         segmentControls: ((Int, String, ReaderVoice) -> ReaderNarrationControl?)? = null,
         traceId: String? = null,
@@ -372,11 +378,16 @@ internal class ReaderApiV1(
             val (segment, voice, ctrl) = item
             if (!awaitPlayback()) return false
             if (idx > 0) {
-                val prevVoice = coalesced[idx - 1].second
+                val prev = coalesced[idx - 1]
+                val prevVoice = prev.second
+                val prevBreakMs = prev.third?.breakMs ?: 0
                 if (prevVoice.voice != voice.voice || prevVoice.recipe != voice.recipe) {
-                    if (onRoleSwitchPause != null) {
-                        onRoleSwitchPause.invoke()
-                        blockFramesEmitted += (prevVoice.sampleRate * 135L) / 1000L
+                    // R452: Credit any explicit trailing breakMs already emitted on the previous segment.
+                    val shortfallMs = (135 - prevBreakMs).coerceAtLeast(0)
+                    if (shortfallMs > 0 && onRoleSwitchPauseFrames != null) {
+                        val pauseFrames = prevVoice.sampleRate * shortfallMs / 1000
+                        onRoleSwitchPauseFrames(pauseFrames)
+                        blockFramesEmitted += pauseFrames
                     }
                 }
             }
@@ -409,7 +420,9 @@ internal class ReaderApiV1(
             val segmentSpeed = if (ctrl?.rateMilli != null) speed else emotionSpeed
             val usedOpus = stream(capabilities, segment, segmentSpeed, cancel, maySendText, countingOnPcm,
                 voice, adaptive = plan != null, flash = flashSr != null,
+                awaitPlayback = awaitPlayback,
                 liveTransportPolicy = liveTransportPolicy,
+                liveTransportPolicyProvider = liveTransportPolicyProvider,
                 blockNetworkCost = blockNetworkCost,
                 liveNetworkCost = liveNetworkCost,
                 deviceHasOpusDecoder = deviceHasOpusDecoder,
@@ -650,7 +663,9 @@ internal class ReaderApiV1(
         voice: ReaderVoice,
         adaptive: Boolean,
         flash: Boolean = false,
+        awaitPlayback: () -> Boolean,
         liveTransportPolicy: LiveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+        liveTransportPolicyProvider: (() -> LiveTransportPolicy)? = null,
         blockNetworkCost: NetworkCost = defaultNetworkCost(context),
         liveNetworkCost: () -> NetworkCost = { blockNetworkCost },
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
@@ -682,12 +697,22 @@ internal class ReaderApiV1(
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             is LiveFormatDecision.Selected -> decision
         }
+        fun retrySynthesisBusy(error: ReaderApiException, retries: Int): Boolean {
+            if (error.problem != ReaderApiProblem.BUSY || error.errorCode != "synthesis_busy" ||
+                retries >= MAX_PRE_START_BUSY_RETRIES || !maySendText()) return false
+            val waitSeconds = (error.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
+            sleepCancellable(waitSeconds * 1000L, cancel)
+            if (!awaitPlayback()) throw InterruptedIOException()
+            cancel.check()
+            return maySendText()
+        }
+
         var pcmFellBack = selected.fellBackToPcm
-        var pcmApprovedMeteredFallback = selected.userApprovedMeteredFallback
         if (selected.format == LiveAudioFormat.OGG_OPUS) {
             var emittedFrames = 0L
             var postStartRetries = 0
             var postStartBusyRetries = 0
+            var preStartBusyRetries = 0
             var reportedOpusTransport = false
             val opusTransport = EffectiveLiveTransport(
                 format = LiveAudioFormat.OGG_OPUS,
@@ -765,72 +790,87 @@ internal class ReaderApiV1(
                         else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
                     }
                     // Fail-before-audio (emittedFrames == 0L):
-                    val meteredNow = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
+                    // R460: Honor server Retry-After for transient 503 synthesis_busy before audio starts.
+                    if (retrySynthesisBusy(e, preStartBusyRetries)) {
+                        preStartBusyRetries++
+                        continue
+                    }
+                    if (e.problem != ReaderApiProblem.INCOMPATIBLE) throw e
+                    val metered = blockNetworkCost != NetworkCost.UNMETERED_WIFI ||
                         liveNetworkCost() != NetworkCost.UNMETERED_WIFI
-                    val blockedByDataSaver = e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        liveTransportPolicy == LiveTransportPolicy.DATA_SAVER && meteredNow && !allowMeteredPcmFallback
-                    if (blockedByDataSaver) {
+                    if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER && metered && !allowMeteredPcmFallback) {
                         throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
                     }
-                    val canFallback = allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE &&
-                        (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER || !meteredNow || allowMeteredPcmFallback)
-                    if (canFallback) {
-                        pcmFellBack = true
-                        pcmApprovedMeteredFallback = liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
-                            meteredNow && allowMeteredPcmFallback
-                        break
-                    }
-                    throw if (!allowPcmFallback && e.problem == ReaderApiProblem.INCOMPATIBLE) {
-                        ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
-                    } else {
-                        e
-                    }
+                    if (!allowPcmFallback) throw ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
+                    pcmFellBack = true
+                    break
                 }
             }
         }
-        // R393: Recheck fresh network cost immediately before opening any new PCM POST.
-        val pcmNetworkCost = liveNetworkCost()
-        if (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
-            pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-            !allowMeteredPcmFallback
-        ) {
-            throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
-        }
-        val effectiveApprovedMeteredFallback = pcmApprovedMeteredFallback ||
-            (liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
-                pcmNetworkCost != NetworkCost.UNMETERED_WIFI &&
-                allowMeteredPcmFallback)
-        val pcmTransport = EffectiveLiveTransport(
-            format = LiveAudioFormat.PCM_S16LE,
-            sampleRate = voice.sampleRate,
-            bitrateBps = null,
-            policy = liveTransportPolicy,
-            networkCost = pcmNetworkCost,
-            fellBackToPcm = pcmFellBack,
-            userApprovedMeteredFallback = effectiveApprovedMeteredFallback,
-        )
-        var reportedPcmTransport = false
-        if (requestLiveTiming) onLiveAttemptStart?.invoke()
-        streamWithFormat(
-            capabilities, text, speed, cancel, maySendText,
-            onPcm = { chunk ->
-                if (!reportedPcmTransport) {
-                    reportedPcmTransport = true
-                    onEffectiveTransport?.invoke(pcmTransport)
+        // R393 / R460: Recheck fresh network cost before every PCM POST and honor Retry-After
+        // on pre-audio 503 synthesis_busy before any PCM frames are emitted.
+        var pcmPreStartBusyRetries = 0
+        while (true) {
+            cancel.check()
+            var pcmNetworkCost = blockNetworkCost
+            var activePolicy = liveTransportPolicy
+            var meteredDataSaver = false
+            var pcmStarted = false
+            if (requestLiveTiming) onLiveAttemptStart?.invoke()
+            try {
+                streamWithFormat(
+                    capabilities, text, speed, cancel,
+                    maySendText = {
+                        // The request checks this before connecting and again before writing.
+                        // Preserve the chosen codec on retry, but never bypass current policy.
+                        if (!maySendText()) false else {
+                            pcmNetworkCost = liveNetworkCost()
+                            activePolicy = liveTransportPolicyProvider?.invoke() ?: liveTransportPolicy
+                            meteredDataSaver = activePolicy == LiveTransportPolicy.DATA_SAVER &&
+                                pcmNetworkCost != NetworkCost.UNMETERED_WIFI
+                            if (meteredDataSaver && !allowMeteredPcmFallback) {
+                                throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+                            }
+                            true
+                        }
+                    },
+                    onPcm = { chunk ->
+                        if (!pcmStarted && chunk.isNotEmpty()) {
+                            pcmStarted = true
+                            onEffectiveTransport?.invoke(
+                                EffectiveLiveTransport(
+                                    format = LiveAudioFormat.PCM_S16LE,
+                                    sampleRate = voice.sampleRate,
+                                    bitrateBps = null,
+                                    policy = activePolicy,
+                                    networkCost = pcmNetworkCost,
+                                    fellBackToPcm = pcmFellBack,
+                                    userApprovedMeteredFallback = meteredDataSaver,
+                                )
+                            )
+                        }
+                        onPcm(chunk)
+                    },
+                    voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
+                    onTransportStats = onTransportStats,
+                    narrationControl = narrationControl,
+                    traceId = traceId,
+                    onStreamTrace = onStreamTrace,
+                    requestLiveTiming = requestLiveTiming,
+                    onLiveSpan = onLiveSpan,
+                    onLiveTimingEnd = onLiveTimingEnd,
+                    onLiveTimingInvalid = onLiveTimingInvalid,
+                )
+                return false
+            } catch (e: ReaderApiException) {
+                cancel.check()
+                if (!pcmStarted && retrySynthesisBusy(e, pcmPreStartBusyRetries)) {
+                    pcmPreStartBusyRetries++
+                    continue
                 }
-                onPcm(chunk)
-            },
-            voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
-            onTransportStats = onTransportStats,
-            narrationControl = narrationControl,
-            traceId = traceId,
-            onStreamTrace = onStreamTrace,
-            requestLiveTiming = requestLiveTiming,
-            onLiveSpan = onLiveSpan,
-            onLiveTimingEnd = onLiveTimingEnd,
-            onLiveTimingInvalid = onLiveTimingInvalid,
-        )
-        return false
+                throw e
+            }
+        }
     }
 
     private fun streamWithFormat(
@@ -1123,6 +1163,7 @@ internal class ReaderApiV1(
         artifact: ReaderChapterArtifact,
         target: File,
         cancel: ReaderRequestCancellation,
+        nanoTime: () -> Long = System::nanoTime,
     ) {
         val serverName = artifact.serverFileName(job.audioFormat)
         request("${job.path}/chapters/${job.chapterIndex}/$serverName", "*/*", null, cancel) { connection, input ->
@@ -1133,7 +1174,11 @@ internal class ReaderApiV1(
                 connection.getHeaderField("Content-Encoding").let { it == null || it.equals("identity", ignoreCase = true) })
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(64 * 1024)
-            val deadline = System.nanoTime() + 10L * 60L * 1_000_000_000L
+            // R462: Use a progress-aware stall timeout instead of a fixed 10-minute wall-clock cap
+            // so slow but steady Save Audio downloads complete past 10 minutes while stalled streams fail promptly.
+            val startNs = nanoTime()
+            val maxDeadline = startNs + ARTIFACT_DOWNLOAD_MAX_TOTAL_NS
+            var stallDeadline = startNs + ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS
             var received = 0L
             val output = try {
                 FileOutputStream(target)
@@ -1143,17 +1188,27 @@ internal class ReaderApiV1(
             output.use { out ->
                 while (true) {
                     cancel.check()
-                    if (System.nanoTime() - deadline >= 0) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    val nowBefore = nanoTime()
+                    if (nowBefore - stallDeadline >= 0L || nowBefore - maxDeadline >= 0L) {
+                        throw ReaderApiException(ReaderApiProblem.NETWORK)
+                    }
                     val count = input.read(buffer)
                     if (count < 0) break
-                    received += count
-                    validJob(received <= checkNotNull(length))
-                    try {
-                        out.write(buffer, 0, count)
-                    } catch (e: IOException) {
-                        throw ReaderLocalStorageException(e)
+                    if (count > 0) {
+                        val nowAfter = nanoTime()
+                        if (nowAfter - stallDeadline >= 0L || nowAfter - maxDeadline >= 0L) {
+                            throw ReaderApiException(ReaderApiProblem.NETWORK)
+                        }
+                        stallDeadline = nowAfter + ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS
+                        received += count
+                        validJob(received <= checkNotNull(length))
+                        try {
+                            out.write(buffer, 0, count)
+                        } catch (e: IOException) {
+                            throw ReaderLocalStorageException(e)
+                        }
+                        digest.update(buffer, 0, count)
                     }
-                    digest.update(buffer, 0, count)
                 }
                 if (received != length) throw ReaderApiException(ReaderApiProblem.NETWORK)
                 validJob(digest.digest().readerHex() == expectedHash)
@@ -1217,7 +1272,7 @@ internal class ReaderApiV1(
     fun release(job: ReaderChapterJob) {
         request(
             job.path, "application/json", null, ReaderRequestCancellation(),
-            method = "DELETE", successCode = 202, allowMissing = true,
+            method = "DELETE", successCode = 202,
         ) { _, _ -> Unit }
     }
 
@@ -1296,8 +1351,7 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncStatusResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
-        return request("/v1/sync/status", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+        return request("/v1/sync/status", "application/json", null, cancel, method = "GET", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > 64 * 1024 || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1310,12 +1364,12 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncPushResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
+        if (!maySync()) throw SyncDestinationChanged()
         val payload = bodyJson.toByteArray(Charsets.UTF_8)
         // R372: Bound push receipts at 4 MiB so batches of up to 64 large (32 KiB) conflict snapshots succeed
         // while genuinely over-budget or abusive responses are still rejected.
         val maxReceiptBytes = 4 * 1024 * 1024
-        return request("/v1/sync/events", "application/json", payload, cancel, maySync, method = "POST") { connection, input ->
+        return request("/v1/sync/events", "application/json", payload, cancel, method = "POST", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > maxReceiptBytes || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1329,10 +1383,9 @@ internal class ReaderApiV1(
         cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
         maySync: () -> Boolean,
     ): SyncPullResponse {
-        check(maySync()) { "Sync opt-in consent is required" }
         val safeSince = sinceSeq.coerceAtLeast(0L)
         val safeLimit = limit.coerceIn(1, 256)
-        return request("/v1/sync/events?since=$safeSince&limit=$safeLimit", "application/json", null, cancel, maySync, method = "GET") { connection, input ->
+        return request("/v1/sync/events?since=$safeSince&limit=$safeLimit", "application/json", null, cancel, method = "GET", maySendRequest = maySync) { connection, input ->
             if (connection.contentLengthLong > 512 * 1024 || !connection.hasMime("application/json")) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
@@ -1353,11 +1406,20 @@ internal class ReaderApiV1(
         contentType: String = "application/json; charset=utf-8",
         uploadProgress: ((Int, Int) -> Unit)? = null,
         traceId: String? = null,
+        maySendRequest: (() -> Boolean)? = null,
         read: (HttpURLConnection, InputStream) -> T,
     ): T {
+        fun checkSendAllowed() {
+            if (maySendRequest != null) {
+                if (!maySendRequest()) throw SyncDestinationChanged()
+            } else {
+                check(body == null || maySendText()) { "Remote narration consent is required" }
+            }
+        }
+
         try {
             cancel.check()
-            check(body == null || maySendText()) { "Remote narration consent is required" }
+            checkSendAllowed()
             val requestUrl = origin.uri.resolve(path)
             require(path.startsWith('/') && !path.startsWith("//") &&
                 requestUrl.scheme == origin.uri.scheme && requestUrl.rawAuthority == origin.uri.rawAuthority)
@@ -1387,9 +1449,10 @@ internal class ReaderApiV1(
                     connection.doOutput = true
                     connection.setRequestProperty("Content-Type", contentType)
                     connection.setFixedLengthStreamingMode(body.size)
+                    checkSendAllowed()
                     connection.outputStream.use {
                         cancel.check()
-                        check(maySendText()) { "Remote narration consent is required" }
+                        checkSendAllowed()
                         if (uploadProgress == null) it.write(body) else {
                             var sent = 0
                             while (sent < body.size) {
@@ -1403,6 +1466,7 @@ internal class ReaderApiV1(
                         }
                     }
                 }
+                if (maySendRequest?.invoke() == false) throw SyncDestinationChanged()
                 val status = connection.responseCode
                 when (status) {
                     successCode -> Unit
@@ -1469,7 +1533,7 @@ internal class ReaderApiV1(
                         } else {
                             ReaderApiProblem.BUSY
                         }
-                        throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter)
+                        throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter, errorCode = code)
                     }
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }
@@ -1478,6 +1542,8 @@ internal class ReaderApiV1(
             } finally {
                 if (cancel.detach(connection)) connection.disconnect()
             }
+        } catch (error: SyncDestinationChanged) {
+            throw error
         } catch (error: ReaderApiException) {
             throw error
         } catch (error: ReaderLocalStorageException) {

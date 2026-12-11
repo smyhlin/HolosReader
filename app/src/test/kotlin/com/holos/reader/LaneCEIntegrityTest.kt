@@ -3,6 +3,7 @@ package com.holos.reader
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BackupActivityEntry
 import com.holos.reader.epub.BackupAnnotationEntry
+import com.holos.reader.epub.BackupAnnotationSyncIdentity
 import com.holos.reader.epub.BackupBookEntry
 import com.holos.reader.epub.BackupBookmarkEntry
 import com.holos.reader.epub.BookAnnotation
@@ -188,12 +189,16 @@ class LaneCEIntegrityTest {
                     override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) {}
                     override fun listBookmarksForBook(bookId: String) = emptyList<BackupBookmarkEntry>()
                     override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) {}
-                    override fun listAnnotationsForBook(bookId: String) = restoredAnnots.filter { it.bookId == bookId }
-                    override fun insertAnnotation(ann: BookAnnotation): Long {
+                    override fun listUnlinkedAnnotationsForBook(bookId: String) = restoredAnnots.filter { it.bookId == bookId }
+                    override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? =
+                        error("Expected only unlinked annotations")
+                    override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean =
+                        error("Expected only unlinked annotations")
+                    override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) {
+                        check(syncIdentity == null)
                         restoredAnnots.add(ann)
-                        return restoredAnnots.size.toLong()
                     }
-                    override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) {}
+                    override fun updateAnnotation(ann: BookAnnotation) = error("Expected only unlinked annotations")
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {}
                 })
             }

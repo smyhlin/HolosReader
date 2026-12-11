@@ -73,4 +73,19 @@ By design! Pure navigation (TOC jumps, book-wide scrubber jumps, or closing the 
 ---
 
 ### Does HolosReader collect any data or require an internet connection?
-**No.** Internet is used only when you choose to download voice models, optional ONNX add-ons, or verified GitHub Releases updates. Everything else — EPUB parsing, Ukrainian stress/phonemization, neural TTS, emotion pacing, and voice cloning — runs 100% locally on your device.
+**No.** Internet is used only when you explicitly choose to download voice models, optional ONNX add-ons, verified GitHub Releases updates, OPDS/RSS/web imports, or when you opt into connecting your own self-hosted [HolosReaderServer](https://github.com/smyhlin/HolosReaderServer). Everything else — EPUB parsing, Ukrainian stress/phonemization, neural TTS, emotion pacing, and voice cloning — runs 100% locally on your device.
+
+---
+
+### How do portable `.holosbackup` archives handle my existing notes and conflicts?
+In **Merge** mode, HolosReader keeps newer local notes untouched, updates older ones from the backup, and preserves both copies if timestamps match but note text differs. Server tokens, custom voice WAVs, offline audio caches, and ONNX models are never included in `.holosbackup` files.
+
+---
+
+### Why did Reading Sync ask me to resolve a conflict instead of picking the newest edit?
+Device clocks can be skewed, so HolosReader never overwrites notes or reading positions silently based on wall-clock time. When two devices edit or delete the same note offline, you get an explicit choice (**Keep Local**, **Use Remote**, or **Keep Both**) so no note text is ever lost.
+
+---
+
+### Why is "Save Audio" unavailable or incompatible when "Emotion-first" is active?
+**Emotion-first** prepares dynamic pacing for live playback and is not compatible with offline chapter **Save Audio** on the remote server. Switch back to standard narration preparation in settings when saving chapters offline.

@@ -38,6 +38,7 @@ import com.holos.reader.remote.EMOTION_LAB_RATE
 import com.holos.reader.remote.emotionSpeedMilli
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.effectiveNarrationControlsCapability
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.requirePreparedText
 import com.holos.reader.ui.AppStrings
@@ -76,6 +77,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         fun onActiveWordChanged(blockIndex: Int, wordStart: Int, wordEnd: Int) {}
         fun onChapterFinished(stopForSleepTimer: Boolean = false)
         fun onError(message: String)
+        fun onPreparedBlockNarrationConflict(message: String) = onError(message)
         /** Pause lasted long enough that the current paragraph should be spoken again. */
         fun onLongResumeRewind(generation: Long) {}
         /** Generation-scoped AudioTrack refill buffering state (#172). */
@@ -277,6 +279,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     ): Long {
         val startingSettings = ReaderServerSettings(appContext)
         val startingEndpoint = startingSettings.forNarration()
+        if (startingSettings.hasPreparedBlockNarrationConflict(startingEndpoint)) {
+            stop()
+            listener?.onPreparedBlockNarrationConflict(preparedBlockNarrationConflictMessage())
+            return 0L
+        }
         if (remoteCacheBook == null || startingSettings.privateCacheSelection(startingEndpoint) == null) {
             if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
                 listener?.onError(contextualStressRemoteNotAvailable())
@@ -361,10 +368,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val emotion = remote?.let(remoteSettings::emotionFor)
             val emotionBlocked = remote != null && remoteSettings.emotionWasRequested(remote) && emotion == null
             val contextualStressBlocked = remoteSettings.needsContextualStressChoice(remote)
-            val narrationControlsBlocked = remoteSettings.needsNarrationControlsChoice(remote)
+            val requestedControl = remote?.let(remoteSettings::requestedNarrationControl)
+            val preparedConflict = emotion?.paragraphPacing == false && requestedControl != null
+            val remoteNarrationControl = if (preparedConflict) null else remote?.let(remoteSettings::narrationControlFor)
+            val narrationControlsBlocked = requestedControl != null && remoteNarrationControl != requestedControl
             val blocked = contextualStressBlocked || emotionBlocked || flashBlocked ||
                 narrationControlsBlocked || remoteSettings.needsExplicitSingleVoice(remote)
-            val privateCache = remoteSettings.privateCacheSelection(remote).takeIf { blocked && remoteCacheBook != null }
+            val privateCache = if (blocked && requestedControl == null && remoteCacheBook != null) {
+                remoteSettings.privateCacheSelection(remote)
+            } else null
             val blockedMessage = {
                 when {
                     privateCache != null -> AppStrings.t(appContext,
@@ -380,14 +392,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             if (blocked && privateCache == null) {
                 if (isCurrent(gen, sessionCancel)) {
                     stop()
-                    listener?.onError(blockedMessage())
+                    if (preparedConflict) listener?.onPreparedBlockNarrationConflict(preparedBlockNarrationConflictMessage())
+                    else listener?.onError(blockedMessage())
                 }
                 return@Thread
             }
             val contextualStress = remote?.let(remoteSettings::contextualStressFor)
             val adaptivePlan = remote?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remote?.let(remoteSettings::flashSrFor)
-            val remoteNarrationControl = remote?.let(remoteSettings::narrationControlFor)
             val pronunciations = if (remote == null) null else try {
                 HolosEngineHolder.getRemotePronunciations(appContext)
             } catch (_: Exception) {
@@ -398,7 +410,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 return@Thread
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
-            val remoteFile = if (remote != null && remoteCacheBook != null) {
+            val remoteFile = if (remote != null && remoteCacheBook != null && !narrationControlsBlocked) {
                 resolveRemoteOfflineChapterFile(
                     offlineDir = offlineDir(appContext),
                     bookId = remoteCacheBook.first,
@@ -916,6 +928,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         "Server Contextual Stress is unavailable. Test the connection or turn it off in settings.",
     )
 
+    private fun preparedBlockNarrationConflictMessage() = AppStrings.t(
+        appContext,
+        "Параметри дикції несумісні з поблочним режимом «Динамічні емоції». Вимкніть один із них у налаштуваннях озвучення.",
+        "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option in Audio Settings.",
+    )
+
     private fun narrationControlsRemoteNotAvailable() = AppStrings.t(
         appContext,
         "Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.",
@@ -1051,6 +1069,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                 }
+                if (narrationControl?.isActive == true) {
+                    val controlCapability = if (paced != null) null else
+                        effectiveNarrationControlsCapability(it, adaptivePlan, flashSr, includeOffline = false)
+                    if (controlCapability == null || controlCapability.recipe != narrationControl.recipe ||
+                        !controlCapability.supports(narrationControl)) {
+                        throw ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE)
+                    }
+                }
             }
         } catch (error: Exception) {
             if (emotion != null && (error as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED &&
@@ -1136,6 +1162,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 onPacedPause = setPauseMs,
                                 liveTransportPolicy = settings.liveTransportPolicy(),
+                                liveTransportPolicyProvider = { settings.liveTransportPolicy() },
                                 allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
                                 onEffectiveTransport = { transport ->
                                     if (isCurrent(gen, sessionCancel)) {
@@ -1143,7 +1170,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                         listener?.onEffectiveTransportChanged(transport)
                                     }
                                 },
-                                onRoleSwitchPause = { feed(FloatArray((rate * 135) / 1000)) },
+                                onRoleSwitchPauseFrames = { frames -> feed(FloatArray(frames)) },
                                 narrationControl = narrationControl,
                                 traceId = diagnosticTraceId.ifEmpty { null },
                                 onStreamTrace = if (TtsDiagnostics.ENABLED) { ev ->
@@ -2272,6 +2299,7 @@ internal fun resolveRemoteOfflineChapterFile(
 ): File? = runCatching {
     val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
     if (emotion != null && !emotion.paragraphPacing) {
+        if (narrationControl?.isActive == true) return@runCatching null
         ReaderEmotionCache(
             offlineDir,
             bookId,

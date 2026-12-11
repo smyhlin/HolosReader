@@ -147,7 +147,7 @@ class PostCampaignFixesTest {
                 awaitPlayback = { true },
                 maySendText = { true },
                 adaptivePlan = plan,
-                onRoleSwitchPause = { frames += (48000 * 135) / 1000 },
+                onRoleSwitchPauseFrames = { frames += it },
                 onLiveBlockTiming = { tracks.add(it) },
                 onPcm = { frames += it.size },
             )

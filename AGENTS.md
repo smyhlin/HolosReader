@@ -12,7 +12,7 @@ Instructions, architectural constraints, and operational caveats for AI agents a
 - **SDK & Toolchain:**
   - `compileSdk = 35`, `targetSdk = 35`, `minSdk = 29` (Android 10+).
   - Java / Kotlin JVM target: **17**.
-  - **Gradle Wrapper (`./gradlew`):** Bundled Gradle **8.11.1** wrapper (`./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`).
+  - **Gradle Wrapper (`./gradlew`):** Bundled Gradle **8.11.1** wrapper (`./gradlew :app:testDiagnosticUnitTest :app:lintDebug :app:assembleDebug`).
   - Keep `androidResources { noCompress += listOf("gz", "onnx") }` intact in `app/build.gradle.kts` so bundled G2P dictionaries and `accentor-lite.onnx` remain memory-mappable.
 - **Persistent Release Signing & R8 + ABI Splits:**
   - `release.yml` signs `assembleRelease` (`isMinifyEnabled = true`, `isShrinkResources = true`, `-PenableAbiSplits=true`) using the persistent keystore stored in GitHub Secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`; local backup outside git at `/volume/Projects/.secrets/holosreader-release.jks`).
@@ -24,10 +24,13 @@ Instructions, architectural constraints, and operational caveats for AI agents a
 
 - **Do NOT use `android-actions/setup-android@v3` with default inputs:**
   - On `ubuntu-latest`, `setup-android@v3` defaults to `packages: tools platform-tools`, which fails immediately (`Warning: Failed to find package 'tools'`).
-  - `ubuntu-latest` already has Android SDK 35 preinstalled. Use `gradle/actions/setup-gradle@v4` with `gradle-version: "8.11.1"` (matching `build-apk.yml`).
+  - `ubuntu-latest` already has Android SDK 35 preinstalled. Use `gradle/actions/setup-gradle@v6` (matching `build-apk.yml` and `release.yml`).
 - **Automated Release Versioning (`.github/workflows/release.yml`):**
-  - On every push to `main`, `release.yml` stamps `versionName = "5.1.${{ github.run_number }}"` and `versionCode = $((10 + ${{ github.run_number }}))` in `app/build.gradle.kts`, builds `:app:assembleDebug`, and publishes `HolosReader-v5.1.${{ github.run_number }}.apk` as the latest GitHub Release (`make_latest: true`) using `GITHUB_TOKEN` (`permissions: contents: write`).
+  - On every push to `main` (excluding docs-only paths), `release.yml` reads `versionName` (`X.Y.Z`, currently `6.0.1`) from `app/build.gradle.kts`, stamps `versionCode = $((10 + ${{ github.run_number }}))`, verifies release provenance (`./scripts/verify_release_provenance.sh`), runs `:app:testDiagnosticUnitTest`, builds signed R8 + ABI-split APKs (`HolosReader-v${VER}-arm64-v8a.apk`, `HolosReader-v${VER}-universal.apk`, `SHA256SUMS`), and creates a draft GitHub Release using `GITHUB_TOKEN` (`permissions: contents: write`).
   - `GitHubUpdater.kt` polls `https://api.github.com/repos/smyhlin/HolosReader/releases/latest` (zero-login) and triggers installation through `ApkFileProvider.kt` (`com.holos.reader.apkprovider`).
+- **CI Emulator & Heap Gates (`.github/workflows/build-apk.yml`):**
+  - `build` runs `py_compile tools/*.py`, `:app:testDiagnosticUnitTest :app:lintDebug`, `StreamingPortableBackupTest` under `-PreaderUnitTestMaxHeap=256m`, `:app:assembleDebug`, and signed/smoke `:app:assembleRelease -PenableAbiSplits=true`.
+  - `android-regressions` runs targeted SQLite upgrade, portable backup, sync, and dictionary instrumentation tests on an API 30 x86_64 emulator on `pull_request`.
 
 ---
 
@@ -65,6 +68,9 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
   - `ReaderPreferences.kt`: Persistent settings (`fullscreenMode = true`, `footerTapHidden`, `dismissedUpdateTag`, etc.).
   - `ReaderAudioService.kt`: Foreground TTS playback, `MediaSession` with `Icon.createWithResource` actions, cached cover art (`ALBUM_ART` / `DISPLAY_ICON` / `setLargeIcon`), live spoken snippet + chapter subtitle, `METADATA_KEY_DURATION` + `ACTION_SEEK_TO`, `VISIBILITY_PUBLIC`.
 - **Auto-Updater:** `GitHubUpdater.kt`, `ApkFileProvider.kt`.
+- **Remote Server, Sync & Backups:**
+  - `com.holos.reader.remote`: `ReaderApiV1.kt`, `ReaderServerSettings.kt`, `ReaderSyncCoordinator.kt`, `ReaderSyncController.kt`, `ReaderSyncModels.kt`, `ReaderEmotionClient.kt`, `RemoteSaveService.kt`, `ReaderChapterRender.kt`.
+  - `PortableLibraryBackup.kt`, `SqliteLibraryBackupStore.kt`, `AnnotationsDialog.kt`, `OpdsLibraryDialog.kt`, `LocalDictionaryEngine.kt`.
 
 ---
 
@@ -116,6 +122,6 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
   - `OfflineStorageManager.kt` & `AudioCacheRecipe.kt` (v4): Per-book offline storage inventory, live playback/render lease protection during cleanup/pruning, and immutable v4 cache recipes keyed to the leased `engine.modelId`.
   - `PlaybackFocusGate` & `EngineLeasePool` (engine + all 3 add-ons): Generation-aware foreground/focus handshake, paragraph-level `MediaSession` refresh without restarting foreground service, and generation-scoped sleep scheduler shut down on reader disposal.
   - Virtualized `LibraryActivity.kt`: Framework `GridView`/`ListView` with `BaseAdapter`, 200 ms debounced async search, search-scoped bulk actions, serialized batch import, and deferred update prompts until Library focus.
-- **JVM Unit Test Gotchas (`:app:testDebugUnitTest`):**
+- **JVM Unit Test Gotchas (`:app:testDiagnosticUnitTest`):**
   - Avoid `org.json.JSONObject` in pure-JVM production code (throws `Method ... not mocked` against `android.jar` stubs).
   - Avoid `com.sun.net.httpserver.HttpServer` in unit tests (hidden by `android.jar` bootclasspath); use `java.net.ServerSocket`.

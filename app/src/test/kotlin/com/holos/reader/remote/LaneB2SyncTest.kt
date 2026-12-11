@@ -49,8 +49,13 @@ class LaneB2SyncTest {
         override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
             outbox.values.filter { it.destinationScope == destinationScope }.take(limit)
         override fun removeOutbox(eventId: String) { outbox.remove(eventId) }
-        override fun markOutboxSubmitted(eventId: String) {
-            outbox[eventId]?.let { outbox[eventId] = it.copy(submitted = true) }
+        override fun markOutboxSubmitted(eventId: String, baseRevision: Long?) {
+            outbox[eventId]?.let {
+                outbox[eventId] = it.copy(
+                    submitted = true,
+                    baseRevision = baseRevision ?: it.baseRevision,
+                )
+            }
         }
         override fun hasPendingOutboxFor(entityType: SyncEntityType, syncId: String): Boolean =
             outbox.values.any { it.entityType == entityType && it.syncId == syncId }
@@ -211,8 +216,13 @@ class LaneB2SyncTest {
                     SyncPushResultItem(it["eventId"] as String, SyncEntityType.POSITION, it["syncId"] as String, "applied", 100L, 1L, null)
                 })
             }
-            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse =
-                SyncPullResponse(sinceSeq, 100L, false, emptyList())
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+                val anchor = SyncRemoteEvent(
+                    100L, "ev-a-100", "dev-other", "Other", SyncEntityType.BOOKMARK, "bm-from-a",
+                    book.contentSha256, book.editionGroupId, SyncOp.UPSERT, 1L, 100L, 100L, "{}",
+                )
+                return SyncPullResponse(sinceSeq, 100L, false, if (sinceSeq < 100L) listOf(anchor) else emptyList())
+            }
         }
         val transportB = object : SyncTransport {
             override fun pushEvents(bodyJson: String): SyncPushResponse {
@@ -569,5 +579,74 @@ class LaneB2SyncTest {
         // Switching to account B on the same origin starts at seq 0, never reusing A's seq 5!
         assertEquals(0L, store.getLastServerSeq(scopeB))
         assertEquals(5L, store.getLastServerSeq(scopeA))
+    }
+
+    @Test
+    fun r429_persistsRebasedPositionBaseRevisionBeforeFirstSubmitSoRetrySucceeds() {
+        val store = ScopedMemoryStore()
+        val book = SyncBookRef("b-429", "9".repeat(64), "Novel 429", "Author", 1, 0)
+        store.books[book.bookId] = book
+
+        val committedByEventId = HashMap<String, Long>()
+        val serverRevBySyncId = HashMap<String, Long>()
+        val attempts = mutableListOf<Pair<String, Long>>()
+        var failEventAOnceAfterCommit = true
+        var failEventBOnceBeforeCommit = true
+
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                val parsed = SyncWireCodec.parseJsonObject(bodyJson)!!
+                val events = parsed["events"] as List<*>
+                val results = events.map { raw ->
+                    val m = raw as Map<*, *>
+                    val evId = m["eventId"] as String
+                    val syncId = m["syncId"] as String
+                    val baseRev = (m["baseRevision"] as Number).toLong()
+                    attempts.add(evId to baseRev)
+                    if (evId == "ev-b" && failEventBOnceBeforeCommit) {
+                        failEventBOnceBeforeCommit = false
+                        throw java.io.IOException("Interrupted before server committed B")
+                    }
+                    val prev = committedByEventId[evId]
+                    if (prev != null) {
+                        SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "duplicate", prev, prev, null)
+                    } else {
+                        val cur = serverRevBySyncId[syncId] ?: 0L
+                        if (baseRev != cur) {
+                            SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "conflict", cur, cur, null)
+                        } else {
+                            val next = cur + 1L
+                            serverRevBySyncId[syncId] = next
+                            committedByEventId[evId] = next
+                            SyncPushResultItem(evId, SyncEntityType.POSITION, syncId, "applied", next, next, null)
+                        }
+                    }
+                }
+                if (failEventAOnceAfterCommit) {
+                    failEventAOnceAfterCommit = false
+                    throw java.io.IOException("Lost response after server committed A")
+                }
+                return SyncPushResponse(results.maxOf { it.revision }, results)
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int) = SyncPullResponse(sinceSeq, sinceSeq, false, emptyList())
+        }
+
+        val coord = ReaderSyncCoordinator("dev-a", "A", store) { transport }
+        val evA = coord.queuePositionUpdate(book, 1, 2, eventId = "ev-a")
+        // 1. A commits on server at rev 1, response lost
+        assertTrue(coord.syncNow() is SyncRunResult.Offline)
+        // 2. User advances to B while A is unacknowledged (B initially queued with baseRevision=0)
+        coord.queuePositionUpdate(book, 3, 4, eventId = "ev-b")
+        // 3. Next sync recovers A (duplicate rev 1), rebases B to baseRevision=1, persists it, then B's first send fails before commit!
+        assertTrue(coord.syncNow() is SyncRunResult.Offline)
+        assertEquals(1L, store.outbox["ev-b"]?.baseRevision)
+        assertEquals(true, store.outbox["ev-b"]?.submitted)
+
+        // 4. Retry (simulating restart reloading from durable outbox) replays B with persisted baseRevision=1 -> applied at rev 2!
+        val finalRes = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(0, finalRes.conflicts)
+        assertEquals(1, finalRes.applied)
+        assertEquals(2L, serverRevBySyncId[evA.syncId])
+        assertEquals(listOf("ev-a" to 0L, "ev-a" to 0L, "ev-b" to 1L, "ev-b" to 1L), attempts)
     }
 }

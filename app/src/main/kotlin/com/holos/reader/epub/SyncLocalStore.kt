@@ -1,12 +1,14 @@
 package com.holos.reader.epub
 
 import android.content.ContentValues
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import com.holos.reader.remote.SyncConflictRecord
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncOp
 import com.holos.reader.remote.SyncOutboxEvent
 import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncWireCodec
 import java.util.UUID
 
 /**
@@ -72,7 +74,8 @@ object SyncLocalStore {
                 remote_updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 server_revision INTEGER NOT NULL DEFAULT 0,
                 resolved INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                destination_scope TEXT NOT NULL DEFAULT 'default'
             )
         """)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved, created_at_ms)")
@@ -83,6 +86,17 @@ object SyncLocalStore {
                 revision INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (entity_type, sync_id)
+            )
+        """)
+        ensureScopedPositionRevisionsTable(db)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_scoped_entity_revisions (
+                log_scope TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                deleted INTEGER NOT NULL,
+                PRIMARY KEY (log_scope, entity_type, sync_id)
             )
         """)
         ensureColumns(db)
@@ -100,11 +114,16 @@ object SyncLocalStore {
         if ("sync_id" !in bmCols) db.execSQL("ALTER TABLE bookmarks ADD COLUMN sync_id TEXT")
         if ("sync_revision" !in bmCols) db.execSQL("ALTER TABLE bookmarks ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bm_sync_id ON bookmarks(sync_id)")
+        if ("sync_owner_scope" !in bmCols) db.execSQL("ALTER TABLE bookmarks ADD COLUMN sync_owner_scope TEXT")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_bm_sync_owner ON bookmarks(sync_owner_scope, sync_id)")
 
         val annCols = cols("annotations")
         if ("sync_id" !in annCols) db.execSQL("ALTER TABLE annotations ADD COLUMN sync_id TEXT")
         if ("sync_revision" !in annCols) db.execSQL("ALTER TABLE annotations ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_ann_sync_id ON annotations(sync_id)")
+        if ("sync_owner_scope" !in annCols) db.execSQL("ALTER TABLE annotations ADD COLUMN sync_owner_scope TEXT")
+        if ("sync_owner_proven" !in annCols) db.execSQL("ALTER TABLE annotations ADD COLUMN sync_owner_proven INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_ann_sync_owner ON annotations(sync_owner_scope, sync_id)")
 
         val bookCols = cols("books")
         if ("sync_position_revision" !in bookCols) {
@@ -120,6 +139,22 @@ object SyncLocalStore {
         }
         if (outboxCols.isNotEmpty() && "submitted" !in outboxCols) {
             db.execSQL("ALTER TABLE sync_outbox ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0")
+        }
+        if (outboxCols.isNotEmpty() && "parked_for_recovery" !in outboxCols) {
+            db.execSQL("ALTER TABLE sync_outbox ADD COLUMN parked_for_recovery INTEGER NOT NULL DEFAULT 0")
+        }
+        if (outboxCols.isNotEmpty()) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_outbox_scope ON sync_outbox(destination_scope, parked_for_recovery)")
+        }
+        val conflictCols = cols("sync_conflicts")
+        if (conflictCols.isNotEmpty() && "destination_scope" !in conflictCols) {
+            db.execSQL("ALTER TABLE sync_conflicts ADD COLUMN destination_scope TEXT NOT NULL DEFAULT 'default'")
+        }
+        if (conflictCols.isNotEmpty() && "blocks_push" !in conflictCols) {
+            db.execSQL("ALTER TABLE sync_conflicts ADD COLUMN blocks_push INTEGER NOT NULL DEFAULT 0")
+        }
+        if (conflictCols.isNotEmpty()) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_conflicts_scope ON sync_conflicts(destination_scope, entity_type, sync_id, resolved, blocks_push)")
         }
     }
 
@@ -144,6 +179,58 @@ object SyncLocalStore {
         setState(db, seqKey(logScope), seq.coerceAtLeast(0L).toString())
     }
 
+    private fun genKey(logScope: String): String =
+        if (logScope == "default" || logScope.isBlank()) "last_server_gen" else "last_server_gen:$logScope"
+
+    fun getLastServerGeneration(db: SQLiteDatabase, logScope: String = "default"): Long? =
+        getState(db, genKey(logScope))?.toLongOrNull()
+
+    fun setLastServerGeneration(db: SQLiteDatabase, generation: Long, logScope: String = "default") {
+        setState(db, genKey(logScope), generation.toString())
+    }
+
+    private fun eventIdKey(logScope: String): String =
+        if (logScope == "default" || logScope.isBlank()) "last_server_event_id" else "last_server_event_id:$logScope"
+
+    fun getLastServerEventId(db: SQLiteDatabase, logScope: String = "default"): String? =
+        getState(db, eventIdKey(logScope))?.takeIf { it.isNotBlank() }
+
+    fun setLastServerEventId(db: SQLiteDatabase, eventId: String?, logScope: String = "default") {
+        setState(db, eventIdKey(logScope), eventId.orEmpty())
+    }
+
+    internal fun <T> inTransaction(db: SQLiteDatabase, block: () -> T): T {
+        if (db.inTransaction()) return block()
+        db.beginTransaction()
+        try {
+            val result = block()
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun savePullCheckpoint(db: SQLiteDatabase, logScope: String, seq: Long, eventId: String) {
+        inTransaction(db) {
+            setLastServerSeq(db, seq, logScope)
+            setLastServerEventId(db, eventId, logScope)
+        }
+    }
+
+    fun getPushAnchor(db: SQLiteDatabase, logScope: String): Pair<Long, String>? {
+        val value = getState(db, "last_own_event:$logScope") ?: return null
+        val sep = value.indexOf(':')
+        if (sep <= 0) return null
+        return (value.substring(0, sep).toLongOrNull() ?: return null) to value.substring(sep + 1)
+    }
+
+    fun savePushAnchor(db: SQLiteDatabase, logScope: String, seq: Long, eventId: String) {
+        if (seq > maxOf(getLastServerSeq(db, logScope), getPushAnchor(db, logScope)?.first ?: 0L)) {
+            setState(db, "last_own_event:$logScope", "$seq:$eventId")
+        }
+    }
+
     fun enqueueOutbox(db: SQLiteDatabase, event: SyncOutboxEvent) {
         val cv = ContentValues().apply {
             put("event_id", event.eventId)
@@ -160,27 +247,105 @@ object SyncLocalStore {
             put("destination_scope", event.destinationScope.ifBlank { "default" })
             put("submitted", if (event.submitted) 1 else 0)
         }
-        db.insertWithOnConflict("sync_outbox", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insertOrThrow("sync_outbox", null, cv)
     }
 
-    fun markOutboxSubmitted(db: SQLiteDatabase, eventId: String) {
-        val cv = ContentValues().apply { put("submitted", 1) }
+    internal fun rebaseUnsubmittedOutbox(db: SQLiteDatabase, eventId: String, baseRevision: Long) {
+        db.update(
+            "sync_outbox", ContentValues().apply { put("base_revision", baseRevision) },
+            "event_id = ? AND submitted = 0", arrayOf(eventId),
+        )
+    }
+
+    fun markOutboxSubmitted(db: SQLiteDatabase, eventId: String, baseRevision: Long? = null) {
+        val cv = ContentValues().apply {
+            put("submitted", 1)
+            if (baseRevision != null) put("base_revision", baseRevision)
+        }
         db.update("sync_outbox", cv, "event_id = ?", arrayOf(eventId))
     }
 
-    fun listOutbox(db: SQLiteDatabase, limit: Int = 64, destinationScope: String = "default"): List<SyncOutboxEvent> {
+    fun listOutbox(db: SQLiteDatabase, limit: Int = 64, destinationScope: String = "default"): List<SyncOutboxEvent> =
+        listOutboxRows(
+            db, "destination_scope = ? AND parked_for_recovery = 0",
+            arrayOf(destinationScope.ifBlank { "default" }), limit.coerceIn(1, 256),
+        )
+
+    internal fun parkOutbox(db: SQLiteDatabase, eventId: String) {
+        db.execSQL("UPDATE sync_outbox SET parked_for_recovery = 1 WHERE event_id = ?", arrayOf(eventId))
+    }
+
+    internal fun listParkedOutbox(db: SQLiteDatabase, scope: String): List<SyncOutboxEvent> =
+        listOutboxRows(db, "destination_scope = ? AND parked_for_recovery = 1", arrayOf(scope))
+
+    internal fun hasParkedOutboxFor(db: SQLiteDatabase, type: SyncEntityType, syncId: String, scope: String): Boolean =
+        db.rawQuery(
+            """SELECT 1 FROM sync_outbox WHERE destination_scope = ? AND parked_for_recovery = 1
+               AND entity_type = ? AND sync_id = ? LIMIT 1""",
+            arrayOf(scope, type.wire, syncId),
+        ).use { it.moveToFirst() }
+
+    internal fun rebuildThrough(db: SQLiteDatabase, scope: String): Long? =
+        getState(db, "log_rebuild_through:$scope")?.toLongOrNull()
+
+    internal fun startLogRebuild(
+        db: SQLiteDatabase,
+        scope: String,
+        archivePending: Boolean,
+        divergent: Boolean = false,
+    ): Boolean = inTransaction(db) {
+        val cursor = getLastServerSeq(db, scope)
+        if (!divergent && !hasUnverifiedBaseline(db, scope)) return@inTransaction false
+        val historicalThrough = maxOf(cursor, getPushAnchor(db, scope)?.first ?: 0L, rebuildThrough(db, scope) ?: 0L)
+        if (!archivePending && listOutbox(db, 1, scope).isNotEmpty()) return@inTransaction false
+
+        if (archivePending) {
+            db.execSQL(
+                "UPDATE sync_outbox SET parked_for_recovery = 1 WHERE destination_scope = ? AND parked_for_recovery = 0",
+                arrayOf(scope),
+            )
+        }
+        // Old deferred rows may belong to an abandoned history. The authenticated full replay
+        // below is the only source for the new revisions, cursor, and missing/pending events.
+        db.delete("sync_scoped_position_revisions", "log_scope = ?", arrayOf(scope))
+        db.delete("sync_scoped_entity_revisions", "log_scope = ?", arrayOf(scope))
+        if (divergent) {
+            db.execSQL("UPDATE annotations SET sync_revision = 0, sync_owner_proven = 0 WHERE sync_owner_scope = ?", arrayOf(scope))
+            db.execSQL("UPDATE bookmarks SET sync_revision = 0 WHERE sync_owner_scope = ?", arrayOf(scope))
+        }
+        db.delete("sync_deferred_events", "log_scope = ?", arrayOf(scope))
+        db.delete("sync_state", "key = ?", arrayOf("last_own_event:$scope"))
+        setLastServerSeq(db, 0L, scope)
+        setLastServerEventId(db, null, scope)
+        setState(db, "log_rebuild_through:$scope", historicalThrough.toString())
+        true
+    }
+
+    internal fun finishLogRebuild(db: SQLiteDatabase, scope: String) {
+        db.execSQL(
+            "UPDATE sync_outbox SET parked_for_recovery = 2 WHERE destination_scope = ? AND parked_for_recovery = 1",
+            arrayOf(scope),
+        )
+        db.delete("sync_state", "key = ?", arrayOf("log_rebuild_through:$scope"))
+    }
+
+    private fun listOutboxRows(
+        db: SQLiteDatabase,
+        filter: String,
+        args: Array<String>,
+        limit: Int = -1,
+    ): List<SyncOutboxEvent> {
         val out = ArrayList<SyncOutboxEvent>()
-        val scope = destinationScope.ifBlank { "default" }
         db.rawQuery(
             """
             SELECT event_id, entity_type, sync_id, book_id, book_sha256, edition_group_id,
                    base_revision, op, payload_json, client_updated_at_ms, created_at_ms, destination_scope, submitted
             FROM sync_outbox
-            WHERE destination_scope = ?
-            ORDER BY created_at_ms ASC, rowid ASC
-            LIMIT ?
+            WHERE $filter
+            ORDER BY rowid ASC
+            LIMIT $limit
             """.trimIndent(),
-            arrayOf(scope, limit.coerceIn(1, 256).toString()),
+            args,
         ).use { c ->
             while (c.moveToNext()) {
                 val type = SyncEntityType.fromWire(c.getString(1)) ?: continue
@@ -207,9 +372,46 @@ object SyncLocalStore {
         return out
     }
 
+    internal fun outboxForEntity(db: SQLiteDatabase, event: SyncOutboxEvent): List<SyncOutboxEvent> =
+        listOutboxRows(
+            db,
+            "destination_scope = ? AND entity_type = ? AND sync_id = ? AND parked_for_recovery = 0",
+            arrayOf(event.destinationScope, event.entityType.wire, event.syncId),
+        )
+
     fun removeOutbox(db: SQLiteDatabase, eventId: String) {
         db.delete("sync_outbox", "event_id = ?", arrayOf(eventId))
     }
+
+    fun removeUnsubmittedOutboxFor(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        destinationScope: String = "default",
+    ) {
+        val scope = destinationScope.ifBlank { "default" }
+        db.delete(
+            "sync_outbox",
+            "entity_type = ? AND sync_id = ? AND destination_scope = ? AND submitted = 0 AND parked_for_recovery = 0",
+            arrayOf(entityType.wire, syncId, scope),
+        )
+    }
+
+    internal fun hasUnverifiedBaseline(db: SQLiteDatabase, scope: String): Boolean {
+        if (rebuildThrough(db, scope) != null || getLastServerEventId(db, scope) != null) return false
+        if (getLastServerSeq(db, scope) > 0L) return true
+        if (getPushAnchor(db, scope) != null) return false
+        // An upgraded device may have stored a positive base after a push whose cursor
+        // was still zero. The revision alone does not authenticate that history either.
+        return db.rawQuery(
+            """SELECT 1 FROM sync_outbox WHERE destination_scope = ? AND parked_for_recovery = 0
+               AND base_revision > 0 LIMIT 1""",
+            arrayOf(scope),
+        ).use { it.moveToFirst() }
+    }
+
+    internal fun requiresReadingSync(db: SQLiteDatabase, scope: String): Boolean =
+        listOutbox(db, 1, scope).isNotEmpty() || rebuildThrough(db, scope) != null || hasUnverifiedBaseline(db, scope)
 
     fun hasPendingOutboxFor(
         db: SQLiteDatabase,
@@ -219,7 +421,8 @@ object SyncLocalStore {
     ): Boolean {
         val scope = destinationScope.ifBlank { "default" }
         db.rawQuery(
-            "SELECT 1 FROM sync_outbox WHERE entity_type = ? AND sync_id = ? AND destination_scope = ? LIMIT 1",
+            """SELECT 1 FROM sync_outbox WHERE entity_type = ? AND sync_id = ? AND destination_scope = ?
+               AND parked_for_recovery = 0 LIMIT 1""",
             arrayOf(entityType.wire, syncId, scope),
         ).use { c -> return c.moveToFirst() }
     }
@@ -241,7 +444,7 @@ object SyncLocalStore {
             put("server_received_at_ms", event.serverReceivedAtMs)
             put("payload_json", event.payloadJson)
         }
-        db.insertWithOnConflict("sync_deferred_events", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insertWithOnConflict("sync_deferred_events", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     fun listDeferredEventsForBook(
@@ -296,6 +499,44 @@ object SyncLocalStore {
         return out
     }
 
+    fun listDeferredEventsForScope(db: SQLiteDatabase, logScope: String): List<SyncRemoteEvent> {
+        val out = ArrayList<SyncRemoteEvent>()
+        val scope = logScope.ifBlank { "default" }
+        db.rawQuery(
+            """
+            SELECT server_seq, event_id, device_id, device_label, entity_type, sync_id,
+                   book_sha256, edition_group_id, op, revision, client_updated_at_ms, server_received_at_ms, payload_json
+            FROM sync_deferred_events
+            WHERE log_scope = ?
+            ORDER BY server_seq ASC
+            """.trimIndent(),
+            arrayOf(scope),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val type = SyncEntityType.fromWire(c.getString(4)) ?: continue
+                val op = SyncOp.fromWire(c.getString(8)) ?: continue
+                out.add(
+                    SyncRemoteEvent(
+                        serverSeq = c.getLong(0),
+                        eventId = c.getString(1),
+                        deviceId = c.getString(2),
+                        deviceLabel = c.getString(3),
+                        entityType = type,
+                        syncId = c.getString(5),
+                        bookSha256 = if (c.isNull(6)) null else c.getString(6),
+                        editionGroupId = c.getString(7),
+                        op = op,
+                        revision = c.getLong(9),
+                        clientUpdatedAtMs = c.getLong(10),
+                        serverReceivedAtMs = c.getLong(11),
+                        payloadJson = c.getString(12),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
     fun removeDeferredEvent(db: SQLiteDatabase, logScope: String, serverSeq: Long, eventId: String) {
         db.delete(
             "sync_deferred_events",
@@ -316,48 +557,95 @@ object SyncLocalStore {
             put("server_revision", conflict.serverRevision)
             put("resolved", if (conflict.resolved) 1 else 0)
             put("created_at_ms", conflict.createdAtMs)
+            put("destination_scope", conflict.destinationScope.ifBlank { "default" })
+            put("blocks_push", if (conflict.blocksPush) 1 else 0)
         }
-        return db.insert("sync_conflicts", null, cv)
+        return db.insertOrThrow("sync_conflicts", null, cv)
+    }
+
+    private const val CONFLICT_COLUMNS = """
+        id, entity_type, sync_id, book_id, local_json, remote_json, remote_device_label,
+        remote_updated_at_ms, server_revision, resolved, created_at_ms, destination_scope, blocks_push
+    """
+
+    private fun Cursor.readConflict(): SyncConflictRecord? {
+        val type = SyncEntityType.fromWire(getString(1)) ?: return null
+        return SyncConflictRecord(
+            id = getLong(0),
+            entityType = type,
+            syncId = getString(2),
+            bookId = getString(3),
+            localJson = getString(4),
+            remoteJson = getString(5),
+            remoteDeviceLabel = getString(6),
+            remoteUpdatedAtMs = getLong(7),
+            serverRevision = getLong(8),
+            resolved = getInt(9) != 0,
+            createdAtMs = getLong(10),
+            destinationScope = getString(11)?.ifBlank { "default" } ?: "default",
+            blocksPush = getInt(12) != 0,
+        )
     }
 
     fun listUnresolvedConflicts(db: SQLiteDatabase): List<SyncConflictRecord> {
         val out = ArrayList<SyncConflictRecord>()
         db.rawQuery(
-            """
-            SELECT id, entity_type, sync_id, book_id, local_json, remote_json,
-                   remote_device_label, remote_updated_at_ms, server_revision, resolved, created_at_ms
-            FROM sync_conflicts
-            WHERE resolved = 0
-            ORDER BY created_at_ms ASC, id ASC
-            """.trimIndent(),
+            "SELECT $CONFLICT_COLUMNS FROM sync_conflicts WHERE resolved = 0 ORDER BY created_at_ms ASC, id ASC",
             null,
         ).use { c ->
-            while (c.moveToNext()) {
-                val type = SyncEntityType.fromWire(c.getString(1)) ?: continue
-                out.add(
-                    SyncConflictRecord(
-                        id = c.getLong(0),
-                        entityType = type,
-                        syncId = c.getString(2),
-                        bookId = c.getString(3),
-                        localJson = c.getString(4),
-                        remoteJson = c.getString(5),
-                        remoteDeviceLabel = c.getString(6),
-                        remoteUpdatedAtMs = c.getLong(7),
-                        serverRevision = c.getLong(8),
-                        resolved = c.getInt(9) != 0,
-                        createdAtMs = c.getLong(10),
-                    ),
-                )
-            }
+            while (c.moveToNext()) c.readConflict()?.let(out::add)
         }
         return out
     }
 
+    fun updateConflictLocalIntent(db: SQLiteDatabase, conflictId: Long, localJson: String) {
+        db.update(
+            "sync_conflicts", ContentValues().apply { put("local_json", localJson) },
+            "id = ? AND resolved = 0", arrayOf(conflictId.toString()),
+        )
+    }
+
+    fun blockingConflictId(db: SQLiteDatabase, entityType: SyncEntityType, syncId: String, scope: String): Long? =
+        db.rawQuery(
+            """SELECT id FROM sync_conflicts WHERE destination_scope = ? AND entity_type = ?
+               AND sync_id = ? AND resolved = 0 AND blocks_push = 1 ORDER BY server_revision DESC, id DESC LIMIT 1""",
+            arrayOf(scope, entityType.wire, syncId),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+
+    internal fun findUnresolvedConflict(db: SQLiteDatabase, conflictId: Long): SyncConflictRecord? =
+        db.rawQuery(
+            "SELECT $CONFLICT_COLUMNS FROM sync_conflicts WHERE id = ? AND resolved = 0",
+            arrayOf(conflictId.toString()),
+        ).use { c -> if (c.moveToFirst()) c.readConflict() else null }
+
+    internal fun findLatestConflict(
+        db: SQLiteDatabase, entityType: SyncEntityType, syncId: String, destinationScope: String,
+    ): SyncConflictRecord? =
+        db.rawQuery(
+            """
+            SELECT $CONFLICT_COLUMNS FROM sync_conflicts
+            WHERE entity_type = ? AND sync_id = ? AND destination_scope = ? AND resolved = 0
+            ORDER BY server_revision DESC, id DESC LIMIT 1
+            """.trimIndent(),
+            arrayOf(entityType.wire, syncId, destinationScope),
+        ).use { c -> if (c.moveToFirst()) c.readConflict() else null }
+
     fun markConflictResolved(db: SQLiteDatabase, conflictId: Long) {
         val cv = ContentValues().apply { put("resolved", 1) }
-        db.update("sync_conflicts", cv, "id = ?", arrayOf(conflictId.toString()))
+        check(db.update("sync_conflicts", cv, "id = ? AND resolved = 0", arrayOf(conflictId.toString())) == 1)
     }
+
+    internal fun setAnnotationOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String, payloadBytes: Int?) {
+        val key = "oversized_ann:$scope:$syncId"
+        if (payloadBytes == null) {
+            db.delete("sync_state", "key = ?", arrayOf(key))
+        } else {
+            setState(db, key, payloadBytes.toString())
+        }
+    }
+
+    internal fun getAnnotationOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String): Int? =
+        getState(db, "oversized_ann:$scope:$syncId")?.toIntOrNull()
 
     fun ensureBookmarkSyncId(db: SQLiteDatabase, bookmarkId: Long): Pair<String, Long> {
         db.rawQuery(
@@ -377,7 +665,7 @@ object SyncLocalStore {
 
     fun getBookmarkSyncRevision(db: SQLiteDatabase, syncId: String): Long {
         db.rawQuery(
-            "SELECT sync_revision FROM bookmarks WHERE sync_id = ? LIMIT 1",
+            "SELECT sync_revision FROM bookmarks WHERE sync_id = ? AND sync_owner_scope IS NULL LIMIT 1",
             arrayOf(syncId),
         ).use { c ->
             return if (c.moveToFirst()) c.getLong(0) else 0L
@@ -386,7 +674,7 @@ object SyncLocalStore {
 
     fun updateBookmarkSyncRevision(db: SQLiteDatabase, syncId: String, revision: Long) {
         val cv = ContentValues().apply { put("sync_revision", revision) }
-        db.update("bookmarks", cv, "sync_id = ?", arrayOf(syncId))
+        db.update("bookmarks", cv, "sync_id = ? AND sync_owner_scope IS NULL", arrayOf(syncId))
     }
 
     fun upsertBookmarkBySyncId(
@@ -399,8 +687,9 @@ object SyncLocalStore {
         locatorJson: String?,
         revision: Long,
         createdAtMs: Long,
+        ownerScope: String? = null,
     ): Long {
-        db.rawQuery("SELECT id FROM bookmarks WHERE sync_id = ? LIMIT 1", arrayOf(syncId)).use { c ->
+        db.rawQuery("SELECT id FROM bookmarks WHERE ${bindingFilter(ownerScope)} LIMIT 1", bindingArgs(syncId, ownerScope)).use { c ->
             if (c.moveToFirst()) {
                 val id = c.getLong(0)
                 val cv = ContentValues().apply {
@@ -424,12 +713,13 @@ object SyncLocalStore {
             put("locator_json", locatorJson)
             put("sync_id", syncId)
             put("sync_revision", revision)
+            put("sync_owner_scope", ownerScope)
         }
-        return db.insert("bookmarks", null, cv)
+        return db.insertOrThrow("bookmarks", null, cv)
     }
 
-    fun deleteBookmarkBySyncId(db: SQLiteDatabase, syncId: String): Int =
-        db.delete("bookmarks", "sync_id = ?", arrayOf(syncId))
+    fun deleteBookmarkBySyncId(db: SQLiteDatabase, syncId: String, ownerScope: String? = null): Int =
+        db.delete("bookmarks", bindingFilter(ownerScope), bindingArgs(syncId, ownerScope))
 
     fun ensureAnnotationSyncId(db: SQLiteDatabase, annotationId: Long): Pair<String, Long> {
         db.rawQuery(
@@ -449,7 +739,7 @@ object SyncLocalStore {
 
     fun getAnnotationSyncRevision(db: SQLiteDatabase, syncId: String): Long {
         db.rawQuery(
-            "SELECT sync_revision FROM annotations WHERE sync_id = ? LIMIT 1",
+            "SELECT sync_revision FROM annotations WHERE sync_id = ? AND sync_owner_scope IS NULL LIMIT 1",
             arrayOf(syncId),
         ).use { c ->
             return if (c.moveToFirst()) c.getLong(0) else 0L
@@ -457,7 +747,7 @@ object SyncLocalStore {
     }
     fun updateAnnotationSyncRevision(db: SQLiteDatabase, syncId: String, revision: Long) {
         val cv = ContentValues().apply { put("sync_revision", revision) }
-        db.update("annotations", cv, "sync_id = ?", arrayOf(syncId))
+        db.update("annotations", cv, "sync_id = ? AND sync_owner_scope IS NULL", arrayOf(syncId))
     }
 
     fun upsertAnnotationBySyncId(
@@ -475,16 +765,17 @@ object SyncLocalStore {
         locatorJson: String?,
         revision: Long,
         updatedAtMs: Long,
+        ownerScope: String? = null,
     ): Long {
-        db.rawQuery("SELECT id FROM annotations WHERE sync_id = ? LIMIT 1", arrayOf(syncId)).use { c ->
+        db.rawQuery("SELECT id FROM annotations WHERE ${bindingFilter(ownerScope)} LIMIT 1", bindingArgs(syncId, ownerScope)).use { c ->
             if (c.moveToFirst()) {
                 val id = c.getLong(0)
                 val cv = ContentValues().apply {
                     put("book_id", bookId)
                     put("kind", kind.code)
                     put("color_hex", colorHex)
-                    put("note_text", noteText.take(8192))
-                    put("quote", quote.take(512))
+                    put("note_text", noteText)
+                    put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -492,6 +783,7 @@ object SyncLocalStore {
                     put("locator_json", locatorJson)
                     put("updated_at", updatedAtMs)
                     put("sync_revision", revision)
+                    if (ownerScope != null && revision > 0L) put("sync_owner_proven", 1)
                 }
                 db.update("annotations", cv, "id = ?", arrayOf(id.toString()))
                 return id
@@ -501,8 +793,8 @@ object SyncLocalStore {
             put("book_id", bookId)
             put("kind", kind.code)
             put("color_hex", colorHex)
-            put("note_text", noteText.take(8192))
-            put("quote", quote.take(512))
+            put("note_text", noteText)
+            put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
             put("spine_idx", spineIndex)
             put("block_idx", blockIndex)
             put("start_offset", startOffset)
@@ -512,12 +804,42 @@ object SyncLocalStore {
             put("updated_at", updatedAtMs)
             put("sync_id", syncId)
             put("sync_revision", revision)
+            put("sync_owner_scope", ownerScope)
+            if (ownerScope != null && revision > 0L) put("sync_owner_proven", 1)
         }
-        return db.insert("annotations", null, cv)
+        return db.insertOrThrow("annotations", null, cv)
     }
 
-    fun deleteAnnotationBySyncId(db: SQLiteDatabase, syncId: String): Int =
-        db.delete("annotations", "sync_id = ?", arrayOf(syncId))
+    fun deleteAnnotationBySyncId(db: SQLiteDatabase, syncId: String, ownerScope: String? = null): Int =
+        db.delete("annotations", bindingFilter(ownerScope), bindingArgs(syncId, ownerScope))
+
+    internal fun getAnnotationBySyncId(db: SQLiteDatabase, syncId: String, scope: String): BookAnnotation? {
+        db.rawQuery(
+            """
+            SELECT id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx,
+                   start_offset, end_offset, locator_json, created_at, updated_at
+            FROM annotations WHERE ${bindingFilter(scope)} LIMIT 1
+            """.trimIndent(),
+            bindingArgs(syncId, scope),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return BookAnnotation(
+                id = c.getLong(0),
+                bookId = c.getString(1),
+                kind = AnnotationKind.fromCode(c.getString(2)),
+                colorHex = c.getString(3),
+                noteText = c.getString(4),
+                quote = c.getString(5),
+                spineIndex = c.getInt(6),
+                blockIndex = c.getInt(7),
+                startOffset = c.getInt(8),
+                endOffset = c.getInt(9),
+                locatorJson = if (c.isNull(10)) null else c.getString(10),
+                createdAtMs = c.getLong(11),
+                updatedAtMs = c.getLong(12),
+            )
+        }
+    }
 
     fun getBookPositionSyncRevision(db: SQLiteDatabase, bookId: String): Long {
         db.rawQuery(
@@ -565,18 +887,23 @@ object SyncLocalStore {
         """)
     }
 
-    /**
-     * R408: Returns the acknowledged revision for the exact wire position [syncId], or 0 if this
-     * syncId has never been acknowledged (preventing pre-upgrade legacy revisions from causing
-     * false conflicts when the wire syncId changes on upgrade).
-     */
-    fun getPositionRevisionForSyncId(db: SQLiteDatabase, syncId: String): Long {
-        ensureEntityRevisionsTable(db)
-        return db.rawQuery(
-            "SELECT revision FROM sync_entity_revisions WHERE entity_type = ? AND sync_id = ?",
-            arrayOf(SyncEntityType.POSITION.wire, syncId),
-        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+    private fun ensureScopedPositionRevisionsTable(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_scoped_position_revisions (
+                log_scope TEXT NOT NULL,
+                sync_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (log_scope, sync_id)
+            )
+        """)
     }
+
+    // Legacy unscoped revisions have no owner proof, even if only one cursor presently exists.
+    fun getPositionRevisionForSyncId(db: SQLiteDatabase, syncId: String, logScope: String = "default"): Long =
+        db.rawQuery(
+            "SELECT revision FROM sync_scoped_position_revisions WHERE log_scope = ? AND sync_id = ?",
+            arrayOf(logScope, syncId),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
 
     fun updatePositionRevisionForSyncId(
         db: SQLiteDatabase,
@@ -584,17 +911,134 @@ object SyncLocalStore {
         syncId: String,
         revision: Long,
         locatorJson: String?,
+        logScope: String = "default",
     ) {
-        ensureEntityRevisionsTable(db)
         updateBookPositionSyncRevision(db, bookId, revision, locatorJson)
-        val cv = ContentValues().apply {
-            put("entity_type", SyncEntityType.POSITION.wire)
-            put("sync_id", syncId)
-            put("revision", revision)
-            put("deleted", 0)
-        }
-        db.insertWithOnConflict("sync_entity_revisions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        recordScopedPositionRevision(db, syncId, revision, logScope)
     }
+
+    fun recordScopedPositionRevision(db: SQLiteDatabase, syncId: String, revision: Long, logScope: String) {
+        db.execSQL(
+            "INSERT OR IGNORE INTO sync_scoped_position_revisions(log_scope, sync_id, revision) VALUES (?, ?, ?)",
+            arrayOf<Any>(logScope, syncId, revision),
+        )
+        db.execSQL(
+            "UPDATE sync_scoped_position_revisions SET revision = ? WHERE log_scope = ? AND sync_id = ? AND revision < ?",
+            arrayOf<Any>(revision, logScope, syncId, revision),
+        )
+    }
+
+    fun getScopedEntityRevision(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        logScope: String,
+        deletedOnly: Boolean = false,
+    ): Long {
+        val filter = if (deletedOnly) " AND deleted = 1" else ""
+        return db.rawQuery(
+            "SELECT revision FROM sync_scoped_entity_revisions WHERE log_scope = ? AND entity_type = ? AND sync_id = ?$filter",
+            arrayOf(logScope, entityType.wire, syncId),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+    }
+
+    fun acknowledgeScopedRow(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        scope: String,
+        revision: Long,
+    ) {
+        val cv = ContentValues().apply {
+            put("sync_revision", revision)
+            if (entityType == SyncEntityType.ANNOTATION) put("sync_owner_proven", 1)
+        }
+        db.update(
+            tableFor(entityType), cv, "sync_owner_scope = ? AND sync_id = ? AND sync_revision <= ?",
+            arrayOf(scope, syncId, revision.toString()),
+        )
+    }
+
+    fun recordScopedEntityRevision(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        logScope: String,
+        revision: Long,
+        deleted: Boolean,
+    ) {
+        val tombstone = if (deleted) 1 else 0
+        db.execSQL(
+            """INSERT OR IGNORE INTO sync_scoped_entity_revisions(log_scope, entity_type, sync_id, revision, deleted)
+               VALUES (?, ?, ?, ?, ?)""",
+            arrayOf<Any>(logScope, entityType.wire, syncId, revision, tombstone),
+        )
+        db.execSQL(
+            """UPDATE sync_scoped_entity_revisions SET revision = ?, deleted = ?
+               WHERE log_scope = ? AND entity_type = ? AND sync_id = ? AND revision < ?""",
+            arrayOf<Any>(revision, tombstone, logScope, entityType.wire, syncId, revision),
+        )
+    }
+
+    private fun tableFor(entityType: SyncEntityType): String = when (entityType) {
+        SyncEntityType.ANNOTATION -> "annotations"
+        SyncEntityType.BOOKMARK -> "bookmarks"
+        SyncEntityType.POSITION -> error("Positions have no local sync binding")
+    }
+
+    /** On a local edit only, bind an unlinked row under a fresh ID. Never bind a legacy ID by guessing its owner. */
+    fun ensureScopedEntityId(db: SQLiteDatabase, entityType: SyncEntityType, id: Long, scope: String): String? {
+        val table = tableFor(entityType)
+        val proof = if (entityType == SyncEntityType.ANNOTATION) "sync_owner_proven" else "1"
+        db.rawQuery("SELECT sync_id, sync_owner_scope, $proof FROM $table WHERE id = ?", arrayOf(id.toString())).use { c ->
+            if (!c.moveToFirst()) return null
+            val owner = c.getString(1)
+            if (owner != null) {
+                val syncId = c.getString(0) ?: return null
+                return syncId.takeIf {
+                    owner == scope && canEditBinding(db, entityType, syncId, scope, c.getInt(2) == 1)
+                }
+            }
+            // Legacy linked rows are not proof of a binding. Keep those rows local.
+            if (!c.getString(0).isNullOrBlank()) return null
+        }
+        val prefix = if (entityType == SyncEntityType.ANNOTATION) "ann-" else "bm-"
+        val syncId = prefix + UUID.randomUUID().toString()
+        val updated = db.update(
+            table,
+            ContentValues().apply {
+                put("sync_id", syncId)
+                put("sync_owner_scope", scope)
+                put("sync_revision", 0)
+            },
+            "id = ? AND sync_owner_scope IS NULL AND (sync_id IS NULL OR sync_id = '')",
+            arrayOf(id.toString()),
+        )
+        return syncId.takeIf { updated == 1 }
+    }
+
+    fun getBoundEntityId(db: SQLiteDatabase, entityType: SyncEntityType, id: Long, scope: String): String? {
+        val proof = if (entityType == SyncEntityType.ANNOTATION) "sync_owner_proven" else "1"
+        return db.rawQuery(
+            "SELECT sync_id, $proof FROM ${tableFor(entityType)} WHERE id = ? AND sync_owner_scope = ?",
+            arrayOf(id.toString(), scope),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val syncId = c.getString(0) ?: return null
+            syncId.takeIf { canEditBinding(db, entityType, syncId, scope, c.getInt(1) == 1) }
+        }
+    }
+
+    private fun canEditBinding(db: SQLiteDatabase, type: SyncEntityType, syncId: String, scope: String, proven: Boolean): Boolean =
+        proven || hasPendingOutboxFor(db, type, syncId, scope) || blockingConflictId(db, type, syncId, scope) != null ||
+            (type == SyncEntityType.ANNOTATION && getAnnotationOversizedBytes(db, scope, syncId) != null) ||
+            (rebuildThrough(db, scope) != null && hasParkedOutboxFor(db, type, syncId, scope))
+
+    private fun bindingFilter(ownerScope: String?): String =
+        if (ownerScope == null) "sync_id = ? AND sync_owner_scope IS NULL" else "sync_id = ? AND sync_owner_scope = ?"
+
+    private fun bindingArgs(syncId: String, ownerScope: String?): Array<String> =
+        if (ownerScope == null) arrayOf(syncId) else arrayOf(syncId, ownerScope)
 
     /**
      * R409: Durably records the acknowledged deletion revision for [syncId] independently of the

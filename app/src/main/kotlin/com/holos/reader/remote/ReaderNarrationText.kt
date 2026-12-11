@@ -30,9 +30,11 @@ internal fun readerNarrationSegments(raw: String, maxPoints: Int, stressify: (St
     val whitespace = Regex("[\\s\\p{Z}]+")
     val sourceTokens = text.split(whitespace)
     fun points(value: String) = value.codePointCount(0, value.length)
-    if (sourceTokens.any { points(it) > maxPoints }) throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
+    if (sourceTokens.any { points(it) > maxPoints }) {
+        throw ReaderApiException(ReaderApiProblem.PREPARATION_FAILED)
+    }
     // SentenceSplitter's soft bound is measured in UTF-16 code units. Do not let it
-    // cut a fitting astral token before the second, actual code-point check below.
+    // cut a fitting astral token before the actual code-point check below.
     val utf16Bound = maxOf(maxPoints, sourceTokens.maxOf(String::length))
     val phrases = SentenceSplitter.split(text, maxChars = utf16Bound)
     return buildList {

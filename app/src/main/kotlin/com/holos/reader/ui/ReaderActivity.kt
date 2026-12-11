@@ -1,6 +1,8 @@
 package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderSyncController
+import com.holos.reader.remote.ReadingSyncCheckpoint
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
 
@@ -206,6 +208,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var pulseBlockIndex: Int = -1
     private var pulseUntilMs: Long = 0L
     private var viewportBlockIndex: Int = 0
+    private val readingSyncCheckpoint = ReadingSyncCheckpoint()
     private var suppressViewportScroll = false
     private val pendingBlockAnchor = PendingBlockAnchorState()
     private var pendingAnchorCheckPosted = false
@@ -406,6 +409,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private val localDictionaryEngine: com.holos.reader.dictionary.LocalDictionaryEngine by lazy {
         com.holos.reader.dictionary.LocalDictionaryEngine.loadDefault(this)
     }
+    private var currentChapterSpine: List<SpineItem> = emptyList()
     private var currentChapterIsLinear = true
     private var nextLinearChapterIndex: Int? = null
     private var previousLinearChapterIndex: Int? = null
@@ -613,6 +617,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         buildUi()
+        savedInstanceState?.getString(STATE_PENDING_PRIVATE_VOICE_PICKER)?.let {
+            if (::audioSheet.isInitialized) audioSheet.restorePendingPrivateVoicePickerState(it)
+        }
         applyTheme()
         val chapterCount = loaded.chapterCount.coerceAtLeast(1)
         chapterStartPages = IntArray(chapterCount + 1) { it }
@@ -648,9 +655,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private var syncNetworkCallback: Any? = null
+
     override fun onStart() {
         super.onStart()
         isUiVisible = true
+        syncNetworkCallback = ReaderSyncController.registerNetworkRetryCallback(this)
         registerFullscreenStatusReceiver()
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
@@ -670,12 +680,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book
         if (drained > 0L && b != null) {
             db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
-            com.holos.reader.remote.ReaderSyncController.onPositionUpdated(applicationContext, b, chapterIndex, viewportBlockIndex)
+            syncMovedPosition(b, viewportBlockIndex)
         }
     }
 
     override fun onResume() {
         super.onResume()
+        ReaderSyncController.retryPendingIfOnline(this)
         isUiVisible = true
         syncReadingTimePolicy()
         sessionTracker.setForeground(true)
@@ -698,6 +709,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onStop() {
         isUiVisible = false
         unregisterFullscreenStatusReceiver()
+        ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
+        syncNetworkCallback = null
         wordAnimator?.cancel()
         wordAnimator = null
         saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
@@ -805,6 +818,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             outState.putIntArray(STATE_NAV_BACK_BLOCKS, backSnap.map { it.second }.toIntArray())
         }
         outState.putBoolean(STATE_SHOW_RETURN_CHIP, showReturnNavChip)
+        if (::audioSheet.isInitialized) {
+            audioSheet.savePendingPrivateVoicePickerState()?.let {
+                outState.putString(STATE_PENDING_PRIVATE_VOICE_PICKER, it)
+            }
+        }
     }
 
     internal fun jumpToChapterForTesting(index: Int) {
@@ -1756,10 +1774,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.takeUnless { it.missingResource }?.blocks
+            val spine = if (blocks != null) {
+                db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+            } else emptyList()
             val resolvedAnnotations = if (blocks != null) {
-                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
-                    SpineItem(i, "s$i", h, "application/xhtml+xml")
-                }
                 val allAnns = db.listAnnotations(b.id)
                 ChapterAnnotationResolver.resolveForChapter(
                     bookId = b.id,
@@ -1810,6 +1828,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentChapterSpine = spine
                 currentChapterWritingMode = parsedChapter.writingMode
                 currentCssDiagnostics = parsedChapter.cssDiagnostics
                 currentAnchorToBlock = anchorMap
@@ -1884,6 +1903,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
                 viewportBlockIndex = resolvedBlock
                 activeBlockIndex = resolvedBlock
+                if (openingFresh) readingSyncCheckpoint.restore(chapterIndex, resolvedBlock)
                 chapterCommitCount.incrementAndGet()
                 suppressViewportScroll = true
                 val targetTopOffset = -blocksListView.paddingTop
@@ -2529,6 +2549,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay)
     }
 
+    private fun syncMovedPosition(book: BookRecord, blockIndex: Int) {
+        val chapter = chapterIndex
+        if (contentCommitted && readingSyncCheckpoint.moveTo(chapter, blockIndex)) {
+            ReaderSyncController.onPositionUpdated(applicationContext, book, chapter, blockIndex) {
+                currentBlocks.getOrNull(blockIndex)?.let { block ->
+                    PublicationLocatorResolver.capturePosition(book.id, book.contentSha256, currentChapterSpine, chapter, block)
+                }
+            }
+        }
+    }
+
     private fun saveProgress(
         blockIdx: Int = currentAnchorBlock(),
         event: com.holos.reader.tts.ProgressEvent,
@@ -2546,6 +2577,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             isFinalLinearChapter = isFinalLinear,
         )
         db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
+        syncMovedPosition(b, blockIdx)
     }
 
     // --- TtsPlaybackController.Listener ---
@@ -3172,14 +3204,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    override fun onError(message: String) {
+    override fun onError(message: String) = showNarrationPlaybackError(message, openSettings = false)
+    
+    override fun onPreparedBlockNarrationConflict(message: String) = showNarrationPlaybackError(message, openSettings = true)
+
+    private fun showNarrationPlaybackError(message: String, openSettings: Boolean) {
         sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
         runOnUiThread {
             ReaderAudioService.stop(this)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
             miniPlayBtn.contentDescription = tr("Відтворити", "Play")
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            if (openSettings) showNarrationSettingsRecovery(this, prefs.effectiveReaderTheme, message)
+            else Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3271,11 +3308,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val idx = currentAnchorBlock().coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
         val existingId = db.findBookmarkId(b.id, chapterIndex, idx)
         if (existingId != null) {
-            val bmSync = runCatching { com.holos.reader.epub.SyncLocalStore.ensureBookmarkSyncId(db.writableDatabase, existingId) }.getOrNull()
-            db.deleteBookmark(existingId)
-            if (bmSync != null) {
-                com.holos.reader.remote.ReaderSyncController.onBookmarkDeleted(applicationContext, b, bmSync.first, bmSync.second)
-            }
+            ReaderSyncController.deleteBookmark(applicationContext, db, b, existingId)
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
         } else {
@@ -3288,7 +3321,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             db.addBookmark(b.id, chapterIndex, idx, excerpt, capturedLoc?.toJson())
             val newBmId = db.findBookmarkId(b.id, chapterIndex, idx)
             if (newBmId != null) {
-                com.holos.reader.remote.ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
+                ReaderSyncController.onBookmarkAdded(applicationContext, b, newBmId, chapterIndex, idx, excerpt, capturedLoc)
             }
             updateBookmarkIcon()
             Toast.makeText(this, tr("Закладку додано ($chapterTitle)", "Bookmark added ($chapterTitle)"), Toast.LENGTH_SHORT).show()
@@ -4383,8 +4416,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                             )
                                             val insertedId = db.addAnnotation(created)
                                             if (insertedId > 0L) {
-                                                com.holos.reader.remote.ReaderSyncController.onAnnotationSaved(
-                                                    this@ReaderActivity, b, created.copy(id = insertedId),
+                                                ReaderSyncController.onAnnotationSaved(
+                                                    applicationContext, b, created.copy(id = insertedId),
                                                 )
                                             }
                                             refreshChapterAnnotations()
@@ -4788,17 +4821,33 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var pendingNarrationExport: com.holos.reader.tts.NarrationExporter.ExportRequest? = null
     private var activeNarrationExportCancel: java.util.concurrent.atomic.AtomicBoolean? = null
 
+    private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
+        if (!settings.needsNarrationControlsChoice(endpoint)) return false
+        val message = if (settings.hasPreparedBlockNarrationConflict(endpoint)) tr(
+            "Параметри дикції несумісні з поблочними «Динамічними емоціями». Вимкніть один із цих режимів перед експортом.",
+            "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option before exporting.",
+        ) else tr(
+            "Вибраний профіль не підтримує збережені параметри дикції. Перевірте налаштування перед експортом.",
+            "The selected profile does not support the saved narration controls. Review Audio Settings before exporting.",
+        )
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) showNarrationSettingsRecovery(this, prefs.effectiveReaderTheme, message)
+        }
+        return true
+    }
+
     private fun openNarrationExportDialog() {
         val b = book ?: return
         val currentChIdx = chapterIndex
         val currentChBlocks = currentBlocks.toList()
         bgExecutor.execute {
+            val remoteSettings = ReaderServerSettings(this)
+            val remoteEndpoint = remoteSettings.forNarration()
+            if (exportNarrationBlocked(remoteSettings, remoteEndpoint)) return@execute
             val tocBySpine = db.queryToc(b.id)
                 .groupBy { it.spineIndex }
                 .mapValues { (_, entries) -> entries.first().title }
             val totalChapters = b.chapterCount.coerceAtLeast(1)
-            val remoteSettings = com.holos.reader.remote.ReaderServerSettings(this)
-            val remoteEndpoint = remoteSettings.forNarration()
             val snapshot = TtsPlaybackController.resolveOfflineSnapshot(this, prefs)
             val baseProfile = com.holos.reader.tts.NarrationExporter.resolveOnDeviceProfile(this, prefs)
             val sourceDisplayLabel = if (remoteEndpoint != null) {
@@ -4818,7 +4867,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remotePronRev = if (remoteEndpoint != null) {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
-            val remotePrivateCache = remoteEndpoint?.let(remoteSettings::privateCacheSelection)
+            val requestedControl = remoteEndpoint?.let(remoteSettings::requestedNarrationControl)
+            val remotePrivateCache = if (requestedControl == null) remoteSettings.privateCacheSelection(remoteEndpoint) else null
             val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
             val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
@@ -4826,9 +4876,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
-            } else null
-            val remoteNarrationControl = if (remoteEndpoint != null && remotePrivateCache == null) {
-                remoteSettings.narrationControlFor(remoteEndpoint)
             } else null
             val offlineDir = TtsPlaybackController.offlineDir(this)
 
@@ -4862,7 +4909,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         primaryVoice = remotePrimaryVoice,
                         pronunciationRevision = remotePronRev,
                         legacyAdaptiveFingerprint = remoteLegacyFp,
-                        narrationControl = remoteNarrationControl,
+                        narrationControl = requestedControl,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
@@ -5038,7 +5085,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             pendingNarrationExport = null
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null && req != null) {
-                executeNarrationExport(req, uri)
+                val settings = ReaderServerSettings(this)
+                if (!exportNarrationBlocked(settings, settings.forNarration())) executeNarrationExport(req, uri)
             } else {
                 Toast.makeText(this, tr("Експорт скасовано", "Export cancelled"), Toast.LENGTH_SHORT).show()
             }
@@ -6578,6 +6626,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val STATE_NAV_BACK_CHAPTERS = "state_nav_back_chapters"
         private const val STATE_NAV_BACK_BLOCKS = "state_nav_back_blocks"
         private const val STATE_SHOW_RETURN_CHIP = "state_show_return_chip"
+        private const val STATE_PENDING_PRIVATE_VOICE_PICKER = "state_pending_private_voice_picker"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002

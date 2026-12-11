@@ -2,7 +2,12 @@ package com.holos.reader.remote
 
 import android.app.Instrumentation
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.database.DatabaseErrorHandler
+import android.database.DatabaseUtils
+import android.database.sqlite.SQLiteConstraintException
+import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -11,12 +16,16 @@ import android.widget.TextView
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubStreamingParser
 import com.holos.reader.epub.PublicationLocatorResolver
 import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.SyncLocalStore
 import com.holos.reader.ui.ReaderActivity
 import java.io.File
+import java.nio.file.Files
+import java.util.ArrayDeque
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -34,6 +43,7 @@ object ReaderSyncInstrumentedTests {
     private const val NOTE2_SYNC_ID = "ann-c12-note-2"
     private const val NOTE3_SYNC_ID = "ann-c12-note-3"
     private const val NOTE3_EVENT_ID = "ev-c12-note-3-idempotent"
+    private val longNote2 = "C12 Note Two Offline Edit A -24h: " + "ї".repeat(8_240) + " 😀 ФІНАЛ"
 
     private fun writeRepeatedHrefEpub(
         file: File,
@@ -115,6 +125,301 @@ object ReaderSyncInstrumentedTests {
                 zos.closeEntry()
             }
         }
+    }
+
+    fun foregroundReopenAndReconnectPullWithNoLocalEdits(instrumentation: Instrumentation) {
+        val base = instrumentation.targetContext
+        for (viaReconnect in listOf(false, true)) {
+            val root = Files.createTempDirectory(base.cacheDir.toPath(), "foreground-sync-").toFile()
+            val ctx = object : ContextWrapper(base) {
+                override fun getApplicationContext(): Context = this
+                override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                    super.getSharedPreferences("${root.name}-$name", mode)
+                override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
+                override fun getCacheDir(): File = root
+                override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
+                override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?): SQLiteDatabase =
+                    SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name), factory)
+                override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?, errorHandler: DatabaseErrorHandler?): SQLiteDatabase =
+                    SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
+                override fun getSystemService(name: String): Any? =
+                    if (name == Context.CONNECTIVITY_SERVICE) null else super.getSystemService(name)
+            }
+            val timer = ScheduledThreadPoolExecutor(1)
+            try {
+                BookDatabase(ctx).use { db ->
+                    val epub = File(root, "foreground.epub")
+                    writeRepeatedHrefEpub(epub, editionShift = false)
+                    val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                    val origin = ReaderOrigin.parse("https://sync.example.invalid")
+                    val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+                    val caps = ReaderCapabilities(
+                        2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, true), offline = null,
+                        sync = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262_144, ownerId = "fixture-owner"),
+                    )
+                    val settings = ReaderServerSettings(ctx)
+                    check(settings.saveTested(endpoint, caps, settings.configured()))
+                    check(settings.enableSync(endpoint))
+                    val target = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx))
+
+                    val requests = mutableListOf<String>()
+                    var latest = 1L
+                    val notes = listOf("Initial note", "Update from another reader").mapIndexed { index, text ->
+                        val seq = index + 1L
+                        SyncRemoteEvent(
+                            seq, "note-event-$seq", "other-reader", "Other reader", SyncEntityType.ANNOTATION,
+                            "ann-foreground", imported.contentSha256, SyncWireCodec.editionGroupId(imported.title, imported.author),
+                            SyncOp.UPSERT, seq, seq * 1000, seq * 1000,
+                            SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", text, "quote", 0, 1, 0, 5, null),
+                        )
+                    }
+                    val transport = object : SyncTransport {
+                        override fun verifiedOwnerMatches(): Boolean {
+                            requests.add("status")
+                            return true
+                        }
+
+                        override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+                            requests.add("pull:$sinceSeq:$limit")
+                            val page = notes.filter { it.serverSeq > sinceSeq && it.serverSeq <= latest }
+                            return SyncPullResponse(sinceSeq, latest, page.size > limit, page.take(limit))
+                        }
+
+                        override fun pushEvents(bodyJson: String): SyncPushResponse {
+                            requests.add("push")
+                            return SyncPushResponse(latest, emptyList())
+                        }
+                    }
+                    fun coordinator(bookDb: BookDatabase, destination: VerifiedSyncDestination, current: () -> Boolean) =
+                        ReaderSyncCoordinator.withBindingProvider(
+                            "fixture-reader", "Fixture", SqliteSyncBookStore(bookDb),
+                        ) { SyncTransportBinding(destination.scope, transport, current) }
+
+                    check(coordinator(db, target) { true }.syncNow() is SyncRunResult.Synced)
+                    check(SyncLocalStore.getLastServerSeq(db.readableDatabase, target.scope) == 1L)
+                    check(db.listAnnotations(imported.id).single().noteText == "Initial note")
+                    check(SyncLocalStore.listOutbox(db.readableDatabase, 1, target.scope).isEmpty())
+                    requests.clear()
+
+                    val queued = ArrayDeque<Runnable>()
+                    val runner = ForegroundReadingSync(
+                        { queued.addLast(it) }, timer, nowMs = { 10_000L },
+                        createCoordinator = { _, bookDb, destination, current -> coordinator(bookDb, destination, current) },
+                    )
+                    val listener = runner.registerNetworkRetryCallback(ctx)
+                    try {
+                        latest = 2L
+                        listener.networkReadinessChanged("network", online = false, validated = false)
+                        check(queued.isEmpty() && requests.isEmpty()) { "An offline callback must not pull" }
+                        if (viaReconnect) {
+                            listener.networkReadinessChanged("network", online = true, validated = true)
+                            listener.networkReadinessChanged("network", online = true, validated = true)
+                        } else {
+                            runner.retryPendingIfOnline(ctx)
+                            runner.retryPendingIfOnline(ctx)
+                        }
+                        check(queued.size == 1)
+                        queued.removeFirst().run()
+                        check(requests == listOf("status", "pull:0:1", "pull:1:100")) { "Unexpected sync requests: $requests" }
+                        check(db.listAnnotations(imported.id).single().noteText == "Update from another reader")
+                        check(SyncLocalStore.getLastServerSeq(db.readableDatabase, target.scope) == 2L)
+                        check(SyncLocalStore.listOutbox(db.readableDatabase, 1, target.scope).isEmpty())
+                        check(queued.isEmpty() && timer.queue.isEmpty()) { "A successful refresh must not retry immediately" }
+
+                        requests.clear()
+                        runner.retryPendingIfOnline(ctx)
+                        queued.removeFirst().run()
+                        check(requests == listOf("status", "pull:1:1", "pull:2:100"))
+                        check(queued.isEmpty() && timer.queue.isEmpty()) { "An empty pull must not start a polling loop" }
+
+                        requests.clear()
+                        runner.requestPending(ctx, target)
+                        queued.removeFirst().run()
+                        check(requests.isEmpty()) { "Outbox-only trigger must not poll when idle" }
+                        runner.retryPendingIfOnline(ctx)
+                        val replacement = ReaderServerSettings.Endpoint(
+                            ReaderOrigin.parse("https://replacement.example.invalid"), "replacement-token",
+                        )
+                        check(settings.saveTested(replacement, caps, endpoint))
+                        check(settings.enableSync(replacement))
+                        queued.removeFirst().run()
+                        check(requests.isEmpty()) { "A queued refresh must not follow a destination change" }
+
+                        settings.disableSync()
+                        runner.retryPendingIfOnline(ctx)
+                        listener.networkReadinessChanged("new-network", online = true, validated = true)
+                        check(queued.isEmpty() && requests.isEmpty()) { "Disabled sync must make no requests" }
+                        check(settings.enableSync(replacement))
+                    } finally {
+                        runner.unregisterNetworkRetryCallback(listener)
+                    }
+                    runner.retryPendingIfOnline(ctx)
+                    listener.networkReadinessChanged("background-network", online = true, validated = true)
+                    check(queued.isEmpty() && requests.isEmpty()) { "Background sync must make no requests" }
+                }
+            } finally {
+                timer.shutdownNow()
+                base.deleteSharedPreferences("${root.name}-reader_server")
+                base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
+                check(root.deleteRecursively())
+            }
+        }
+    }
+
+    fun scopedEntityDeletionQueuesOnlyCommittedTombstones(instrumentation: Instrumentation) {
+        val base = instrumentation.targetContext
+        val root = Files.createTempDirectory(base.cacheDir.toPath(), "sync-delete-").toFile()
+        val ctx = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("${root.name}-$name", mode)
+            override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
+            override fun getCacheDir(): File = root
+            override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
+            override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?): SQLiteDatabase =
+                SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name), factory)
+            override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?, errorHandler: DatabaseErrorHandler?): SQLiteDatabase =
+                SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
+        }
+        try {
+            BookDatabase(ctx).use { db ->
+                val epub = File(root, "deletion.epub")
+                writeRepeatedHrefEpub(epub, editionShift = false)
+                val book = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+
+                val origin = ReaderOrigin.parse("https://sync.example.invalid")
+                val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+                val capability = ReaderSyncCapability(ownerScope = "multi-owner-v1", ownerId = "fixture-owner")
+                val caps = ReaderCapabilities(
+                    2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, true), offline = null, sync = capability,
+                )
+                val settings = ReaderServerSettings(ctx)
+                check(settings.saveTested(endpoint, caps, settings.configured()) && settings.enableSync(endpoint))
+                val scope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, capability.ownerId)
+                val target = VerifiedSyncDestination(endpoint, scope, checkNotNull(capability.ownerId))
+                val otherScope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, "other-owner")
+
+                verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.BOOKMARK)
+                verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.ANNOTATION)
+            }
+        } finally {
+            base.deleteSharedPreferences("${root.name}-reader_server")
+            base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
+            check(root.deleteRecursively())
+        }
+    }
+
+    private fun verifyScopedDeletion(
+        ctx: Context,
+        db: BookDatabase,
+        book: BookRecord,
+        target: VerifiedSyncDestination,
+        otherScope: String,
+        type: SyncEntityType,
+    ) {
+        val sqlite = db.writableDatabase
+        val table = when (type) {
+            SyncEntityType.BOOKMARK -> "bookmarks"
+            SyncEntityType.ANNOTATION -> "annotations"
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+        val syncId = "${type.wire}-bound"
+        val revision = 7L
+        fun addBound(scope: String, rev: Long): Long {
+            val id = when (type) {
+                SyncEntityType.BOOKMARK -> SyncLocalStore.upsertBookmarkBySyncId(
+                    sqlite, syncId, book.id, 0, 0, "Bound bookmark", null, rev, 100L, scope,
+                )
+                SyncEntityType.ANNOTATION -> SyncLocalStore.upsertAnnotationBySyncId(
+                    sqlite, syncId, book.id, AnnotationKind.NOTE, "#FDE047", "Bound note", "quote",
+                    0, 0, 0, 5, null, rev, 100L, scope,
+                )
+                SyncEntityType.POSITION -> error("Positions have no deletable local row")
+            }
+            SyncLocalStore.recordScopedEntityRevision(sqlite, type, syncId, scope, rev, deleted = false)
+            return id
+        }
+        fun localIds(database: SQLiteDatabase): Set<Long> =
+            database.rawQuery("SELECT id FROM $table WHERE book_id = ?", arrayOf(book.id)).use { rows ->
+                buildSet { while (rows.moveToNext()) add(rows.getLong(0)) }
+            }
+
+        val boundId = addBound(target.scope, revision)
+        val otherId = addBound(otherScope, 29L)
+        val unboundId = when (type) {
+            SyncEntityType.BOOKMARK -> {
+                db.addBookmark(book.id, 1, 0, "Local bookmark")
+                checkNotNull(db.findBookmarkId(book.id, 1, 0))
+            }
+            SyncEntityType.ANNOTATION -> db.addAnnotation(BookAnnotation(
+                bookId = book.id, kind = AnnotationKind.NOTE, noteText = "Local note", quote = "quote",
+                spineIndex = 1, blockIndex = 0, startOffset = 0, endOffset = 5,
+            ))
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+
+        // A queued edit must survive if the replacement tombstone and local deletion roll back.
+        val coordinator = ReaderSyncCoordinator.forContext(ctx, db, target)
+        val ref = SyncBookRef(
+            book.id, checkNotNull(book.contentSha256), book.title, book.author, book.lastChapterIndex, book.lastBlockIndex,
+        )
+        val priorEdit = when (type) {
+            SyncEntityType.BOOKMARK -> coordinator.queueBookmarkUpsert(ref, boundId, 0, 0, "Pending bookmark edit")
+            SyncEntityType.ANNOTATION ->
+                coordinator.queueAnnotationUpsert(ref, db.listAnnotations(book.id).single { it.id == boundId })
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+        fun outbox(database: SQLiteDatabase) = SyncLocalStore.listOutbox(database, destinationScope = target.scope).toSet()
+        fun checkOutbox(database: SQLiteDatabase, expected: Set<SyncOutboxEvent>) {
+            check(outbox(database) == expected && DatabaseUtils.queryNumEntries(database, "sync_outbox") == expected.size.toLong()) {
+                "$type deletion changed the outbox outside the expected tombstone"
+            }
+        }
+        val before = outbox(sqlite)
+        check(priorEdit in before)
+        var scheduled: SyncOutboxEvent? = null
+        val deletion = ReaderSyncController.Deletion { appCtx, destination ->
+            check(!sqlite.inTransaction()) { "$type sync was scheduled before deletion committed" }
+            check(appCtx === ctx && destination.matches(target)) { "$type sync was scheduled for the wrong destination" }
+            check(scheduled == null) { "$type sync was scheduled more than once" }
+            SQLiteDatabase.openDatabase(sqlite.path, null, SQLiteDatabase.OPEN_READONLY).use { observer ->
+                check(localIds(observer) == setOf(otherId)) { "$type committed the wrong local deletion" }
+                val tombstone = outbox(observer).single { it.entityType == type }
+                check(tombstone.op == SyncOp.DELETE && tombstone.payloadJson == "{}" && !tombstone.submitted &&
+                    tombstone.destinationScope == target.scope && tombstone.syncId == syncId && tombstone.baseRevision == revision &&
+                    tombstone.bookId == book.id && tombstone.bookSha256 == ref.contentSha256 &&
+                    tombstone.editionGroupId == ref.editionGroupId
+                ) { "Wrong $type tombstone: $tombstone" }
+                checkOutbox(observer, before - priorEdit + tombstone)
+                scheduled = tombstone
+            }
+        }
+        val caller = ContextWrapper(ctx)
+        fun delete(id: Long) = when (type) {
+            SyncEntityType.BOOKMARK -> deletion.deleteBookmark(caller, db, book, id)
+            SyncEntityType.ANNOTATION -> deletion.deleteAnnotation(caller, db, book, id)
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+
+        delete(unboundId)
+        check(scheduled == null && localIds(sqlite) == setOf(boundId, otherId)) { "$type unbound deletion did not stay local" }
+        checkOutbox(sqlite, before)
+
+        // FAIL leaves statement writes intact until the surrounding transaction rolls them back.
+        sqlite.execSQL(
+            "CREATE TRIGGER reject_deletion AFTER DELETE ON $table WHEN OLD.id = $boundId " +
+                "BEGIN SELECT RAISE(FAIL, 'fixture rejects deletion'); END",
+        )
+        val failure = runCatching { delete(boundId) }.exceptionOrNull()
+        check(failure is SQLiteConstraintException && failure.message.orEmpty().contains("fixture rejects deletion")) {
+            "Expected a SQLite deletion failure for $type, got $failure"
+        }
+        check(scheduled == null && localIds(sqlite) == setOf(boundId, otherId)) { "$type failed deletion changed local rows or scheduled sync" }
+        checkOutbox(sqlite, before)
+
+        sqlite.execSQL("DROP TRIGGER reject_deletion")
+        delete(boundId)
+        check(scheduled != null) { "$type successful deletion did not schedule its committed tombstone" }
     }
 
     private fun configureAndEnableSync(context: Context, originUrl: String, token: String) {
@@ -200,7 +505,9 @@ object ReaderSyncInstrumentedTests {
                     }
 
                     val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val scope = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx)).scope
                     val now = 1_733_100_000_000L
+                    lateinit var note3Event: SyncOutboxEvent
 
                     // Upsert 3 notes with deterministic syncIds so both devices can reference them cleanly.
                     val notes = listOf(
@@ -211,10 +518,19 @@ object ReaderSyncInstrumentedTests {
                     for ((sid, text, evId) in notes) {
                         val rowId = SyncLocalStore.upsertAnnotationBySyncId(
                             db.writableDatabase, sid, book.bookId, AnnotationKind.NOTE, "#FDE047",
-                            text, loc.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(), 0L, now,
+                            text, loc.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(), 0L, now, scope,
                         )
                         val ann = db.listAnnotations(book.bookId).first { it.id == rowId }
-                        coord.queueAnnotationUpsert(book, ann, loc, clientUpdatedAtMs = now, eventId = evId)
+                        // Seed a locally generated binding under the verified test destination.
+                        val ev = SyncOutboxEvent(
+                            evId, SyncEntityType.ANNOTATION, sid, book.bookId, book.contentSha256, book.editionGroupId, 0L, SyncOp.UPSERT,
+                            SyncWireCodec.encodeAnnotationPayload(
+                                ann.kind.code, ann.colorHex, ann.noteText, ann.quote, 2, 5, loc.startOffset, loc.endOffset, loc.toJson(),
+                            ),
+                            now, destinationScope = scope,
+                        )
+                        SyncLocalStore.enqueueOutbox(db.writableDatabase, ev)
+                        if (evId == NOTE3_EVENT_ID) note3Event = ev
                     }
 
                     db.addBookmark(book.bookId, 2, 5, ANCHOR_TEXT, loc.toJson())
@@ -228,8 +544,7 @@ object ReaderSyncInstrumentedTests {
                     check(sync1.applied == 5 && sync1.conflicts == 0) { "Unexpected a_stage result: $sync1" }
 
                     // Retry lost-response request (duplicate eventId idempotency check).
-                    val note3 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Visible Repeated Href Note" }
-                    coord.queueAnnotationUpsert(book, note3, loc, clientUpdatedAtMs = now, eventId = NOTE3_EVENT_ID)
+                    SyncLocalStore.enqueueOutbox(db.writableDatabase, note3Event.copy(submitted = true))
                     val dupRes = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on duplicate retry")
                     check(dupRes.duplicates == 1 && dupRes.applied == 0 && dupRes.latestSeq == sync1.latestSeq) {
@@ -245,6 +560,7 @@ object ReaderSyncInstrumentedTests {
                     val book = SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
 
                     val coord = ReaderSyncCoordinator.forContext(ctx, db)
+                    val scope = checkNotNull(ReaderSyncCoordinator.verifiedDestination(ctx)).scope
                     val pulled = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on b_pull")
                     check(pulled.pulled >= 5) { "Expected >=5 pulled events on B, got $pulled" }
@@ -261,18 +577,22 @@ object ReaderSyncInstrumentedTests {
                     }
 
                     // Order 1: B deletes Note 1 and pushes delete tombstone (rev 1 -> rev 2).
-                    SyncLocalStore.deleteAnnotationBySyncId(db.writableDatabase, NOTE1_SYNC_ID)
-                    coord.queueAnnotationDelete(book, NOTE1_SYNC_ID, baseRevision = 1L, clientUpdatedAtMs = 1_733_100_001_000L)
+                    val note1 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note One Initial" }
+                    ReaderSyncController.deleteAnnotation(ctx, db, bBook, note1.id)
+                    check(db.listAnnotations(book.bookId).none { it.id == note1.id })
+                    check(SyncLocalStore.listOutbox(db.readableDatabase, destinationScope = scope).single().let {
+                        it.syncId == NOTE1_SYNC_ID && it.op == SyncOp.DELETE && it.baseRevision == 1L
+                    }) { "Deleting the visible note must persist its scoped tombstone with the deletion" }
                     val pushDel = coord.syncNow() as? SyncRunResult.Synced
                         ?: error("Expected Synced on B delete push")
                     check(pushDel.applied == 1) { "Expected B delete applied, got $pushDel" }
 
                     // Order 2: B edits/moves Note 2 OFFLINE (do not push yet!) so A will reconnect first.
                     val note2 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note Two Initial" }
-                    val movedNote2 = note2.copy(noteText = "C12 Note Two Moved By B", blockIndex = 4)
+                    val movedNote2 = note2.copy(noteText = "C12 Note Two Moved By B", colorHex = "#86EFAC", blockIndex = 4, endOffset = 10)
                     SyncLocalStore.upsertAnnotationBySyncId(
                         db.writableDatabase, NOTE2_SYNC_ID, book.bookId, AnnotationKind.NOTE, "#86EFAC",
-                        movedNote2.noteText, movedNote2.quote, 3, 4, 0, 10, movedNote2.locatorJson, 1L, 1_733_186_400_000L,
+                        movedNote2.noteText, movedNote2.quote, 3, 4, 0, 10, movedNote2.locatorJson, 1L, 1_733_186_400_000L, scope,
                     )
                     coord.queueAnnotationUpsert(book, movedNote2, clientUpdatedAtMs = 1_733_186_400_000L)
                 }
@@ -283,15 +603,17 @@ object ReaderSyncInstrumentedTests {
 
                     // Order 1: A edits Note 1 offline with +24h skewed clock (stale baseRevision=1 vs B's rev=2 delete).
                     val note1 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note One Initial" }
+                    val updatedNote1 = note1.copy(noteText = "C12 Note One Offline Edit A +24h")
+                    db.updateAnnotation(note1.id, note1.colorHex, updatedNote1.noteText)
                     coord.queueAnnotationUpsert(
                         book,
-                        note1.copy(noteText = "C12 Note One Offline Edit A +24h"),
+                        updatedNote1,
                         clientUpdatedAtMs = 1_733_186_400_000L,
                     )
 
                     // Order 2: A edits Note 2 offline with -24h skewed clock (baseRevision=1 -> commits rev=2 before B!).
                     val note2 = db.listAnnotations(book.bookId).first { it.noteText == "C12 Note Two Initial" }
-                    val updatedNote2 = note2.copy(noteText = "C12 Note Two Offline Edit A -24h")
+                    val updatedNote2 = note2.copy(noteText = longNote2)
                     db.updateAnnotation(note2.id, note2.colorHex, updatedNote2.noteText)
                     coord.queueAnnotationUpsert(book, updatedNote2, clientUpdatedAtMs = 1_733_013_600_000L)
 
@@ -319,9 +641,11 @@ object ReaderSyncInstrumentedTests {
                     check(res.conflicts == 1) { "Expected 1 conflict (Note 2) on B, got $res" }
                     // A's rev 2 edit (-24h clock) must be authoritative on B despite B's +24h clock!
                     val anns = db.listAnnotations(book.bookId)
-                    check(anns.any { it.noteText == "C12 Note Two Offline Edit A -24h" }) {
-                        "Expected A's rev 2 Note 2 on B, got ${anns.map { it.noteText }}"
-                    }
+                    val note2 = anns.firstOrNull { it.noteText == longNote2 }
+                        ?: error("Expected A's complete rev 2 note after updating B's existing row")
+                    val review = checkNotNull(ReaderSyncController.annotationConflict(ctx, db, note2))
+                    check(review.remoteNoteText == longNote2 && review.localNoteText == "C12 Note Two Moved By B")
+                    check(SyncConflictResolution.KEEP_BOTH in review.availableResolutions)
                     val conflicts = SyncLocalStore.listUnresolvedConflicts(db.readableDatabase)
                     check(conflicts.any { it.syncId == NOTE2_SYNC_ID && it.localJson.contains("Moved By B") }) {
                         "Expected preserved conflict for Note 2 on B"
@@ -339,7 +663,7 @@ object ReaderSyncInstrumentedTests {
 
                     val anns = db.listAnnotations(book.bookId)
                     check(anns.none { it.noteText.contains("Note One") }) { "Deleted Note 1 still present!" }
-                    val note2 = anns.firstOrNull { it.noteText == "C12 Note Two Offline Edit A -24h" }
+                    val note2 = anns.firstOrNull { it.noteText == longNote2 }
                         ?: error("Note 2 missing after relaunch: ${anns.map { it.noteText }}")
                     val note3 = anns.firstOrNull { it.noteText == "C12 Visible Repeated Href Note" }
                         ?: error("Note 3 missing after relaunch")

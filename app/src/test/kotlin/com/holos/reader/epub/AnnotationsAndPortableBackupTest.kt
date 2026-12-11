@@ -27,6 +27,8 @@ class AnnotationsAndPortableBackupTest {
         val books = LinkedHashMap<String, BackupBookEntry>()
         val bookmarks = ArrayList<BackupBookmarkEntry>()
         val annotations = ArrayList<BookAnnotation>()
+        val annotationIdentities = HashMap<Long, BackupAnnotationSyncIdentity>()
+        val deletedAnnotationIdentities = HashSet<BackupAnnotationSyncIdentity>()
         val activity = LinkedHashMap<String, BackupActivityEntry>()
         val preferences = LinkedHashMap<String, Any>()
         val publications = LinkedHashMap<String, ByteArray>()
@@ -40,6 +42,7 @@ class AnnotationsAndPortableBackupTest {
                 kind = a.kind, colorHex = a.colorHex, noteText = a.noteText, quote = a.quote,
                 spineIndex = a.spineIndex, blockIndex = a.blockIndex, startOffset = a.startOffset,
                 endOffset = a.endOffset, locatorJson = a.locatorJson, createdAtMs = a.createdAtMs, updatedAtMs = a.updatedAtMs,
+                syncIdentity = annotationIdentities[a.id],
             )
         }
         override fun snapshotReadingActivity(): List<BackupActivityEntry> = activity.values.toList()
@@ -50,12 +53,15 @@ class AnnotationsAndPortableBackupTest {
             val snapBooks = LinkedHashMap(books)
             val snapBookmarks = ArrayList(bookmarks)
             val snapAnnotations = ArrayList(annotations)
+            val snapAnnotationIdentities = HashMap(annotationIdentities)
             val snapActivity = LinkedHashMap(activity)
             val snapPubs = LinkedHashMap<String, ByteArray>().apply { for ((k, v) in publications) put(k, v.copyOf()) }
             val snapNextId = nextAnnId
             try {
                 block(object : LibraryBackupTxn {
-                    override fun clearAllData() { books.clear(); bookmarks.clear(); annotations.clear(); activity.clear() }
+                    override fun clearAllData() {
+                        books.clear(); bookmarks.clear(); annotations.clear(); activity.clear(); annotationIdentities.clear()
+                    }
                     override fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry? {
                         if (!contentSha256.isNullOrBlank()) {
                             books.values.firstOrNull { it.contentSha256.equals(contentSha256, ignoreCase = true) }?.let { return it }
@@ -68,21 +74,19 @@ class AnnotationsAndPortableBackupTest {
                     override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) { publications[bookId] = epubBytes.copyOf() }
                     override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = bookmarks.filter { it.bookId == bookId }
                     override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) { bookmarks.add(entry.copy(bookId = bookId)) }
-                    override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> = annotations.filter { it.bookId == bookId }
-                    override fun insertAnnotation(ann: BookAnnotation): Long {
+                    override fun listUnlinkedAnnotationsForBook(bookId: String): List<BookAnnotation> =
+                        annotations.filter { it.bookId == bookId && it.id !in annotationIdentities }
+                    override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? =
+                        annotations.firstOrNull { annotationIdentities[it.id] == identity }
+                    override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean =
+                        identity in deletedAnnotationIdentities
+                    override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) {
                         val id = nextAnnId++
                         annotations.add(ann.copy(id = id))
-                        return id
+                        if (syncIdentity != null) annotationIdentities[id] = syncIdentity
                     }
-                    override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) {
-                        val idx = annotations.indexOfFirst { it.id == id }
-                        if (idx >= 0) {
-                            val cur = annotations[idx]
-                            annotations[idx] = cur.copy(
-                                kind = if (noteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE,
-                                colorHex = colorHex, noteText = noteText, updatedAtMs = updatedAtMs,
-                            )
-                        }
+                    override fun updateAnnotation(ann: BookAnnotation) {
+                        annotations[annotations.indexOfFirst { it.id == ann.id }] = ann
                     }
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
                         val cur = activity[dayKey]
@@ -94,6 +98,7 @@ class AnnotationsAndPortableBackupTest {
                 books.clear(); books.putAll(snapBooks)
                 bookmarks.clear(); bookmarks.addAll(snapBookmarks)
                 annotations.clear(); annotations.addAll(snapAnnotations)
+                annotationIdentities.clear(); annotationIdentities.putAll(snapAnnotationIdentities)
                 activity.clear(); activity.putAll(snapActivity)
                 publications.clear(); publications.putAll(snapPubs)
                 nextAnnId = snapNextId
@@ -256,6 +261,7 @@ class AnnotationsAndPortableBackupTest {
         val ann1 = BookAnnotation(1L, "b1", AnnotationKind.NOTE, AnnotationColor.GREEN.hex, "Edited note v2", loc.quote, 0, 0, loc.startOffset, loc.endOffset, loc.toJson(), 2000L, 4000L)
         val annDeleted = BookAnnotation(2L, "b1", AnnotationKind.HIGHLIGHT, AnnotationColor.PINK.hex, "", "temp", 0, 0, 0, 4, null, 2100L, 2100L)
         src.annotations.addAll(listOf(ann1, annDeleted))
+        src.annotationIdentities[ann1.id] = BackupAnnotationSyncIdentity("a".repeat(32), "ann-original")
         src.annotations.removeAll { it.id == 2L }
         src.activity["2026-12-01"] = BackupActivityEntry("2026-12-01", 600L, 12L)
         src.preferences["font_sp"] = 21f
@@ -340,21 +346,108 @@ class AnnotationsAndPortableBackupTest {
         }
         assertValidationFails { PortableLibraryBackup.restoreArchive(dst, partialZip, RestoreMode.MERGE) }
 
-        val badSchemaZip = tmp.newFile("bad-schema.zip")
-        ZipFile(backupZip).use { zf ->
-            val mText = zf.getInputStream(zf.getEntry("manifest.json")).readBytes().toString(Charsets.UTF_8)
-                .replace("\"schemaVersion\": 1", "\"schemaVersion\": 99")
-            ZipOutputStream(FileOutputStream(badSchemaZip)).use { zos ->
-                zos.putNextEntry(ZipEntry("manifest.json")); zos.write(mText.toByteArray(Charsets.UTF_8)); zos.closeEntry()
-                zos.putNextEntry(ZipEntry("library.json")); zos.write(zf.getInputStream(zf.getEntry("library.json")).readBytes()); zos.closeEntry()
-            }
-        }
+        val badSchemaZip = rewriteBackup(backupZip, "bad-schema.zip", schemaVersion = 99)
         assertValidationFails { PortableLibraryBackup.restoreArchive(dst, badSchemaZip, RestoreMode.MERGE) }
 
         assertEquals(priorBooks, dst.books.keys.toSet())
         assertEquals(priorAnns, dst.annotations.map { it.noteText })
     }
 
+
+    @Test
+    fun restoreV1PreservesUnlinkedNotesAndDoesNotGuessEvenOnAnIdenticalAnchor() {
+        val src = InMemoryBackupStore()
+        src.books["book"] = BackupBookEntry("book", null, "Book", "Author", fileName = "book.epub")
+        val local = BookAnnotation(
+            1L, "book", AnnotationKind.NOTE, noteText = "The original note", quote = "same passage",
+            spineIndex = 0, blockIndex = 1, startOffset = 0, endOffset = 12, createdAtMs = 100L, updatedAtMs = 200L,
+        )
+        val other = local.copy(id = 2L, noteText = "Distinct note. Same anchor, same creation time.", updatedAtMs = 300L)
+        val original = BackupAnnotationSyncIdentity("a".repeat(32), "shared-id")
+        src.annotations.addAll(listOf(local, other, other.copy(id = 3L)))
+        src.annotationIdentities[1L] = original
+        val sourceZip = tmp.newFile("with-sync-identity.zip")
+        sourceZip.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+        // Keep an extra identity field in the v1 payload: legacy archives cannot assert ownership.
+        val legacyZip = rewriteBackup(sourceZip, "v1.zip", schemaVersion = 1)
+
+        val dst = InMemoryBackupStore()
+        dst.books.putAll(src.books)
+        dst.annotations.add(local.copy(id = 10L))
+        dst.annotationIdentities[10L] = original
+        val first = PortableLibraryBackup.restoreArchive(dst, legacyZip, RestoreMode.MERGE)
+        assertEquals(3, first.unlinkedAnnotationsRestored)
+        assertEquals(listOf(local.noteText, local.noteText, other.noteText, other.noteText), dst.annotations.map { it.noteText })
+        assertEquals(mapOf(10L to original), dst.annotationIdentities)
+
+        val second = PortableLibraryBackup.restoreArchive(dst, legacyZip, RestoreMode.MERGE)
+        assertEquals(3, second.annotationsSkippedDuplicate)
+        assertEquals(4, dst.annotations.size)
+    }
+
+    @Test
+    fun backupRestoresIdenticalIdsAcrossOwnersAndHonorsOnlyTheMatchingTombstone() {
+        val src = InMemoryBackupStore()
+        src.books["book"] = BackupBookEntry("book", null, "Book", "Author", fileName = "book.epub")
+        val ann = BookAnnotation(
+            1L, "book", AnnotationKind.NOTE, noteText = "First owner", quote = "same passage",
+            spineIndex = 0, blockIndex = 1, startOffset = 0, endOffset = 12, createdAtMs = 100L, updatedAtMs = 200L,
+        )
+        val first = BackupAnnotationSyncIdentity("a".repeat(32), "shared-id")
+        val second = BackupAnnotationSyncIdentity("b".repeat(32), "shared-id")
+        val third = BackupAnnotationSyncIdentity(first.ownerScope, "different-id")
+        src.annotations.addAll(listOf(ann, ann.copy(id = 2L, noteText = "Second owner"), ann.copy(id = 3L, noteText = "Distinct note")))
+        src.annotationIdentities.putAll(mapOf(1L to first, 2L to second, 3L to third))
+        val zip = tmp.newFile("scoped-notes.zip")
+        zip.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+
+        val dst = InMemoryBackupStore()
+        dst.deletedAnnotationIdentities.add(second)
+        val report = PortableLibraryBackup.restoreArchive(dst, zip, RestoreMode.MERGE)
+        assertEquals(1, report.annotationsSkippedSyncDeleted)
+        assertEquals(listOf("First owner", "Distinct note"), dst.annotations.map { it.noteText })
+        assertEquals(setOf(first, third), dst.annotationIdentities.values.toSet())
+
+        val invalidZip = rewriteBackup(zip, "invalid-scope.zip") { it.replace(first.ownerScope, "not-a-hash") }
+        assertValidationFails { PortableLibraryBackup.restoreArchive(dst, invalidZip, RestoreMode.REPLACE) }
+        val duplicateZip = rewriteBackup(zip, "duplicate-identity.zip") { it.replace(second.ownerScope, first.ownerScope) }
+        assertValidationFails { PortableLibraryBackup.restoreArchive(dst, duplicateZip, RestoreMode.REPLACE) }
+        assertEquals(listOf("First owner", "Distinct note"), dst.annotations.map { it.noteText })
+    }
+
+    private fun rewriteBackup(
+        original: File,
+        name: String,
+        schemaVersion: Int = PortableLibraryBackup.SCHEMA_VERSION,
+        transformPayload: (String) -> String = { it },
+    ): File {
+        val versionField = "\"schemaVersion\": ${PortableLibraryBackup.SCHEMA_VERSION}"
+        val rewrittenField = "\"schemaVersion\": $schemaVersion"
+        fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        val file = tmp.newFile(name)
+        ZipFile(original).use { source ->
+            val oldPayload = source.getInputStream(source.getEntry("library.json")).use { it.readBytes() }
+            val newPayload = transformPayload(oldPayload.toString(Charsets.UTF_8).replace(versionField, rewrittenField))
+                .toByteArray(Charsets.UTF_8)
+            val newManifest = source.getInputStream(source.getEntry("manifest.json")).bufferedReader().use { it.readText() }
+                .replace(versionField, rewrittenField).replace(digest(oldPayload), digest(newPayload))
+            ZipOutputStream(file.outputStream()).use { dest ->
+                for ((entry, bytes) in listOf("manifest.json" to newManifest.toByteArray(Charsets.UTF_8), "library.json" to newPayload)) {
+                    dest.putNextEntry(ZipEntry(entry))
+                    dest.write(bytes)
+                    dest.closeEntry()
+                }
+                for (entry in source.entries()) {
+                    if (entry.name == "manifest.json" || entry.name == "library.json") continue
+                    dest.putNextEntry(ZipEntry(entry.name))
+                    source.getInputStream(entry).use { it.copyTo(dest) }
+                    dest.closeEntry()
+                }
+            }
+        }
+        return file
+    }
 
     private fun buildRepeatedHrefEpub(
         name: String,

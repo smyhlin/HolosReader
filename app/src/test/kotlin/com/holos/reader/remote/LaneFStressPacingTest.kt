@@ -5,9 +5,12 @@ import com.holos.reader.g2p.StressDictionaryLookup
 import com.holos.reader.g2p.StressLookupResult
 import com.holos.reader.g2p.StressVariant
 import com.holos.reader.g2p.UkrainianStressifier
+import com.holos.reader.tts.VoiceRole
 import com.holos.reader.util.BoundedJson
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -39,6 +42,7 @@ class LaneFStressPacingTest {
             "замок" -> StressLookupResult.Ambiguous(
                 listOf(StressVariant(intArrayOf(2), intArrayOf()), StressVariant(intArrayOf(4), intArrayOf())),
             )
+            "великого" -> StressLookupResult.Unambiguous(intArrayOf(4))
             else -> null
         }
     }
@@ -88,55 +92,267 @@ class LaneFStressPacingTest {
     private fun hexToBytes(hex: String): ByteArray =
         hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-    /** Signs a valid server `/v1/contextual-stress-prepared` response choosing `choiceIndex` for every slot. */
-    private fun signStressResponse(requestBytes: ByteArray, choiceIndex: Int = 1): ByteArray {
+    private fun DataOutputStream.stressField(text: String) {
+        val bytes = text.encodeToByteArray()
+        writeInt(bytes.size)
+        write(bytes)
+    }
+
+    private fun DataOutputStream.stressAddress(slot: PreparedStressSlot) {
+        writeInt(slot.segment)
+        writeInt(slot.byteStart)
+        writeInt(slot.byteEnd)
+    }
+
+    /** Signs exact wire coordinates and choices, including deliberately invalid decisions for rejection tests. */
+    private fun signStressResponse(
+        requestBytes: ByteArray,
+        choiceIndex: Int? = null,
+        change: (PreparedStressSlot, String) -> Pair<PreparedStressSlot, String> = { address, word -> address to word },
+    ): ByteArray {
         val req = BoundedJson(requestBytes.decodeToString()).read()
         val snapshotSha = req["snapshotSha256"] as String
         val projectionSha = req["projectionSha256"] as String
         val profile = req["profile"] as String
         val requestSha = sha256Hex(requestBytes)
+        val segments = segmentsIn(req)
         val slots = req["slots"] as List<*>
 
-        val chosen = slots.map { raw ->
+        val candidates = slots.map { raw ->
             val m = raw as Map<*, *>
-            val seg = (m["segmentIndex"] as BigDecimal).intValueExact()
+            val segment = (m["segmentIndex"] as BigDecimal).intValueExact()
             val start = (m["byteStart"] as BigDecimal).intValueExact()
             val end = (m["byteEnd"] as BigDecimal).intValueExact()
-            val allowed = (m["allowed"] as List<*>).map { it as String }
-            val replacement = allowed[choiceIndex.coerceIn(0, allowed.lastIndex)]
-            Triple(Triple(seg, start, end), replacement, allowed)
+            PreparedStressSlot(segment, start, end) to (m["allowed"] as List<*>).map { it as String }
+        }
+        val actualProjectionSha = ByteArrayOutputStream().also { out ->
+            DataOutputStream(out).use { d ->
+                d.stressField("holos-reader-prepared-stress-projection-v1")
+                d.writeInt(1)
+                d.stressField(profile)
+                d.stressField(READER_PREPARED_TEXT_MODE)
+                d.write(hexToBytes(snapshotSha))
+                d.writeInt(segments.size)
+                for ((index, text) in segments) {
+                    d.writeInt(index)
+                    d.stressField(text)
+                }
+                d.writeInt(candidates.size)
+                for ((position, allowed) in candidates) {
+                    d.stressAddress(position)
+                    d.writeInt(allowed.size)
+                    allowed.forEach { d.stressField(it) }
+                }
+            }
+        }.toByteArray().let(::sha256Hex)
+        assertEquals("Projection digest must bind exactly the text and offsets on the wire", actualProjectionSha, projectionSha)
+
+        val chosen = candidates.map { (position, allowed) ->
+            val (segment, start, end) = position
+            val source = segments.getValue(segment).encodeToByteArray().decodeToString(start, end, throwOnInvalidSequence = true)
+            assertTrue("Wire offsets must reference the exact stressed word", source in allowed)
+            val replacement = if (choiceIndex == null) allowed.single { it != source } else allowed[choiceIndex]
+            change(position, replacement)
         }
 
         val decisionsSha = ByteArrayOutputStream().also { out ->
             DataOutputStream(out).use { d ->
-                fun frame(s: String) {
-                    val b = s.encodeToByteArray()
-                    d.writeInt(b.size)
-                    d.write(b)
-                }
-                frame("holos-reader-prepared-stress-decisions-v1")
+                d.stressField("holos-reader-prepared-stress-decisions-v1")
                 d.writeInt(1)
-                frame(profile)
-                frame(READER_PREPARED_TEXT_MODE)
+                d.stressField(profile)
+                d.stressField(READER_PREPARED_TEXT_MODE)
                 d.write(hexToBytes(snapshotSha))
                 d.write(hexToBytes(projectionSha))
                 d.write(hexToBytes(requestSha))
                 d.writeInt(chosen.size)
-                for ((pos, rep, _) in chosen) {
-                    d.writeInt(pos.first)
-                    d.writeInt(pos.second)
-                    d.writeInt(pos.third)
+                for ((pos, rep) in chosen) {
+                    d.stressAddress(pos)
                     d.writeByte(1)
-                    frame(rep)
+                    d.stressField(rep)
                 }
             }
         }.toByteArray().let(::sha256Hex)
 
-        val decisionsJson = chosen.joinToString(",") { (pos, rep, _) ->
-            """{"segmentIndex":${pos.first},"byteStart":${pos.second},"byteEnd":${pos.third},"replacement":${readerJsonQuote(rep)}}"""
+        val decisionsJson = chosen.joinToString(",") { (pos, rep) ->
+            """{"segmentIndex":${pos.segment},"byteStart":${pos.byteStart},"byteEnd":${pos.byteEnd},"replacement":${readerJsonQuote(rep)}}"""
         }
         return """{"version":1,"profile":${readerJsonQuote(profile)},"textMode":"$READER_PREPARED_TEXT_MODE","snapshotSha256":"$snapshotSha","projectionSha256":"$projectionSha","requestSha256":"$requestSha","decisionsSha256":"$decisionsSha","decisions":[$decisionsJson]}"""
             .encodeToByteArray()
+    }
+
+    private fun segmentsIn(request: Map<String, Any?>): Map<Int, String> =
+        (request["segments"] as List<*>).associate { raw ->
+            val segment = raw as Map<*, *>
+            (segment["segmentIndex"] as BigDecimal).intValueExact() to (segment["text"] as String)
+        }
+
+    private fun stressSession(reply: (ByteArray) -> ByteArray): ReaderContextualStressSession {
+        val api = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body ->
+                    assertEquals("POST", method)
+                    assertEquals("/v1/contextual-stress-prepared", path)
+                    FakeResponse(200, mapOf(
+                        "Content-Type" to "application/json",
+                        "X-Holos-Stress-Recipe" to stressRecipe,
+                    ), reply(body))
+                }
+            },
+        )
+        return ReaderContextualStressSession(api, stressProfile) { stressifier() }
+    }
+
+    private fun ordinaryText(raw: String): String =
+        readerNarrationSegments(raw, 2000, stressifier()::stressify).single()
+
+    private fun alternateCastleStress(text: String): String =
+        Regex("за́мок|замо́к").replace(text) { if (it.value == "за́мок") "замо́к" else "за́мок" }
+
+    @Test
+    fun mixedParagraphsKeepTheOrdinarySynthesisSegmentAcrossTheStressLimit() {
+        for (count in listOf(110, 150)) {
+            val quote = List(count) { "京都の古い街並みを歩く" }.joinToString(" ")
+            val raw = "У місті стояв замок: $quote."
+            val before = ordinaryText(raw)
+            val bytes = before.encodeToByteArray().size
+            assertEquals(count == 150, bytes > 4096)
+
+            val requests = mutableListOf<String>()
+            val session = stressSession { body ->
+                val wire = segmentsIn(BoundedJson(body.decodeToString()).read()).values.single()
+                requests.add(wire)
+                signStressResponse(body)
+            }
+            val result = session.resolve(11, raw, 2000, null, ReaderRequestCancellation()) { true }
+            assertEquals(listOf(PreparedStressOutputSegment(0, VoiceRole.NARRATOR, alternateCastleStress(before))), result)
+            val wire = requests.single()
+            assertTrue(wire.encodeToByteArray().size <= 4096)
+            if (count == 110) {
+                assertEquals(before, wire)
+            } else {
+                assertTrue(before.startsWith(wire))
+                assertTrue(wire.removeSuffix(" ").endsWith("京都の古い街並みを歩く"))
+            }
+        }
+    }
+
+    @Test
+    fun keeps4096BytesIntactAndBoundsA4097ByteProjection() {
+        for (size in listOf(4095, 4096, 4097)) {
+            // Each CJK pair with a space occupies seven bytes; finish with whole three-byte characters.
+            val budget = size - "за́мок .".encodeToByteArray().size
+            val pairs = ((budget - 3) / 7 downTo 0).first { (budget - it * 7) % 3 == 0 }
+            val tail = (budget - pairs * 7) / 3
+            val raw = "замок " + "京都 ".repeat(pairs) + "京".repeat(tail) + "."
+            val before = ordinaryText(raw)
+            assertEquals(size, before.encodeToByteArray().size)
+            val requests = mutableListOf<String>()
+            val session = stressSession { body ->
+                requests.add(segmentsIn(BoundedJson(body.decodeToString()).read()).values.single())
+                signStressResponse(body)
+            }
+            val result = session.resolve(12, raw, 2000, null, ReaderRequestCancellation()) { true }
+            assertEquals(alternateCastleStress(before), result.single().text)
+            val wire = requests.single()
+            if (size <= 4096) {
+                assertEquals(before, wire)
+            } else {
+                assertTrue(wire.encodeToByteArray().size <= 4096)
+                assertTrue(before.startsWith(wire))
+                assertTrue(wire.removeSuffix(" ").endsWith("京都"))
+            }
+        }
+    }
+
+    @Test
+    fun separateWindowsApplyEverySlotAtItsOriginalOffsetAndKeepRoleOrder() {
+        val cjk = "京".repeat(1400)
+        val parts = listOf(
+            PreparedStressPart(VoiceRole.SYSTEM, "$cjk великого."),
+            PreparedStressPart(VoiceRole.DIALOGUE, "замок і замок ве́жливо $cjk 𠮷 знову замок."),
+            PreparedStressPart(VoiceRole.NARRATOR, "Тут за́мок."),
+        )
+        val before = parts.map { ordinaryText(it.raw) }
+        val frozen = PreparedStressSnapshot.prepare(13, parts, 2000, stressifier())
+        val seenDigests = mutableListOf<String>()
+        val windows = mutableListOf<String>()
+        val slotCounts = mutableListOf<Int>()
+        val session = stressSession { body ->
+            val request = BoundedJson(body.decodeToString()).read()
+            seenDigests.add(request["snapshotSha256"] as String)
+            val segments = segmentsIn(request)
+            assertEquals(setOf(1), segments.keys)
+            windows.add(segments.getValue(1))
+            slotCounts.add((request["slots"] as List<*>).size)
+            signStressResponse(body)
+        }
+
+        val result = session.resolveParts(13, parts, 2000, ReaderRequestCancellation()) { true }
+
+        assertEquals(listOf(2, 1), slotCounts)
+        assertEquals(listOf(frozen.digest, frozen.digest), seenDigests)
+        assertTrue(windows.first().contains("ве́жливо"))
+        assertTrue(windows.last().contains("𠮷"))
+        assertTrue(windows.none { it.contains('京') })
+        assertEquals(listOf(
+            PreparedStressOutputSegment(0, VoiceRole.SYSTEM, before[0]),
+            PreparedStressOutputSegment(1, VoiceRole.DIALOGUE, alternateCastleStress(before[1])),
+            PreparedStressOutputSegment(2, VoiceRole.NARRATOR, before[2]),
+        ), result)
+    }
+
+    @Test
+    fun largeCjkWithOrWithoutAnUnambiguousWordDoesNotNeedAStressRequest() {
+        val cjk = "京".repeat(1400)
+        val parts = listOf(
+            PreparedStressPart(VoiceRole.SYSTEM, "$cjk."),
+            PreparedStressPart(VoiceRole.NARRATOR, "$cjk великого."),
+        )
+        val session = stressSession { throw AssertionError("No eligible stress slot") }
+        val result = session.resolveParts(14, parts, 2000, ReaderRequestCancellation()) { true }
+        assertEquals(parts.mapIndexed { index, part ->
+            PreparedStressOutputSegment(index, part.role, ordinaryText(part.raw))
+        }, result)
+    }
+
+    @Test
+    fun adjacentOversizedCjkDoesNotForceDroppingTheUkrainianSlot() {
+        val raw = "${"京".repeat(1400)}замок."
+        val before = ordinaryText(raw)
+        val session = stressSession { body ->
+            val wire = segmentsIn(BoundedJson(body.decodeToString()).read()).values.single()
+            assertTrue(wire == "за́мок" || wire == "замо́к")
+            signStressResponse(body)
+        }
+        val result = session.resolve(15, raw, 2000, null, ReaderRequestCancellation()) { true }
+        assertEquals(alternateCastleStress(before), result.single().text)
+    }
+
+    @Test
+    fun croppedStressReplyRejectsOriginalCoordinatesAndUnauthorizedSpelling() {
+        val raw = "${"京".repeat(1400)} замок."
+        val parts = listOf(PreparedStressPart(VoiceRole.NARRATOR, raw))
+        val frozen = PreparedStressSnapshot.prepare(15, parts, 2000, stressifier())
+        val original = frozen.eligibleSlots.single()
+        val invalidDecisions: List<(PreparedStressSlot, String) -> Pair<PreparedStressSlot, String>> = listOf(
+            { _, replacement -> original to replacement },
+            { slot, replacement -> slot.copy(byteStart = slot.byteStart + 1) to replacement },
+            { slot, _ -> slot to "замо́к!" },
+        )
+        for (invalid in invalidDecisions) {
+            val session = stressSession { body ->
+                signStressResponse(body) { coordinate, replacement ->
+                    assertFalse(coordinate == original)
+                    invalid(coordinate, replacement)
+                }
+            }
+            val error = assertThrows(ReaderApiException::class.java) {
+                session.resolveParts(15, parts, 2000, ReaderRequestCancellation()) { true }
+            }
+            assertEquals(ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED, error.problem)
+        }
     }
 
     private fun pcmBytes(frames: Int): ByteArray = ByteArray(frames * 2)

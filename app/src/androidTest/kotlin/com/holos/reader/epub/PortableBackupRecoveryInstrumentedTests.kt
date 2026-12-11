@@ -6,6 +6,18 @@ import android.content.SharedPreferences
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
+import com.holos.reader.remote.ReaderSyncCoordinator
+import com.holos.reader.remote.SqliteSyncBookStore
+import com.holos.reader.remote.SyncBookRef
+import com.holos.reader.remote.SyncEntityType
+import com.holos.reader.remote.SyncOp
+import com.holos.reader.remote.SyncPullResponse
+import com.holos.reader.remote.SyncPushResponse
+import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncRunResult
+import com.holos.reader.remote.SyncStatusResponse
+import com.holos.reader.remote.SyncTransport
+import com.holos.reader.remote.SyncWireCodec
 import com.holos.reader.tts.ReaderPreferences
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -13,12 +25,12 @@ import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
@@ -41,11 +53,190 @@ object PortableBackupRecoveryInstrumentedTests {
             case("replaceInterruptedBetweenStagingPub1AndPub2", ::replaceInterruptedBetweenStagingPub1AndPub2),
             case("replaceInterruptedByCancellation", ::replaceInterruptedByCancellation),
             case("replaceFailsOnControlledLocalStorageError", ::replaceFailsOnControlledLocalStorageError),
+            case("mergeMatchFromPublicationHashKeepsLocalId", ::mergeMatchFromPublicationHashKeepsLocalId),
             case("replaceHandlesObstructedLegacyFileNameWithImmutableGeneration", ::replaceHandlesObstructedLegacyFileNameWithImmutableGeneration),
             case("mergeModeCrashBeforeAndAfterCommit", ::mergeModeCrashBeforeAndAfterCommit),
             case("replaceWithRestorePreferencesFalsePreservesOldPreferences", ::replaceWithRestorePreferencesFalsePreservesOldPreferences),
             case("orphanTempAndUnreferencedGenerationFilesCleanedIdempotentlyOnStartup", ::orphanTempAndUnreferencedGenerationFilesCleanedIdempotentlyOnStartup),
+            case("legacyRestoredNotesStayUnlinkedThroughAnEditAndTombstone", ::legacyRestoredNotesStayUnlinkedThroughAnEditAndTombstone),
+            Case("restoredSyncedAnnotationTracksOnlyItsOriginalOwner") {
+                Fixture(context).use { source ->
+                    Fixture(context).use { target -> restoredSyncedAnnotationTracksOnlyItsOriginalOwner(source, target) }
+                }
+            },
         )
+    }
+
+    private class AnnotationLog(private val book: SyncBookRef, private val ownerId: String) : SyncTransport {
+        val origin = "https://library.example.invalid"
+        val scope = ReaderSyncCoordinator.computeLogScope(origin, "multi-owner-v1", ownerId)
+        private val events = ArrayList<SyncRemoteEvent>()
+
+        fun append(syncId: String, revision: Long, note: String? = null) {
+            val seq = events.size.toLong() + 1L
+            events.add(
+                SyncRemoteEvent(
+                    serverSeq = seq,
+                    eventId = "$ownerId-event-$seq",
+                    deviceId = "another-device",
+                    deviceLabel = "Another device",
+                    entityType = SyncEntityType.ANNOTATION,
+                    syncId = syncId,
+                    bookSha256 = book.contentSha256,
+                    editionGroupId = book.editionGroupId,
+                    op = if (note != null) SyncOp.UPSERT else SyncOp.DELETE,
+                    revision = revision,
+                    clientUpdatedAtMs = 1_000L + seq,
+                    serverReceivedAtMs = 2_000L + seq,
+                    payloadJson = if (note == null) "{}" else SyncWireCodec.encodeAnnotationPayload(
+                        AnnotationKind.NOTE.code, AnnotationColor.GREEN.hex, note, "A shared passage", 0, 0, 0, 16, null,
+                    ),
+                ),
+            )
+        }
+
+        override fun pushEvents(bodyJson: String): SyncPushResponse = error("Unexpected push during pull-only scenario")
+
+        override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse {
+            val pending = events.filter { it.serverSeq > sinceSeq }
+            return SyncPullResponse(sinceSeq, events.size.toLong(), pending.size > limit, pending.take(limit))
+        }
+
+        override fun syncStatus(): SyncStatusResponse {
+            val latestSeq = events.size.toLong()
+            val byId = events.associateBy { it.syncId }
+            val live = byId.values.count { it.op == SyncOp.UPSERT }
+            val deleted = byId.size - live
+            return SyncStatusResponse(1, ownerId, latestSeq, latestSeq, 0, 0, live, deleted)
+        }
+
+        fun coordinator(db: BookDatabase) = ReaderSyncCoordinator(
+            deviceId = "test-device",
+            deviceLabel = "Test device",
+            store = SqliteSyncBookStore(db),
+            logScopeProvider = { scope },
+            transportProvider = { this },
+        )
+    }
+
+    private fun restoredSyncedAnnotationTracksOnlyItsOriginalOwner(source: Fixture, target: Fixture) {
+        val epub = buildEpubBytes("Restored notes", "A shared passage")
+        val book = ByteArrayInputStream(epub).use { source.db.importAcquiredEpub(it, "notes.epub") }
+        val ref = SyncBookRef(book.id, book.contentSha256, book.title, book.author, 0, 0)
+        val originalId = "ann-colliding-id"
+        val primaryOwner = "primary-account"
+        val original = AnnotationLog(ref, primaryOwner).apply {
+            append(originalId, 1L, "Original note")
+            append("ann-another-note", 1L, "Distinct note")
+        }
+        val originalBeforeBackup = original.coordinator(source.db)
+        ensure(originalBeforeBackup.syncNow() is SyncRunResult.Synced, "Source did not sync its two notes")
+        val seed = source.db.listAnnotations(book.id).single { it.noteText == "Original note" }
+        val pendingId = source.db.addAnnotation(seed.copy(id = 0L, noteText = "Pending local note"))
+        val pending = source.db.listAnnotations(book.id).single { it.id == pendingId }
+        val queued = originalBeforeBackup.queueAnnotationUpsert(ref, pending, eventId = "pending-event")
+        val archive = File(source.root, "synced-annotations.zip")
+        archive.outputStream().use {
+            PortableLibraryBackup.exportArchive(source.db.createBackupStore(source.prefs), it, includePublications = true)
+        }
+        ZipFile(archive).use { zip ->
+            val payload = zip.getInputStream(zip.getEntry("library.json")).bufferedReader().use { it.readText() }
+            ensure(originalId in payload, "Archive omitted the proven synced annotation")
+            ensure(queued.syncId !in payload, "Archive exported the identity of an unconfirmed outbox event")
+            ensure(primaryOwner !in payload && original.origin !in payload, "Archive exposed raw account/origin data")
+        }
+
+        val targetStore = target.db.createBackupStore(target.prefs)
+        val restored = PortableLibraryBackup.restoreArchive(targetStore, archive, RestoreMode.MERGE)
+        ensure(restored.annotationsAdded == 3 && restored.unlinkedAnnotationsRestored == 1, "Backup did not distinguish proven and pending notes")
+        val restoredBook = target.db.listBooks().single()
+        val epubSha = sha256(epub)
+        ensure(restoredBook.contentSha256 == epubSha && sha256(target.db.getBookFile(restoredBook).readBytes()) == epubSha,
+            "The restored EPUB and book identity must match the archived bytes")
+        fun notes() = target.db.listAnnotations(restoredBook.id).associate { it.id to it.noteText }
+        val initial = notes()
+        val originalRow = initial.entries.single { it.value == "Original note" }.key
+        ensure(targetStore.snapshotAnnotations().none { it.syncIdentity != null }, "Import treated archive claims as remote proof")
+        val primary = original.coordinator(target.db)
+        ensure(primary.syncNow() is SyncRunResult.Synced, "Target failed initial same-owner pull")
+        ensure(notes() == initial, "Initial pull duplicated or replaced a restored row: ${notes()}")
+        ensure(targetStore.snapshotAnnotations().single { it.noteText == "Original note" }.syncIdentity ==
+            BackupAnnotationSyncIdentity(original.scope, originalId), "Authenticated pull did not establish exportable ownership")
+
+        val another = AnnotationLog(ref, "another-account").apply { append(originalId, 10L, "Other account's note") }
+        val switched = another.coordinator(target.db)
+        ensure(switched.syncNow() is SyncRunResult.Synced, "Target failed another owner's pull")
+        ensure(notes()[originalRow] == "Original note" && "Other account's note" in notes().values,
+            "Another account overwrote the restored note")
+        another.append(originalId, 11L)
+        ensure(switched.syncNow() is SyncRunResult.Synced, "Target failed another owner's tombstone pull")
+        ensure(notes() == initial, "Another account's tombstone touched the restored note")
+
+        original.append(originalId, 2L, "Later edit")
+        ensure(primary.syncNow() is SyncRunResult.Synced, "Target failed original owner's edit pull")
+        ensure(notes() == initial + (originalRow to "Later edit"), "Same-owner edit did not reach the original row")
+        original.append(originalId, 3L)
+        ensure(primary.syncNow() is SyncRunResult.Synced, "Target failed original owner's tombstone pull")
+        ensure(notes() == initial - originalRow, "Same-owner delete did not remove only the original row")
+
+        val restoredAgain = PortableLibraryBackup.restoreArchive(targetStore, archive, RestoreMode.MERGE)
+        ensure(restoredAgain.annotationsSkippedSyncDeleted == 1 && notes() == initial - originalRow,
+            "Restoring the same archive resurrected its tombstoned note")
+    }
+
+    private fun legacyRestoredNotesStayUnlinkedThroughAnEditAndTombstone(f: Fixture) {
+        val epub = buildEpubBytes("Legacy notes", "A shared passage")
+        val book = ByteArrayInputStream(epub).use { f.db.importAcquiredEpub(it, "legacy.epub") }
+        val ref = SyncBookRef(book.id, book.contentSha256, book.title, book.author, 0, 0)
+        val syncId = "ann-original"
+        val remote = AnnotationLog(ref, "original-owner").apply { append(syncId, 1L, "Same text") }
+        val sync = remote.coordinator(f.db)
+        ensure(sync.syncNow() is SyncRunResult.Synced, "Target did not sync original note before legacy restore")
+        val originalId = f.db.listAnnotations(book.id).single().id
+
+        val payload = """{
+          "schemaVersion": 1,
+          "books": [{
+            "id": "legacy-book", "contentSha256": "${ref.contentSha256}",
+            "title": "Legacy notes", "fileName": "legacy.epub"
+          }],
+          "annotations": [{
+            "bookId": "legacy-book", "kind": "NOTE", "colorHex": "#86EFAC", "noteText": "Same text",
+            "quote": "A shared passage", "spineIndex": 0, "blockIndex": 0, "startOffset": 0, "endOffset": 16,
+            "createdAtMs": 1001, "updatedAtMs": 1001
+          }, {
+            "bookId": "legacy-book", "kind": "NOTE", "colorHex": "#86EFAC", "noteText": "Different note",
+            "quote": "A shared passage", "spineIndex": 0, "blockIndex": 0, "startOffset": 0, "endOffset": 16,
+            "createdAtMs": 1001, "updatedAtMs": 1001
+          }]
+        }""".trimIndent().toByteArray(Charsets.UTF_8)
+        val manifest = """{
+          "schemaVersion": 1, "format": "holos-library-backup", "payloadSha256": "${sha256(payload)}"
+        }""".trimIndent().toByteArray(Charsets.UTF_8)
+        val zip = File(f.root, "legacy-notes.zip")
+        ZipOutputStream(zip.outputStream()).use { out ->
+            for ((name, bytes) in listOf("manifest.json" to manifest, "library.json" to payload)) {
+                out.putNextEntry(ZipEntry(name))
+                out.write(bytes)
+                out.closeEntry()
+            }
+        }
+
+        val report = PortableLibraryBackup.restoreArchive(f.db.createBackupStore(f.prefs), zip, RestoreMode.MERGE)
+        val unlinked = f.db.listAnnotations(book.id).filterNot { it.id == originalId }.associate { it.id to it.noteText }
+        ensure(report.unlinkedAnnotationsRestored == 2 && unlinked.values.toSet() == setOf("Same text", "Different note"),
+            "Legacy restore guessed an identity or collapsed distinct notes")
+        ensure(AnnotationStore.unlinkedIdsForBook(f.db.readableDatabase, book.id) == unlinked.keys,
+            "Manual reconciliation did not distinguish the local-only copies")
+
+        remote.append(syncId, 2L, "Remote edit")
+        ensure(sync.syncNow() is SyncRunResult.Synced, "Target failed subsequent edit pull")
+        ensure(f.db.listAnnotations(book.id).associate { it.id to it.noteText } == unlinked + (originalId to "Remote edit"),
+            "Remote edit linked a legacy note by guess")
+        remote.append(syncId, 3L)
+        ensure(sync.syncNow() is SyncRunResult.Synced, "Target failed subsequent tombstone pull")
+        ensure(f.db.listAnnotations(book.id).associate { it.id to it.noteText } == unlinked,
+            "Remote delete removed an unlinked legacy note")
     }
 
     /** (a) Interrupt right between SQLite commit and post-commit file promotion/cleanup. */
@@ -97,12 +288,12 @@ object PortableBackupRecoveryInstrumentedTests {
         val oldGen = f.seedOldGeneration()
         val newGen = f.createNewGenerationArchive(reuseFirstFileName = oldGen.book1FileName)
 
-        val cancelFlag = AtomicBoolean(false)
-        val checks = AtomicInteger(0)
+        var firstInstalled = false
+        var partiallyStaged = false
         val err = runCatching {
             val store = SqliteLibraryBackupStore(f.db, f.prefs, object : RestoreFaultHook {
                 override fun afterStagePublication(index: Int, bookId: String, stagedFile: File) {
-                    if (index == 0) cancelFlag.set(true)
+                    if (index == 0) firstInstalled = true
                 }
             })
             PortableLibraryBackup.restoreArchive(
@@ -111,12 +302,15 @@ object PortableBackupRecoveryInstrumentedTests {
                 mode = RestoreMode.REPLACE,
                 restorePreferences = true,
                 isCancelled = {
-                    checks.incrementAndGet()
-                    cancelFlag.get()
+                    partiallyStaged = firstInstalled && f.books.listFiles().orEmpty().any {
+                        it.extension == "stage" && it.length() > 0L
+                    }
+                    partiallyStaged
                 },
             )
         }.exceptionOrNull()
-        ensure(err is BackupCancelledException, "Expected BackupCancelledException, got $err")
+        ensure(partiallyStaged && err is BackupCancelledException, "Expected cancellation during second stage, got $err")
+        assertMatchesOldGeneration(f.inspectLibraryState("case_c_cancelled_before_restart"), oldGen)
 
         f.simulateRestart()
         val diag = f.inspectLibraryState("case_c_cancelled")
@@ -162,10 +356,39 @@ object PortableBackupRecoveryInstrumentedTests {
             f.books.setWritable(true)
         }
 
+        assertMatchesOldGeneration(f.inspectLibraryState("case_d1_storage_error_before_restart"), oldGen)
         f.simulateRestart()
         val diag = f.inspectLibraryState("case_d1_storage_error")
         Log.i(TAG, diag.report)
         assertMatchesOldGeneration(diag, oldGen)
+    }
+
+    private fun mergeMatchFromPublicationHashKeepsLocalId(f: Fixture) {
+        val oldGen = f.seedOldGeneration()
+        val store = SqliteLibraryBackupStore(f.db, f.prefs)
+        val original = store.snapshotBooks().first { it.id == oldGen.books.first().id }
+        val archivedId = "other-device-id"
+        val source = object : LibraryBackupStore by store {
+            override fun snapshotBooks() = listOf(original.copy(id = archivedId, contentSha256 = null))
+            override fun snapshotAnnotations() = emptyList<BackupAnnotationEntry>()
+            override fun snapshotBookmarks() = listOf(
+                BackupBookmarkEntry(archivedId, null, 1, 4, "Other device bookmark", 2_500L),
+            )
+            override fun openPublicationStream(bookId: String): InputStream? = store.openPublicationStream(original.id)
+        }
+        val archive = File(f.books.parentFile, "missing-metadata-hash.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(source, it, includePublications = true) }
+
+        val report = PortableLibraryBackup.restoreArchive(store, archive, RestoreMode.MERGE, restorePreferences = false)
+        ensure(
+            report.booksCreated == 0 && report.booksMerged == 1 && report.booksReattached == 0,
+            "Expected the existing EPUB to be reused: $report",
+        )
+        ensure(
+            store.snapshotBookmarks().any { it.bookId == original.id && it.excerpt == "Other device bookmark" },
+            "The backup bookmark did not follow the EPUB to its local book ID",
+        )
+        assertMatchesOldGeneration(f.inspectLibraryState("case_merge_match_from_publication_hash"), oldGen)
     }
 
     /** (d2) Obstructed legacy destination name & colliding existing filename succeed via immutable generation files. */

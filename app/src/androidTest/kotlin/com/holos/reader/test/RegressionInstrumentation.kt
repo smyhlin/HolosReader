@@ -30,6 +30,7 @@ import com.holos.reader.ui.FixedLayoutAndPdfEvaluationInstrumentedTests
 import com.holos.reader.ui.ReaderCustomPaletteBackgroundInstrumentedTests
 import com.holos.reader.ui.ReaderFontsThemeGalleryInstrumentedTests
 import com.holos.reader.ui.ReaderModalInstrumentedTests
+import com.holos.reader.ui.PrivateVoiceUploadInstrumentedTests
 import com.holos.reader.ui.Fb2ReaderInstrumentedTests
 import com.holos.reader.ui.PaginatedAndEInkInstrumentedTests
 import com.holos.reader.ui.ReaderChapterSwipeInstrumentedTests
@@ -174,7 +175,7 @@ class RegressionInstrumentation : Instrumentation() {
             return
         }
         // Run catalog cases first so parser static initialization is exercised on a cold process.
-        val localCases = OpdsInstrumentedTests.cases().map {
+        val localCases = OpdsInstrumentedTests.cases(this).map {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
@@ -195,6 +196,15 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderServerInstrumentedTests::class.java.name,
             "discoversAndroidNsdAdvertisementWithoutConnecting",
         ) { ReaderServerInstrumentedTests.discoversAndroidNsdAdvertisementWithoutConnecting(this)         } + Case(
+            ReaderSyncInstrumentedTests::class.java.name,
+            "foregroundReopenAndReconnectPullWithNoLocalEdits",
+        ) { ReaderSyncInstrumentedTests.foregroundReopenAndReconnectPullWithNoLocalEdits(this) } + Case(
+            ReaderSyncInstrumentedTests::class.java.name,
+            "scopedEntityDeletionQueuesOnlyCommittedTombstones",
+        ) { ReaderSyncInstrumentedTests.scopedEntityDeletionQueuesOnlyCommittedTombstones(this) } + Case(
+            PrivateVoiceUploadInstrumentedTests::class.java.name,
+            "teardownCancelsBlockedProviderBeforeRelease",
+        ) { PrivateVoiceUploadInstrumentedTests.teardownCancelsBlockedProviderBeforeRelease(this) } + Case(
             ReaderModalInstrumentedTests::class.java.name,
             "dimsBehindLightAndDarkDialogsAndRestoresNestedState",
         ) { ReaderModalInstrumentedTests.dimsBehindLightAndDarkDialogsAndRestoresNestedState(this) } + Case(
@@ -240,6 +250,12 @@ class RegressionInstrumentation : Instrumentation() {
             DictionaryGlossaryInstrumentedTests::class.java.name,
             "offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition",
         ) { DictionaryGlossaryInstrumentedTests.offlineDictionaryLookupAlternativesSaveReviewAndPreservePosition(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "sameLanguageDictionaryMissSavesActualFallbackLanguage",
+        ) { DictionaryGlossaryInstrumentedTests.sameLanguageDictionaryMissSavesActualFallbackLanguage(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "cachedServerLookupBindsCurrentSurfaceAndKeepsOfflineOnMiss",
+        ) { DictionaryGlossaryInstrumentedTests.cachedServerLookupBindsCurrentSurfaceAndKeepsOfflineOnMiss(this) } + Case(
             DictionaryGlossaryInstrumentedTests::class.java.name,
             "spoilerAwareGlossaryDualAliasEditionsAndRollback",
         ) { DictionaryGlossaryInstrumentedTests.spoilerAwareGlossaryDualAliasEditionsAndRollback(this) } + Case(

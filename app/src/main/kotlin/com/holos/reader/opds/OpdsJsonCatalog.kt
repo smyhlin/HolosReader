@@ -91,6 +91,7 @@ internal object OpdsJsonCatalog {
             unsupported = unsupported,
             subsections = subsections,
             start = links.firstNotNullOfOrNull { if (it.rel("start")) it.href(source) else null },
+            sourceUrl = source,
             self = links.firstNotNullOfOrNull { if (it.rel("self")) it.href(source) else null },
         )
     }

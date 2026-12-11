@@ -2,21 +2,27 @@ package com.holos.reader.remote
 
 import com.holos.reader.ui.PendingPrivateVoiceUpload
 import com.holos.reader.ui.PrivateVoiceMutationOutcome
-import com.holos.reader.ui.PrivateVoiceSampleChangedException
 import com.holos.reader.ui.runPrivateVoiceMutation
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.net.URI
 import java.net.URL
 import java.security.cert.Certificate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
 
@@ -24,6 +30,12 @@ class LaneGPrivateVoiceLifecycleTest {
 
     private val origin = ReaderOrigin.parse("https://reader.example.test:443/")
     private val token = "test-bearer-token-123456"
+    private val key = "5".repeat(32)
+    private val enrolledId = "holos-private-" + "4".repeat(32)
+    private val enrollment = ReaderVoiceEnrollment(1024, 1, 15, 8_000, 96_000)
+
+    private fun enrollReceipt() =
+        mapOf("Content-Type" to "application/json") to """{"id":"$enrolledId","model":"holos-tts"}""".toByteArray()
 
     private class FakeConn(
         uri: URI,
@@ -86,50 +98,124 @@ class LaneGPrivateVoiceLifecycleTest {
     }
 
     @Test
-    fun r377_uploadRetryStaysBoundToOriginalWavBytesAndDetectsExternalEdits() {
+    fun r377_uploadRetryUsesOriginalKeyAndBytesAfterRecoverableFailure() {
         val originalWav = ByteArray(100) { (it + 1).toByte() }
         val editedWav = ByteArray(100) { (it + 77).toByte() }
         var uriBytes = originalWav
         var uriReads = 0
-
-        val pending = PendingPrivateVoiceUpload("key-123")
-        val attempt1 = pending.bytesForAttempt {
-            uriReads++
-            uriBytes.copyOf()
-        }
-        assertArrayEquals(originalWav, attempt1)
-        assertEquals(1, uriReads)
-
-        // Document provider edits the file before retry: retained copy serves exact approved bytes without re-reading
-        uriBytes = editedWav
-        val attempt2 = pending.bytesForAttempt {
-            uriReads++
-            uriBytes.copyOf()
-        }
-        assertArrayEquals(originalWav, attempt2)
-        assertEquals(1, uriReads)
-
-        // If RAM buffer is evicted and URI now returns modified bytes, mismatch is caught locally before any PUT
-        pending.evictBufferKeepDigest()
-        assertThrows(PrivateVoiceSampleChangedException::class.java) {
-            pending.bytesForAttempt {
-                uriReads++
-                uriBytes.copyOf()
+        val requests = mutableListOf<Pair<String, ByteArray>>()
+        val api = ReaderApiV1(origin, token) { uri ->
+            FakeConn(uri) { method, path, bytes ->
+                assertEquals("PUT", method)
+                requests += path to bytes
+                (if (requests.size == 1) 503 else 200) to enrollReceipt()
             }
         }
-        assertEquals(2, uriReads)
-
-        // Restoring original bytes allows exact-hash verification to pass again
-        uriBytes = originalWav
-        val attempt3 = pending.bytesForAttempt {
-            uriReads++
-            uriBytes.copyOf()
+        val pending = PendingPrivateVoiceUpload(key)
+        fun attempt(): String {
+            val cancel = ReaderRequestCancellation()
+            return pending.withSample(cancel, {
+                uriReads++
+                uriBytes.copyOf()
+            }) { sample ->
+                api.enrollVoice(pending.key, sample, enrollment, cancel, { true }) { _, _ -> }
+            }
         }
-        assertArrayEquals(originalWav, attempt3)
 
-        // Clearing wipes digest and buffer
+        assertEquals(503, assertThrows(ReaderApiException::class.java) { attempt() }.httpStatus)
+        uriBytes = editedWav
+        assertEquals(enrolledId, attempt())
         pending.clear()
-        assertNull(pending.sha256OrNull())
+
+        assertEquals(1, uriReads)
+        assertEquals(listOf("/v1/voice-enrollments/$key", "/v1/voice-enrollments/$key"), requests.map { it.first })
+        requests.forEach { (_, bytes) -> assertArrayEquals(originalWav, bytes) }
+    }
+
+    @Test
+    fun r474_cancelAndClearFinishBeforeBlockedProviderReturnsAndPreventLatePut() {
+        for (providerFails in listOf(false, true)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val cancelled = AtomicBoolean()
+            val putConnections = AtomicInteger()
+            val lateSample = ByteArray(100) { 7 }
+            val cancel = ReaderRequestCancellation(cancelled::get)
+            val pending = PendingPrivateVoiceUpload(key)
+            val api = ReaderApiV1(origin, token) { uri ->
+                putConnections.incrementAndGet()
+                FakeConn(uri) { _, _, _ -> 200 to enrollReceipt() }
+            }
+            val workers = Executors.newFixedThreadPool(2)
+            try {
+                val attempt = workers.submit<Throwable?> {
+                    runCatching {
+                        pending.withSample(cancel, {
+                            entered.countDown()
+                            check(release.await(10, SECONDS))
+                            if (providerFails) throw IOException("provider closed")
+                            lateSample
+                        }) { sample ->
+                            api.enrollVoice(pending.key, sample, enrollment, cancel, { true }) { _, _ -> }
+                        }
+                    }.exceptionOrNull()
+                }
+                assertTrue(entered.await(5, SECONDS))
+                workers.submit {
+                    cancelled.set(true)
+                    cancel.disconnect()
+                    pending.clear()
+                }.get(5, SECONDS)
+                assertThrows(InterruptedIOException::class.java) { cancel.check() }
+                assertFalse(attempt.isDone)
+
+                release.countDown()
+                val result = attempt.get(5, SECONDS)
+                if (providerFails) assertEquals("provider closed", result?.message)
+                else {
+                    assertTrue(result is InterruptedIOException)
+                    assertArrayEquals(ByteArray(100), lateSample)
+                }
+                assertEquals(0, putConnections.get())
+                assertThrows(InterruptedIOException::class.java) {
+                    pending.withSample(ReaderRequestCancellation(), { error("stale retry reopened the URI") }) {
+                        error("stale retry recovered the cleared WAV")
+                    }
+                }
+            } finally {
+                release.countDown()
+                workers.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun r474_clearDoesNotWipeAttemptBytesUntilAnActivePutReturns() {
+        val putStarted = CountDownLatch(1)
+        val finishPut = CountDownLatch(1)
+        val original = ByteArray(100) { 7 }
+        val sample = original.copyOf()
+        val pending = PendingPrivateVoiceUpload(key)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val result = worker.submit<String> {
+                pending.withSample(ReaderRequestCancellation(), { sample }) { sending ->
+                    putStarted.countDown()
+                    check(finishPut.await(10, SECONDS))
+                    assertArrayEquals(original, sending)
+                    enrolledId
+                }
+            }
+            assertTrue(putStarted.await(5, SECONDS))
+            pending.clear()
+            assertArrayEquals(original, sample)
+            finishPut.countDown()
+            assertEquals(enrolledId, result.get(5, SECONDS))
+            assertArrayEquals(ByteArray(100), sample)
+        } finally {
+            finishPut.countDown()
+            worker.shutdownNow()
+        }
     }
 
     @Test

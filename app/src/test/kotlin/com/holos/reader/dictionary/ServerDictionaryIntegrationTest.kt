@@ -1,7 +1,10 @@
 package com.holos.reader.dictionary
 
+import com.holos.reader.ui.DictionaryLookupGuard
+import com.holos.reader.util.BoundedJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedInputStream
@@ -151,6 +154,127 @@ class ServerDictionaryIntegrationTest {
         }"""
 
     @Test
+    fun discoveryListsOnlyDirectionsForTheOperationAndDisclosesTheExactWireDirection() {
+        val caps = """{
+            "dictionary": {
+                "modes": ["lookup", "translate"],
+                "languagePairs": [
+                    {"source": "de", "target": "uk", "modes": ["translate"]},
+                    {"source": "uk", "target": "pl", "modes": ["lookup", "translate"]},
+                    {"source": "uk", "target": "de", "modes": ["lookup", "translate"]},
+                    {"source": "uk", "target": "uk", "modes": ["lookup"]},
+                    {"source": "uk", "target": "en", "modes": ["lookup", "translate"]},
+                    {"source": "en", "target": "uk", "modes": ["lookup", "translate"]}
+                ]
+            }
+        }"""
+        val replies = mapOf(
+            Triple("Haus", "de", "uk") to "дім",
+            Triple("книжка", "uk", "pl") to "książka",
+            Triple("книжка", "uk", "de") to "Buch",
+            Triple("книжка", "uk", "en") to "book",
+            Triple("house", "en", "uk") to "будинок",
+        )
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to caps },
+            lookupHandler = { request ->
+                val payload = BoundedJson(request.body).read()
+                val text = payload["text"] as? String ?: ""
+                val source = payload["source_lang"] as? String ?: ""
+                val target = payload["target_lang"] as? String ?: ""
+                val translation = replies[Triple(text, source, target)]
+                if (translation == null) {
+                    422 to """{"error":"unsupported_language_pair"}"""
+                } else {
+                    200 to """{"status":"found","entries":[{"headword":"$text","translation":"$translation"}]}"""
+                }
+            },
+        ).use { srv ->
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val capability = checkNotNull(OptionalServerDictionaryClient.discoverCapability(cfg, AtomicBoolean()))
+            assertEquals(listOf(RecordedHttpRequest("GET", "/v1/capabilities", null, "")), srv.requests)
+
+            val lookupDirections = capability.selectableDirections("Haus", DictionaryLookupMode.LOOKUP)
+            assertFalse(DictionaryDirection("de", "uk") in lookupDirections)
+            assertTrue(DictionaryDirection("uk", "uk") in lookupDirections)
+            val translationDirections = capability.selectableDirections("Haus", DictionaryLookupMode.TRANSLATE)
+            assertTrue(DictionaryDirection("de", "uk") in translationDirections)
+            assertTrue(DictionaryDirection("auto", "uk") in translationDirections)
+            assertFalse(DictionaryDirection("uk", "uk") in translationDirections)
+            assertFalse(DictionaryDirection("auto", "pl") in translationDirections)
+
+            val engine = loadBundledEngine()
+            fun confirm(text: String, selectedSource: String, target: String, mode: DictionaryLookupMode, expectedSource: String) {
+                assertTrue(DictionaryDirection(selectedSource, target) in capability.selectableDirections(text, mode))
+                val request = DictionaryLookupRequest(text, selectedSource, target)
+                val disclosure = OptionalServerDictionaryClient.buildDisclosure(cfg, request, mode = mode)
+                assertTrue("Direction: $expectedSource → $target" in disclosure.summaryText().lines())
+                val result = OptionalServerDictionaryClient.lookupWithFallback(cfg, request, engine, true, mode = mode, cache = null)
+                assertEquals(replies.getValue(Triple(text, expectedSource, target)), (result as ServerLookupOutcome.Success).translationText)
+                val payload = srv.requests.last()
+                assertEquals("POST", payload.method)
+                assertEquals(
+                    """{"text":"$text","source_lang":"$expectedSource","target_lang":"$target","mode":"${mode.wireValue}","allow_external_transfer":false}""",
+                    payload.body,
+                )
+            }
+
+            confirm("Haus", "de", "uk", DictionaryLookupMode.TRANSLATE, "de")
+            confirm("книжка", "auto", "pl", DictionaryLookupMode.TRANSLATE, "uk")
+            confirm("книжка", "uk", "de", DictionaryLookupMode.TRANSLATE, "uk")
+            confirm("книжка", "auto", "en", DictionaryLookupMode.LOOKUP, "uk")
+            confirm("house", "auto", "uk", DictionaryLookupMode.LOOKUP, "en")
+        }
+    }
+
+    @Test
+    fun absentDirectionListUsesConventionalPairsButExplicitlyEmptyListDoesNot() {
+        val legacy = checkNotNull(OptionalServerDictionaryClient.parseCapabilities(
+            """{"dictionary":{"modes":["lookup"]}}""",
+        ))
+        assertEquals(
+            setOf(DictionaryDirection("auto", "en"), DictionaryDirection("uk", "en"), DictionaryDirection("en", "uk")),
+            legacy.selectableDirections("книжка", DictionaryLookupMode.LOOKUP).toSet(),
+        )
+        assertTrue(legacy.selectableDirections("книжка", DictionaryLookupMode.TRANSLATE).isEmpty())
+        val empty = checkNotNull(OptionalServerDictionaryClient.parseCapabilities(
+            """{"dictionary":{"modes":["lookup"],"languagePairs":[]}}""",
+        ))
+        assertFalse(empty.supports("uk", "en", DictionaryLookupMode.LOOKUP))
+        assertTrue(empty.selectableDirections("книжка", DictionaryLookupMode.LOOKUP).isEmpty())
+    }
+
+    @Test
+    fun cachedMissReusesOfflineEntryForTheCurrentQueryLikeFreshMiss() {
+        val engine = loadBundledEngine()
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { 200 to """{"status":"not_found","entries":[]}""" },
+        ).use { srv ->
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val cache = ServerDictionaryCache()
+            val original = DictionaryLookupRequest("книжка", "uk", "en")
+            val quoted = original.copy(selectedText = "«Книжка»")
+            fun lookup(request: DictionaryLookupRequest, usingCache: ServerDictionaryCache?) =
+                OptionalServerDictionaryClient.lookupWithFallback(cfg, request, engine, true, cache = usingCache) as ServerLookupOutcome.Success
+
+            assertFalse(lookup(original, cache).fromCache)
+            val cachedMiss = lookup(quoted, cache)
+            assertTrue(cachedMiss.fromCache)
+            assertEquals(1, srv.requests.count { it.method == "POST" })
+            val freshMiss = lookup(quoted, null)
+            val offline = engine.lookup(quoted)
+            assertTrue(offline.entries.isNotEmpty())
+            assertEquals(freshMiss.result, cachedMiss.result)
+            assertEquals(offline to true, DictionaryLookupGuard.chooseDisplayResultAfterServerSuccess(cachedMiss.result, offline))
+            assertEquals(
+                cachedMiss.result to false,
+                DictionaryLookupGuard.chooseDisplayResultAfterServerSuccess(cachedMiss.result, offline.copy(resolvedSourceLang = "de")),
+            )
+        }
+    }
+
+    @Test
     fun declinedOptInMakesZeroServerRequests() {
         val engine = loadBundledEngine()
         val req = DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "en")
@@ -274,6 +398,7 @@ class ServerDictionaryIntegrationTest {
                 cache = cache,
             ) as ServerLookupOutcome.Success
             assertTrue("Expected cache hit for same normalized query/source/direction/privacy", r2.fromCache)
+            assertEquals("сім'єю", r2.result.query)
             assertEquals(1, postCount.get())
 
             // 3. Translate mode -> distinct from Lookup -> POST #2
@@ -326,8 +451,10 @@ class ServerDictionaryIntegrationTest {
             capabilitiesProvider = { 200 to """{"apiVersion":1,"live":{"voice":"holos-uk"}}""" },
             lookupHandler = { 404 to """{"error":"not_found"}""" },
         ).use { olderSrv ->
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = olderSrv.origin)
+            assertNull(OptionalServerDictionaryClient.discoverCapability(cfg, AtomicBoolean()))
             val out = OptionalServerDictionaryClient.lookupWithFallback(
-                config = OptionalServerLookupConfig(enabled = true, baseOrigin = olderSrv.origin),
+                config = cfg,
                 request = DictionaryLookupRequest("кни́жками", sourceLang = "uk", targetLang = "en"),
                 localEngine = engine,
                 userConfirmedDisclosure = true,
@@ -335,6 +462,7 @@ class ServerDictionaryIntegrationTest {
             )
             assertTrue("Expected Unsupported for older server, got $out", out is ServerLookupOutcome.Unsupported)
             assertEquals("книжка", (out as ServerLookupOutcome.Unsupported).fallback.entries.first().lemma)
+            assertEquals(List(2) { RecordedHttpRequest("GET", "/v1/capabilities", null, "") }, olderSrv.requests)
         }
 
         // 2. Unavailable language pair (uk -> de) -> Unsupported + local fallback
@@ -376,6 +504,23 @@ class ServerDictionaryIntegrationTest {
             assertEquals("lock", lockRes.translationText)
             assertEquals("castle", castleRes.translationText)
             assertFalse(castleRes.fromCache)
+
+            val editedQuery = "За\u0301мок"
+            val edited = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest(editedQuery, "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue(edited.fromCache)
+            assertEquals("castle", edited.translationText)
+            assertEquals(editedQuery, edited.result.query)
+            assertEquals("замок", edited.result.normalizedQuery)
+            assertTrue(DictionaryLookupGuard.isSnapshotCoherent(edited.result, editedQuery, "en"))
+            assertFalse(DictionaryLookupGuard.isSnapshotCoherent(edited.result, "замо\u0301к", "en"))
+            assertFalse(DictionaryLookupGuard.shouldAcceptServerCallback(1L, 2L, "за\u0301мок", editedQuery, "en", "en"))
+
+            val unstressed = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("замок", "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse("Unstressed lookup must not reuse a stressed homograph response", unstressed.fromCache)
         }
 
         // 4. Timeout -> Timeout outcome + local fallback

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
 import android.widget.TextView
 import com.holos.reader.dictionary.DictionaryLookupMode
 import com.holos.reader.dictionary.DictionaryLookupRequest
@@ -32,9 +34,14 @@ import com.holos.reader.glossary.XRayBlockText
 import com.holos.reader.glossary.XRayCutoff
 import com.holos.reader.glossary.XRayScope
 import com.holos.reader.tts.ReaderPreferences
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -129,6 +136,272 @@ object DictionaryGlossaryInstrumentedTests {
         } finally {
             db.deleteBooks(listOf(book.id))
             epubFile.delete()
+        }
+    }
+
+    fun cachedServerLookupBindsCurrentSurfaceAndKeepsOfflineOnMiss(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val oldSource = prefs.dictionarySourceLang
+        val oldTarget = prefs.dictionaryTargetLang
+        val oldEnabled = prefs.dictionaryServerLookupEnabled
+        val oldOrigin = prefs.dictionaryServerOrigin
+        val oldToken = prefs.dictionaryServerToken
+        val oldExternal = prefs.dictionaryServerAllowExternal
+        val slowPostArrived = CountDownLatch(1)
+        val releaseSlowPost = CountDownLatch(1)
+        val posts = CopyOnWriteArrayList<String>()
+        val caps = """{"dictionary":{"sourceId":"dict-ci","sourceVersion":"1","modes":["lookup"],
+            "languagePairs":[{"source":"uk","target":"en","modes":["lookup"]}]}}"""
+        val hit = """{"status":"found","entries":[{"headword":"замок","lemma":"замок","stressed":"за́мок",
+            "translation":"castle; fortress","definition":"Fixture fortress definition."}]}"""
+        val miss = """{"status":"not_found","entries":[]}"""
+        val epub = createSyntheticUkrainianEpub(ctx, "dictionary_cached_surface_ci.epub", "dictionary-cached-surface")
+        try {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+                val serverThread = Thread {
+                    while (true) {
+                        val socket = try {
+                            server.accept()
+                        } catch (_: java.io.IOException) {
+                            break
+                        }
+                        socket.use exchange@{
+                            socket.soTimeout = 5_000
+                            // ISO-8859-1 keeps the HTTP byte count exact while reading headers and body.
+                            val input = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.ISO_8859_1))
+                            val request = input.readLine() ?: return@exchange
+                            var length = 0
+                            while (true) {
+                                val header = input.readLine() ?: return@exchange
+                                if (header.isEmpty()) break
+                                if (header.startsWith("Content-Length:", ignoreCase = true)) {
+                                    length = header.substringAfter(':').trim().toInt()
+                                }
+                            }
+                            val response = if (request.startsWith("POST ")) {
+                                val data = CharArray(length)
+                                var from = 0
+                                while (from < length) {
+                                    val count = input.read(data, from, length - from)
+                                    if (count == -1) return@exchange
+                                    from += count
+                                }
+                                val json = org.json.JSONObject(String(data).toByteArray(Charsets.ISO_8859_1).toString(Charsets.UTF_8))
+                                val text = json.getString("text")
+                                check(json.getString("source_lang") == "uk" && json.getString("target_lang") == "en")
+                                check(!json.has("approved_context"))
+                                posts.add(text)
+                                when (text) {
+                                    "за́мок", "За́мок" -> hit
+                                    "запізнілий" -> {
+                                        slowPostArrived.countDown()
+                                        releaseSlowPost.await(5, TimeUnit.SECONDS)
+                                        hit
+                                    }
+                                    else -> miss
+                                }
+                            } else {
+                                caps
+                            }
+                            val body = response.toByteArray(Charsets.UTF_8)
+                            val header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            runCatching {
+                                socket.getOutputStream().apply {
+                                    write(header.toByteArray(Charsets.US_ASCII))
+                                    write(body)
+                                    flush()
+                                }
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                try {
+                    prefs.dictionarySourceLang = "auto"
+                    prefs.dictionaryTargetLang = "en"
+                    prefs.dictionaryServerLookupEnabled = true
+                    prefs.dictionaryServerOrigin = "http://127.0.0.1:${server.localPort}"
+                    prefs.dictionaryServerToken = ""
+                    prefs.dictionaryServerAllowExternal = false
+                    BookDatabase(ctx).use { db ->
+                        val book = epub.inputStream().use { db.importAcquiredEpub(it, epub.name) }
+                        try {
+                            val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                            }
+                            val activity = inst.startActivitySync(intent) as ReaderActivity
+                            try {
+                                waitUntil(10_000) { activity.isChapterCommittedForTest(0) }
+                                fun textVisible(text: String): Boolean =
+                                    inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text).orEmpty().isNotEmpty()
+                                fun clickDialogText(text: String) {
+                                    waitUntil(5_000) {
+                                        inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
+                                            .orEmpty().any {
+                                                it.text?.toString()?.equals(text, ignoreCase = true) == true &&
+                                                    it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                                            }
+                                    }
+                                }
+                                fun open(word: String): AlertDialog = checkNotNull(onUi(inst) { activity.openDictionaryForTest(word) })
+                                fun click(dialog: AlertDialog, tag: String) = onUi(inst) {
+                                    val button = checkNotNull(findViewByTag(dialog, tag))
+                                    check(button.isEnabled && button.performClick()) { "Cannot click $tag" }
+                                }
+                                fun edit(dialog: AlertDialog, text: String) = onUi(inst) {
+                                    (findViewByTag(dialog, "dict_query_input") as EditText).setText(text)
+                                }
+                                fun value(dialog: AlertDialog, tag: String): String = onUi(inst) {
+                                    (findViewByTag(dialog, tag) as TextView).text.toString()
+                                }
+                                fun sendServerLookup(dialog: AlertDialog) {
+                                    val previousPosts = posts.toList()
+                                    click(dialog, "dict_server_lookup_btn")
+                                    clickDialogText(AppStrings.t(activity, "Авто (UK) → EN", "Auto (UK) → EN"))
+                                    waitUntil(5_000) { textVisible("Direction: uk → en") }
+                                    check(posts == previousPosts) { "Selected text was sent before disclosure approval" }
+                                    clickDialogText(AppStrings.t(activity, "Надіслати", "Send"))
+                                }
+
+                                val found = open("за́мок")
+                                sendServerLookup(found)
+                                waitUntil(5_000) { "Fixture fortress definition." == value(found, "dict_definition") }
+                                edit(found, "За́мок")
+                                onUi(inst) {
+                                    check(findViewByTag(found, "dict_save_vocab_btn")?.isEnabled == false)
+                                    check(findViewByTag(found, "dict_add_glossary_btn")?.isEnabled == false)
+                                }
+                                sendServerLookup(found)
+                                val cached = AppStrings.t(activity, "кеш", "cached")
+                                waitUntil(5_000) { "($cached)" in value(found, "dict_direction_label") }
+                                check(posts == listOf("за́мок")) { "Capitalization did not reuse the lookup" }
+                                click(found, "dict_save_vocab_btn")
+                                val saved = db.listVocabularyForBook(book.id).single()
+                                check(saved.surfaceForm == "За́мок" && saved.translation == "castle; fortress")
+                                click(found, "dict_add_glossary_btn")
+                                waitUntil(5_000) {
+                                    val root = inst.uiAutomation.rootInActiveWindow
+                                    val name = root?.findAccessibilityNodeInfosByText("За́мок")
+                                        .orEmpty().any { it.isEditable && it.text?.toString() == "За́мок" }
+                                    val definition = root?.findAccessibilityNodeInfosByText("Fixture fortress definition.")
+                                        .orEmpty().any { it.isEditable && it.text?.toString() == "Fixture fortress definition." }
+                                    name && definition
+                                }
+                                clickDialogText(AppStrings.t(activity, "Скасувати", "Cancel"))
+
+                                val offline = open("книжка")
+                                val localTranslation = value(offline, "dict_translation")
+                                check("book" in localTranslation)
+                                val offlineBadge = AppStrings.t(activity, "Офлайн · на сервері не знайдено", "Offline · no server match")
+                                sendServerLookup(offline)
+                                waitUntil(5_000) { offlineBadge in value(offline, "dict_direction_label") }
+                                check(value(offline, "dict_translation") == localTranslation)
+                                edit(offline, "«книжка»")
+                                click(offline, "dict_lookup_btn")
+                                sendServerLookup(offline)
+                                waitUntil(5_000) { offlineBadge in value(offline, "dict_direction_label") }
+                                check(value(offline, "dict_translation") == localTranslation)
+                                check(posts == listOf("за́мок", "книжка")) { "Punctuation did not reuse the miss" }
+
+                                edit(offline, "запізнілий")
+                                sendServerLookup(offline)
+                                check(slowPostArrived.await(5, TimeUnit.SECONDS))
+                                edit(offline, "книжка")
+                                click(offline, "dict_lookup_btn")
+                                // A new discovery runs behind the delayed POST and its queued callback.
+                                click(offline, "dict_server_lookup_btn")
+                                releaseSlowPost.countDown()
+                                val auto = AppStrings.t(activity, "Авто (UK) → EN", "Auto (UK) → EN")
+                                waitUntil(5_000) { textVisible(auto) }
+                                check(value(offline, "dict_translation") == localTranslation) { "Stale server result overwrote the new selection" }
+                                clickDialogText(AppStrings.t(activity, "Скасувати", "Cancel"))
+                                onUi(inst) { offline.dismiss() }
+                            } finally {
+                                onUi(inst) { activity.finish() }
+                                inst.waitForIdleSync()
+                            }
+                        } finally {
+                            db.deleteBooks(listOf(book.id))
+                        }
+                    }
+                } finally {
+                    releaseSlowPost.countDown()
+                    server.close()
+                    serverThread.join(1_000)
+                }
+            }
+        } finally {
+            prefs.dictionarySourceLang = oldSource
+            prefs.dictionaryTargetLang = oldTarget
+            prefs.dictionaryServerLookupEnabled = oldEnabled
+            prefs.dictionaryServerOrigin = oldOrigin
+            prefs.dictionaryServerToken = oldToken
+            prefs.dictionaryServerAllowExternal = oldExternal
+            epub.delete()
+        }
+    }
+
+    fun sameLanguageDictionaryMissSavesActualFallbackLanguage(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val oldSource = prefs.dictionarySourceLang
+        val oldTarget = prefs.dictionaryTargetLang
+        val oldServerLookup = prefs.dictionaryServerLookupEnabled
+        val pack = File.createTempFile("uk-uk-ci-", ".hdict", LocalDictionaryEngine.userDictionariesDir(ctx))
+        val epub = createSyntheticUkrainianEpub(ctx, "dictionary_fallback_${pack.nameWithoutExtension}.epub")
+        try {
+            pack.writeText(
+                "# name: Ukrainian fixture\n# source_lang: uk\n# target_lang: uk\n" +
+                    "ліс\tліс\tіменник\tГусте скупчення дерев.\t\t\n",
+            )
+            prefs.dictionarySourceLang = "uk"
+            prefs.dictionaryTargetLang = "uk"
+            prefs.dictionaryServerLookupEnabled = false
+            BookDatabase(ctx).use { db ->
+                val book = epub.inputStream().use { db.importAcquiredEpub(it, epub.name) }
+                try {
+                    val intent = Intent(ctx, ReaderActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                    }
+                    val activity = inst.startActivitySync(intent) as ReaderActivity
+                    try {
+                        waitUntil(10_000L) { activity.isChapterCommittedForTest(0) }
+                        val dictionary = onUi(inst) { activity.openDictionaryForTest("книжка") }
+                            ?: error("Could not open offline lookup")
+                        try {
+                            val translation = onUi(inst) {
+                                (findViewByTag(dictionary, "dict_translation") as TextView).text.toString()
+                            }
+                            check("(EN)" in translation && "book" in translation) {
+                                "Expected the bundled English translation to be labelled EN: $translation"
+                            }
+                            onUi(inst) {
+                                check(findViewByTag(dictionary, "dict_save_vocab_btn")?.performClick() == true)
+                            }
+                        } finally {
+                            onUi(inst) { dictionary.dismiss() }
+                        }
+                        val saved = db.listVocabularyForBook(book.id).single()
+                        check(saved.lemma == "книжка" && saved.sourceLang == "uk" && saved.targetLang == "en") {
+                            "Vocabulary must keep the fallback entry language rather than the requested UK→UK direction"
+                        }
+                    } finally {
+                        onUi(inst) { activity.finish() }
+                        inst.waitForIdleSync()
+                    }
+                } finally {
+                    db.deleteBooks(listOf(book.id))
+                }
+            }
+        } finally {
+            prefs.dictionarySourceLang = oldSource
+            prefs.dictionaryTargetLang = oldTarget
+            prefs.dictionaryServerLookupEnabled = oldServerLookup
+            pack.delete()
+            epub.delete()
         }
     }
 

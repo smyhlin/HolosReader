@@ -281,9 +281,14 @@ class LibraryOrganizationAndBackupTest {
                 override fun installPublicationBytes(bookId: String, fileName: String, epubBytes: ByteArray) {}
                 override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = emptyList()
                 override fun insertBookmark(bookId: String, entry: BackupBookmarkEntry) {}
-                override fun listAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
-                override fun insertAnnotation(ann: BookAnnotation): Long = 1L
-                override fun updateAnnotation(id: Long, colorHex: String, noteText: String, updatedAtMs: Long) {}
+                override fun listUnlinkedAnnotationsForBook(bookId: String): List<BookAnnotation> = emptyList()
+                override fun matchSyncedAnnotation(identity: BackupAnnotationSyncIdentity): BookAnnotation? =
+                    error("Not part of this fixture")
+                override fun isSyncedAnnotationDeleted(identity: BackupAnnotationSyncIdentity): Boolean =
+                    error("Not part of this fixture")
+                override fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?) =
+                    error("Not part of this fixture")
+                override fun updateAnnotation(ann: BookAnnotation) = error("Not part of this fixture")
                 override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {}
                 override fun listCollections(): List<LibraryCollection> = collections.values.toList()
                 override fun upsertCollection(collection: LibraryCollection) { collections[collection.id] = collection }
