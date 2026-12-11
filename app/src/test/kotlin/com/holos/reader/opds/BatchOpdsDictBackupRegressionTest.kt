@@ -290,7 +290,10 @@ class BatchOpdsDictBackupRegressionTest {
                         "sourceId": "test-dict",
                         "sourceVersion": "sha256:abc",
                         "sources": [{"id": "test-dict", "name": "Bilingual Pack"}],
-                        "languagePairs": ["uk->uk", "uk->en"],
+                        "languagePairs": [
+                          {"source": "uk", "target": "uk", "modes": ["lookup"]},
+                          {"source": "uk", "target": "en", "modes": ["lookup", "translate"]}
+                        ],
                         "externalTransfer": false,
                         "maxTextCodePoints": 128,
                         "maxContextCodePoints": 256
