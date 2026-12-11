@@ -16,6 +16,7 @@ import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.SyncLocalStore
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
@@ -81,7 +82,7 @@ internal class ReaderSyncMutationBridge(
 }
 
 /**
- * Coalescing, bounded-backoff retry gate for automatic reading-sync outbox flushes (#446).
+ * Coalescing, bounded-backoff retry gate for foreground reading sync.
  */
 internal class SyncRetryScheduler(
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
@@ -157,56 +158,67 @@ internal class SyncRetryScheduler(
         lastAttemptAtMs = 0L
     }
 }
-/**
- * Production off-main-thread reading-sync trigger & mutation bridge (#332).
- *
- * Guarantees:
- * - Zero outgoing requests when reading sync opt-in is disabled.
- * - All local mutation queueing and network exchange runs off the main thread.
- * - Captures the approved destination scope synchronously before handing work to the executor (#441).
- * - Enqueues destination-scoped outbox events (#357) and reconciles deferred events on import (#337).
- */
-object ReaderSyncController {
+/** Foreground refresh and mutation retries share one session per approved destination. */
+internal class ForegroundReadingSync(
+    private val executor: Executor,
+    private val retryTimer: ScheduledExecutorService,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val createCoordinator: (Context, BookDatabase, VerifiedSyncDestination, () -> Boolean) -> ReaderSyncCoordinator =
+        { context, db, target, mayRun -> ReaderSyncCoordinator.forContext(context, db, target, mayRun) },
+) {
+    private enum class Trigger { Pending, Foreground, Reconnect }
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "holos-reading-sync").apply { isDaemon = true }
-    }
-
-    private val retryTimer = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "holos-sync-retry-timer").apply { isDaemon = true }
-    }
     private val foregroundLock = Any()
     private val foreground = HashSet<ForegroundListener>()
     private var retrySession: RetrySession? = null
 
-    private class RetrySession(val target: VerifiedSyncDestination) {
-        val scheduler = SyncRetryScheduler()
+    private class RetrySession(val target: VerifiedSyncDestination, nowMs: () -> Long) {
+        val scheduler = SyncRetryScheduler(nowMs)
+        var requested = Trigger.Pending
+        var refreshing = false
         var timer: ScheduledFuture<*>? = null
         var timerTicket: Any? = null
         var reportedRecovery: String? = null
     }
 
-    private class ForegroundListener(
+    internal inner class ForegroundListener(
         val manager: ConnectivityManager?,
         private val appCtx: Context,
     ) : ConnectivityManager.NetworkCallback() {
-        private val signal = SyncReconnectSignal()
+        private val signal = SyncReconnectSignal().apply {
+            // Registration reports the already-connected default network too. Let onResume
+            // handle this initial refresh, reserving the callback for a change in readiness.
+            runCatching {
+                val network = manager?.activeNetwork ?: return@runCatching
+                val caps = manager.getNetworkCapabilities(network) ?: return@runCatching
+                readCapabilities(network, caps)
+            }
+        }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            if (signal.changed(
-                    network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                ) && synchronized(foregroundLock) { this in foreground }
-            ) {
-                val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
-                requestRetry(appCtx, target, fromReconnect = true, observedOnline = true)
-            }
+            networkReadinessChanged(
+                network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            )
+        }
+
+        private fun SyncReconnectSignal.readCapabilities(network: Network, caps: NetworkCapabilities) {
+            changed(
+                network, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            )
+        }
+
+        internal fun networkReadinessChanged(network: Any, online: Boolean, validated: Boolean) {
+            if (!signal.changed(network, online, validated)) return
+            val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
+            requestRetry(appCtx, target, Trigger.Reconnect, observedOnline = true, listener = this)
         }
 
         override fun onLost(network: Network) = signal.lost(network)
     }
 
-    private fun scheduleDelayedRetry(appCtx: Context, session: RetrySession, delayMs: Long, fromReconnect: Boolean) {
+    private fun scheduleDelayedRetry(appCtx: Context, session: RetrySession, delayMs: Long) {
         synchronized(foregroundLock) {
             if (retrySession !== session) return
             val existing = session.timer
@@ -220,7 +232,7 @@ object ReaderSyncController {
                     session.timer = null
                     session.timerTicket = null
                 }
-                requestRetry(appCtx, session.target, fromReconnect, expected = session)
+                requestRetry(appCtx, session.target, expected = session)
             }, delayMs, TimeUnit.MILLISECONDS)
         }
     }
@@ -238,38 +250,56 @@ object ReaderSyncController {
     fun retryPendingIfOnline(context: Context, fromReconnect: Boolean = false) {
         val appCtx = context.applicationContext
         val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
-        requestRetry(appCtx, target, fromReconnect)
+        requestRetry(appCtx, target, if (fromReconnect) Trigger.Reconnect else Trigger.Foreground)
     }
+
+    fun requestPending(appCtx: Context, target: VerifiedSyncDestination) = requestRetry(appCtx, target)
 
     private fun requestRetry(
         appCtx: Context,
         target: VerifiedSyncDestination,
-        fromReconnect: Boolean = false,
+        trigger: Trigger = Trigger.Pending,
         observedOnline: Boolean = false,
         expected: RetrySession? = null,
+        listener: ForegroundListener? = null,
     ) {
         if (!target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) return
         if (!observedOnline && !isOnline(appCtx)) return
-        val session = synchronized(foregroundLock) {
-            if (foreground.isEmpty() || (expected != null && retrySession !== expected)) return
+        val (session, pullIfIdle) = synchronized(foregroundLock) {
+            if (foreground.isEmpty() || (listener != null && listener !in foreground) ||
+                (expected != null && retrySession !== expected)
+            ) return
             val current = retrySession
-            if (current != null && target.matches(current.target)) current else {
+            val session = if (current != null && target.matches(current.target)) current else {
                 current?.timer?.cancel(false)
-                RetrySession(target).also { retrySession = it }
+                RetrySession(target, nowMs).also { retrySession = it }
             }
-        }
-        if (!session.scheduler.tryAcquire(fromReconnect)) {
-            session.scheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, session, it, fromReconnect) }
-            return
+            if (trigger == Trigger.Foreground && session.refreshing) return
+            // An outbox retry must not replace a queued foreground refresh (or vice versa).
+            session.requested = maxOf(session.requested, trigger)
+            val fromReconnect = session.requested == Trigger.Reconnect
+            if (!session.scheduler.tryAcquire(fromReconnect)) {
+                session.scheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, session, it) }
+                return
+            }
+            session.timer?.cancel(false)
+            session.timer = null
+            session.timerTicket = null
+            session.refreshing = session.requested != Trigger.Pending
+            session.requested = Trigger.Pending
+            session to session.refreshing
         }
         executor.execute {
             val mayRun = { synchronized(foregroundLock) { retrySession === session && foreground.isNotEmpty() } }
             val result = runSyncTask(appCtx) { db ->
                 if (!mayRun() || !target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx)) ||
-                    !SyncLocalStore.requiresReadingSync(db.readableDatabase, target.scope)
-                ) SyncRunResult.Disabled else ReaderSyncCoordinator.forContext(appCtx, db, target, mayRun).syncNow()
+                    (!pullIfIdle && !SyncLocalStore.requiresReadingSync(db.readableDatabase, target.scope))
+                ) SyncRunResult.Disabled else createCoordinator(appCtx, db, target, mayRun).syncNow()
             }
-            val again = session.scheduler.complete(result)
+            val again = synchronized(foregroundLock) {
+                session.refreshing = false
+                session.scheduler.complete(result)
+            }
             if (result is SyncRunResult.RecoveryRequired && session.reportedRecovery != result.reason && mayRun()) {
                 session.reportedRecovery = result.reason
                 showRecovery(appCtx, target, result.reason, mayRun)
@@ -279,12 +309,14 @@ object ReaderSyncController {
             if (again) {
                 requestRetry(appCtx, target, expected = session)
             } else if (result is SyncRunResult.Offline) {
-                session.scheduler.retryDelayMs()?.let { scheduleDelayedRetry(appCtx, session, it, fromReconnect = false) }
+                // An idle refresh is a one-shot. A normal retry can still flush writes or
+                // resume a rebuild after backoff without turning idle sync into polling.
+                session.scheduler.retryDelayMs()?.let { scheduleDelayedRetry(appCtx, session, it) }
             }
         }
     }
 
-    fun registerNetworkRetryCallback(context: Context): Any {
+    fun registerNetworkRetryCallback(context: Context): ForegroundListener {
         val appCtx = context.applicationContext
         val manager = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val listener = ForegroundListener(manager, appCtx)
@@ -304,20 +336,50 @@ object ReaderSyncController {
         }
         runCatching { listener.manager?.unregisterNetworkCallback(listener) }
     }
+}
 
-    private fun showRecovery(appCtx: Context, target: VerifiedSyncDestination, reason: String, mayShow: () -> Boolean) {
-        Handler(Looper.getMainLooper()).post {
-            if (mayShow() && target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
-                Toast.makeText(appCtx, reason, Toast.LENGTH_LONG).show()
-            }
+private fun showRecovery(appCtx: Context, target: VerifiedSyncDestination, reason: String, mayShow: () -> Boolean) {
+    Handler(Looper.getMainLooper()).post {
+        if (mayShow() && target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
+            Toast.makeText(appCtx, reason, Toast.LENGTH_LONG).show()
         }
     }
+}
 
-    private fun runSyncTask(appCtx: Context, block: (BookDatabase) -> SyncRunResult): SyncRunResult = try {
-        BookDatabase(appCtx).use(block)
-    } catch (e: Exception) {
-        SyncRunResult.Offline(e.message ?: "Reading sync could not finish")
+private fun runSyncTask(appCtx: Context, block: (BookDatabase) -> SyncRunResult): SyncRunResult = try {
+    BookDatabase(appCtx).use(block)
+} catch (e: Exception) {
+    SyncRunResult.Offline(e.message ?: "Reading sync could not finish")
+}
+
+/**
+ * Production off-main-thread reading-sync trigger & mutation bridge (#332).
+ *
+ * Guarantees:
+ * - Zero outgoing requests when reading sync opt-in is disabled.
+ * - All local mutation queueing and network exchange runs off the main thread.
+ * - Captures the approved destination scope synchronously before handing work to the executor (#441).
+ * - Enqueues destination-scoped outbox events (#357) and reconciles deferred events on import (#337).
+ */
+object ReaderSyncController {
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "holos-reading-sync").apply { isDaemon = true }
     }
+    private val foregroundSync = ForegroundReadingSync(
+        executor,
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "holos-sync-retry-timer").apply { isDaemon = true }
+        },
+    )
+
+    fun retryPendingIfOnline(context: Context, fromReconnect: Boolean = false) =
+        foregroundSync.retryPendingIfOnline(context, fromReconnect)
+
+    fun registerNetworkRetryCallback(context: Context): Any =
+        foregroundSync.registerNetworkRetryCallback(context)
+
+    fun unregisterNetworkRetryCallback(handle: Any?) =
+        foregroundSync.unregisterNetworkRetryCallback(handle)
 
     private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(
         bookId = book.id,
@@ -334,7 +396,7 @@ object ReaderSyncController {
         withCoordinator = { target, action ->
             BookDatabase(appCtx).use { db -> action(ReaderSyncCoordinator.forContext(appCtx, db, target)) }
         },
-        requestSync = { target -> requestRetry(appCtx, target) },
+        requestSync = { target -> foregroundSync.requestPending(appCtx, target) },
     )
 
     fun syncAsync(context: Context, onDone: ((SyncRunResult) -> Unit)? = null) {
