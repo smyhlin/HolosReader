@@ -13,6 +13,7 @@ import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.URI
 import java.nio.ByteBuffer
@@ -466,6 +467,252 @@ class LiveNarrationTimingTest {
         assertEquals(6000L, tr.spans[0].endFrame)
         assertEquals(8400L, tr.spans[1].startFrame)
         assertEquals(14400L, tr.spans[1].endFrame)
+    }
+
+    @Test
+    fun r491_rawPcmPostStartDropRecoversWithoutDuplicatingOrAdvancingEarly() {
+        val voice = ReaderVoice("holos-uk", "speaker84-fp32", "ort-cpu", 24_000, true)
+        val caps = ReaderCapabilities(2000, voice, null)
+        val fullSamples = ShortArray(1200) { idx -> (idx + 1).toShort() }
+        val fullPcm = ByteBuffer.allocate(fullSamples.size * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+            for (s in fullSamples) putShort(s)
+        }.array()
+
+        // 1. Broken mid-stream (EOF before Content-Length after 400 frames) -> healthy full response on retry.
+        var attempts = 0
+        var seenBodies = mutableListOf<String>()
+        val brokenThenHealthyApi = ReaderApiV1(origin, "tok") {
+            attempts++
+            val truncated = fullPcm.copyOfRange(0, 800)
+            object : HttpsURLConnection(java.net.URL("https://timing.example.test/v1/synthesize")) {
+                private val sent = ByteArrayOutputStream()
+                override fun connect() {}
+                override fun disconnect() {}
+                override fun usingProxy(): Boolean = false
+                override fun getOutputStream() = sent
+                override fun getResponseCode(): Int {
+                    seenBodies += sent.toString("UTF-8")
+                    return 200
+                }
+                override fun getHeaderField(name: String?): String? = when {
+                    "Content-Type".equals(name, true) -> "audio/pcm"
+                    "Content-Length".equals(name, true) -> fullPcm.size.toString()
+                    "X-Holos-Text-Mode".equals(name, true) -> READER_PREPARED_TEXT_MODE
+                    "X-Holos-Audio-Format".equals(name, true) -> "pcm_s16le"
+                    "X-Holos-Sample-Rate".equals(name, true) -> "24000"
+                    "X-Holos-Channels".equals(name, true) -> "1"
+                    "X-Holos-Recipe".equals(name, true) -> voice.recipe
+                    else -> null
+                }
+                override fun getInputStream(): InputStream =
+                    ByteArrayInputStream(if (attempts == 1) truncated else fullPcm)
+                override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                override fun getContentLengthLong(): Long = fullPcm.size.toLong()
+                override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
+                override fun getLocalCertificates(): Array<Certificate>? = null
+                override fun getServerCertificates(): Array<Certificate> = emptyArray()
+            }
+        }
+        val received = ArrayList<Float>()
+        assertTrue(
+            brokenThenHealthyApi.streamBlock(
+                capabilities = caps,
+                text = "Довгий тестовий абзац.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+                onPcm = { chunk -> for (s in chunk) received.add(s) },
+            )
+        )
+        assertEquals(2, attempts)
+        assertEquals(seenBodies[0], seenBodies[1])
+        assertEquals(fullSamples.size, received.size)
+        for (i in fullSamples.indices) {
+            assertEquals(fullSamples[i] / 32768f, received[i], 1e-6f)
+        }
+
+        fun rawPcmConn(bodyBytes: ByteArray, contentLength: Long) =
+            object : HttpsURLConnection(java.net.URL("https://timing.example.test/v1/synthesize")) {
+                private val sent = ByteArrayOutputStream()
+                override fun connect() {}
+                override fun disconnect() {}
+                override fun usingProxy(): Boolean = false
+                override fun getOutputStream() = sent
+                override fun getResponseCode(): Int = 200
+                override fun getHeaderField(name: String?): String? = when {
+                    "Content-Type".equals(name, true) -> "audio/pcm"
+                    "Content-Length".equals(name, true) -> contentLength.toString()
+                    "X-Holos-Text-Mode".equals(name, true) -> READER_PREPARED_TEXT_MODE
+                    "X-Holos-Audio-Format".equals(name, true) -> "pcm_s16le"
+                    "X-Holos-Sample-Rate".equals(name, true) -> "24000"
+                    "X-Holos-Channels".equals(name, true) -> "1"
+                    "X-Holos-Recipe".equals(name, true) -> voice.recipe
+                    else -> null
+                }
+                override fun getInputStream(): InputStream = ByteArrayInputStream(bodyBytes)
+                override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                override fun getContentLengthLong(): Long = contentLength
+                override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
+                override fun getLocalCertificates(): Array<Certificate>? = null
+                override fun getServerCertificates(): Array<Certificate> = emptyArray()
+            }
+
+        // 2. Healthy first response sends only 1 request.
+        var healthyAttempts = 0
+        val healthyApi = ReaderApiV1(origin, "tok") {
+            healthyAttempts++
+            rawPcmConn(fullPcm, fullPcm.size.toLong())
+        }
+        val healthySamples = ArrayList<Float>()
+        healthyApi.streamBlock(
+            capabilities = caps,
+            text = "Довгий тестовий абзац.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+            onPcm = { chunk -> for (s in chunk) healthySamples.add(s) },
+        )
+        assertEquals(1, healthyAttempts)
+        assertEquals(fullSamples.size, healthySamples.size)
+
+        // 3. Persistent interruption exhausts bounded retries and throws NETWORK (never advances silently).
+        var persistentAttempts = 0
+        val persistentApi = ReaderApiV1(origin, "tok") {
+            persistentAttempts++
+            rawPcmConn(fullPcm.copyOfRange(0, 600), fullPcm.size.toLong())
+        }
+        val persistentErr = assertThrows(ReaderApiException::class.java) {
+            persistentApi.streamBlock(
+                capabilities = caps,
+                text = "Довгий тестовий абзац.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.NETWORK, persistentErr.problem)
+        assertEquals(1 + ReaderApiV1.MAX_PCM_POST_START_RETRIES, persistentAttempts)
+    }
+
+    @Test
+    fun r491_framedPcmPostStartDropRecoversTimelineAndRespectsCancelConsentAndDataSaver() {
+        val original = "Перше речення. Друге речення."
+        val prepared = readerNarrationSegments(original, 2000) { it }.single()
+        val s1EndU16 = prepared.indexOf('.') + 1
+        val s2StartU16 = prepared.indexOf("Друге")
+        val speechFrames = 1440
+        val fullPcm = pcmBytes(speechFrames, 1200)
+
+        // Attempt 1 emits span 1 + 600 PCM frames and drops before TIMING_END.
+        val truncatedFramed = ByteArrayOutputStream().apply {
+            write(
+                frameBytes(
+                    TimingCapability.LIVE_FRAME_TIMING_SPAN,
+                    """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"utf16Start":0,"utf16End":$s1EndU16,"startFrame":0,"endFrame":600}""".toByteArray(),
+                )
+            )
+            write(frameBytes(TimingCapability.LIVE_FRAME_AUDIO, pcmBytes(600, 1200)))
+        }.toByteArray()
+
+        // Attempt 2 emits span 1 + full PCM + span 2 + TIMING_END.
+        val fullFramed = ByteArrayOutputStream().apply {
+            write(
+                frameBytes(
+                    TimingCapability.LIVE_FRAME_TIMING_SPAN,
+                    """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"utf16Start":0,"utf16End":$s1EndU16,"startFrame":0,"endFrame":600}""".toByteArray(),
+                )
+            )
+            write(frameBytes(TimingCapability.LIVE_FRAME_AUDIO, fullPcm))
+            write(
+                frameBytes(
+                    TimingCapability.LIVE_FRAME_TIMING_SPAN,
+                    """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"utf16Start":$s2StartU16,"utf16End":${prepared.length},"startFrame":840,"endFrame":1440}""".toByteArray(),
+                )
+            )
+            write(
+                frameBytes(
+                    TimingCapability.LIVE_FRAME_TIMING_END,
+                    """{"version":1,"granularity":"sentence","textUnits":"utf16_prepared","sampleRate":24000,"speechFrames":1440,"breakFrames":0,"totalFrames":1440,"spanCount":2}""".toByteArray(),
+                )
+            )
+        }.toByteArray()
+
+        val voice = timedVoice(rate = 24000, supportsOpus = false)
+        var attempts = 0
+        val api = ReaderApiV1(origin, "tok") {
+            attempts++
+            if (attempts == 1) mockTimedReply(truncatedFramed, voice, isOpus = false)
+            else mockTimedReply(fullFramed, voice, isOpus = false)
+        }
+        var lastTrack: BlockTimingTrack? = null
+        var decodedFrames = 0L
+        api.streamBlock(
+            capabilities = capsFor(voice),
+            text = original,
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation { false },
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+            onLiveBlockTiming = { lastTrack = it },
+            onPcm = { decodedFrames += it.size },
+        )
+        assertEquals(2, attempts)
+        assertEquals(speechFrames.toLong(), decodedFrames)
+        val track = requireNotNull(lastTrack)
+        assertEquals(TimingGranularity.SENTENCE, track.granularity)
+        assertEquals(2, track.spans.size)
+        assertEquals(listOf(0L to 600L, 840L to 1440L), track.spans.map { it.startFrame to it.endFrame })
+
+        // Cancellation, revoked consent, and Data Saver metered switch each prevent post-start retry POSTs.
+        for (guard in listOf("cancel", "consent", "datasaver")) {
+            var guardAttempts = 0
+            var cancelled = false
+            var consent = true
+            var cost = NetworkCost.UNMETERED_WIFI
+            val guardedApi = ReaderApiV1(origin, "tok") {
+                guardAttempts++
+                mockTimedReply(truncatedFramed, voice, isOpus = false)
+            }
+            val ex = assertThrows(Exception::class.java) {
+                guardedApi.streamBlock(
+                    capabilities = capsFor(voice),
+                    text = original,
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation { cancelled },
+                    stressify = { it },
+                    awaitPlayback = { true },
+                    maySendText = { consent },
+                    liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                    networkCost = { cost },
+                    onLiveBlockTiming = {},
+                    onPcm = {
+                        when (guard) {
+                            "cancel" -> cancelled = true
+                            "consent" -> consent = false
+                            "datasaver" -> cost = NetworkCost.METERED
+                        }
+                    },
+                )
+            }
+            assertEquals("Guard '$guard' must send only 1 POST", 1, guardAttempts)
+            when (guard) {
+                "cancel" -> assertTrue(ex is InterruptedIOException)
+                "consent" -> assertEquals(ReaderApiProblem.NETWORK, (ex as ReaderApiException).problem)
+                "datasaver" -> assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, (ex as ReaderApiException).problem)
+            }
+        }
     }
 
     @Test

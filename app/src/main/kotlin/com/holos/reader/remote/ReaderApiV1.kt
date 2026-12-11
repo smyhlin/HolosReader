@@ -168,6 +168,8 @@ internal class ReaderApiV1(
         internal const val MAX_OPUS_POST_START_RETRIES = 1
         internal const val MAX_OPUS_POST_START_BUSY_RETRIES = 2
         internal const val MAX_OPUS_POST_START_RETRY_AFTER_S = 10
+        internal const val MAX_PCM_POST_START_RETRIES = 1
+        internal const val MAX_PCM_POST_START_BUSY_RETRIES = 2
         internal const val MAX_PRE_START_BUSY_RETRIES = 3
         internal const val MAX_PRE_START_RETRY_AFTER_S = 5
         internal const val MAX_PREFLIGHT_BUSY_RETRIES = 2
@@ -708,6 +710,26 @@ internal class ReaderApiV1(
             return maySendText()
         }
 
+        fun filteringPcmEmitter(
+            skipFrames: Long,
+            onSkipped: (Int) -> Unit,
+            onEmitted: (FloatArray) -> Unit,
+        ): (FloatArray) -> Unit {
+            var skippedInAttempt = 0L
+            return { chunk ->
+                if (skippedInAttempt >= skipFrames) {
+                    onEmitted(chunk)
+                } else {
+                    val toDrop = minOf(skipFrames - skippedInAttempt, chunk.size.toLong()).toInt()
+                    skippedInAttempt += toDrop
+                    onSkipped(toDrop)
+                    if (toDrop < chunk.size) {
+                        onEmitted(chunk.copyOfRange(toDrop, chunk.size))
+                    }
+                }
+            }
+        }
+
         var pcmFellBack = selected.fellBackToPcm
         if (selected.format == LiveAudioFormat.OGG_OPUS) {
             var emittedFrames = 0L
@@ -727,24 +749,18 @@ internal class ReaderApiV1(
                 cancel.check()
                 val skipFrames = emittedFrames
                 var skippedInAttempt = 0L
-                val filteringOnPcm: (FloatArray) -> Unit = { chunk ->
-                    if (!reportedOpusTransport) {
-                        reportedOpusTransport = true
-                        onEffectiveTransport?.invoke(opusTransport)
-                    }
-                    if (skippedInAttempt >= skipFrames) {
+                val filteringOnPcm = filteringPcmEmitter(
+                    skipFrames = skipFrames,
+                    onSkipped = { skippedInAttempt += it },
+                    onEmitted = { chunk ->
+                        if (!reportedOpusTransport) {
+                            reportedOpusTransport = true
+                            onEffectiveTransport?.invoke(opusTransport)
+                        }
                         emittedFrames += chunk.size
                         onPcm(chunk)
-                    } else {
-                        val toDrop = minOf(skipFrames - skippedInAttempt, chunk.size.toLong()).toInt()
-                        skippedInAttempt += toDrop
-                        if (toDrop < chunk.size) {
-                            val tail = chunk.copyOfRange(toDrop, chunk.size)
-                            emittedFrames += tail.size
-                            onPcm(tail)
-                        }
-                    }
-                }
+                    },
+                )
                 try {
                     if (requestLiveTiming) onLiveAttemptStart?.invoke()
                     streamWithFormat(
@@ -808,15 +824,44 @@ internal class ReaderApiV1(
                 }
             }
         }
-        // R393 / R460: Recheck fresh network cost before every PCM POST and honor Retry-After
-        // on pre-audio 503 synthesis_busy before any PCM frames are emitted.
+        // R393 / R460 / R491: Recheck fresh network cost before every PCM POST, honor Retry-After
+        // on pre-audio 503 synthesis_busy, and recover cleanly from post-start PCM interruptions.
+        var emittedFrames = 0L
         var pcmPreStartBusyRetries = 0
+        var pcmPostStartRetries = 0
+        var pcmPostStartBusyRetries = 0
+        var reportedPcmTransport = false
         while (true) {
             cancel.check()
             var pcmNetworkCost = blockNetworkCost
             var activePolicy = liveTransportPolicy
             var meteredDataSaver = false
-            var pcmStarted = false
+            val skipFrames = emittedFrames
+            var skippedInAttempt = 0L
+            val filteringOnPcm = filteringPcmEmitter(
+                skipFrames = skipFrames,
+                onSkipped = { skippedInAttempt += it },
+                onEmitted = { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        if (!reportedPcmTransport) {
+                            reportedPcmTransport = true
+                            onEffectiveTransport?.invoke(
+                                EffectiveLiveTransport(
+                                    format = LiveAudioFormat.PCM_S16LE,
+                                    sampleRate = voice.sampleRate,
+                                    bitrateBps = null,
+                                    policy = activePolicy,
+                                    networkCost = pcmNetworkCost,
+                                    fellBackToPcm = pcmFellBack,
+                                    userApprovedMeteredFallback = meteredDataSaver,
+                                )
+                            )
+                        }
+                        emittedFrames += chunk.size
+                        onPcm(chunk)
+                    }
+                },
+            )
             if (requestLiveTiming) onLiveAttemptStart?.invoke()
             try {
                 streamWithFormat(
@@ -835,23 +880,7 @@ internal class ReaderApiV1(
                             true
                         }
                     },
-                    onPcm = { chunk ->
-                        if (!pcmStarted && chunk.isNotEmpty()) {
-                            pcmStarted = true
-                            onEffectiveTransport?.invoke(
-                                EffectiveLiveTransport(
-                                    format = LiveAudioFormat.PCM_S16LE,
-                                    sampleRate = voice.sampleRate,
-                                    bitrateBps = null,
-                                    policy = activePolicy,
-                                    networkCost = pcmNetworkCost,
-                                    fellBackToPcm = pcmFellBack,
-                                    userApprovedMeteredFallback = meteredDataSaver,
-                                )
-                            )
-                        }
-                        onPcm(chunk)
-                    },
+                    onPcm = filteringOnPcm,
                     voice = voice, adaptive = adaptive, flash = flash, useOpus = false,
                     onTransportStats = onTransportStats,
                     narrationControl = narrationControl,
@@ -862,10 +891,31 @@ internal class ReaderApiV1(
                     onLiveTimingEnd = onLiveTimingEnd,
                     onLiveTimingInvalid = onLiveTimingInvalid,
                 )
+                if (skipFrames > 0L && skippedInAttempt < skipFrames) {
+                    throw ReaderApiException(ReaderApiProblem.NETWORK)
+                }
                 return false
             } catch (e: ReaderApiException) {
                 cancel.check()
-                if (!pcmStarted && retrySynthesisBusy(e, pcmPreStartBusyRetries)) {
+                if (emittedFrames > 0L) {
+                    if (e.problem == ReaderApiProblem.BUSY) {
+                        if (pcmPostStartBusyRetries < MAX_PCM_POST_START_BUSY_RETRIES && maySendText()) {
+                            pcmPostStartBusyRetries++
+                            val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
+                            sleepCancellable(waitSeconds * 1000L, cancel)
+                            continue
+                        }
+                        throw e
+                    }
+                    if (e.problem == ReaderApiProblem.NETWORK &&
+                        pcmPostStartRetries < MAX_PCM_POST_START_RETRIES && maySendText()
+                    ) {
+                        pcmPostStartRetries++
+                        continue
+                    }
+                    throw e
+                }
+                if (retrySynthesisBusy(e, pcmPreStartBusyRetries)) {
                     pcmPreStartBusyRetries++
                     continue
                 }
@@ -1103,13 +1153,13 @@ internal class ReaderApiV1(
                 if (trailing != 0) buffer[0] = buffer[end - 1]
             }
             val bytes = if (demuxStream == null) connection.contentLengthLong else -1L
-            if (trailing != 0 || frames == 0L || bytes >= 0 && frames * 2 != bytes) {
+            if (frames == 0L) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
-            // R383: A framed-v1 PCM stream MUST emit a TIMING_END (0x03) terminal frame before EOF.
-            // Clean EOF without TIMING_END is an abnormal stream ending, not normal block completion.
-            if (demuxStream != null && !demuxStream.sawTimingEndFrame) {
-                throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
+            if (trailing != 0 || (bytes >= 0 && frames * 2 != bytes) ||
+                (demuxStream != null && !demuxStream.sawTimingEndFrame)
+            ) {
+                throw ReaderApiException(ReaderApiProblem.NETWORK)
             }
             if (demuxStream != null && !segTimingInvalid) {
                 val endEv = segEndEvent

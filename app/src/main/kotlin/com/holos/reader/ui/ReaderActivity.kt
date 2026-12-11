@@ -4823,6 +4823,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
         if (!settings.needsNarrationControlsChoice(endpoint)) return false
+        if (!settings.hasPreparedBlockNarrationConflict(endpoint) &&
+            settings.needsExplicitSingleVoice(endpoint) &&
+            settings.privateCacheSelection(endpoint) != null
+        ) {
+            return false
+        }
         val message = if (settings.hasPreparedBlockNarrationConflict(endpoint)) tr(
             "Параметри дикції несумісні з поблочними «Динамічними емоціями». Вимкніть один із цих режимів перед експортом.",
             "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option before exporting.",
@@ -4868,12 +4874,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
             val requestedControl = remoteEndpoint?.let(remoteSettings::requestedNarrationControl)
-            val remotePrivateCache = if (requestedControl == null) remoteSettings.privateCacheSelection(remoteEndpoint) else null
+            val remotePrivateCache = if (remoteEndpoint != null && !remoteSettings.hasPreparedBlockNarrationConflict(remoteEndpoint)) {
+                remoteSettings.privateCacheSelection(remoteEndpoint)
+            } else null
             val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
             val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
             val remoteStress = remotePrivateCache?.stress ?: remoteEndpoint?.let(remoteSettings::contextualStressFor)
             val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteSingleVoice = if (remoteEndpoint != null && remotePrivateCache == null &&
+                remoteAdaptivePlan == null && remoteFlashSr == null
+            ) {
+                remoteSettings.verifiedSingleVoiceProfile(remoteEndpoint)
+            } else null
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
             } else null
@@ -4909,7 +4922,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         primaryVoice = remotePrimaryVoice,
                         pronunciationRevision = remotePronRev,
                         legacyAdaptiveFingerprint = remoteLegacyFp,
-                        narrationControl = requestedControl,
+                        narrationControl = if (remotePrivateCache != null) remotePrivateCache.narrationControl else requestedControl,
+                        singleVoiceProfile = remoteSingleVoice,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)

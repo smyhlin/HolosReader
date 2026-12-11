@@ -26,6 +26,7 @@ import com.holos.reader.remote.ReaderFlashSrProfile
 import com.holos.reader.remote.READER_FLASH_SR_RATE
 import com.holos.reader.remote.needsFlashSrChoice
 import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderSingleVoiceProfile
 import com.holos.reader.remote.ReaderContextualStressProfile
 import com.holos.reader.remote.ReaderContextualStressSession
 import com.holos.reader.remote.contextualPronunciationRevision
@@ -374,7 +375,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val narrationControlsBlocked = requestedControl != null && remoteNarrationControl != requestedControl
             val blocked = contextualStressBlocked || emotionBlocked || flashBlocked ||
                 narrationControlsBlocked || remoteSettings.needsExplicitSingleVoice(remote)
-            val privateCache = if (blocked && requestedControl == null && remoteCacheBook != null) {
+            val privateCache = if (blocked && !preparedConflict && remoteCacheBook != null) {
                 remoteSettings.privateCacheSelection(remote)
             } else null
             val blockedMessage = {
@@ -410,7 +411,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 return@Thread
             }
             val primary = if (emotion != null) remoteSettings.overview()?.voice?.name else null
-            val remoteFile = if (remote != null && remoteCacheBook != null && !narrationControlsBlocked) {
+            val singleVoiceProfile = if (remote != null && privateCache == null && adaptivePlan == null && remoteFlashSr == null) {
+                remoteSettings.verifiedSingleVoiceProfile(remote)
+            } else null
+            val remoteFile = if (remote != null && remoteCacheBook != null && (!narrationControlsBlocked || privateCache != null)) {
                 resolveRemoteOfflineChapterFile(
                     offlineDir = offlineDir(appContext),
                     bookId = remoteCacheBook.first,
@@ -425,7 +429,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     primaryVoice = primary,
                     pronunciationRevision = pronunciations?.revision,
                     legacyAdaptiveFingerprint = if (privateCache == null) remoteSettings.legacyAdaptiveFingerprint(remote) else null,
-                    narrationControl = if (privateCache == null) remoteNarrationControl else null,
+                    narrationControl = if (privateCache != null) privateCache.narrationControl else remoteNarrationControl,
+                    singleVoiceProfile = singleVoiceProfile,
                 )
             } else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -2211,6 +2216,7 @@ internal fun resolveRemoteOfflineChapterFile(
     pronunciationRevision: String?,
     legacyAdaptiveFingerprint: String? = null,
     narrationControl: ReaderNarrationControl? = null,
+    singleVoiceProfile: ReaderSingleVoiceProfile? = null,
 ): File? = runCatching {
     val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
     if (emotion != null && !emotion.paragraphPacing) {
@@ -2241,6 +2247,7 @@ internal fun resolveRemoteOfflineChapterFile(
             emotionPacing = emotion?.takeIf { it.paragraphPacing },
             legacyAdaptiveFingerprint = legacyAdaptiveFingerprint.takeIf { flashSr == null },
             narrationControl = narrationControl,
+            singleVoiceProfile = singleVoiceProfile.takeIf { adaptivePlan == null && flashSr == null },
         ).find()
     }
 }.getOrNull()

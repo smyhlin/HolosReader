@@ -471,126 +471,143 @@ class RemoteSaveService : Service() {
             return true
         }
 
-        internal fun errorMessage(context: Context, failure: ReaderSaveException?, emotion: Boolean = false): String {
-            fun tr(uk: String, en: String) = AppStrings.t(context, uk, en)
-            if (emotion && (failure?.api?.httpStatus in setOf(413, 422) ||
-                    failure?.api?.problem == ReaderApiProblem.PREPARATION_FAILED ||
-                    failure?.problem == ReaderSaveProblem.INVALID_CHAPTER)
-            ) {
-                return tr(
-                    "Розділ не відповідає лімітам модуляції темпу. Змініть режим у налаштуваннях і спробуйте ще раз.",
-                    "This chapter does not fit Emotion Pacing’s limits. Change the mode in settings and try again.",
+        internal fun errorMessage(context: Context, failure: ReaderSaveException?, emotion: Boolean = false): String =
+            formatRemoteSaveErrorMessage(AppStrings.isEnglish(context), failure, emotion)
+
+        internal fun errorMessage(english: Boolean, failure: ReaderSaveException?, emotion: Boolean = false): String =
+            formatRemoteSaveErrorMessage(english, failure, emotion)
+    }
+}
+
+internal fun formatRemoteSaveErrorMessage(
+    english: Boolean,
+    failure: ReaderSaveException?,
+    emotion: Boolean = false,
+): String {
+    fun tr(uk: String, en: String) = if (english) en else uk
+    val apiProblem = failure?.api?.problem
+    val typedAvailability = apiProblem in setOf(
+        ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE,
+        ReaderApiProblem.EMOTION_UNAVAILABLE,
+        ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE,
+        ReaderApiProblem.INCOMPATIBLE,
+    )
+    if (emotion && !typedAvailability && (failure?.api?.httpStatus in setOf(413, 422) ||
+            apiProblem == ReaderApiProblem.PREPARATION_FAILED ||
+            failure?.problem == ReaderSaveProblem.INVALID_CHAPTER)
+    ) {
+        return tr(
+            "Розділ не відповідає лімітам модуляції темпу. Змініть режим у налаштуваннях і спробуйте ще раз.",
+            "This chapter does not fit Emotion Pacing’s limits. Change the mode in settings and try again.",
+        )
+    }
+    if (emotion && failure?.stage == ReaderSaveStage.DISCOVER &&
+        failure.api?.problem in setOf(ReaderApiProblem.INCOMPATIBLE, ReaderApiProblem.RECIPE_CHANGED)
+    ) {
+        return tr(
+            "Сервер не підтвердив модуляцію темпу. Перевірте підключення або вимкніть цей режим у налаштуваннях.",
+            "The server did not confirm Emotion Pacing. Retest the connection or turn it off in settings.",
+        )
+    }
+    return when (failure?.problem) {
+        ReaderSaveProblem.NOT_ADVERTISED ->
+            tr("Сервер не пропонує збереження аудіо. Перевірте токен і налаштування сервера.", "The server does not offer Save Audio. Check its access token and settings.")
+        ReaderSaveProblem.EMPTY ->
+            tr("У розділі немає тексту для озвучення.", "This chapter has no text to narrate.")
+        ReaderSaveProblem.BLOCK_LIMIT ->
+            tr("Забагато абзаців для сервера. Ліміт: ${failure.limit}.", "Too many paragraphs for the server. Limit: ${failure.limit}.")
+        ReaderSaveProblem.SEGMENT_LIMIT ->
+            tr("Абзац перевищує ліміт сервера: ${failure.limit} фрагментів.", "A paragraph exceeds the server limit of ${failure.limit} segments.")
+        ReaderSaveProblem.BYTE_LIMIT ->
+            tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
+        ReaderSaveProblem.CONSENT ->
+            tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
+        ReaderSaveProblem.TIMED_OUT ->
+            tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.EMOTION_PACING_FAILED ->
+                tr(
+                    "Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
+                    "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.",
                 )
-            }
-            if (emotion && failure?.stage == ReaderSaveStage.DISCOVER &&
-                failure.api?.problem in setOf(ReaderApiProblem.INCOMPATIBLE, ReaderApiProblem.RECIPE_CHANGED)
-            ) {
-                return tr(
-                    "Сервер не підтвердив модуляцію темпу. Перевірте підключення або вимкніть цей режим у налаштуваннях.",
-                    "The server did not confirm Emotion Pacing. Retest the connection or turn it off in settings.",
+            ReaderJobFailure.NO_SPEECH ->
+                tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
+            ReaderJobFailure.OUTPUT_LIMIT ->
+                tr("Аудіо перевищило ліміт сервера.", "The audio exceeded the server’s output limit.")
+            ReaderJobFailure.ARTIFACT_WRITE_FAILED, ReaderJobFailure.ARTIFACT_PUBLISH_FAILED ->
+                tr("Сервер не записав аудіо. Перевірте вільне місце на сервері.", "The server could not write the audio. Check its free storage.")
+            else ->
+                tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
+        }
+        ReaderSaveProblem.JOB_LOST ->
+            tr("Завдання озвучення на сервері втрачено або воно застаріло. Повторіть збереження.", "The server Save Audio job expired or was lost after a restart. Save the chapter again.")
+        ReaderSaveProblem.INVALID_ARTIFACT ->
+            tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
+        ReaderSaveProblem.STORAGE ->
+            tr("Не вдалося записати аудіо. Перевірте вільне місце.", "Could not write the audio. Check free storage.")
+        ReaderSaveProblem.API -> when (failure.api?.problem) {
+            ReaderApiProblem.AUTHENTICATION ->
+                tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
+            ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
+                tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
+            ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
+                tr(
+                    "Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
+                    "Could not verify Contextual Stress. Test the connection or turn it off in settings.",
                 )
-            }
-            return when (failure?.problem) {
-                ReaderSaveProblem.NOT_ADVERTISED ->
-                    tr("Сервер не пропонує збереження аудіо. Перевірте токен і налаштування сервера.", "The server does not offer Save Audio. Check its access token and settings.")
-                ReaderSaveProblem.EMPTY ->
-                    tr("У розділі немає тексту для озвучення.", "This chapter has no text to narrate.")
-                ReaderSaveProblem.BLOCK_LIMIT ->
-                    tr("Забагато абзаців для сервера. Ліміт: ${failure.limit}.", "Too many paragraphs for the server. Limit: ${failure.limit}.")
-                ReaderSaveProblem.SEGMENT_LIMIT ->
-                    tr("Абзац перевищує ліміт сервера: ${failure.limit} фрагментів.", "A paragraph exceeds the server limit of ${failure.limit} segments.")
-                ReaderSaveProblem.BYTE_LIMIT ->
-                    tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
-                ReaderSaveProblem.CONSENT ->
-                    tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
-                ReaderSaveProblem.TIMED_OUT ->
-                    tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
-                ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
-                    ReaderJobFailure.EMOTION_PACING_FAILED ->
-                        tr(
-                            "Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
-                            "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.",
-                        )
-                    ReaderJobFailure.NO_SPEECH ->
-                        tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
-                    ReaderJobFailure.OUTPUT_LIMIT ->
-                        tr("Аудіо перевищило ліміт сервера.", "The audio exceeded the server’s output limit.")
-                    ReaderJobFailure.ARTIFACT_WRITE_FAILED, ReaderJobFailure.ARTIFACT_PUBLISH_FAILED ->
-                        tr("Сервер не записав аудіо. Перевірте вільне місце на сервері.", "The server could not write the audio. Check its free storage.")
-                    else ->
-                        tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
-                }
-                ReaderSaveProblem.JOB_LOST ->
-                    tr("Завдання озвучення на сервері втрачено або воно застаріло. Повторіть збереження.", "The server Save Audio job expired or was lost after a restart. Save the chapter again.")
-                ReaderSaveProblem.INVALID_ARTIFACT ->
-                    tr("Не вдалося перевірити отримане аудіо. Повторіть збереження.", "The downloaded audio did not pass validation. Try saving again.")
-                ReaderSaveProblem.STORAGE ->
-                    tr("Не вдалося записати аудіо. Перевірте вільне місце.", "Could not write the audio. Check free storage.")
-                ReaderSaveProblem.API -> when (failure.api?.problem) {
-                    ReaderApiProblem.AUTHENTICATION ->
-                        tr("Сервер відмовив у доступі. Перевірте токен і дозволи.", "Server access denied. Check the access token and permissions.")
-                    ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT ->
-                        tr("Не вдалося перевірити адресу HTTPS. Відкрийте налаштування сервера.", "The HTTPS origin could not be verified. Open the server settings.")
-                    ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE, ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED ->
-                        tr(
-                            "Не вдалося перевірити контекстні наголоси. Перевірте сервер або вимкніть режим.",
-                            "Could not verify Contextual Stress. Test the connection or turn it off in settings.",
-                        )
-                    ReaderApiProblem.EMOTION_UNAVAILABLE ->
-                        tr(
-                            "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
-                            "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.",
-                        )
-                    ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ->
-                        tr(
-                            "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
-                            "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
-                        )
-                    ReaderApiProblem.RECIPE_CHANGED ->
-                        tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
-                    ReaderApiProblem.JOB_SPOOL_UNAVAILABLE ->
-                        tr("Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.", "The server’s temporary job storage is unavailable. Check server storage and permissions.")
-                    ReaderApiProblem.BUSY ->
-                        tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
-                    ReaderApiProblem.DIRECT_LAN_REQUIRED ->
-                        tr(
-                            "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
-                            "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
-                        )
-                    ReaderApiProblem.LAN_POLICY_DENIED ->
-                        tr(
-                            "Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
-                            "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.",
-                        )
-                    ReaderApiProblem.NETWORK ->
-                        tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
-                    ReaderApiProblem.PREPARED_UNAVAILABLE ->
-                        tr("Сервер не підтримує збереження підготовленого тексту Reader. Оновіть сервер.", "The server does not support prepared Reader text for Save Audio. Update the server.")
-                    ReaderApiProblem.PREPARATION_FAILED ->
-                        tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
-                    ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
-                        tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
-                    ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE ->
-                        tr("Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.", "The server does not support the selected narration controls. Check the server or reset them in Settings.")
-                    ReaderApiProblem.NARRATION_CONTROLS_INVALID ->
-                        tr("Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.", "Narration controls are outside the server limits. Review narration settings.")
-                    ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ->
-                        tr(
-                            "Завантаження заблоковано режимом економії трафіку в мобільній мережі. Підключіться до Wi-Fi або змініть політику трафіку.",
-                            "Blocked by Data Saver on a metered network. Connect to Wi-Fi or adjust your Data Saver policy.",
-                        )
-                    else -> when {
-                        failure.api?.httpStatus == 413 ->
-                            tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
-                        failure.stage in setOf(ReaderSaveStage.WAV, ReaderSaveStage.INDEX, ReaderSaveStage.READY) ->
-                            tr("Сервер не надав перевірені файли аудіо. Повторіть збереження.", "The server did not return verifiable audio files. Try saving again.")
-                        else ->
-                            tr("Сервер відхилив запит на збереження. Перевірте сумісність Reader API.", "The server rejected Save Audio. Check Reader API compatibility.")
-                    }
-                }
-                ReaderSaveProblem.INVALID_CHAPTER, null ->
-                    tr("Не вдалося підготувати розділ до збереження.", "Could not prepare this chapter for saving.")
+            ReaderApiProblem.EMOTION_UNAVAILABLE ->
+                tr(
+                    "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
+                    "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.",
+                )
+            ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ->
+                tr(
+                    "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
+                    "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+                )
+            ReaderApiProblem.RECIPE_CHANGED ->
+                tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
+            ReaderApiProblem.JOB_SPOOL_UNAVAILABLE ->
+                tr("Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.", "The server’s temporary job storage is unavailable. Check server storage and permissions.")
+            ReaderApiProblem.BUSY ->
+                tr("Сервер зайнятий. Спробуйте пізніше.", "The server is busy. Try again later.")
+            ReaderApiProblem.DIRECT_LAN_REQUIRED ->
+                tr(
+                    "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                    "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
+                )
+            ReaderApiProblem.LAN_POLICY_DENIED ->
+                tr(
+                    "Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
+                    "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.",
+                )
+            ReaderApiProblem.NETWORK ->
+                tr("З’єднання з сервером перервано. Перевірте мережу й повторіть.", "The server connection was interrupted. Check the network and try again.")
+            ReaderApiProblem.PREPARED_UNAVAILABLE ->
+                tr("Сервер не підтримує збереження підготовленого тексту Reader. Оновіть сервер.", "The server does not support prepared Reader text for Save Audio. Update the server.")
+            ReaderApiProblem.PREPARATION_FAILED ->
+                tr("Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
+            ReaderApiProblem.ADAPTIVE_UNAVAILABLE ->
+                tr("Адаптивні голоси недоступні для збереження на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable for server Save Audio. Turn them off or use on-device narration.")
+            ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE ->
+                tr("Сервер не підтримує вибрані параметри дикції. Перевірте сервер або скиньте їх у налаштуваннях.", "The server does not support the selected narration controls. Check the server or reset them in Settings.")
+            ReaderApiProblem.NARRATION_CONTROLS_INVALID ->
+                tr("Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.", "Narration controls are outside the server limits. Review narration settings.")
+            ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ->
+                tr(
+                    "Завантаження заблоковано режимом економії трафіку в мобільній мережі. Підключіться до Wi-Fi або змініть політику трафіку.",
+                    "Blocked by Data Saver on a metered network. Connect to Wi-Fi or adjust your Data Saver policy.",
+                )
+            else -> when {
+                failure.api?.httpStatus == 413 ->
+                    tr("Сервер відхилив завеликий розділ.", "The server rejected a chapter that was too large.")
+                failure.stage in setOf(ReaderSaveStage.WAV, ReaderSaveStage.INDEX, ReaderSaveStage.READY) ->
+                    tr("Сервер не надав перевірені файли аудіо. Повторіть збереження.", "The server did not return verifiable audio files. Try saving again.")
+                else ->
+                    tr("Сервер відхилив запит на збереження. Перевірте сумісність Reader API.", "The server rejected Save Audio. Check Reader API compatibility.")
             }
         }
+        ReaderSaveProblem.INVALID_CHAPTER, null ->
+            tr("Не вдалося підготувати розділ до збереження.", "Could not prepare this chapter for saving.")
     }
 }
