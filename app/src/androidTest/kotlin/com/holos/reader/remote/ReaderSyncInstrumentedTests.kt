@@ -25,7 +25,9 @@ import com.holos.reader.ui.ReaderActivity
 import java.io.File
 import java.nio.file.Files
 import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -266,9 +268,8 @@ object ReaderSyncInstrumentedTests {
         }
     }
 
-    fun scopedEntityDeletionQueuesOnlyCommittedTombstones(instrumentation: Instrumentation) {
-        val base = instrumentation.targetContext
-        val root = Files.createTempDirectory(base.cacheDir.toPath(), "sync-delete-").toFile()
+    private fun withIsolatedSyncContext(base: Context, prefix: String, action: (Context) -> Unit) {
+        val root = Files.createTempDirectory(base.cacheDir.toPath(), prefix).toFile()
         val ctx = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
             override fun getSharedPreferences(name: String, mode: Int) =
@@ -282,8 +283,18 @@ object ReaderSyncInstrumentedTests {
                 SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
         }
         try {
+            action(ctx)
+        } finally {
+            base.deleteSharedPreferences("${root.name}-reader_server")
+            base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
+            check(root.deleteRecursively())
+        }
+    }
+
+    fun scopedEntityDeletionQueuesOnlyCommittedTombstones(instrumentation: Instrumentation) {
+        withIsolatedSyncContext(instrumentation.targetContext, "sync-delete-") { ctx ->
             BookDatabase(ctx).use { db ->
-                val epub = File(root, "deletion.epub")
+                val epub = File(ctx.cacheDir, "deletion.epub")
                 writeRepeatedHrefEpub(epub, editionShift = false)
                 val book = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
 
@@ -302,10 +313,60 @@ object ReaderSyncInstrumentedTests {
                 verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.BOOKMARK)
                 verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.ANNOTATION)
             }
-        } finally {
-            base.deleteSharedPreferences("${root.name}-reader_server")
-            base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
-            check(root.deleteRecursively())
+        }
+    }
+
+    private fun capacityWriteBlocked(instrumentation: Instrumentation, originUrl: String, token: String) {
+        fun sync(ctx: Context): SyncRunResult {
+            val result = CompletableFuture<SyncRunResult>()
+            ReaderSyncController.syncAsync(ctx) { result.complete(it) }
+            return result.get(45, TimeUnit.SECONDS)
+        }
+
+        val base = instrumentation.targetContext
+        withIsolatedSyncContext(base, "sync-capacity-writer-") { writer ->
+            configureAndEnableSync(writer, originUrl, token)
+            val scope = checkNotNull(ReaderSyncCoordinator.verifiedDestination(writer)).scope
+            val epub = File(writer.cacheDir, "capacity.epub")
+            writeRepeatedHrefEpub(epub, editionShift = false)
+            BookDatabase(writer).use { db ->
+                val imported = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                val book = SyncBookRef(imported.id, imported.contentSha256, imported.title, imported.author, 0, 0)
+                db.updateProgress(book.bookId, 0, 1)
+                val queued = ReaderSyncCoordinator.forContext(writer, db).queuePositionUpdate(book, 0, 1)
+
+                val blocked = sync(writer)
+                check(blocked == SyncRunResult.WriteBlocked(pulled = 0, conflicts = 0, latestSeq = 0L)) {
+                    "Expected the Reader sync callback to report blocked writes after pulling the empty log, got $blocked"
+                }
+                check(SyncLocalStore.listOutbox(db.readableDatabase, destinationScope = scope) == listOf(queued.copy(submitted = true))) {
+                    "The rejected push must retain the original submitted event and payload"
+                }
+                check(db.getBook(book.bookId)?.lastBlockIndex == 1) { "The rejected push changed local reading progress" }
+
+                val retryResult = sync(writer)
+                val retry = retryResult as? SyncRunResult.Synced ?: error("Explicit retry did not sync: $retryResult")
+                check(retry.applied == 1 && retry.duplicates == 0 && retry.conflicts == 0 && retry.latestSeq == 1L) {
+                    "Expected the original event to be accepted once by the disposable Server, got $retry"
+                }
+                check(SyncLocalStore.listOutbox(db.readableDatabase, destinationScope = scope).isEmpty()) {
+                    "Acknowledged retry left the event pending"
+                }
+
+                withIsolatedSyncContext(base, "sync-capacity-reader-") { reader ->
+                    configureAndEnableSync(reader, originUrl, token)
+                    BookDatabase(reader).use { readerDb ->
+                        val readerBook = readerDb.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+                        val pullResult = sync(reader)
+                        val pulled = pullResult as? SyncRunResult.Synced ?: error("Second Reader did not sync: $pullResult")
+                        check(pulled.pulled == 1 && pulled.latestSeq == retry.latestSeq) { "Second Reader missed the retried event: $pulled" }
+                        val progress = checkNotNull(readerDb.getBook(readerBook.id))
+                        check(progress.lastChapterIndex == 0 && progress.lastBlockIndex == 1) {
+                            "Second Reader did not apply the retried reading position"
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -452,6 +513,10 @@ object ReaderSyncInstrumentedTests {
         originUrl: String,
         token: String,
     ) {
+        if (phase == "capacity_write_blocked") {
+            capacityWriteBlocked(instrumentation, originUrl, token)
+            return
+        }
         val ctx = instrumentation.targetContext
         val db = BookDatabase(ctx)
         try {

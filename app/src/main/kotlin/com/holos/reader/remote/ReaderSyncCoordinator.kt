@@ -840,6 +840,7 @@ class ReaderSyncCoordinator(
         var conflicts = 0
         var pulled = 0
         var pushError: String? = null
+        var writeBlocked = false
 
         try {
             val ownerMatches = transport.verifiedOwnerMatches()
@@ -945,7 +946,12 @@ class ReaderSyncCoordinator(
             }
         } catch (e: IOException) {
             if (e is SyncDestinationChanged || !binding.stillCurrent()) return SyncRunResult.Disabled
-            pushError = e.message ?: "Could not send reading-sync edits"
+            if (e is ReaderApiException && e.problem == ReaderApiProblem.SYNC_STORAGE_FULL) {
+                // Leave submitted events intact. The next attempt must use the same IDs and bytes.
+                writeBlocked = true
+            } else {
+                pushError = e.message ?: "Could not send reading-sync edits"
+            }
         }
 
         val recoveryConflicts = if (historicalThrough != null) {
@@ -1021,6 +1027,7 @@ class ReaderSyncCoordinator(
             conflicts += finishRebuild(binding, historicalThrough, recoveryConflicts)
         }
         conflicts += replayDeferred(scope, store.listDeferredEventsForScope(scope)) { binding.stillCurrent() }.second
+        if (writeBlocked) return SyncRunResult.WriteBlocked(pulled, conflicts, latestSeq)
         if (pushError != null) return SyncRunResult.Offline(pushError, pulled, conflicts, latestSeq)
         return SyncRunResult.Synced(pushed, applied, duplicates, conflicts, pulled, latestSeq)
     }

@@ -31,6 +31,7 @@ import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.ReaderSyncController
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.remote.SyncRunResult
+import com.holos.reader.remote.readingSyncWriteBlockedMessage
 import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,6 +65,7 @@ internal class ReaderServerDialog(
         var cancelBrowse: (() -> Unit)? = null
         var backCallback: Any? = null
         var onEditorBack: () -> Unit = {}
+        var manualSyncRunning = false
         lateinit var dialog: AlertDialog
 
         fun label(size: Float = 14f, muted: Boolean = false) = TextView(activity).apply {
@@ -90,7 +92,13 @@ internal class ReaderServerDialog(
         val overviewNotice = label(muted = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val narration = action("")
         val syncSummary = label(muted = true)
+        val syncWriteStatus = label().apply {
+            text = readingSyncWriteBlockedMessage(activity)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = View.GONE
+        }
         val syncToggle = action("")
+        val syncNow = action("")
         val syncRecovery = action(tr("Відновити синхронізацію читання", "Recover reading sync"))
         val syncReview = action("")
         val overview = LinearLayout(activity).apply {
@@ -102,7 +110,9 @@ internal class ReaderServerDialog(
             addView(overviewNotice)
             addView(narration, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(syncSummary, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(syncWriteStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             addView(syncToggle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(syncNow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             addView(syncRecovery, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         }
 
@@ -205,6 +215,11 @@ internal class ReaderServerDialog(
             }
         }
 
+        fun renderWriteStatus() {
+            val blocked = state == State.Overview && ReaderSyncController.isWriteBlocked(activity)
+            syncWriteStatus.visibility = if (blocked) View.VISIBLE else View.GONE
+        }
+
         fun render() {
             val editing = state as? State.Editor
             val testing = editing?.phase is Phase.Testing
@@ -251,9 +266,15 @@ internal class ReaderServerDialog(
                 narration.text = if (saved.isActive) tr("Озвучувати на пристрої", "Use on-device narration")
                     else tr("Увімкнути віддалене озвучення", "Enable remote narration")
                 val syncAvailable = saved.sync != null && !saved.endpoint.token.isNullOrBlank()
+                val syncActive = syncAvailable && saved.isSyncActive
                 syncSummary.visibility = if (syncAvailable) View.VISIBLE else View.GONE
                 syncToggle.visibility = if (syncAvailable) View.VISIBLE else View.GONE
-                syncRecovery.visibility = if (syncAvailable && saved.isSyncActive) View.VISIBLE else View.GONE
+                syncNow.visibility = if (syncActive) View.VISIBLE else View.GONE
+                syncNow.isEnabled = !manualSyncRunning
+                syncNow.text = if (manualSyncRunning) tr("Синхронізація…", "Syncing…")
+                    else tr("Синхронізувати зараз", "Sync now")
+                renderWriteStatus()
+                syncRecovery.visibility = if (syncActive) View.VISIBLE else View.GONE
                 if (syncAvailable) {
                     syncSummary.text = if (saved.isSyncActive) {
                         tr(
@@ -340,7 +361,11 @@ internal class ReaderServerDialog(
                 android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
         )
         dialog = UiTheme.showThemedDialog(built, theme)
+        val stopObservingWriteStatus = ReaderSyncController.observeWriteStatus {
+            if (dialog.isShowing) renderWriteStatus()
+        }
         dialog.setOnDismissListener {
+            stopObservingWriteStatus()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 (backCallback as? OnBackInvokedCallback)?.let {
                     dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
@@ -365,15 +390,45 @@ internal class ReaderServerDialog(
             if (state is State.Editor) leaveEditor() else dialog.dismiss()
         }
 
+        fun runManualSync() {
+            if (manualSyncRunning) return
+            manualSyncRunning = true
+            overviewNotice.text = ""
+            render()
+            ReaderSyncController.syncAsync(activity.applicationContext) { result ->
+                activity.runOnUiThread {
+                    if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                    manualSyncRunning = false
+                    if (state == State.Overview) {
+                        overviewNotice.text = when (result) {
+                            is SyncRunResult.Synced -> tr("Синхронізацію завершено.", "Reading sync complete.")
+                            is SyncRunResult.RecoveryRequired -> result.reason
+                            is SyncRunResult.Offline -> when (result.reason) {
+                                ReaderApiProblem.BUSY.name -> message(ReaderApiProblem.BUSY)
+                                ReaderApiProblem.NETWORK.name -> message(ReaderApiProblem.NETWORK)
+                                ReaderApiProblem.SERVER.name -> message(ReaderApiProblem.SERVER)
+                                else -> tr("Не вдалося завершити синхронізацію. Спробуйте знову.", "Could not finish reading sync. Try again.")
+                            }
+                            is SyncRunResult.WriteBlocked, SyncRunResult.Disabled -> ""
+                        }
+                    }
+                    render()
+                }
+            }
+        }
+
+        syncNow.setOnClickListener { runManualSync() }
         syncToggle.setOnClickListener {
             val saved = settings.overview() ?: return@setOnClickListener
+            overviewNotice.text = ""
             if (saved.isSyncActive) {
                 settings.disableSync()
+                render()
+            } else if (settings.enableSync(saved.endpoint) && !manualSyncRunning) {
+                runManualSync()
             } else {
-                settings.enableSync(saved.endpoint)
-                ReaderSyncController.syncAsync(activity.applicationContext)
+                render()
             }
-            render()
         }
 
         fun reviewSyncChanges() {
@@ -402,6 +457,7 @@ internal class ReaderServerDialog(
                                 is SyncRunResult.RecoveryRequired -> result.reason
                                 is SyncRunResult.Offline -> tr("Не вдалося перевірити журнал. Спробуйте знову.", "History could not be verified. Try again.")
                                 is SyncRunResult.Synced -> if (conflicts.isEmpty()) tr("Журнал перевірено; немає змін для перегляду.", "History verified; no changes to review.") else ""
+                                is SyncRunResult.WriteBlocked -> readingSyncWriteBlockedMessage(activity)
                                 SyncRunResult.Disabled -> ""
                             }
                             render()

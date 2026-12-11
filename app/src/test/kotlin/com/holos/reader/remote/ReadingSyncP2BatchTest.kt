@@ -511,6 +511,7 @@ class ReadingSyncP2BatchTest {
         val events = ArrayList<SyncRemoteEvent>()
         val requests = ArrayList<String>()
         var refuseWrites = false
+        var pushFailure: ReaderApiException? = null
         var loseNextReceipt = false
         var refuseReads = false
 
@@ -533,6 +534,7 @@ class ReadingSyncP2BatchTest {
         @Suppress("UNCHECKED_CAST")
         override fun pushEvents(bodyJson: String): SyncPushResponse {
             requests.add(bodyJson)
+            pushFailure?.let { throw it }
             if (refuseWrites) throw IOException("503 write unavailable")
             val root = SyncWireCodec.parseJsonObject(bodyJson)!!
             val results = (root["events"] as List<Map<String, Any?>>).map { submitted ->
@@ -847,6 +849,64 @@ class ReadingSyncP2BatchTest {
         assertEquals(server.requests[0], server.requests[1])
         assertTrue(store.outbox.isEmpty())
         assertTrue(server.events.last().payloadJson.contains("Local Edit"))
+    }
+
+    @Test
+    fun r499_storageFullAppliesPeerUpdatesAndPreservesTheExactAttemptForExplicitRetry() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "a".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val server = BatchLog()
+        val peer = server.append(
+            book, "ev-peer", "peer", SyncEntityType.BOOKMARK, "bm-peer",
+            """{"chapterIndex":1,"blockIndex":3,"excerpt":"Peer bookmark"}""",
+        )
+        server.pushFailure = ReaderApiException(ReaderApiProblem.SYNC_STORAGE_FULL, 507, errorCode = "sync_storage_full")
+        val coordinator = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
+        val queued = coordinator.queuePositionUpdate(book, 0, 4, eventId = "ev-pending")
+
+        assertEquals(SyncRunResult.WriteBlocked(1, 0, peer.serverSeq), coordinator.syncNow())
+        assertEquals("Peer bookmark", store.bookmarks["bm-peer"]?.third)
+        assertEquals(peer.serverSeq, store.getLastServerSeq("default"))
+        assertEquals(peer.eventId, store.getLastServerEventId("default"))
+        assertEquals(queued.copy(submitted = true), store.outbox.single())
+        val rejectedRequest = server.requests.single()
+
+        server.pushFailure = null
+        val restarted = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
+        assertEquals(1, (restarted.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(listOf(rejectedRequest, rejectedRequest), server.requests)
+        assertEquals(queued.eventId, server.events.last().eventId)
+        assertTrue(store.outbox.isEmpty())
+    }
+
+    @Test
+    fun r499_storageFullWithFailedPullRemainsOffline() {
+        val store = FullScopedMemoryStore()
+        val book = SyncBookRef("b1", "a".repeat(64), "Book", "Author", 0, 0)
+        store.books[book.bookId] = book
+        val server = BatchLog().apply {
+            pushFailure = ReaderApiException(ReaderApiProblem.SYNC_STORAGE_FULL, 507, errorCode = "sync_storage_full")
+            refuseReads = true
+        }
+        val coordinator = ReaderSyncCoordinator("dev-1", "Phone", store) { server }
+        coordinator.queuePositionUpdate(book, 0, 4, eventId = "ev-pending")
+
+        val offline = coordinator.syncNow() as SyncRunResult.Offline
+        assertEquals(0, offline.pulled)
+        assertEquals(0L, store.getLastServerSeq("default"))
+        assertEquals("ev-pending", store.outbox.single().eventId)
+    }
+
+    @Test
+    fun r499_writeBlockedDoesNotScheduleACoalescedOrBackoffRetry() {
+        val scheduler = SyncRetryScheduler(nowMs = { 10_000L })
+        assertTrue(scheduler.tryAcquire())
+        assertFalse(scheduler.tryAcquire())
+
+        assertFalse(scheduler.complete(SyncRunResult.WriteBlocked(1, 0, 1L)))
+        assertNull(scheduler.retryDelayMs())
+        assertTrue(scheduler.tryAcquire())
     }
 
     // ── #437: Detect restored/rolled-back server logs (seq rollback + reused seq + generation) ─

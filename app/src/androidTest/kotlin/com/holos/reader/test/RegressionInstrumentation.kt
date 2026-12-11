@@ -573,8 +573,14 @@ class RegressionInstrumentation : Instrumentation() {
                 )
             }
         }) else if (c12SyncPhase != null) listOf(Case(ReaderSyncInstrumentedTests::class.java.name, "c12SyncPhase_${c12SyncPhase}") {
+            val phase = checkNotNull(c12SyncPhase)
+            if (phase == "capacity_write_blocked") {
+                require(c12SyncOrigin != null && c12SyncToken != null) {
+                    "capacity_write_blocked requires -e c12SyncOrigin <HTTPS proxy> and -e c12SyncToken <fixture token>"
+                }
+            }
             withTemporaryFixtureTrust {
-                ReaderSyncInstrumentedTests.runPhase(this, c12SyncPhase!!, c12SyncOrigin.orEmpty(), c12SyncToken.orEmpty())
+                ReaderSyncInstrumentedTests.runPhase(this, phase, c12SyncOrigin.orEmpty(), c12SyncToken.orEmpty())
             }
         }) else if (externalNarrationControlsOrigin != null) listOf(Case(ReaderNarrationControlsInstrumentedTest::class.java.name, "verifiesLiveAndSaveWithRealServer") {
             withTemporaryFixtureTrust {

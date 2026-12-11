@@ -135,6 +135,7 @@ internal data class ReaderCapabilities(
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, JOB_SPOOL_UNAVAILABLE, RECIPE_CHANGED, SERVER, NETWORK,
     PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    SYNC_STORAGE_FULL,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
     NARRATION_CONTROLS_UNAVAILABLE,
@@ -1595,6 +1596,14 @@ internal class ReaderApiV1(
                         }
                         throw ReaderApiException(problem, status, retryAfterSeconds = retryAfter, errorCode = code)
                     }
+                    507 -> {
+                        if (token != null && method == "POST" && path == "/v1/sync/events" &&
+                            connection.isSyncStorageFull(cancel)
+                        ) {
+                            throw ReaderApiException(ReaderApiProblem.SYNC_STORAGE_FULL, status, errorCode = "sync_storage_full")
+                        }
+                        throw ReaderApiException(ReaderApiProblem.SERVER, status)
+                    }
                     else -> throw ReaderApiException(ReaderApiProblem.SERVER, status)
                 }
                 cancel.check()
@@ -1622,6 +1631,27 @@ internal class ReaderApiV1(
 
     private fun HttpURLConnection.hasMime(type: String): Boolean =
         getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
+
+    private fun HttpURLConnection.isSyncStorageFull(cancel: ReaderRequestCancellation): Boolean {
+        val maxBytes = 1024
+        if (!hasMime("application/json")) return false
+        val length = contentLengthLong
+        if (length > maxBytes) return false
+        return try {
+            // The direct LAN connection exposes even non-success bodies on inputStream.
+            val stream = if (this is LanReaderHttpConnection) inputStream else errorStream
+            stream?.use {
+                val bytes = it.readLimited(maxBytes)
+                (length < 0 || length == bytes.size.toLong()) &&
+                    BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()["error"] == "sync_storage_full"
+            } == true
+        } catch (_: IOException) {
+            cancel.check()
+            false
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+    }
 
     private fun readCapabilities(bytes: ByteArray): ReaderCapabilities {
         try {

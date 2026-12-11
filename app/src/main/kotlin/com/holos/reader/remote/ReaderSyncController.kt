@@ -14,6 +14,7 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.SyncLocalStore
+import com.holos.reader.ui.AppStrings
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -135,7 +136,7 @@ internal class SyncRetryScheduler(
         }
         consecutiveFailures = 0
         nextAllowedAtMs = 0L
-        val shouldRerun = rerunPending
+        val shouldRerun = rerunPending && result !is SyncRunResult.WriteBlocked
         rerunPending = false
         return shouldRerun
     }
@@ -174,7 +175,35 @@ internal class ForegroundReadingSync(
 
     private val foregroundLock = Any()
     private val foreground = HashSet<ForegroundListener>()
+    private val writeStatusListeners = HashSet<() -> Unit>()
     private var retrySession: RetrySession? = null
+    private var writeBlockedTarget: VerifiedSyncDestination? = null
+
+    fun isWriteBlocked(context: Context): Boolean {
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return false
+        return synchronized(foregroundLock) { target.matches(writeBlockedTarget) }
+    }
+
+    fun observeWriteStatus(listener: () -> Unit): () -> Unit {
+        synchronized(foregroundLock) { writeStatusListeners.add(listener) }
+        return { synchronized(foregroundLock) { writeStatusListeners.remove(listener) } }
+    }
+
+    /** Returns true only when capacity was newly reported for this destination. */
+    fun recordWriteStatus(target: VerifiedSyncDestination, result: SyncRunResult): Boolean = synchronized(foregroundLock) {
+        val wasBlocked = target.matches(writeBlockedTarget)
+        val newlyBlocked = result is SyncRunResult.WriteBlocked && !wasBlocked
+        val newlyUnblocked = result is SyncRunResult.Synced && wasBlocked
+        if (!newlyBlocked && !newlyUnblocked) return@synchronized false
+        writeBlockedTarget = target.takeIf { newlyBlocked }
+        if (writeStatusListeners.isNotEmpty()) {
+            Handler(Looper.getMainLooper()).post {
+                val listeners = synchronized(foregroundLock) { writeStatusListeners.toList() }
+                listeners.forEach { it() }
+            }
+        }
+        newlyBlocked
+    }
 
     private class RetrySession(val target: VerifiedSyncDestination, nowMs: () -> Long) {
         val scheduler = SyncRetryScheduler(nowMs)
@@ -281,6 +310,9 @@ internal class ForegroundReadingSync(
             if (trigger == Trigger.Foreground && session.refreshing) return
             // An outbox retry must not replace a queued foreground refresh (or vice versa).
             session.requested = maxOf(session.requested, trigger)
+            // While storage is full, local edits keep queuing without repeatedly trying to send.
+            // Real foreground/reconnect refreshes still retry and pull.
+            if (session.requested == Trigger.Pending && target.matches(writeBlockedTarget)) return
             val fromReconnect = session.requested == Trigger.Reconnect
             if (!session.scheduler.tryAcquire(fromReconnect)) {
                 session.scheduler.retryDelayMs(fromReconnect)?.let { scheduleDelayedRetry(appCtx, session, it) }
@@ -300,13 +332,17 @@ internal class ForegroundReadingSync(
                     (!pullIfIdle && !SyncLocalStore.requiresReadingSync(db.readableDatabase, target.scope))
                 ) SyncRunResult.Disabled else createCoordinator(appCtx, db, target, mayRun).syncNow()
             }
+            val newlyWriteBlocked = recordWriteStatus(target, result)
             val again = synchronized(foregroundLock) {
                 session.refreshing = false
-                session.scheduler.complete(result)
+                session.scheduler.complete(result) ||
+                    (result is SyncRunResult.WriteBlocked && session.requested != Trigger.Pending)
             }
-            if (result is SyncRunResult.RecoveryRequired && session.reportedRecovery != result.reason && mayRun()) {
+            if (newlyWriteBlocked) {
+                showWriteBlockedNotice(appCtx, target) { mayRun() && isWriteBlocked(appCtx) }
+            } else if (result is SyncRunResult.RecoveryRequired && session.reportedRecovery != result.reason && mayRun()) {
                 session.reportedRecovery = result.reason
-                showRecovery(appCtx, target, result.reason, mayRun)
+                showSyncNotice(appCtx, target, result.reason, mayRun)
             } else if (result is SyncRunResult.Synced) {
                 session.reportedRecovery = null
             }
@@ -342,10 +378,28 @@ internal class ForegroundReadingSync(
     }
 }
 
-private fun showRecovery(appCtx: Context, target: VerifiedSyncDestination, reason: String, mayShow: () -> Boolean) {
+internal fun readingSyncWriteBlockedMessage(context: Context): String = AppStrings.t(
+    context,
+    "На сервері вичерпано ліміт сховища синхронізації для цього облікового запису. " +
+        "Вхідні зміни можна отримувати, а ненадіслані залишаються на пристрої. " +
+        "Попросіть адміністратора сервера відновити можливість запису без видалення історії синхронізації, " +
+        "а потім натисніть «Синхронізувати зараз».",
+    "This account has reached its reading-sync storage limit on the server. " +
+        "Incoming changes can still download; unsent edits stay on this device. " +
+        "Ask the server administrator to restore write capacity without deleting sync history, then tap Sync now.",
+)
+
+private fun showWriteBlockedNotice(appCtx: Context, target: VerifiedSyncDestination, mayShow: () -> Boolean) =
+    showSyncNotice(appCtx, target, AppStrings.t(
+        appCtx,
+        "Сховище синхронізації заповнено. Див. «Сервер озвучення».",
+        "Sync storage full. See Narration server.",
+    ), mayShow)
+
+private fun showSyncNotice(appCtx: Context, target: VerifiedSyncDestination, message: String, mayShow: () -> Boolean) {
     Handler(Looper.getMainLooper()).post {
         if (mayShow() && target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
-            Toast.makeText(appCtx, reason, Toast.LENGTH_LONG).show()
+            Toast.makeText(appCtx, message, Toast.LENGTH_LONG).show()
         }
     }
 }
@@ -385,6 +439,10 @@ object ReaderSyncController {
     fun unregisterNetworkRetryCallback(handle: Any?) =
         foregroundSync.unregisterNetworkRetryCallback(handle)
 
+    internal fun isWriteBlocked(context: Context): Boolean = foregroundSync.isWriteBlocked(context)
+
+    internal fun observeWriteStatus(listener: () -> Unit): () -> Unit = foregroundSync.observeWriteStatus(listener)
+
     private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(
         bookId = book.id,
         contentSha256 = book.contentSha256,
@@ -412,8 +470,18 @@ object ReaderSyncController {
         }
         executor.execute {
             val result = runSyncTask(appCtx) { db -> ReaderSyncCoordinator.forContext(appCtx, db, target).syncNow() }
-            if (result is SyncRunResult.RecoveryRequired) showRecovery(appCtx, target, result.reason) { true }
-            onDone?.invoke(result)
+            if (!target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
+                onDone?.invoke(SyncRunResult.Disabled)
+                return@execute
+            }
+            val newlyWriteBlocked = foregroundSync.recordWriteStatus(target, result)
+            if (onDone != null) {
+                onDone(result)
+            } else if (result is SyncRunResult.RecoveryRequired) {
+                showSyncNotice(appCtx, target, result.reason) { true }
+            } else if (newlyWriteBlocked) {
+                showWriteBlockedNotice(appCtx, target) { isWriteBlocked(appCtx) }
+            }
         }
     }
 

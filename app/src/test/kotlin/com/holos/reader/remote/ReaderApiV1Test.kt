@@ -4,6 +4,7 @@ import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.URI
 import java.security.cert.Certificate
@@ -97,6 +98,63 @@ class ReaderApiV1Test {
             assertEquals(1, attempts)
             assertTrue(reply.closed)
         }
+    }
+
+    @Test
+    fun syncStorageFullRequiresBoundedJsonOnEventPush() {
+        val full = """{"error":"sync_storage_full"}"""
+        val reply = Reply(507, full)
+        val api = ReaderApiV1(origin, "fixture-token") { uri ->
+            assertEquals("/v1/sync/events", uri.path)
+            reply
+        }
+        val blocked = assertThrows(ReaderApiException::class.java) { api.pushSyncEvents("{}") { true } }
+        assertEquals("POST", reply.requestMethod)
+        assertEquals(ReaderApiProblem.SYNC_STORAGE_FULL, blocked.problem)
+        assertEquals(507, blocked.httpStatus)
+        assertEquals("sync_storage_full", blocked.errorCode)
+
+        for (unrelated in listOf(
+            Reply(507, """{"error":"other_capacity"}"""),
+            Reply(507, full, mime = "text/plain"),
+            Reply(507, full.dropLast(1)),
+            Reply(507, full + " ".repeat(65_536)),
+        )) {
+            val failure = assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, "fixture-token") { unrelated }.pushSyncEvents("{}") { true }
+            }
+            assertEquals(ReaderApiProblem.SERVER, failure.problem)
+            assertEquals(507, failure.httpStatus)
+        }
+        val unauthenticated = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { Reply(507, full) }.pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.SERVER, unauthenticated.problem)
+        assertEquals(507, unauthenticated.httpStatus)
+
+        val readReply = Reply(507, full)
+        val readFailure = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { readReply }.pullSyncEvents(0) { true }
+        }
+        assertEquals("GET", readReply.requestMethod)
+        assertEquals(ReaderApiProblem.SERVER, readFailure.problem)
+        assertEquals(507, readFailure.httpStatus)
+    }
+
+    @Test
+    fun syncPushStillDistinguishesBusyAndNetworkFailures() {
+        val busy = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { Reply(503, """{"error":"sync_storage_full"}""") }
+                .pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.BUSY, busy.problem)
+        assertEquals(503, busy.httpStatus)
+
+        val network = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { throw IOException("connection lost") }.pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.NETWORK, network.problem)
+        assertEquals(0, network.httpStatus)
     }
 
     @Test
@@ -536,6 +594,7 @@ class ReaderApiV1Test {
         override fun getResponseCode() = status
         val sent = ByteArrayOutputStream()
         override fun getOutputStream() = sent
+        override fun getErrorStream() = if (status >= 400) ByteArrayInputStream(body.toByteArray()) else null
         override fun getInputStream() = object : ByteArrayInputStream(pcm ?: body.toByteArray()) {
             override fun read(b: ByteArray, off: Int, len: Int): Int =
                 super.read(b, off, if (pcm == null) len else minOf(3, len))

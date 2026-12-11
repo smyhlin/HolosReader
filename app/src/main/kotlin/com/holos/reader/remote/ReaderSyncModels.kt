@@ -220,6 +220,9 @@ sealed class SyncRunResult {
     ) : SyncRunResult()
     data class RecoveryRequired(val reason: String) : SyncRunResult()
 
+    /** The server refused writes at its storage limit, but the pull finished. */
+    data class WriteBlocked(val pulled: Int, val conflicts: Int, val latestSeq: Long) : SyncRunResult()
+
     data class Offline(
         val reason: String,
         val pulled: Int = 0,
