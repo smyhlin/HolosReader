@@ -41,7 +41,7 @@ object PrivateVoiceUploadInstrumentedTests {
             bookId = book.id
             val sample = wave()
             wav.writeBytes(sample)
-            LoopbackPrivateVoiceEndpoint().use { mock ->
+            LoopbackPrivateVoiceEndpoint(instrumentation.context).use { mock ->
                 val endpoint = ReaderServerSettings.Endpoint(mock.origin, mock.token)
                 val capabilities = ReaderApiV1(endpoint.origin, endpoint.token).discover()
                 check(settings.saveTested(endpoint, capabilities, null))

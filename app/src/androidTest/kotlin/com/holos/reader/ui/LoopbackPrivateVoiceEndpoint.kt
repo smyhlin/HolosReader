@@ -1,31 +1,26 @@
 package com.holos.reader.ui
 
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import android.content.Context
+import android.util.Base64
 import com.holos.reader.remote.READER_PREPARED_TEXT_MODE
 import com.holos.reader.remote.ReaderOrigin
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.Socket
-import java.security.KeyPairGenerator
+import java.net.SocketException
 import java.security.KeyStore
-import java.security.Principal
-import java.security.PrivateKey
-import java.security.cert.X509Certificate
-import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.KeyManager
+import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509ExtendedKeyManager
-import javax.security.auth.x500.X500Principal
 
 /** Enough of the Reader HTTPS API to count real enrollment PUTs on an isolated emulator. */
-internal class LoopbackPrivateVoiceEndpoint : AutoCloseable {
+internal class LoopbackPrivateVoiceEndpoint(testContext: Context) : AutoCloseable {
     companion object {
         private const val HOST = "127.0.0.1"
         private val voice = """"voice":"holos-uk","recipe":"fixture-v1","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]"""
@@ -43,54 +38,35 @@ internal class LoopbackPrivateVoiceEndpoint : AutoCloseable {
     val putCount = AtomicInteger()
     val uploads = ConcurrentLinkedQueue<ByteArray>()
     private val failure = AtomicReference<Throwable>()
-    private val alias = "private-voice-${UUID.randomUUID()}"
-    private val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val previousFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
-    private val previousVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
     private val server: java.net.ServerSocket
     val origin: ReaderOrigin
     private val thread: Thread
 
     init {
-        val privateKey = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore").apply {
-            initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_DECRYPT)
-                .setKeySize(2048)
-                .setCertificateSubject(X500Principal("CN=Private Voice Regression"))
-                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
-                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
-                .build())
-        }.generateKeyPair().private
-        val certificate = keys.getCertificate(alias) as X509Certificate
-        val keyManager = object : X509ExtendedKeyManager() {
-            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
-                if (keyType == "RSA") arrayOf(alias) else null
-            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? =
-                getServerAliases(keyType, issuers)?.first()
-            override fun getCertificateChain(alias: String?): Array<X509Certificate> = arrayOf(certificate)
-            override fun getPrivateKey(alias: String?): PrivateKey = privateKey
-            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
-            override fun chooseClientAlias(keyTypes: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? = null
+        // Use a software server key and an IP SAN so platform TLS can verify the loopback origin normally.
+        // The Android test APK alone contains this key, and the fixture CA's signing key is not retained.
+        val password = "loopback-test".toCharArray()
+        val encoded = testContext.assets.open("private-voice-loopback.p12.b64").bufferedReader().use {
+            Base64.decode(it.readText(), Base64.DEFAULT)
         }
-        val serverTls = SSLContext.getInstance("TLS").apply { init(arrayOf<KeyManager>(keyManager), null, null) }
+        val keys = KeyStore.getInstance("PKCS12").apply { load(ByteArrayInputStream(encoded), password) }
+        val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(keys, password) }
+        val serverTls = SSLContext.getInstance("TLS").apply { init(keyManagers.keyManagers, null, null) }
         val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null)
-            setCertificateEntry(alias, certificate)
+            setCertificateEntry("fixture-ca", keys.getCertificateChain("loopback").last())
         }
         val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trustStore) }
         val clientTls = SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
         server = serverTls.serverSocketFactory.createServerSocket(0, 4, InetAddress.getByName(HOST))
         origin = ReaderOrigin.parse("https://$HOST:${server.localPort}")
         HttpsURLConnection.setDefaultSSLSocketFactory(clientTls.socketFactory)
-        HttpsURLConnection.setDefaultHostnameVerifier { host, session ->
-            if (host == HOST) session.peerCertificates.firstOrNull() == certificate
-            else previousVerifier.verify(host, session)
-        }
         thread = Thread({
             try {
                 while (!server.isClosed) server.accept().use(::reply)
             } catch (t: Throwable) {
-                if (!server.isClosed) failure.set(t)
+                if (t !is SocketException || !server.isClosed) failure.set(t)
             }
         }, "PrivateVoiceHttpsFixture").apply { isDaemon = true; start() }
     }
@@ -143,8 +119,6 @@ internal class LoopbackPrivateVoiceEndpoint : AutoCloseable {
             check(!thread.isAlive) { "HTTPS fixture did not stop" }
         } finally {
             HttpsURLConnection.setDefaultSSLSocketFactory(previousFactory)
-            HttpsURLConnection.setDefaultHostnameVerifier(previousVerifier)
-            keys.deleteEntry(alias)
         }
         failure.get()?.let { throw it }
     }
