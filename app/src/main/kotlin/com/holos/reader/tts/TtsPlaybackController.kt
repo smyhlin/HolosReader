@@ -277,35 +277,38 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         remoteCacheBook: Pair<String, Int>? = null,
         bookLanguage: String? = null,
         allowMeteredPcmFallbackOnce: Boolean = false,
+        offlineOnly: Boolean = false,
     ): Long {
-        val startingSettings = ReaderServerSettings(appContext)
-        val startingEndpoint = startingSettings.forNarration()
-        if (startingSettings.hasPreparedBlockNarrationConflict(startingEndpoint)) {
-            stop()
-            listener?.onPreparedBlockNarrationConflict(preparedBlockNarrationConflictMessage())
-            return 0L
-        }
-        if (remoteCacheBook == null || startingSettings.privateCacheSelection(startingEndpoint) == null) {
-            if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
-                listener?.onError(contextualStressRemoteNotAvailable())
+        if (!offlineOnly) {
+            val startingSettings = ReaderServerSettings(appContext)
+            val startingEndpoint = startingSettings.forNarration()
+            if (startingSettings.hasPreparedBlockNarrationConflict(startingEndpoint)) {
+                stop()
+                listener?.onPreparedBlockNarrationConflict(preparedBlockNarrationConflictMessage())
                 return 0L
             }
-            if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
-                listener?.onError(flashRemoteNotAvailable())
-                return 0L
-            }
-            if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
-                startingSettings.emotionFor(startingEndpoint) == null) {
-                listener?.onError(emotionRemoteNotAvailable())
-                return 0L
-            }
-            if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
-                listener?.onError(adaptiveRemoteNotAvailable())
-                return 0L
-            }
-            if (startingSettings.needsNarrationControlsChoice(startingEndpoint)) {
-                listener?.onError(narrationControlsRemoteNotAvailable())
-                return 0L
+            if (remoteCacheBook == null || startingSettings.privateCacheSelection(startingEndpoint) == null) {
+                if (startingSettings.needsContextualStressChoice(startingEndpoint)) {
+                    listener?.onError(contextualStressRemoteNotAvailable())
+                    return 0L
+                }
+                if (startingSettings.needsFlashSrChoice(startingEndpoint)) {
+                    listener?.onError(flashRemoteNotAvailable())
+                    return 0L
+                }
+                if (startingEndpoint != null && startingSettings.emotionWasRequested(startingEndpoint) &&
+                    startingSettings.emotionFor(startingEndpoint) == null) {
+                    listener?.onError(emotionRemoteNotAvailable())
+                    return 0L
+                }
+                if (startingSettings.needsExplicitSingleVoice(startingEndpoint)) {
+                    listener?.onError(adaptiveRemoteNotAvailable())
+                    return 0L
+                }
+                if (startingSettings.needsNarrationControlsChoice(startingEndpoint)) {
+                    listener?.onError(narrationControlsRemoteNotAvailable())
+                    return 0L
+                }
             }
         }
         internalPreviewAudio.bookPlaybackRequested()
@@ -360,6 +363,35 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
                     listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Немає тексту для озвучення", "No text to read"))
+                }
+                return@Thread
+            }
+            if (offlineOnly) {
+                if (offlineWavFile != null) {
+                    val readLease = OfflineStorageManager.acquireRead(offlineWavFile)
+                    if (readLease != null) {
+                        var handedOff = false
+                        try {
+                            val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds)
+                            if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
+                                startOfflineWavPipeline(gen, genCounters, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession, diagnosticTraceId)
+                                handedOff = true
+                                return@Thread
+                            }
+                        } finally {
+                            if (!handedOff) readLease.close()
+                        }
+                    }
+                }
+                if (isCurrent(gen, sessionCancel)) {
+                    stop()
+                    listener?.onError(
+                        AppStrings.t(
+                            appContext,
+                            "Збережене аудіо недоступне або пошкоджене. Завантажте розділ знову.",
+                            "Saved audio is unavailable or corrupted. Please download the chapter again.",
+                        )
+                    )
                 }
                 return@Thread
             }

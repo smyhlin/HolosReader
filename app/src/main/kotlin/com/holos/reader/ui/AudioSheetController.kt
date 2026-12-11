@@ -37,6 +37,7 @@ import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.PriorOfflineChapter
 import com.holos.reader.remote.ReaderContextualStressProfile
 import com.holos.reader.remote.contextualPronunciationRevision
 import com.holos.reader.remote.ReaderRequestCancellation
@@ -115,6 +116,7 @@ class AudioSheetController(
         fun onExportNarration() {}
         fun hasMediaOverlay(): Boolean = false
         fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {}
+        fun onPlayPreviousDownload(wavFile: File) {}
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -191,6 +193,10 @@ class AudioSheetController(
     private lateinit var sleepIconIv: ImageView
     private lateinit var offlineSubTv: TextView
     private lateinit var offlineBadgeTv: TextView
+    private lateinit var previousDownloadCard: LinearLayout
+    private lateinit var previousDownloadTitleTv: TextView
+    private lateinit var previousDownloadSubTv: TextView
+    private lateinit var previousDownloadBadgeTv: TextView
 
     // Voice picker & Adaptive Narration page
     private lateinit var voiceBackBtn: ImageView
@@ -221,6 +227,7 @@ class AudioSheetController(
     private var cachedTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     @Volatile private var cachedOfflineKey: String = ""
     @Volatile private var cachedOfflineReady: Boolean = false
+    @Volatile private var cachedPriorOffline: PriorOfflineChapter? = null
     private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
     private var lastPlaybackUiState: PlaybackUiState? = null
     @Volatile internal var activeEffectiveTransport: EffectiveLiveTransport? = null
@@ -239,6 +246,8 @@ class AudioSheetController(
         lyricBlockIndex = -1
         cachedOfflineKey = ""
         cachedOfflineReady = false
+        cachedPriorOffline = null
+        if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
     }
 
     fun clearAbLoopUi() {
@@ -492,6 +501,8 @@ class AudioSheetController(
             if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 cachedOfflineKey = ""
                 cachedOfflineReady = false
+                cachedPriorOffline = null
+                applyPriorOfflineUi(null)
                 offlineSubTv.text = when {
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
                     emotionBlocked -> tr("Серверна модуляція темпу недоступна.", "Server Emotion Pacing is unavailable.")
@@ -518,8 +529,11 @@ class AudioSheetController(
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
+                cachedPriorOffline = null
+                applyPriorOfflineUi(null)
                 previewWorker.execute {
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
+                    var priorOffline: PriorOfflineChapter? = null
                     val hasRemote = remote != null && runCatching {
                         val revision = HolosEngineHolder.getRemotePronunciations(activity).revision
                         val directory = TtsPlaybackController.offlineDir(activity)
@@ -528,23 +542,28 @@ class AudioSheetController(
                                 emotion, adaptivePlan, requireNotNull(primary),
                                 contextualPronunciationRevision(revision, contextualStress)).find() != null
                         } else {
-                            ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
+                            val resolution = ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
                                 adaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 legacyAdaptiveFingerprint = legacyAdaptiveFp,
                                 narrationControl = narrationControl,
-                                singleVoiceProfile = singleVoiceProfile).find() != null
+                                singleVoiceProfile = singleVoiceProfile)
+                                .resolveOfflineChapters(includePrior = singleVoiceProfile != null)
+                            priorOffline = if (singleVoiceProfile != null) resolution.prior else null
+                            resolution.current != null
                         }
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
+                        cachedPriorOffline = priorOffline
                         activity.runOnUiThread {
                             if (!offlineRendering.get() && !hasDisplayedRemoteSave() && cachedOfflineKey == cacheKey) {
                                 offlineSubTv.text = if (ok) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
                                 offlineBadgeTv.text = if (ok) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
                                 offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
+                                applyPriorOfflineUi(priorOffline)
                             }
                         }
                     }
@@ -553,6 +572,7 @@ class AudioSheetController(
             offlineSubTv.text = if (cachedOfflineReady) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
             offlineBadgeTv.text = if (cachedOfflineReady) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
             offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
+            applyPriorOfflineUi(cachedPriorOffline)
         }
     }
 
@@ -747,7 +767,7 @@ class AudioSheetController(
         for (i in 0 until root.childCount) {
             val child = root.getChildAt(i)
             when (child.tag) {
-                "pill_card" -> child.background = UiTheme.rounded(p.cardBg, d(16).toFloat())
+                "pill_card", "previous_narration_download" -> child.background = UiTheme.rounded(p.cardBg, d(16).toFloat())
                 "icon_btn" -> {
                     (child as? TextView)?.setTextColor(p.primaryText)
                     (child as? ImageView)?.setColorFilter(p.primaryText)
@@ -1089,6 +1109,47 @@ class AudioSheetController(
         page.addView(offlineCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             bottomMargin = d(8)
         })
+        previousDownloadTitleTv = TextView(activity).apply {
+            text = tr("Відтворити попереднє завантаження", "Play previous download")
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "card_title"
+        }
+        previousDownloadSubTv = TextView(activity).apply {
+            textSize = 12f
+            tag = "card_sub"
+        }
+        previousDownloadBadgeTv = TextView(activity).apply {
+            text = tr("Слухати ›", "Play ›")
+            textSize = 13f
+            tag = "card_sub"
+        }
+        val previousDownloadCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(previousDownloadTitleTv)
+            addView(previousDownloadSubTv)
+        }
+        previousDownloadCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "previous_narration_download"
+            visibility = View.GONE
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setPadding(d(14), d(12), d(14), d(12))
+            addView(UiTheme.iconView(activity, R.drawable.ic_play, padDp = 4, tagName = "icon_btn"), LinearLayout.LayoutParams(d(32), d(32)).apply {
+                rightMargin = d(10)
+            })
+            addView(previousDownloadCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(previousDownloadBadgeTv)
+            setOnClickListener {
+                val prior = cachedPriorOffline ?: return@setOnClickListener
+                callbacks.onPlayPreviousDownload(prior.wavFile)
+            }
+        }
+        page.addView(previousDownloadCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = d(8)
+        })
 
         // 7. Export Verified Narration Card (#224)
         val exportTitle = TextView(activity).apply {
@@ -1170,6 +1231,34 @@ class AudioSheetController(
         page.addView(exportCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return page
+    }
+
+    private fun applyPriorOfflineUi(prior: PriorOfflineChapter?) {
+        if (!::previousDownloadCard.isInitialized) return
+        if (prior == null) {
+            previousDownloadCard.visibility = View.GONE
+            previousDownloadCard.contentDescription = null
+            return
+        }
+        val titleText = if (prior.isLegacyUnknown) {
+            tr("Відтворити застаріле завантаження", "Play legacy download")
+        } else {
+            tr("Відтворити попереднє завантаження", "Play previous download")
+        }
+        val profileSummary = prior.recordedProfile?.let { profile ->
+            val voiceName = HolosVoiceCatalog.displayName(localVoiceName(profile.voiceId))
+            val rateKhz = if (profile.sampleRate % 1000 == 0) {
+                "${profile.sampleRate / 1000}"
+            } else {
+                String.format(Locale.US, "%.1f", profile.sampleRate / 1000f)
+            }
+            tr("Локальний WAV · $voiceName · $rateKhz кГц", "Local WAV · $voiceName · $rateKhz kHz")
+        } ?: tr("Локальний WAV без профілю голосу", "Local WAV without recorded voice profile")
+        previousDownloadTitleTv.text = titleText
+        previousDownloadSubTv.text = profileSummary
+        previousDownloadBadgeTv.text = tr("Слухати ›", "Play ›")
+        previousDownloadCard.contentDescription = "$titleText. $profileSummary"
+        previousDownloadCard.visibility = View.VISIBLE
     }
 
     private fun refreshMediaOverlayCard() {
@@ -1487,6 +1576,8 @@ class AudioSheetController(
     internal fun refreshServerControls() {
         cachedOfflineKey = ""
         cachedOfflineReady = false
+        cachedPriorOffline = null
+        if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
         if (isVisible()) lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
     }
 
@@ -2461,6 +2552,8 @@ class AudioSheetController(
         }
         if (!sameChapter) {
             cachedOfflineKey = ""
+            cachedPriorOffline = null
+            if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
             lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
             return
         }

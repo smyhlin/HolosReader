@@ -650,6 +650,182 @@ internal object RealServerTimingE2eInstrumentedTest {
         }
     }
 
+    fun runPreviousDownloadPhase(
+        instrumentation: Instrumentation,
+        tag: String,
+    ) {
+        val target = instrumentation.targetContext
+        val receiptFile = File(target.filesDir, "c14_save_receipt_$tag.json")
+        check(receiptFile.isFile) { "Missing save receipt ${receiptFile.name}" }
+        val receipt = JSONObject(receiptFile.readText(Charsets.UTF_8))
+        val bookId = receipt.getString("bookId")
+        val expectedWavName = receipt.getString("wavFile")
+        val expectedGeneration = receipt.getString("generation")
+
+        val wavFile = File(TtsPlaybackController.offlineDir(target), expectedWavName)
+        check(wavFile.isFile) { "Missing saved WAV ${wavFile.name}" }
+        val markerFile = File(wavFile.parentFile, "${wavFile.name}.ready")
+        check(markerFile.isFile) { "Missing saved WAV ready marker ${markerFile.name}" }
+        val originalMarkerText = markerFile.readText(Charsets.UTF_8)
+
+        val savedReaderPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "holos_reader_prefs")
+        val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "reader_server")
+
+        var activity: ReaderActivity? = null
+        try {
+            val prefs = ReaderPreferences(target)
+            prefs.appLanguage = AppStrings.LANG_EN
+            prefs.speechSpeed = FIXTURE_SPEED
+
+            val markerMap = HashMap<String, String>()
+            for (line in originalMarkerText.lines()) {
+                val eq = line.indexOf('=')
+                if (eq > 0) markerMap[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+            }
+            val recordedVoice = markerMap["offlineVoice"]?.takeIf { it.isNotBlank() } ?: "holos-uk"
+            val recordedRecipe = markerMap["offlineRecipe"]?.takeIf { it.isNotBlank() }
+            val recordedRate = markerMap["offlineSampleRate"]?.toIntOrNull()?.takeIf { it in 8_000..96_000 } ?: 24_000
+            val distinctRecipe = if (recordedRecipe == "retest-distinct-recipe-v2") {
+                "retest-distinct-recipe-v3"
+            } else {
+                "retest-distinct-recipe-v2"
+            }
+
+            val settings = ReaderServerSettings(target)
+            val endpoint = checkNotNull(settings.configured()) { "Missing configured ReaderServerSettings endpoint" }
+            val distinctVoice = ReaderVoice(
+                voice = recordedVoice,
+                recipe = distinctRecipe,
+                backend = "ort-cpu",
+                sampleRate = recordedRate,
+                acceptsPreparedText = true,
+            )
+            val controlledCaps = ReaderCapabilities(
+                maxTextCodePoints = 24_000,
+                live = distinctVoice,
+                offline = ReaderOfflineVoice(
+                    voice = distinctVoice,
+                    cacheVersion = 1,
+                    pauseMs = 250,
+                    maxRequestBytes = 512 * 1024,
+                    maxChapters = 10,
+                    maxBlocksPerChapter = 200,
+                    maxSegmentsPerBlock = 32,
+                ),
+            )
+            check(settings.saveTested(endpoint, controlledCaps, endpoint)) { "saveTested failed for retest recipe" }
+            check(settings.enableNarration(endpoint)) { "enableNarration failed for retest recipe" }
+            check(settings.chooseSingleVoice(endpoint)) { "chooseSingleVoice failed for retest recipe" }
+            settings.setFlashSr(endpoint, null)
+
+            fun findPreviousDownloadView(act: ReaderActivity): View? {
+                val audioSheetField = ReaderActivity::class.java.getDeclaredField("audioSheet")
+                audioSheetField.isAccessible = true
+                val audioSheet = audioSheetField.get(act)
+                val subTvField = audioSheet.javaClass.getDeclaredField("offlineSubTv")
+                subTvField.isAccessible = true
+                val subTv = subTvField.get(audioSheet) as? TextView ?: return null
+                return subTv.rootView.findViewWithTag("previous_narration_download")
+            }
+
+            fun collectLabels(view: View): String {
+                if (view is TextView) return view.text?.toString().orEmpty()
+                if (view is ViewGroup) {
+                    return (0 until view.childCount)
+                        .map { collectLabels(view.getChildAt(it)) }
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                }
+                return ""
+            }
+
+            fun openAndVerifyPreviousDownload(expectLegacy: Boolean) {
+                val intent = Intent(target, ReaderActivity::class.java)
+                    .putExtra(ReaderActivity.EXTRA_BOOK_ID, bookId)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val started = instrumentation.startActivitySync(intent) as ReaderActivity
+                activity = started
+                waitUntil(12_000L, { "waiting for ReaderActivity blocks" }) {
+                    var ready = false
+                    onMain(instrumentation) {
+                        val list = started.window.decorView.findViewWithTag<ListView>("reader_blocks_list")
+                        ready = (list?.adapter?.count ?: 0) >= 3 && (list?.childCount ?: 0) >= 2
+                    }
+                    ready
+                }
+
+                onMain(instrumentation) {
+                    val openMethod = ReaderActivity::class.java.getDeclaredMethod("openAudioSheet")
+                    openMethod.isAccessible = true
+                    openMethod.invoke(started)
+                }
+
+                var actionLabel = ""
+                waitUntil(8_000L, { "waiting for AudioSheet previous_narration_download" }) {
+                    var clicked = false
+                    onMain(instrumentation) {
+                        val actionView = findPreviousDownloadView(started)
+                        if (actionView != null && actionView.visibility == View.VISIBLE && actionView.isEnabled) {
+                            actionLabel = collectLabels(actionView)
+                            check(!actionLabel.contains("verified", ignoreCase = true)) {
+                                "previous_narration_download mislabeled as verified: $actionLabel"
+                            }
+                            if (expectLegacy) {
+                                check(actionLabel.contains("legacy", ignoreCase = true)) {
+                                    "Expected legacy label on previous_narration_download, got: $actionLabel"
+                                }
+                            } else {
+                                check(actionLabel.contains("previous", ignoreCase = true)) {
+                                    "Expected previous-download label on previous_narration_download, got: $actionLabel"
+                                }
+                            }
+                            clicked = actionView.performClick()
+                        }
+                    }
+                    clicked
+                }
+
+                val controllerField = ReaderActivity::class.java.getDeclaredField("controller").apply { isAccessible = true }
+                val controller = controllerField.get(started) as TtsPlaybackController
+                waitUntil(15_000L, {
+                    "waiting for prior offline playback head>0 (cache=${controller.activeOfflineCacheName}, gen=${controller.activeOfflineGeneration}, head=${controller.consumedFrames})"
+                }) {
+                    var ok = false
+                    onMain(instrumentation) {
+                        ok = controller.consumedFrames > 0L &&
+                            controller.activeOfflineCacheName == expectedWavName &&
+                            controller.activeOfflineGeneration == expectedGeneration
+                    }
+                    ok
+                }
+                onMain(instrumentation) { controller.stop() }
+                onMain(instrumentation) { started.finish() }
+                activity = null
+            }
+
+            // 1. Prior distinct-recipe offline download.
+            openAndVerifyPreviousDownload(expectLegacy = false)
+
+            // 2. Legacy (no offline profile lines in marker).
+            val legacyMarkerText = originalMarkerText
+                .lines()
+                .filterNot { line ->
+                    val trimmed = line.trimStart()
+                    trimmed.startsWith("offlineVoice=") ||
+                        trimmed.startsWith("offlineRecipe=") ||
+                        trimmed.startsWith("offlineSampleRate=")
+                }
+                .joinToString("\n")
+            markerFile.writeText(legacyMarkerText, Charsets.UTF_8)
+            openAndVerifyPreviousDownload(expectLegacy = true)
+        } finally {
+            activity?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
+            runCatching { markerFile.writeText(originalMarkerText, Charsets.UTF_8) }
+            runCatching { savedServerPrefs.restore() }
+            runCatching { savedReaderPrefs.restore() }
+        }
+    }
+
     fun runFallbackAndCancellationPhase(
         instrumentation: Instrumentation,
         tag: String,

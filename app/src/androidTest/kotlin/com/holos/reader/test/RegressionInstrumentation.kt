@@ -412,6 +412,9 @@ class RegressionInstrumentation : Instrumentation() {
                 "fallback_cancel" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runFallbackAndCancellationPhase") {
                     RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
                 })
+                "previous_download" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runPreviousDownloadPhase") {
+                    RealServerTimingE2eInstrumentedTest.runPreviousDownloadPhase(this, realTimingTag)
+                })
                 "live_latency_trace" -> listOf(Case(RemoteLatencyTraceInstrumentedTest::class.java.name, "runLiveLatencyTrace") {
                     withTemporaryFixtureTrust {
                         RemoteLatencyTraceInstrumentedTest.runLiveLatencyTrace(

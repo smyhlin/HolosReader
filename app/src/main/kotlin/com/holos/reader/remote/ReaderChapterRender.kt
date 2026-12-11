@@ -497,10 +497,25 @@ internal class ReaderChapterCache(
         }
     }
 
-    fun find(): File? {
-        if (ids.isEmpty()) return null
-        val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
-        val expectedSingle = if (adaptivePlan == null && flashSr == null) singleVoiceProfile else null
+    internal data class OfflineResolution(
+        val current: File?,
+        val prior: PriorOfflineChapter?,
+    )
+
+    private fun expectedSingleVoiceProfile(): ReaderSingleVoiceProfile? =
+        if (adaptivePlan == null && flashSr == null) singleVoiceProfile else null
+
+    private fun readyMarkers(): List<File> =
+        directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
+
+    private fun isValidWav(wav: File, validationCache: MutableMap<File, Boolean>): Boolean =
+        validationCache.getOrPut(wav) { OfflineAudioCache.validate(wav, ids) != null }
+
+    private fun findCurrent(
+        markers: List<File>,
+        validationCache: MutableMap<File, Boolean>,
+    ): File? {
+        val expectedSingle = expectedSingleVoiceProfile()
         fun findWithPrefix(key: String, requiredProfile: ReaderSingleVoiceProfile?): File? = markers.asSequence()
             .filter { it.name.length == key.length + 40 + ".wav.ready".length && it.name.startsWith(key) }
             .sortedByDescending(File::lastModified)
@@ -509,7 +524,7 @@ internal class ReaderChapterCache(
                     return@mapNotNull null
                 }
                 File(directory, marker.name.removeSuffix(".ready")).takeIf {
-                    OfflineAudioCache.validate(it, ids) != null
+                    isValidWav(it, validationCache)
                 }
             }
             .firstOrNull()
@@ -523,14 +538,12 @@ internal class ReaderChapterCache(
             } else null
     }
 
-    /**
-     * Finds intact prior-recipe or legacy downloads for the same chapter/settings when current-profile
-     * lookup does not match, without ever representing an unknown or old profile as a verified match.
-     */
-    fun findPreviousOrLegacy(): PriorOfflineChapter? {
-        if (ids.isEmpty()) return null
-        val currentMatch = find()
-        val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
+    private fun findPrior(
+        markers: List<File>,
+        currentMatch: File?,
+        validationCache: MutableMap<File, Boolean>,
+    ): PriorOfflineChapter? {
+        val expectedSingle = expectedSingleVoiceProfile()
         val candidateKeys = buildList {
             add(prefix)
             addAll(legacyAdaptivePrefixes)
@@ -548,12 +561,41 @@ internal class ReaderChapterCache(
             }
             .sortedByDescending(File::lastModified)
             .mapNotNull { marker ->
-                val wav = File(directory, marker.name.removeSuffix(".ready"))
-                if (wav == currentMatch || OfflineAudioCache.validate(wav, ids) == null) return@mapNotNull null
                 val recorded = readRecordedSingleVoiceProfile(marker)
+                if (expectedSingle != null && recorded == expectedSingle) {
+                    return@mapNotNull null
+                }
+                val wav = File(directory, marker.name.removeSuffix(".ready"))
+                if (wav == currentMatch || !isValidWav(wav, validationCache)) return@mapNotNull null
                 PriorOfflineChapter(wav, recorded, isLegacyUnknown = recorded == null)
             }
             .firstOrNull()
+    }
+
+    fun find(): File? {
+        if (ids.isEmpty()) return null
+        return findCurrent(readyMarkers(), HashMap())
+    }
+
+    /**
+     * Finds intact prior-recipe or legacy downloads for the same chapter/settings,
+     * rejecting any generation whose recorded profile matches the current verified single-voice profile.
+     */
+    fun findPreviousOrLegacy(): PriorOfflineChapter? {
+        if (ids.isEmpty()) return null
+        val markers = readyMarkers()
+        val validationCache = HashMap<File, Boolean>()
+        val currentMatch = if (expectedSingleVoiceProfile() == null) findCurrent(markers, validationCache) else null
+        return findPrior(markers, currentMatch, validationCache)
+    }
+
+    internal fun resolveOfflineChapters(includePrior: Boolean = true): OfflineResolution {
+        if (ids.isEmpty()) return OfflineResolution(null, null)
+        val markers = readyMarkers()
+        val validationCache = HashMap<File, Boolean>()
+        val current = findCurrent(markers, validationCache)
+        val prior = if (includePrior) findPrior(markers, current, validationCache) else null
+        return OfflineResolution(current, prior)
     }
 
     private fun readRecordedSingleVoiceProfile(readyFile: File): ReaderSingleVoiceProfile? = runCatching {

@@ -1318,6 +1318,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun onJumpBlock(delta: Int) = jumpBlock(delta)
             override fun onSeekBlock(blockIndex: Int) = startPlaybackAt(blockIndex)
             override fun onJumpChapter(delta: Int) = jumpChapter(chapterIndex + delta, autoPlay = controller.isPlaying)
+            override fun onPlayPreviousDownload(wavFile: java.io.File) {
+                startPlaybackInternal(
+                    blockIdx = currentAnchorBlock(),
+                    explicitOfflineWavFile = wavFile,
+                    offlineOnly = true,
+                )
+            }
             override fun onVoiceSelected(voice: String) {
                 if (controller.isPlaying && !controller.isPaused) {
                     startPlaybackAt(currentAnchorBlock())
@@ -1974,6 +1981,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun startPlaybackAt(blockIdx: Int, allowMeteredPcmFallbackOnce: Boolean = false) {
+        startPlaybackInternal(blockIdx, allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce)
+    }
+
+    private fun startPlaybackInternal(
+        blockIdx: Int,
+        allowMeteredPcmFallbackOnce: Boolean = false,
+        explicitOfflineWavFile: java.io.File? = null,
+        offlineOnly: Boolean = false,
+    ) {
         if (currentBlocks.isEmpty()) return
         cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -1982,7 +1998,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIF)
         }
         val overlay = currentChapterOverlay
-        if (prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && overlay != null) {
+        if (!offlineOnly && prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && overlay != null) {
             controller.stop()
             val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
             val matchingClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForBlock(
@@ -2005,12 +2021,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         activeBlockIndex = idx
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
-        val offlineFile = book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
+        val offlineFile = explicitOfflineWavFile ?: book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
         val gen = controller.startFrom(
             currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
             remoteCacheBook = book?.let { it.id to chapterIndex },
             bookLanguage = book?.language,
             allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
+            offlineOnly = offlineOnly,
         )
         if (gen > 0L) {
             playbackStartCount.incrementAndGet()
