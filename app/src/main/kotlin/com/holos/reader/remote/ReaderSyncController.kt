@@ -540,7 +540,7 @@ object ReaderSyncController {
             deleteLocal()
             syncId != null
         }
-        if (queued) requestRetry(context.applicationContext, target)
+        if (queued) foregroundSync.requestPending(context.applicationContext, target)
     }
 
     fun onBookImported(context: Context, book: BookRecord) {
