@@ -47,7 +47,7 @@ internal class LoopbackPrivateVoiceEndpoint(testContext: Context) : AutoCloseabl
         // Use a software server key and an IP SAN so platform TLS can verify the loopback origin normally.
         // The Android test APK alone contains this key, and the fixture CA's signing key is not retained.
         val password = "loopback-test".toCharArray()
-        val encoded = testContext.assets.open("private-voice-loopback.p12.b64").bufferedReader().use {
+        val encoded = testContext.assets.open("private-voice-loopback-fixture.txt").bufferedReader().use {
             Base64.decode(it.readText(), Base64.DEFAULT)
         }
         val keys = KeyStore.getInstance("PKCS12").apply { load(ByteArrayInputStream(encoded), password) }
