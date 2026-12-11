@@ -13,6 +13,7 @@ import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.SyncLocalStore
 import java.io.IOException
+import java.math.BigDecimal
 import java.util.UUID
 
 data class SyncBookRef(
@@ -1048,9 +1049,7 @@ class ReaderSyncCoordinator(
                     continue
                 }
 
-                val remoteJson = remote?.let {
-                    """{"deleted":${it.op == SyncOp.DELETE},"deviceLabel":${SyncWireCodec.jsonStr(it.deviceLabel)},"clientUpdatedAtMs":${it.clientUpdatedAtMs},"payload":${it.payloadJson}}"""
-                } ?: SyncConflictRecord.CONFIRMED_ABSENCE
+                val remoteJson = remote?.let(::remoteEnvelope) ?: SyncConflictRecord.CONFIRMED_ABSENCE
                 val conflict = previous.lastOrNull()
                 val bookId = latest?.bookId ?: requireNotNull(conflict).bookId
                 val localJson = latest?.let(::localEnvelope) ?: requireNotNull(conflict).localJson
@@ -1157,10 +1156,16 @@ class ReaderSyncCoordinator(
                 val keepBoth = resolution == SyncConflictResolution.KEEP_BOTH
                 if (resolution == SyncConflictResolution.KEEP_REMOTE || keepBoth) {
                     val remote = requireNotNull(plan.remote)
-                    applyEntityPayload(
-                        type, conflict.bookId, plan.bookSha, conflict.syncId, scope,
-                        remote.op, remote.payload, conflict.serverRevision, conflict.remoteUpdatedAtMs,
-                    )
+                    if (type == SyncEntityType.POSITION) {
+                        plan.remotePosition?.let { position ->
+                            applyPosition(conflict.bookId, conflict.syncId, scope, position, conflict.serverRevision, conflict.remoteUpdatedAtMs)
+                        }
+                    } else {
+                        applyEntityPayload(
+                            type, conflict.bookId, plan.bookSha, conflict.syncId, scope,
+                            remote.op, remote.payload, conflict.serverRevision, conflict.remoteUpdatedAtMs,
+                        )
+                    }
                     if (type == SyncEntityType.ANNOTATION) store.setAnnotationOversizedBytes(scope, conflict.syncId, null)
                 }
                 if (resolution != SyncConflictResolution.KEEP_REMOTE) {
@@ -1197,12 +1202,13 @@ class ReaderSyncCoordinator(
         }
     }
 
-    private data class ConflictVersion(val op: SyncOp, val payload: Map<String, Any?>)
+    private data class ConflictVersion(val op: SyncOp, val payload: Map<String, Any?>, val bookSha: String? = null)
 
     private data class ResolutionPlan(
         val localOp: SyncOp,
         val localPayload: Map<String, Any?>,
         val remote: ConflictVersion?,
+        val remotePosition: ResolvedPosition?,
         val bookSha: String?,
         val editionGroup: String,
         val choices: List<SyncConflictResolution>,
@@ -1236,9 +1242,16 @@ class ReaderSyncCoordinator(
             }
             if (!matches(ConflictVersion(localOp, localPayload)) && (remote == null || !matches(remote))) return null
         }
-        val canKeepRemote = remote != null && (saved.entityType != SyncEntityType.POSITION ||
-            (remote.op == SyncOp.DELETE && saved.serverRevision == 0L) ||
-            (remote.op == SyncOp.UPSERT && resolveLocatorFromPayload(saved.bookId, bookSha, remote.payload).placed))
+        val isPosition = saved.entityType == SyncEntityType.POSITION
+        val positionBook = if (isPosition) {
+            store.findBookForSync(bookSha, edition)?.takeIf { it.bookId == saved.bookId }
+                ?: bookSha?.let { store.findBookForSync(null, edition)?.takeIf { it.bookId == saved.bookId } }
+        } else null
+        val remotePosition = if (positionBook != null && remote?.op == SyncOp.UPSERT) {
+            resolvePosition(positionBook, remote.bookSha, remote.payload)
+        } else null
+        val canKeepRemote = remote != null && (!isPosition || remotePosition != null ||
+            (remote.op == SyncOp.DELETE && saved.serverRevision == 0L))
         val choices = buildList {
             if (canKeepRemote) add(SyncConflictResolution.KEEP_REMOTE)
             add(SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION)
@@ -1246,7 +1259,8 @@ class ReaderSyncCoordinator(
                 saved.serverRevision > 0L
             ) add(SyncConflictResolution.KEEP_BOTH)
         }
-        return ResolutionPlan(localOp, localPayload, remote, bookSha, edition, choices)
+        val localBookSha = if (isPosition) positionBook?.contentSha256 else bookSha
+        return ResolutionPlan(localOp, localPayload, remote, remotePosition, localBookSha, edition, choices)
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1255,7 +1269,7 @@ class ReaderSyncCoordinator(
         val deleted = remote["deleted"] as? Boolean
         val payload = remote["payload"] as? Map<String, Any?>
         if (deleted != null && payload != null && (deleted || conflict.entityType != SyncEntityType.ANNOTATION || hasNotePayload(payload))) {
-            return ConflictVersion(if (deleted) SyncOp.DELETE else SyncOp.UPSERT, payload)
+            return ConflictVersion(if (deleted) SyncOp.DELETE else SyncOp.UPSERT, payload, remote["bookSha256"] as? String)
         }
         if (conflict.entityType == SyncEntityType.POSITION && remote["blockIndex"] is Number) {
             return ConflictVersion(SyncOp.UPSERT, remote)
@@ -1390,18 +1404,17 @@ class ReaderSyncCoordinator(
             store.setAnnotationOversizedBytes(scope, ev.syncId, null)
         }
         if (ev.entityType == SyncEntityType.POSITION && ev.op == SyncOp.UPSERT) {
-            val resolved = resolveLocatorFromPayload(book.bookId, book.contentSha256, payload)
-            if (!resolved.placed) return RemoteOutcome.HANDLED
+            val resolved = resolvePosition(book, ev.bookSha256, payload) ?: return RemoteOutcome.DEFERRED
+            val latest = store.findLatestConflict(ev.entityType, ev.syncId, scope)
+            if (latest != null && ev.revision <= latest.serverRevision) return RemoteOutcome.HANDLED
             val (ch, blk) = store.getBookProgress(book.bookId)
             if (resolved.spineIndex < ch || (resolved.spineIndex == ch && resolved.blockIndex < blk)) {
-                val latest = store.findLatestConflict(ev.entityType, ev.syncId, scope)
-                if (latest != null && ev.revision <= latest.serverRevision) return RemoteOutcome.HANDLED
                 val local = SyncWireCodec.encodePositionPayload(ch, blk, null)
                 persistConflict(SyncConflictRecord(
                     entityType = ev.entityType,
                     syncId = ev.syncId,
                     bookId = book.bookId,
-                    localJson = localEnvelope(ev.op, ev.editionGroupId, ev.bookSha256, local),
+                    localJson = localEnvelope(ev.op, ev.editionGroupId, book.contentSha256, local),
                     remoteJson = remoteEnvelope(ev),
                     remoteDeviceLabel = ev.deviceLabel,
                     remoteUpdatedAtMs = ev.clientUpdatedAtMs,
@@ -1419,8 +1432,13 @@ class ReaderSyncCoordinator(
         return RemoteOutcome.HANDLED
     }
 
-    private fun remoteEnvelope(ev: SyncRemoteEvent): String =
-        """{"deleted":${ev.op == SyncOp.DELETE},"payload":${ev.payloadJson}}"""
+    private fun remoteEnvelope(ev: SyncRemoteEvent): String = buildString {
+        append("{\"deleted\":").append(ev.op == SyncOp.DELETE)
+        append(",\"deviceLabel\":").append(SyncWireCodec.jsonStr(ev.deviceLabel))
+        append(",\"clientUpdatedAtMs\":").append(ev.clientUpdatedAtMs)
+        if (!ev.bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(SyncWireCodec.jsonStr(ev.bookSha256))
+        append(",\"payload\":").append(ev.payloadJson).append('}')
+    }
 
     private enum class RemoteOutcome { HANDLED, DEFERRED, CONFLICT }
 
@@ -1434,22 +1452,54 @@ class ReaderSyncCoordinator(
         append(",\"payload\":").append(payloadJson).append('}')
     }
 
-    private fun applyPosition(bookId: String, syncId: String, scope: String, coords: ResolvedCoords, revision: Long, updatedAtMs: Long) {
-        store.applyRemotePosition(bookId, coords.spineIndex, coords.blockIndex, revision, coords.remappedLocatorJson, updatedAtMs)
-        store.updatePositionRevisionForSyncId(bookId, syncId, revision, coords.remappedLocatorJson, scope)
+    private data class ResolvedPosition(val spineIndex: Int, val blockIndex: Int, val locatorJson: String?)
+
+    private fun resolvePosition(book: SyncBookRef, sourceSha: String?, payload: Map<String, Any?>): ResolvedPosition? {
+        val loc = PublicationLocator.fromJson(payload["locatorJson"] as? String)
+        if (!sourceSha.isNullOrBlank() && sourceSha.equals(book.contentSha256, ignoreCase = true)) {
+            val spineIndex = positionIndex(payload["spineIndex"] ?: payload["chapterIndex"]) ?: return null
+            val blockIndex = positionIndex(payload["blockIndex"]) ?: return null
+            val locatorJson = loc?.takeIf {
+                it.spineIndex == spineIndex && it.blockIndex == blockIndex &&
+                    (it.contentSha256.isNullOrBlank() || it.contentSha256.equals(sourceSha, ignoreCase = true))
+            }?.copy(publicationId = book.bookId, contentSha256 = book.contentSha256)?.toJson()
+            return ResolvedPosition(spineIndex, blockIndex, locatorJson)
+        }
+
+        // The event SHA, not the locator's self-reported SHA or book ID, proves identical EPUB bytes.
+        // With no such proof, the locator must independently match the local text.
+        loc ?: return null
+        val result = PublicationLocatorResolver.resolveTextAnchor(loc, store.loadSpine(book.bookId)) {
+            store.loadChapterBlocks(book.bookId, it)
+        }
+        if (result !is LocatorResolution.Relocated) return null
+        val relocated = loc.copy(
+            publicationId = book.bookId,
+            contentSha256 = book.contentSha256,
+            spineIndex = result.spineIndex,
+            blockIndex = result.blockIndex,
+            startOffset = result.startOffset,
+            endOffset = result.endOffset,
+        )
+        return ResolvedPosition(result.spineIndex, result.blockIndex, relocated.toJson())
+    }
+
+    private fun positionIndex(value: Any?): Int? = try {
+        (value as? BigDecimal)?.intValueExact()?.takeIf { it >= 0 }
+    } catch (_: ArithmeticException) {
+        null
+    }
+
+    private fun applyPosition(bookId: String, syncId: String, scope: String, coords: ResolvedPosition, revision: Long, updatedAtMs: Long) {
+        store.applyRemotePosition(bookId, coords.spineIndex, coords.blockIndex, revision, coords.locatorJson, updatedAtMs)
+        store.updatePositionRevisionForSyncId(bookId, syncId, revision, coords.locatorJson, scope)
     }
 
     private fun applyEntityPayload(
         type: SyncEntityType, bookId: String, bookSha: String?, syncId: String, scope: String, op: SyncOp,
         payload: Map<String, Any?>, revision: Long, updatedAtMs: Long,
     ) {
-        if (type == SyncEntityType.POSITION) {
-            if (op == SyncOp.UPSERT) {
-                val coords = resolveLocatorFromPayload(bookId, bookSha, payload)
-                if (coords.placed) applyPosition(bookId, syncId, scope, coords, revision, updatedAtMs)
-            }
-            return
-        }
+        if (type == SyncEntityType.POSITION) return
         if (op == SyncOp.DELETE) {
             store.deleteScopedEntity(type, syncId, scope)
         } else when (type) {
@@ -1522,7 +1572,6 @@ class ReaderSyncCoordinator(
         val startOffset: Int,
         val endOffset: Int,
         val remappedLocatorJson: String?,
-        val placed: Boolean = true,
     )
 
     private fun resolveLocatorFromPayload(
@@ -1574,13 +1623,9 @@ class ReaderSyncCoordinator(
                 )
                 ResolvedCoords(res.spineIndex, res.blockIndex, res.startOffset, res.endOffset, updated.toJson())
             }
-            is LocatorResolution.Ambiguous -> {
-                // R360: Preserve original source locator and leave unplaced (-1, -1) rather than guessing.
-                ResolvedCoords(-1, -1, 0, 0, rawLocJson, placed = false)
-            }
-            is LocatorResolution.Unresolved -> {
-                // R360: Preserve original source locator and leave unplaced (-1, -1) rather than writing sender coordinates.
-                ResolvedCoords(-1, -1, 0, 0, rawLocJson, placed = false)
+            is LocatorResolution.Ambiguous, is LocatorResolution.Unresolved -> {
+                // R360: Preserve the original locator and leave the annotation or bookmark unplaced.
+                ResolvedCoords(-1, -1, 0, 0, rawLocJson)
             }
         }
     }

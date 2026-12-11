@@ -409,6 +409,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private val localDictionaryEngine: com.holos.reader.dictionary.LocalDictionaryEngine by lazy {
         com.holos.reader.dictionary.LocalDictionaryEngine.loadDefault(this)
     }
+    private var currentChapterSpine: List<SpineItem> = emptyList()
     private var currentChapterIsLinear = true
     private var nextLinearChapterIndex: Int? = null
     private var previousLinearChapterIndex: Int? = null
@@ -1773,10 +1774,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val nextTitle = nextLinear?.let { db.getChapterTitle(b.id, it) }
             val prevTitle = previousLinear?.let { db.getChapterTitle(b.id, it) }
             val blocks = parsedChapter?.takeUnless { it.missingResource }?.blocks
+            val spine = if (blocks != null) {
+                db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
+            } else emptyList()
             val resolvedAnnotations = if (blocks != null) {
-                val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
-                    SpineItem(i, "s$i", h, "application/xhtml+xml")
-                }
                 val allAnns = db.listAnnotations(b.id)
                 ChapterAnnotationResolver.resolveForChapter(
                     bookId = b.id,
@@ -1827,6 +1828,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 )
                 chapterTitle = chapterTitleLabel(targetTitle, targetChapter, b.chapterCount)
                 currentBlocks = blocks
+                currentChapterSpine = spine
                 currentChapterWritingMode = parsedChapter.writingMode
                 currentCssDiagnostics = parsedChapter.cssDiagnostics
                 currentAnchorToBlock = anchorMap
@@ -2548,8 +2550,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun syncMovedPosition(book: BookRecord, blockIndex: Int) {
-        if (contentCommitted && readingSyncCheckpoint.moveTo(chapterIndex, blockIndex)) {
-            ReaderSyncController.onPositionUpdated(applicationContext, book, chapterIndex, blockIndex)
+        val chapter = chapterIndex
+        if (contentCommitted && readingSyncCheckpoint.moveTo(chapter, blockIndex)) {
+            ReaderSyncController.onPositionUpdated(applicationContext, book, chapter, blockIndex) {
+                currentBlocks.getOrNull(blockIndex)?.let { block ->
+                    PublicationLocatorResolver.capturePosition(book.id, book.contentSha256, currentChapterSpine, chapter, block)
+                }
+            }
         }
     }
 

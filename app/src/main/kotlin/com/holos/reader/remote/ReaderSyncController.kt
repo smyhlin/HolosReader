@@ -48,6 +48,11 @@ internal class ReaderSyncMutationBridge(
 ) {
     fun enqueue(mutation: (ReaderSyncCoordinator) -> Unit): Boolean {
         val target = captureDestination() ?: return false
+        enqueueTo(target, mutation)
+        return true
+    }
+
+    fun enqueueTo(target: VerifiedSyncDestination, mutation: (ReaderSyncCoordinator) -> Unit) {
         executor.execute {
             try {
                 withCoordinator(target, mutation)
@@ -59,7 +64,6 @@ internal class ReaderSyncMutationBridge(
             }
             requestSync(target)
         }
-        return true
     }
 
     fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, onDone: (Boolean) -> Unit) {
@@ -478,9 +482,20 @@ object ReaderSyncController {
         chapterIndex: Int,
         blockIndex: Int,
         locator: PublicationLocator? = null,
+    ) = onPositionUpdated(context, book, chapterIndex, blockIndex) { locator }
+
+    internal fun onPositionUpdated(
+        context: Context,
+        book: BookRecord,
+        chapterIndex: Int,
+        blockIndex: Int,
+        captureLocator: () -> PublicationLocator?,
     ) {
+        val appCtx = context.applicationContext
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
+        val locator = captureLocator()
         val ref = bookRef(book)
-        bridge(context.applicationContext).enqueue { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
+        bridge(appCtx).enqueueTo(target) { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
     }
 
     fun onBookmarkAdded(
