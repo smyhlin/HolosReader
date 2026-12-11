@@ -356,6 +356,23 @@ internal class OpdsCatalogStore(
         }
     }
 
+    // An opaque legacy key cannot prove scope after metadata changes. Only the explicit local
+    // reuse action may create this association without a matching scoped history key.
+    fun reuseLocalEdition(
+        catalogUrl: URI,
+        accountName: String,
+        feedUrl: URI?,
+        entry: OpdsEntry,
+        book: BookRecord,
+        isAvailable: (BookRecord) -> Boolean,
+    ): BookRecord? {
+        val digest = entry.selectedHolosEditionDigest(catalogUrl, feedUrl) ?: return null
+        if (!digest.equals(book.contentSha256, ignoreCase = true) || !isAvailable(book)) return null
+        val key = computeOpdsAcquisitionKey(catalogUrl.toASCIIString(), accountName, entry) ?: return null
+        rememberDownload(key, book.id)
+        return book
+    }
+
     private fun persistDownloadHistory(history: Map<String, String>) {
         val encoded = history.asSequence().drop((history.size - 512).coerceAtLeast(0)).joinToString(",", "{", "}") {
             jsonString(it.key) + ":" + jsonString(it.value)

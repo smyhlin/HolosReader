@@ -10,16 +10,22 @@ import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.ReadingStatus
 import com.holos.reader.epub.EpubStreamingParser
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /** Runs OPDS parser and browser regressions against the Android runtime. */
 object OpdsInstrumentedTests {
@@ -34,7 +40,129 @@ object OpdsInstrumentedTests {
         Case("editionPinnedFeedReusesPersistedBookHistory") {
             OpdsBrowserInstrumentedTests.editionPinnedFeedReusesPersistedBookHistory(instrumentation)
         },
+        Case("changedLegacyEditionCanBeExplicitlyReusedOffline") {
+            changedLegacyEditionCanBeExplicitlyReusedOffline(instrumentation.targetContext)
+        },
     )
+
+    private fun changedLegacyEditionCanBeExplicitlyReusedOffline(context: Context) {
+        val prefsName = "opds-legacy-${UUID.randomUUID()}"
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val catalog = URI("https://catalog.test/opds")
+        val foreign = URI("https://foreign.test/opds")
+        val serverId = "0123456789abcdef".repeat(2)
+        val account = "reader"
+        val db = BookDatabase(context)
+        var bookId: String? = null
+        try {
+            val epub = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zip ->
+                    zip.setComment(prefsName)
+                    fun write(path: String, text: String) {
+                        val bytes = text.toByteArray()
+                        zip.putNextEntry(ZipEntry(path).apply {
+                            if (path == "mimetype") {
+                                method = ZipEntry.STORED
+                                size = bytes.size.toLong()
+                                crc = CRC32().apply { update(bytes) }.value
+                            }
+                        })
+                        zip.write(bytes)
+                        zip.closeEntry()
+                    }
+                    write("mimetype", "application/epub+zip")
+                    write("META-INF/container.xml", """
+                        <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+                          <rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                        </container>
+                    """.trimIndent())
+                    write("book.opf", """
+                        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+                          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                            <dc:identifier id="id">urn:test:legacy</dc:identifier>
+                            <dc:title>Legacy EPUB</dc:title><dc:language>en</dc:language>
+                          </metadata>
+                          <manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest>
+                          <spine><itemref idref="chapter"/></spine>
+                        </package>
+                    """.trimIndent())
+                    write("chapter.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Excerpt.</p><p>Next paragraph.</p></body></html>""")
+                }
+            }.toByteArray()
+            val book = db.importAcquiredEpubWithStatus(epub.inputStream(), "Legacy EPUB").book
+            bookId = book.id
+            db.updateProgress(book.id, 0, 1)
+            val noteId = db.addAnnotation(BookAnnotation(
+                bookId = book.id, kind = AnnotationKind.NOTE, colorHex = AnnotationColor.YELLOW.hex,
+                noteText = "Keep this note", quote = "Excerpt", spineIndex = 0, blockIndex = 0,
+                startOffset = 0, endOffset = 7,
+            ))
+            check(noteId > 0)
+            val digest = MessageDigest.getInstance("SHA-256").digest(epub).joinToString("") { "%02x".format(it) }
+            equal(digest, book.contentSha256, "Acquired EPUB content digest")
+            val acquisition = catalog.resolve("/v1/opds/books/$serverId/download?sha256=$digest")
+            fun feed(updated: String, summary: String) = OpdsCatalog.feed("""
+                <feed xmlns="http://www.w3.org/2005/Atom">
+                  <entry><id>urn:holos:opds:book:$serverId</id><title>Legacy EPUB</title>
+                    <updated>$updated</updated><summary>$summary</summary>
+                    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="$acquisition" length="${epub.size}"/>
+                  </entry>
+                </feed>
+            """.trimIndent().byteInputStream(), catalog)
+            val oldFeed = feed("2026-12-07T10:00:00Z", "Original summary")
+            val original = oldFeed.entries.single()
+            val fields = listOf(
+                catalog.toASCIIString(), account, acquisition.toASCIIString(), original.id.orEmpty(),
+                original.updated.orEmpty(), original.title.trim(), original.summary.orEmpty().trim(),
+                original.epubLength?.toString().orEmpty(),
+            )
+            val legacyKey = MessageDigest.getInstance("SHA-256")
+                .digest(fields.joinToString("") { "${it.length}:$it" }.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+            check(prefs.edit().putString("acquisitions_v1", """{"$legacyKey":"${book.id}"}""").commit())
+
+            val refreshed = feed("2026-12-08T10:00:00Z", "Edition: $serverId")
+            val entry = refreshed.entries.single()
+            val store = OpdsCatalogStore(prefs)
+            fun available(id: String) = db.getBook(id)?.takeUnless(db::isDetached)
+            equal(null, store.findDownloadedBook(catalog, account, refreshed.sourceUrl, entry, ::available), "Opaque history must not auto-link")
+            equal(null, store.reuseLocalEdition(catalog, account, foreign, entry, book) { true }, "Foreign feed")
+            val foreignEntry = entry.copy(epub = foreign.resolve(acquisition.rawPath + "?" + acquisition.rawQuery))
+            equal(null, store.reuseLocalEdition(catalog, account, catalog, foreignEntry, book) { true }, "Foreign acquisition")
+            val wrongDigest = (if (digest.first() == '0') "1" else "0") + digest.drop(1)
+            val wrongEdition = entry.copy(epub = catalog.resolve("${acquisition.rawPath}?sha256=$wrongDigest"))
+            equal(null, store.reuseLocalEdition(catalog, account, catalog, wrongEdition, book) { true }, "Different edition")
+            val localFile = db.getBookFile(book)
+            val moved = File(localFile.parentFile, localFile.name + ".opds-test")
+            check(localFile.renameTo(moved))
+            try {
+                equal(null, store.reuseLocalEdition(catalog, account, catalog, entry, book) { !db.isDetached(it) }, "Missing local EPUB")
+            } finally {
+                check(moved.renameTo(localFile))
+            }
+            equal(book.id, store.reuseLocalEdition(catalog, account, refreshed.sourceUrl, entry, checkNotNull(available(book.id))) {
+                !db.isDetached(it)
+            }?.id, "Explicit reuse keeps the local ID")
+
+            db.close()
+            BookDatabase(context).use { reopenedDb ->
+                val reopenedStore = OpdsCatalogStore(context.getSharedPreferences(prefsName, Context.MODE_PRIVATE))
+                val newer = feed("2026-12-09T10:00:00Z", "Another summary")
+                fun find(accountName: String) = reopenedStore.findDownloadedBook(
+                    catalog, accountName, newer.sourceUrl, newer.entries.single(),
+                ) { reopenedDb.getBook(it)?.takeUnless(reopenedDb::isDetached) }
+                val reopenedBook = checkNotNull(find(account))
+                equal(book.id, reopenedBook.id, "Reopened association")
+                equal(1, reopenedBook.lastBlockIndex, "Preserved progress")
+                equal("Keep this note", reopenedDb.listAnnotations(book.id).single().noteText, "Preserved annotation")
+                equal(null, find("another-reader"), "Another account has no association")
+            }
+        } finally {
+            BookDatabase(context).use { cleanup -> bookId?.let { cleanup.deleteBooks(listOf(it)) } }
+            db.close()
+            context.deleteSharedPreferences(prefsName)
+        }
+    }
 
     private fun coldAtomAndJsonParsersExpandSearchTemplatesOnAndroid() {
         val source = URI("https://catalog.test/opds/feed")

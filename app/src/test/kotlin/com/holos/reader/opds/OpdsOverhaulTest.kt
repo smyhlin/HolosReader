@@ -273,7 +273,61 @@ class OpdsOverhaulTest {
         val lookup: (String) -> BookRecord? = { book.takeIf { b -> b.id == it } }
         val original = editionFeed(digest).entries.single()
 
-        // Simulate a key written before #481 using the metadata-sensitive format on the pinned URL.
+        store.rememberDownload(pre481Key(original), book.id)
+
+        val reopened = OpdsCatalogStore(backend)
+        assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, original, lookup))
+        val newStableKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", original))
+        assertEquals(book.id, reopened.downloadedBookId(newStableKey))
+        val afterMetadataChange = original.copy(summary = "Edition: ${original.id}", updated = "2026-12-12T00:00:00Z")
+        assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, afterMetadataChange, lookup))
+    }
+
+    @Test
+    fun firstRefreshWithChangedLegacyMetadataRequiresExplicitScopedLocalReuse() {
+        val digest = "e".repeat(64)
+        val book = BookRecord("local-id", "local.epub", "Edition", "", lastBlockIndex = 42, contentSha256 = digest)
+        val lookup: (String) -> BookRecord? = { book.takeIf { b -> b.id == it } }
+        val original = editionFeed(digest).entries.single()
+        val foreign = URI("https://foreign.test/opds")
+        val otherCatalog = editionCatalog.resolve("?lang=uk")
+
+        for (changed in listOf(original.copy(updated = "2026-12-12T00:00:00Z"), original.copy(summary = "Edition label"))) {
+            val backend = InMemoryPrefsBackend()
+            val oldKey = pre481Key(original)
+            backend.putString("acquisitions_v1", """{"$oldKey":"${book.id}"}""")
+            val store = OpdsCatalogStore(backend)
+
+            assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, changed, lookup))
+            assertNull(store.findDownloadedBook(editionCatalog, "Bob", editionCatalog, changed, lookup))
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", foreign, changed, book) { true })
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", null, changed, book) { true })
+            val foreignLink = editionFeed(digest, acquisitionOrigin = foreign).entries.single()
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, foreignLink, book) { true })
+            val malformed = changed.copy(epub = URI(checkNotNull(changed.epub).toASCIIString().dropLast(1)))
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, malformed, book) { true })
+            val thirdParty = changed.copy(id = "third-party-entry")
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, thirdParty, book) { true })
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, changed, book) { false })
+            val otherEdition = editionFeed("f".repeat(64)).entries.single()
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, otherEdition, book) { true })
+            val sourceOnly = book.copy(contentSha256 = null, sourceSha256 = digest)
+            assertNull(store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, changed, sourceOnly) { true })
+            assertNull(store.findDownloadedBook(editionCatalog, "Alice", editionCatalog, changed, lookup))
+
+            assertEquals(book, store.reuseLocalEdition(editionCatalog, "Alice", editionCatalog, changed, book) { true })
+            val reopened = OpdsCatalogStore(backend)
+            val refreshed = changed.copy(summary = "New summary", updated = "2026-12-13T00:00:00Z")
+            assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, refreshed, lookup))
+            assertNull(reopened.findDownloadedBook(editionCatalog, "Bob", editionCatalog, refreshed, lookup))
+            assertNull(reopened.findDownloadedBook(otherCatalog, "Alice", otherCatalog, refreshed, lookup))
+            assertNull(reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, refreshed) { null })
+            assertEquals(book.id, reopened.downloadedBookId(oldKey))
+        }
+    }
+
+    // Key format written before #481 for the metadata-sensitive pinned URL.
+    private fun pre481Key(original: OpdsEntry): String {
         val fields = listOf(
             editionCatalog.toString(),
             "Alice",
@@ -285,16 +339,8 @@ class OpdsOverhaulTest {
             original.epubLength?.toString().orEmpty(),
         )
         val identity = fields.joinToString("") { "${it.length}:$it" }
-        val pre481Key = java.security.MessageDigest.getInstance("SHA-256")
+        return java.security.MessageDigest.getInstance("SHA-256")
             .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        store.rememberDownload(pre481Key, book.id)
-
-        val reopened = OpdsCatalogStore(backend)
-        assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, original, lookup))
-        val newStableKey = checkNotNull(computeOpdsAcquisitionKey(editionCatalog.toString(), "Alice", original))
-        assertEquals(book.id, reopened.downloadedBookId(newStableKey))
-        val afterMetadataChange = original.copy(summary = "Edition: ${original.id}", updated = "2026-12-12T00:00:00Z")
-        assertEquals(book, reopened.findDownloadedBook(editionCatalog, "Alice", editionCatalog, afterMetadataChange, lookup))
     }
 
     private val editionCatalog = URI("https://catalog.test/v1/opds/catalog.xml?lang=en")

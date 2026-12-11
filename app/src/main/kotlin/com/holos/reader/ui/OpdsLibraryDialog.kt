@@ -60,6 +60,7 @@ import com.holos.reader.opds.computeOpdsAcquisitionKey
 import com.holos.reader.opds.filterOpdsEntries
 import com.holos.reader.opds.formatOpdsUpdatedDate
 import com.holos.reader.opds.requireHttps
+import com.holos.reader.opds.selectedHolosEditionDigest
 import com.holos.reader.tts.ReaderTheme
 import java.io.InputStream
 import java.net.SocketTimeoutException
@@ -1549,7 +1550,87 @@ internal class OpdsLibraryDialog(
                 loadFeedIntoBrowser(client, entry.catalog, pushToHistory = true) { renderFeedScreen(client, page) }
             }
         }
-        b.showSubDialog()
+        val details = b.showSubDialog()
+        if (matchedBook == null && openLibraryBook != null) {
+            offerLocalEditionReuse(client, page.feed, entry, details, content, onLibraryChanged)
+        }
+    }
+
+    private fun offerLocalEditionReuse(
+        client: OpdsClient,
+        feed: OpdsFeed,
+        entry: OpdsEntry,
+        details: AlertDialog,
+        content: LinearLayout,
+        onLibraryChanged: () -> Unit,
+    ) {
+        val digest = entry.selectedHolosEditionDigest(client.origin, feed.sourceUrl) ?: return
+        val cachedBooks = libraryBooksCache
+        runLocalEditionLookup(
+            lookup = {
+                cachedBooks.ifEmpty(listLibraryBooks).firstOrNull {
+                    digest.equals(it.contentSha256, ignoreCase = true) && isBookAvailable(it)
+                }
+            },
+        ) { book ->
+            if (book == null || subDialog !== details || !details.isShowing || activeClient !== client) {
+                return@runLocalEditionLookup
+            }
+            val catalog = client.origin.toASCIIString()
+            val account = client.accountName.ifBlank { tr("без входу", "not signed in") }
+            content.addView(pillButton(
+                text = tr("Використати EPUB із бібліотеки", "Use EPUB from library"),
+                bgColor = palette.activeCardBg,
+                fgColor = palette.accentBlue,
+            ) {
+                dialogBuilder(tr("Використати EPUB із бібліотеки?", "Use EPUB from library?"))
+                    .setMessage(tr(
+                        "Пов’язати «${book.title}» із каталогом $catalog (обліковий запис: $account) і відкрити без завантаження?",
+                        "Link “${book.title}” to $catalog (account: $account) and open without downloading?",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Пов’язати й відкрити", "Link and open")) { _, _ ->
+                        if (activeClient === client) {
+                            runLocalEditionLookup(
+                                lookup = {
+                                    listLibraryBooks().firstOrNull { it.id == book.id }?.let { current ->
+                                        store.reuseLocalEdition(
+                                            client.origin, client.accountName, feed.sourceUrl, entry, current, isBookAvailable,
+                                        )
+                                    }
+                                },
+                            ) { reused ->
+                                if (activeClient === client) {
+                                    onLibraryChanged()
+                                    if (reused != null) {
+                                        openLibraryBook?.invoke(reused)
+                                    } else {
+                                        Toast.makeText(
+                                            activity,
+                                            tr("Електронна книга більше недоступна", "The local EPUB is no longer available"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .showSubDialog()
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            })
+        }
+    }
+
+    private fun runLocalEditionLookup(lookup: () -> BookRecord?, onResult: (BookRecord?) -> Unit) {
+        try {
+            worker.execute {
+                val result = runCatching(lookup).getOrNull()
+                activity.runOnUiThread { if (available()) onResult(result) }
+            }
+        } catch (_: RejectedExecutionException) {
+            if (available()) onResult(null)
+        }
     }
 
     // =========================================================================
