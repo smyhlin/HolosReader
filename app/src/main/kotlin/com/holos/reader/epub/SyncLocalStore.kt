@@ -99,6 +99,19 @@ object SyncLocalStore {
                 PRIMARY KEY (log_scope, entity_type, sync_id)
             )
         """)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_removed_books (
+                book_sha256 TEXT PRIMARY KEY,
+                removed_at_ms INTEGER NOT NULL
+            )
+        """)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_pending_rehydration (
+                log_scope TEXT NOT NULL,
+                book_sha256 TEXT NOT NULL,
+                PRIMARY KEY (log_scope, book_sha256)
+            )
+        """)
         ensureColumns(db)
     }
 
@@ -411,7 +424,102 @@ object SyncLocalStore {
     }
 
     internal fun requiresReadingSync(db: SQLiteDatabase, scope: String): Boolean =
-        listOutbox(db, 1, scope).isNotEmpty() || rebuildThrough(db, scope) != null || hasUnverifiedBaseline(db, scope)
+        listOutbox(db, 1, scope).isNotEmpty() || rebuildThrough(db, scope) != null ||
+            hasUnverifiedBaseline(db, scope) || hasPendingBookRehydration(db, scope)
+
+    private fun ensureRehydrationTables(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_removed_books (
+                book_sha256 TEXT PRIMARY KEY,
+                removed_at_ms INTEGER NOT NULL
+            )
+        """)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS sync_pending_rehydration (
+                log_scope TEXT NOT NULL,
+                book_sha256 TEXT NOT NULL,
+                PRIMARY KEY (log_scope, book_sha256)
+            )
+        """)
+    }
+
+    internal fun markBooksRemovedForSync(
+        db: SQLiteDatabase,
+        shas: Collection<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        ensureRehydrationTables(db)
+        for (raw in shas) {
+            val sha = raw.trim().lowercase(java.util.Locale.ROOT)
+            if (sha.isEmpty()) continue
+            db.execSQL(
+                "INSERT OR REPLACE INTO sync_removed_books(book_sha256, removed_at_ms) VALUES (?, ?)",
+                arrayOf<Any>(sha, nowMs),
+            )
+        }
+    }
+
+    internal fun resolveBookConflicts(db: SQLiteDatabase, bookId: String) {
+        db.execSQL("UPDATE sync_conflicts SET resolved = 1 WHERE book_id = ? AND resolved = 0", arrayOf(bookId))
+    }
+
+    internal fun onBookImportedCheckRehydrate(db: SQLiteDatabase, bookSha256: String) {
+        val sha = bookSha256.trim().lowercase(java.util.Locale.ROOT)
+        if (sha.isEmpty()) return
+        ensureRehydrationTables(db)
+        inTransaction(db) {
+            val wasRemoved = db.rawQuery(
+                "SELECT 1 FROM sync_removed_books WHERE book_sha256 = ? LIMIT 1",
+                arrayOf(sha),
+            ).use { it.moveToFirst() }
+            if (!wasRemoved) return@inTransaction
+            db.rawQuery(
+                "SELECT key, value FROM sync_state WHERE key = 'last_server_seq' OR key LIKE 'last_server_seq:%'",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val seq = c.getString(1)?.toLongOrNull() ?: 0L
+                    if (seq <= 0L) continue
+                    val key = c.getString(0)
+                    val scope = if (key == "last_server_seq") "default" else key.removePrefix("last_server_seq:")
+                    if (scope.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
+                            arrayOf<Any>(scope, sha),
+                        )
+                    }
+                }
+            }
+            db.delete("sync_removed_books", "book_sha256 = ?", arrayOf(sha))
+        }
+    }
+
+    internal fun listPendingBookRehydrationShas(db: SQLiteDatabase, logScope: String): Set<String> {
+        ensureRehydrationTables(db)
+        val out = LinkedHashSet<String>()
+        db.rawQuery(
+            "SELECT book_sha256 FROM sync_pending_rehydration WHERE log_scope = ?",
+            arrayOf(logScope),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
+    }
+
+    internal fun hasPendingBookRehydration(db: SQLiteDatabase, logScope: String): Boolean {
+        ensureRehydrationTables(db)
+        return db.rawQuery(
+            "SELECT 1 FROM sync_pending_rehydration WHERE log_scope = ? LIMIT 1",
+            arrayOf(logScope),
+        ).use { it.moveToFirst() }
+    }
+
+    internal fun clearPendingBookRehydration(db: SQLiteDatabase, logScope: String, bookSha256: String) {
+        val sha = bookSha256.trim().lowercase(java.util.Locale.ROOT)
+        if (sha.isEmpty()) return
+        ensureRehydrationTables(db)
+        db.delete("sync_pending_rehydration", "log_scope = ? AND book_sha256 = ?", arrayOf(logScope, sha))
+    }
 
     fun hasPendingOutboxFor(
         db: SQLiteDatabase,
@@ -721,6 +829,12 @@ object SyncLocalStore {
     fun deleteBookmarkBySyncId(db: SQLiteDatabase, syncId: String, ownerScope: String? = null): Int =
         db.delete("bookmarks", bindingFilter(ownerScope), bindingArgs(syncId, ownerScope))
 
+    internal fun hasBookmarkBySyncId(db: SQLiteDatabase, syncId: String, scope: String): Boolean =
+        db.rawQuery(
+            "SELECT 1 FROM bookmarks WHERE ${bindingFilter(scope)} LIMIT 1",
+            bindingArgs(syncId, scope),
+        ).use { it.moveToFirst() }
+
     fun ensureAnnotationSyncId(db: SQLiteDatabase, annotationId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM annotations WHERE id = ? LIMIT 1",
@@ -941,6 +1055,19 @@ object SyncLocalStore {
             arrayOf(logScope, entityType.wire, syncId),
         ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
     }
+
+    internal fun isScopedEntityTombstoned(
+        db: SQLiteDatabase,
+        entityType: SyncEntityType,
+        syncId: String,
+        logScope: String,
+        minRevision: Long,
+    ): Boolean = db.rawQuery(
+        """SELECT 1 FROM sync_scoped_entity_revisions
+           WHERE log_scope = ? AND entity_type = ? AND sync_id = ? AND deleted = 1 AND revision >= ?
+           LIMIT 1""",
+        arrayOf(logScope, entityType.wire, syncId, minRevision.toString()),
+    ).use { it.moveToFirst() }
 
     fun acknowledgeScopedRow(
         db: SQLiteDatabase,

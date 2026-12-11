@@ -444,3 +444,95 @@ object PublicationLocatorResolver {
         return i
     }
 }
+
+sealed class LocatorNavigationPlan {
+    data class Navigate(
+        val spineIndex: Int,
+        val blockIndex: Int,
+        val highlightRange: IntRange?,
+        val quoteHint: String?,
+        val relocated: Boolean,
+    ) : LocatorNavigationPlan()
+
+    data class Unplaced(
+        val reason: String,
+        val ambiguous: Boolean = false,
+    ) : LocatorNavigationPlan()
+}
+
+object LocatorNavigationPlanner {
+    /**
+     * Plans safe navigation for bookmarks, highlights, notes, and vocabulary entries (#494).
+     *
+     * Unplaced items (`fallbackSpine < 0` or `fallbackBlock < 0`) attempt verified relocation
+     * against the current book; unresolved or tied/ambiguous lookups preserve the reader's
+     * current position without jumping to chapter 0 or clamping unverified coordinates.
+     */
+    fun plan(
+        locatorJson: String?,
+        fallbackSpine: Int,
+        fallbackBlock: Int,
+        fallbackQuote: String?,
+        bookId: String,
+        contentSha256: String?,
+        spine: List<SpineItem>,
+        chapterBlocksProvider: (Int) -> List<ReaderBlock>,
+    ): LocatorNavigationPlan {
+        val hasValidFallback = fallbackSpine in spine.indices && fallbackBlock >= 0
+        val loc = locatorJson?.let { PublicationLocator.fromJson(it) }
+        if (loc == null) {
+            return if (hasValidFallback) {
+                LocatorNavigationPlan.Navigate(
+                    spineIndex = fallbackSpine,
+                    blockIndex = fallbackBlock,
+                    highlightRange = null,
+                    quoteHint = fallbackQuote,
+                    relocated = false,
+                )
+            } else {
+                LocatorNavigationPlan.Unplaced("missing_locator")
+            }
+        }
+        val quoteHint = loc.quote.ifBlank { fallbackQuote }
+        val samePublication = loc.publicationId == bookId ||
+            (!loc.contentSha256.isNullOrBlank() && loc.contentSha256.equals(contentSha256, ignoreCase = true))
+        val res = if (samePublication) {
+            PublicationLocatorResolver.resolve(loc, bookId, contentSha256, spine, chapterBlocksProvider)
+        } else {
+            PublicationLocatorResolver.resolveTextAnchor(loc, spine, chapterBlocksProvider)
+        }
+        return when (res) {
+            is LocatorResolution.Exact -> LocatorNavigationPlan.Navigate(
+                spineIndex = res.spineIndex,
+                blockIndex = res.blockIndex,
+                highlightRange = if (res.endOffset > res.startOffset) res.startOffset until res.endOffset else null,
+                quoteHint = quoteHint,
+                relocated = false,
+            )
+            is LocatorResolution.Relocated -> LocatorNavigationPlan.Navigate(
+                spineIndex = res.spineIndex,
+                blockIndex = res.blockIndex,
+                highlightRange = if (res.endOffset > res.startOffset) res.startOffset until res.endOffset else null,
+                quoteHint = quoteHint,
+                relocated = true,
+            )
+            is LocatorResolution.Ambiguous -> LocatorNavigationPlan.Unplaced(
+                reason = "ambiguous_${res.candidates.size}",
+                ambiguous = true,
+            )
+            is LocatorResolution.Unresolved -> {
+                if (hasValidFallback && samePublication) {
+                    LocatorNavigationPlan.Navigate(
+                        spineIndex = fallbackSpine,
+                        blockIndex = fallbackBlock,
+                        highlightRange = null,
+                        quoteHint = quoteHint,
+                        relocated = false,
+                    )
+                } else {
+                    LocatorNavigationPlan.Unplaced(res.reason, ambiguous = false)
+                }
+            }
+        }
+    }
+}

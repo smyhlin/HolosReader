@@ -947,8 +947,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } finally {
             stagedFile.delete()
         }
-        // R435: Replay any durably deferred reading-sync events for newly imported or reattached books.
+        // R435 / R497: Replay deferred events and mark previously removed editions for rehydration.
         if (imported.status == ImportStatus.CREATED || imported.status == ImportStatus.REATTACHED) {
+            imported.book.contentSha256?.let { sha ->
+                runCatching { SyncLocalStore.onBookImportedCheckRehydrate(writableDatabase, sha) }
+            }
             runCatching { onBookImportedCallback(appCtx, imported.book) }
         }
         imported
@@ -1619,10 +1622,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     LibraryOrganizationStore.clearForBook(db, id)
                     com.holos.reader.dictionary.VocabularyStore.clearForBook(db, id)
                     com.holos.reader.glossary.GlossaryStore.clearForBook(db, id)
+                    SyncLocalStore.resolveBookConflicts(db, id)
                     db.delete("toc", "book_id=?", arrayOf(id))
                     db.delete("spine", "book_id=?", arrayOf(id))
                     db.delete("books", "id=?", arrayOf(id))
                 }
+                SyncLocalStore.markBooksRemovedForSync(db, records.mapNotNull { it.contentSha256 })
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()

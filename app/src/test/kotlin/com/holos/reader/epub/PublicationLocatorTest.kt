@@ -158,4 +158,131 @@ class PublicationLocatorTest {
         val exact = res as? LocatorResolution.Exact ?: error("Expected Exact at spineIndex 2, got $res")
         assertEquals(2, exact.spineIndex)
     }
+
+    @Test
+    fun `navigation planner preserves position for unplaced missing occurrence and tied ambiguous items`() {
+        val spineA = listOf(
+            SpineItem(0, "s0", "intro.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "shared.xhtml", "application/xhtml+xml"),
+            SpineItem(2, "s2", "shared.xhtml", "application/xhtml+xml"),
+        )
+        val sharedText = "Repeated interlude body with occurrence-sensitive sync anchor."
+        val blocksShared = listOf(ReaderBlock(0, BlockType.PARAGRAPH, sharedText))
+        val locOcc1 = PublicationLocatorResolver.capture(
+            publicationId = "book-a",
+            contentSha256 = "sha-a",
+            spine = spineA,
+            spineIndex = 2,
+            blocks = blocksShared,
+            blockIndex = 0,
+            startOffset = 0,
+            endOffset = 18,
+        )
+        assertEquals(1, locOcc1.hrefOccurrence)
+
+        // Edition B lacks second occurrence of shared.xhtml and has unrelated intro in chapter 0.
+        val spineB = listOf(
+            SpineItem(0, "s0", "intro.xhtml", "application/xhtml+xml"),
+            SpineItem(1, "s1", "shared.xhtml", "application/xhtml+xml"),
+        )
+        val introBlocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Unrelated opening chapter."))
+        val missingPlan = LocatorNavigationPlanner.plan(
+            locatorJson = locOcc1.toJson(),
+            fallbackSpine = -1,
+            fallbackBlock = -1,
+            fallbackQuote = locOcc1.quote,
+            bookId = "book-b",
+            contentSha256 = "sha-b",
+            spine = spineB,
+        ) { idx -> if (idx == 0) introBlocks else blocksShared }
+        assertTrue(missingPlan is LocatorNavigationPlan.Unplaced)
+
+        // Tied ambiguous candidates on unplaced item -> must NOT jump to first candidate.
+        val ambiguousBlocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "First copy of repeated passage."),
+            ReaderBlock(1, BlockType.PARAGRAPH, "Second copy of repeated passage."),
+        )
+        val ambLoc = PublicationLocator(
+            publicationId = "book-a",
+            contentSha256 = "sha-a",
+            spineIndex = 0,
+            spineHref = "ch0.xhtml",
+            hrefOccurrence = 0,
+            blockIndex = 0,
+            startOffset = 0,
+            endOffset = 16,
+            quote = "repeated passage",
+        )
+        val ambPlan = LocatorNavigationPlanner.plan(
+            locatorJson = ambLoc.toJson(),
+            fallbackSpine = -1,
+            fallbackBlock = -1,
+            fallbackQuote = ambLoc.quote,
+            bookId = "book-b",
+            contentSha256 = "sha-b",
+            spine = listOf(SpineItem(0, "s0", "ch0.xhtml", "application/xhtml+xml")),
+        ) { ambiguousBlocks }
+        assertEquals(LocatorNavigationPlan.Unplaced("ambiguous_2", ambiguous = true), ambPlan)
+
+        // Unique relocation on re-check succeeds.
+        val uniqueReloc = LocatorNavigationPlanner.plan(
+            locatorJson = locOcc1.toJson(),
+            fallbackSpine = -1,
+            fallbackBlock = -1,
+            fallbackQuote = locOcc1.quote,
+            bookId = "book-b2",
+            contentSha256 = "sha-b2",
+            spine = listOf(
+                SpineItem(0, "s0", "intro.xhtml", "application/xhtml+xml"),
+                SpineItem(1, "s1", "shared.xhtml", "application/xhtml+xml"),
+                SpineItem(2, "s2", "shared.xhtml", "application/xhtml+xml"),
+            ),
+        ) { idx -> if (idx == 0) introBlocks else listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Lead"), ReaderBlock(1, BlockType.PARAGRAPH, sharedText)) }
+        assertEquals(
+            LocatorNavigationPlan.Navigate(2, 1, 0 until 18, locOcc1.quote, relocated = true),
+            uniqueReloc,
+        )
+
+        // Exact same-edition second occurrence still navigates to spine 2.
+        val exactPlan = LocatorNavigationPlanner.plan(
+            locatorJson = locOcc1.toJson(),
+            fallbackSpine = 2,
+            fallbackBlock = 0,
+            fallbackQuote = locOcc1.quote,
+            bookId = "book-a",
+            contentSha256 = "sha-a",
+            spine = spineA,
+        ) { idx -> if (idx == 0) introBlocks else blocksShared }
+        assertEquals(
+            LocatorNavigationPlan.Navigate(2, 0, 0 until 18, locOcc1.quote, relocated = false),
+            exactPlan,
+        )
+
+        // Legacy bookmark without locatorJson opens using trusted local fallback coordinates.
+        val legacyPlan = LocatorNavigationPlanner.plan(
+            locatorJson = null,
+            fallbackSpine = 1,
+            fallbackBlock = 0,
+            fallbackQuote = "Legacy bookmark",
+            bookId = "book-a",
+            contentSha256 = "sha-a",
+            spine = spineA,
+        ) { blocksShared }
+        assertEquals(
+            LocatorNavigationPlan.Navigate(1, 0, null, "Legacy bookmark", relocated = false),
+            legacyPlan,
+        )
+
+        // Unplaced item without locatorJson stays unplaced rather than clamping (-1, -1) to (0, 0).
+        val unplacedNoLoc = LocatorNavigationPlanner.plan(
+            locatorJson = null,
+            fallbackSpine = -1,
+            fallbackBlock = -1,
+            fallbackQuote = "Unplaced",
+            bookId = "book-b",
+            contentSha256 = "sha-b",
+            spine = spineB,
+        ) { blocksShared }
+        assertEquals(LocatorNavigationPlan.Unplaced("missing_locator"), unplacedNoLoc)
+    }
 }

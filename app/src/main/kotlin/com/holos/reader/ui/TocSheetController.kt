@@ -206,10 +206,15 @@ class TocSheetController(
                     row.tag = "toc_bookmark_row"
                     val bm = bookmarks[position]
                     left.text = bm.excerpt
-                    left.setTextColor(p.primaryText)
+                    val unplaced = bm.chapterIndex < 0 || bm.blockIndex < 0
+                    left.setTextColor(if (unplaced) p.secondaryText else p.primaryText)
                     left.setTypeface(null, Typeface.NORMAL)
-                    right.text = tr("Розд. ${bm.chapterIndex + 1}", "Ch. ${bm.chapterIndex + 1}")
-                    right.setTextColor(p.secondaryText)
+                    right.text = if (unplaced) {
+                        tr("Не розміщено", "Unplaced")
+                    } else {
+                        tr("Розд. ${bm.chapterIndex + 1}", "Ch. ${bm.chapterIndex + 1}")
+                    }
+                    right.setTextColor(if (unplaced) p.mutedText else p.secondaryText)
                     row.contentDescription = null
                 }
                 TAB_PAGES -> {
