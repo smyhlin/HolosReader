@@ -259,14 +259,19 @@ object SyncWireCodec {
     }
 
     /**
-     * Builds a stable edition group ID strictly within the 256-byte UTF-8 sync wire limit (#370).
-     * Short ASCII/Unicode titles keep the exact legacy `work:<title>|<author>` format; longer
-     * multibyte/supplementary strings truncate on a valid UTF-16 boundary with a SHA-256 suffix.
+     * Builds a stable edition group ID strictly within the 256-byte UTF-8 sync wire limit (#370, #484).
+     * Metadata without literal `|` keeps the legacy `work:<title>|<author>` format; metadata
+     * containing `|` uses length-prefixed `work2:<tLen>:<title>|<aLen>:<author>` so title/author
+     * boundaries never collide, and oversized strings truncate on a safe boundary with a SHA-256 suffix.
      */
     fun editionGroupId(title: String, author: String): String {
         val normTitle = title.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         val normAuthor = author.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
-        val full = "work:$normTitle|$normAuthor"
+        val full = if ('|' in normTitle || '|' in normAuthor) {
+            "work2:${normTitle.length}:$normTitle|${normAuthor.length}:$normAuthor"
+        } else {
+            "work:$normTitle|$normAuthor"
+        }
         if (full.toByteArray(Charsets.UTF_8).size <= MAX_EDITION_GROUP_UTF8_BYTES) {
             return full
         }

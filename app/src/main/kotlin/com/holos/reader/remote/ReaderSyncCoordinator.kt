@@ -1259,8 +1259,15 @@ class ReaderSyncCoordinator(
                 saved.serverRevision > 0L
             ) add(SyncConflictResolution.KEEP_BOTH)
         }
-        val localBookSha = if (isPosition) positionBook?.contentSha256 else bookSha
-        return ResolutionPlan(localOp, localPayload, remote, remotePosition, localBookSha, edition, choices)
+        val sameEditionBook = positionBook?.takeIf {
+            (bookSha == null && it.contentSha256 == null) ||
+                (!bookSha.isNullOrBlank() && bookSha.equals(it.contentSha256, ignoreCase = true))
+        }
+        val resolvedLocalPayload = if (isPosition && localOp == SyncOp.UPSERT) {
+            verifiedLocalPositionPayload(localPayload, bookSha, sameEditionBook)
+        } else localPayload
+        val localBookSha = if (isPosition) sameEditionBook?.contentSha256 ?: bookSha else bookSha
+        return ResolutionPlan(localOp, resolvedLocalPayload, remote, remotePosition, localBookSha, edition, choices)
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1409,7 +1416,8 @@ class ReaderSyncCoordinator(
             if (latest != null && ev.revision <= latest.serverRevision) return RemoteOutcome.HANDLED
             val (ch, blk) = store.getBookProgress(book.bookId)
             if (resolved.spineIndex < ch || (resolved.spineIndex == ch && resolved.blockIndex < blk)) {
-                val local = SyncWireCodec.encodePositionPayload(ch, blk, null)
+                val locator = capturePositionLocator(book, ch, blk)
+                val local = SyncWireCodec.encodePositionPayload(ch, blk, locator?.toJson())
                 persistConflict(SyncConflictRecord(
                     entityType = ev.entityType,
                     syncId = ev.syncId,
@@ -1450,6 +1458,51 @@ class ReaderSyncCoordinator(
         append(",\"editionGroupId\":").append(SyncWireCodec.jsonStr(editionGroupId))
         if (!bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(SyncWireCodec.jsonStr(bookSha256))
         append(",\"payload\":").append(payloadJson).append('}')
+    }
+
+    private fun capturePositionLocator(book: SyncBookRef, spineIndex: Int, blockIndex: Int): PublicationLocator? {
+        val spine = store.loadSpine(book.bookId)
+        if (spineIndex !in spine.indices) return null
+        val blocks = store.loadChapterBlocks(book.bookId, spineIndex)
+        val block = blocks.firstOrNull { it.index == blockIndex } ?: return null
+        return PublicationLocatorResolver.capturePosition(
+            book.bookId, book.contentSha256, spine, spineIndex, block,
+        )
+    }
+
+    private fun verifiedLocalPositionPayload(
+        localPayload: Map<String, Any?>,
+        bookSha: String?,
+        sameEditionBook: SyncBookRef?,
+    ): Map<String, Any?> {
+        val ch = positionIndex(localPayload["spineIndex"] ?: localPayload["chapterIndex"]) ?: return localPayload
+        val blk = positionIndex(localPayload["blockIndex"]) ?: return localPayload
+        val existingLoc = PublicationLocator.fromJson(localPayload["locatorJson"] as? String)?.takeIf { loc ->
+            loc.schemaVersion == PublicationLocator.CURRENT_SCHEMA_VERSION &&
+                loc.publicationId.isNotBlank() && loc.spineHref.isNotBlank() &&
+                loc.spineIndex == ch && loc.blockIndex == blk && loc.hrefOccurrence >= 0 &&
+                loc.startOffset >= 0 && loc.endOffset > loc.startOffset &&
+                loc.endOffset - loc.startOffset == loc.quote.length && loc.quote.isNotBlank() &&
+                (loc.contentSha256.isNullOrBlank() || bookSha.isNullOrBlank() ||
+                    loc.contentSha256.equals(bookSha, ignoreCase = true)) &&
+                run {
+                    val book = sameEditionBook ?: return@run true
+                    val spine = store.loadSpine(book.bookId)
+                    if (spine.isNotEmpty() && spine.getOrNull(ch)?.href != loc.spineHref) return@run false
+                    val blocks = store.loadChapterBlocks(book.bookId, ch)
+                    if (blocks.isEmpty()) return@run true
+                    val block = blocks.firstOrNull { it.index == blk } ?: return@run false
+                    loc.endOffset <= block.text.length &&
+                        block.text.substring(loc.startOffset, loc.endOffset) == loc.quote
+                }
+        }
+        if (existingLoc != null) return localPayload
+        val recaptured = sameEditionBook?.let { capturePositionLocator(it, ch, blk) }
+        return if (recaptured != null) {
+            localPayload.toMutableMap().apply { put("locatorJson", recaptured.toJson()) }
+        } else if ("locatorJson" in localPayload) {
+            localPayload.toMutableMap().apply { remove("locatorJson") }
+        } else localPayload
     }
 
     private data class ResolvedPosition(val spineIndex: Int, val blockIndex: Int, val locatorJson: String?)
