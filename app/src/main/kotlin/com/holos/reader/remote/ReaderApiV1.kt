@@ -176,6 +176,7 @@ internal class ReaderApiV1(
         internal const val MAX_PACING_REQUEST_BYTES = 256 * 1024
         internal const val MAX_CAPABILITIES_BYTES = 1024 * 1024
         internal const val ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS = 90L * 1_000_000_000L
+        internal const val ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS = 90_000
         internal const val ARTIFACT_DOWNLOAD_MAX_TOTAL_NS = 60L * 60L * 1_000_000_000L
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
@@ -1166,7 +1167,13 @@ internal class ReaderApiV1(
         nanoTime: () -> Long = System::nanoTime,
     ) {
         val serverName = artifact.serverFileName(job.audioFormat)
-        request("${job.path}/chapters/${job.chapterIndex}/$serverName", "*/*", null, cancel) { connection, input ->
+        request(
+            "${job.path}/chapters/${job.chapterIndex}/$serverName",
+            "*/*",
+            null,
+            cancel,
+            readTimeoutMillis = ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS,
+        ) { connection, input ->
             val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
             val expectedHash = connection.getHeaderField("X-Holos-Content-SHA256")
             validJob(length != null && length in 1..artifact.maxBytes &&
