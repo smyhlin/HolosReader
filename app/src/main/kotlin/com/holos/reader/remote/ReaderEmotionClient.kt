@@ -194,7 +194,13 @@ internal class ReaderEmotionClient(
     private fun downloadArtifact(job: ReaderEmotionJob, chapter: Int, artifact: ReaderEmotionArtifact,
                                  file: File, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean) {
         val mime = if (artifact.type == ReaderChapterArtifact.WAV) "audio/wav" else "text/plain"
-        api.request("${job.path}/chapters/$chapter/${artifact.type.nameOnServer}", mime, null, cancel) { connection, input ->
+        api.request(
+            "${job.path}/chapters/$chapter/${artifact.type.nameOnServer}",
+            mime,
+            null,
+            cancel,
+            readTimeoutMillis = ReaderApiV1.ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS,
+        ) { connection, input ->
             emotionRequire(connection.mime() == mime && connection.validEncoding() &&
                 canonicalInteger(connection.getHeaderField("Content-Length")) == artifact.bytes &&
                 connection.getHeaderField("X-Holos-Content-SHA256") == artifact.sha256)
