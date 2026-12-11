@@ -363,9 +363,14 @@ object AnnotationsDialog {
                     addView(TextView(activity).apply { tag = "n"; textSize = 13f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
                 }
                 val ann = items[pos]
-                val ch = titles[ann.spineIndex] ?: tr("Розділ ${ann.spineIndex + 1}", "Chapter ${ann.spineIndex + 1}")
+                val unplaced = ann.spineIndex < 0 || ann.blockIndex < 0
+                val ch = if (unplaced) {
+                    tr("Не знайдено у виданні", "Unplaced in this edition")
+                } else {
+                    titles[ann.spineIndex] ?: tr("Розділ ${ann.spineIndex + 1}", "Chapter ${ann.spineIndex + 1}")
+                }
                 val badge = if (ann.kind == AnnotationKind.NOTE) tr("Нотатка", "Note") else tr("Виділення", "Highlight")
-                val unresolvedTag = if (ann.id in unresolvedIds) " · " + tr("Не знайдено у виданні", "Unresolved anchor") else ""
+                val unresolvedTag = if (!unplaced && ann.id in unresolvedIds) " · " + tr("Не знайдено у виданні", "Unresolved anchor") else ""
                 val unlinkedTag = if (ann.id in unlinkedIds) " · " + tr("Без прив’язки", "Unlinked") else ""
                 val oversized = oversizedById.getOrPut(ann.id) {
                     !SyncWireCodec.isPayloadWithinServerLimit(SyncWireCodec.encodeAnnotationPayload(
@@ -376,7 +381,7 @@ object AnnotationsDialog {
                 val oversizedTag = if (oversized) " · " + tr("Локально (задовга для синхронізації)", "Local only (too large to sync)") else ""
                 box.findViewWithTag<TextView>("m").apply {
                     text = "$badge · $ch$unresolvedTag$unlinkedTag$oversizedTag"
-                    setTextColor(if (ann.id in unresolvedIds) p.secondaryText else p.accentBlue)
+                    setTextColor(if (unplaced || ann.id in unresolvedIds) p.secondaryText else p.accentBlue)
                 }
                 box.findViewWithTag<TextView>("q").apply { text = "«${ann.quote}»"; setTextColor(p.primaryText) }
                 box.findViewWithTag<TextView>("n").apply {

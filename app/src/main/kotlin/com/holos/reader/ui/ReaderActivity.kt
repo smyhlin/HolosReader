@@ -79,7 +79,8 @@ import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.ChapterAnnotationResolver
 import com.holos.reader.epub.ChapterAnnotationState
-import com.holos.reader.epub.LocatorResolution
+import com.holos.reader.epub.LocatorNavigationPlan
+import com.holos.reader.epub.LocatorNavigationPlanner
 import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.epub.PublicationLocatorResolver
 import com.holos.reader.epub.SpineItem
@@ -329,36 +330,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
     private fun navigateWithLocator(locatorJson: String?, fallbackSpine: Int, fallbackBlock: Int, fallbackQuote: String?) {
         val b = book ?: return
-        val loc = locatorJson?.let { PublicationLocator.fromJson(it) }
-        if (loc == null) {
-            navigateWithHistory(fallbackSpine, targetBlock = fallbackBlock, targetExcerpt = fallbackQuote, offerReturnChip = true)
-            return
-        }
         val spine = db.getAllSpineHrefs(b.id).mapIndexed { idx, href -> SpineItem(idx, "s$idx", href, "application/xhtml+xml") }
-        val quoteHint = loc.quote.ifBlank { fallbackQuote }
-        val res = PublicationLocatorResolver.resolve(loc, b.id, b.contentSha256, spine) { idx ->
+        val res = LocatorNavigationPlanner.plan(
+            locatorJson = locatorJson,
+            fallbackSpine = fallbackSpine,
+            fallbackBlock = fallbackBlock,
+            fallbackQuote = fallbackQuote,
+            bookId = b.id,
+            contentSha256 = b.contentSha256,
+            spine = spine,
+        ) { idx ->
             if (idx == chapterIndex && currentBlocks.isNotEmpty()) currentBlocks
             else epubSession?.borrowZip { zip ->
                 EpubStreamingParser.parseChapterWithAnchors(zip, spine[idx]).takeUnless { it.missingResource }?.blocks
             } ?: emptyList()
         }
         when (res) {
-            is LocatorResolution.Exact -> {
-                if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
-                navigateWithHistory(res.spineIndex, targetBlock = res.blockIndex, targetExcerpt = quoteHint, offerReturnChip = true)
+            is LocatorNavigationPlan.Navigate -> {
+                res.highlightRange?.let { activeSearchHit = Triple(res.spineIndex, res.blockIndex, it) }
+                navigateWithHistory(res.spineIndex, targetBlock = res.blockIndex, targetExcerpt = res.quoteHint, offerReturnChip = true)
             }
-            is LocatorResolution.Relocated -> {
-                if (res.endOffset > res.startOffset) activeSearchHit = Triple(res.spineIndex, res.blockIndex, res.startOffset until res.endOffset)
-                navigateWithHistory(res.spineIndex, targetBlock = res.blockIndex, targetExcerpt = quoteHint, offerReturnChip = true)
-            }
-            is LocatorResolution.Ambiguous -> {
-                Toast.makeText(this, tr("Знайдено кілька збігів позиції; відкрито перший.", "Multiple locator matches; jumped to first."), Toast.LENGTH_SHORT).show()
-                val first = res.candidates.firstOrNull()
-                navigateWithHistory(first?.spineIndex ?: fallbackSpine, targetBlock = first?.blockIndex ?: fallbackBlock, targetExcerpt = quoteHint, offerReturnChip = true)
-            }
-            is LocatorResolution.Unresolved -> {
-                Toast.makeText(this, tr("Точну позицію не знайдено; використано резервний блок.", "Exact locator unresolved; using fallback block."), Toast.LENGTH_SHORT).show()
-                navigateWithHistory(fallbackSpine, targetBlock = fallbackBlock, targetExcerpt = quoteHint, offerReturnChip = true)
+            is LocatorNavigationPlan.Unplaced -> {
+                val msg = if (res.ambiguous) {
+                    tr(
+                        "Знайдено кілька однакових збігів у цьому виданні; поточну позицію збережено.",
+                        "Multiple matching passages in this edition; current position kept.",
+                    )
+                } else {
+                    tr(
+                        "Точну позицію не знайдено у цьому виданні; поточну позицію збережено.",
+                        "Passage not found in this edition; current position kept.",
+                    )
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -3359,7 +3363,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             Toast.makeText(this, tr("Закладок ще немає. Натисніть значок закладки зверху.", "No bookmarks yet. Tap the bookmark icon at the top."), Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = list.map { "${tr("Розд.", "Ch.")} ${it.chapterIndex + 1}: ${it.excerpt}" }.toTypedArray()
+        val labels = list.map { bm ->
+            val locPrefix = if (bm.chapterIndex < 0 || bm.blockIndex < 0) {
+                tr("Не розміщено", "Unplaced")
+            } else {
+                "${tr("Розд.", "Ch.")} ${bm.chapterIndex + 1}"
+            }
+            "$locPrefix: ${bm.excerpt}"
+        }.toTypedArray()
         UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Закладки", "Bookmarks"))
             .setItems(labels) { _, which ->
@@ -4823,6 +4834,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
         if (!settings.needsNarrationControlsChoice(endpoint)) return false
+        if (!settings.hasPreparedBlockNarrationConflict(endpoint) &&
+            settings.needsExplicitSingleVoice(endpoint) &&
+            settings.privateCacheSelection(endpoint) != null
+        ) {
+            return false
+        }
         val message = if (settings.hasPreparedBlockNarrationConflict(endpoint)) tr(
             "Параметри дикції несумісні з поблочними «Динамічними емоціями». Вимкніть один із цих режимів перед експортом.",
             "Narration controls cannot be used with prepared-block Dynamic Emotions. Turn off either option before exporting.",
@@ -4868,12 +4885,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
             val requestedControl = remoteEndpoint?.let(remoteSettings::requestedNarrationControl)
-            val remotePrivateCache = if (requestedControl == null) remoteSettings.privateCacheSelection(remoteEndpoint) else null
+            val remotePrivateCache = if (remoteEndpoint != null && !remoteSettings.hasPreparedBlockNarrationConflict(remoteEndpoint)) {
+                remoteSettings.privateCacheSelection(remoteEndpoint)
+            } else null
             val remoteAdaptivePlan = remotePrivateCache?.plan ?: remoteEndpoint?.let(remoteSettings::remoteVoicePlan)
             val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
             val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
             val remoteStress = remotePrivateCache?.stress ?: remoteEndpoint?.let(remoteSettings::contextualStressFor)
             val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteSingleVoice = if (remoteEndpoint != null && remotePrivateCache == null &&
+                remoteAdaptivePlan == null && remoteFlashSr == null
+            ) {
+                remoteSettings.verifiedSingleVoiceProfile(remoteEndpoint)
+            } else null
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
             } else null
@@ -4909,7 +4933,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         primaryVoice = remotePrimaryVoice,
                         pronunciationRevision = remotePronRev,
                         legacyAdaptiveFingerprint = remoteLegacyFp,
-                        narrationControl = requestedControl,
+                        narrationControl = if (remotePrivateCache != null) remotePrivateCache.narrationControl else requestedControl,
+                        singleVoiceProfile = remoteSingleVoice,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)

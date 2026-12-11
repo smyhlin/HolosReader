@@ -578,6 +578,9 @@ object ReaderSyncController {
                 if (target.matches(ReaderSyncCoordinator.verifiedDestination(appCtx))) {
                     BookDatabase(appCtx).use { db ->
                         ReaderSyncCoordinator.forContext(appCtx, db, target).reconcileDeferredEventsForBook(ref)
+                        if (SyncLocalStore.hasPendingBookRehydration(db.readableDatabase, target.scope)) {
+                            foregroundSync.requestPending(appCtx, target)
+                        }
                     }
                 }
             } catch (e: Exception) {

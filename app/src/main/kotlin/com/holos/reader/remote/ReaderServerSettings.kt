@@ -9,6 +9,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     class Endpoint(val origin: ReaderOrigin, val token: String?, val confirmedPlainLan: Boolean = false)
     data class VerifiedVoice(val name: String, val sampleRate: Int)
+    data class VerifiedOfflineVoice(val name: String, val recipe: String, val sampleRate: Int)
     class Overview(val endpoint: Endpoint, val isActive: Boolean, val voice: VerifiedVoice?,
         val voiceCatalog: ReaderVerifiedVoiceCatalog?, val flashSr: ReaderFlashSrProfile?,
         val flashVoiceCatalog: ReaderVerifiedVoiceCatalog?, val emotion: ReaderEmotionProfile?,
@@ -19,7 +20,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         val isSyncActive: Boolean = false,
         val narrationControls: ReaderNarrationControlsCapability? = null,
         val flashNarrationControls: ReaderNarrationControlsCapability? = null,
-        val narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap())
+        val narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
+        val offlineVoice: VerifiedOfflineVoice? = null)
 
     /** The only part of a pending WAV selection that may survive Activity recreation. */
     data class VoiceEnrollmentSelection(
@@ -65,6 +67,11 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         val voice = (snapshot["verified_voice"] as? String)?.let { name ->
             (snapshot["verified_sample_rate"] as? Int)?.let { verifiedVoice(name, it) }
         }
+        val offlineVoice = (snapshot["verified_offline_voice"] as? String)?.takeIf { it.isNotBlank() }?.let { name ->
+            val recipe = (snapshot["verified_offline_recipe"] as? String)?.takeIf { it.isNotBlank() } ?: return@let null
+            val rate = (snapshot["verified_offline_sample_rate"] as? Int)?.takeIf { it in 8_000..96_000 } ?: return@let null
+            VerifiedOfflineVoice(name, recipe, rate)
+        }
         return Overview(endpoint, snapshot["narration_origin"] == endpoint.origin.address, voice,
             ReaderVerifiedVoiceCatalog.decode(snapshot["verified_adaptive"] as? String),
             ReaderFlashSrProfile.decode(snapshot["verified_flashsr"] as? String),
@@ -80,7 +87,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                 syncApprovalMatches(snapshot, sync),
             ReaderNarrationControlsCapability.decode(snapshot["verified_narration_controls"] as? String),
             ReaderNarrationControlsCapability.decode(snapshot["verified_flash_narration_controls"] as? String),
-            decodeNarrationControlsMap(snapshot["verified_live_narration_controls_by_profile"] as? String))
+            decodeNarrationControlsMap(snapshot["verified_live_narration_controls_by_profile"] as? String),
+            offlineVoice)
     }
 
     fun endpointForTest(
@@ -183,6 +191,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         }
         val mixedVoices = capabilities.mixedVoices?.choices()
         val mixedFlashVoices = capabilities.mixedFlashVoices?.choices()
+        val offlineVoice = capabilities.offline?.voice?.let { VerifiedOfflineVoice(it.voice, it.recipe, it.sampleRate) }
         return synchronized(prefs) {
             val previous = prefs.all
             if (!sameEndpoint(this.endpoint(previous), replacing)) return@synchronized false
@@ -190,7 +199,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                 emotionPrimary, capabilities.contextualStress, mixedVoices, mixedFlashVoices,
                 capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && !endpoint.token.isNullOrBlank() },
                 capabilities.sync.takeIf { endpoint.token != null },
-                defaultControls, flashControls, perProfileControls, previous)
+                defaultControls, flashControls, perProfileControls, offlineVoice, previous)
             true
         }
     }
@@ -205,6 +214,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         narrationControls: ReaderNarrationControlsCapability? = null,
         flashNarrationControls: ReaderNarrationControlsCapability? = null,
         narrationControlsByProfile: Map<String, ReaderNarrationControlsCapability> = emptyMap(),
+        offlineVoice: VerifiedOfflineVoice? = null,
         previous: Map<String, *>,
     ) {
         require(!endpoint.origin.isPrivateLanHttp || endpoint.confirmedPlainLan)
@@ -215,6 +225,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .putString("token", endpoint.token)
             .putString("plaintext_lan_origin", endpoint.origin.address.takeIf { endpoint.confirmedPlainLan && endpoint.origin.isPrivateLanHttp })
             .putString("verified_voice", voice?.name)
+            .putString("verified_offline_voice", offlineVoice?.name)
+            .putString("verified_offline_recipe", offlineVoice?.recipe)
             .putString("verified_adaptive", adaptive?.encode())
             .putString("verified_flashsr", flashSr?.encode())
             .putString("verified_adaptive_flashsr", adaptiveFlashSr?.encode())
@@ -231,6 +243,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             .remove("verified_narration_controls_by_voice")
             .apply {
                 if (voice != null) putInt("verified_sample_rate", voice.sampleRate) else remove("verified_sample_rate")
+                if (offlineVoice != null) putInt("verified_offline_sample_rate", offlineVoice.sampleRate) else remove("verified_offline_sample_rate")
                 if (endpointChanged || previous["verified_voice_enrollment"] != enrollment) {
                     putLong(CONFIG_EPOCH, Math.incrementExact(configEpoch(previous)))
                 }
@@ -373,11 +386,18 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return written
     }
 
+    fun verifiedSingleVoiceProfile(expected: Endpoint): ReaderSingleVoiceProfile? {
+        if (!isAllowed(expected)) return null
+        val offline = overview()?.offlineVoice ?: return null
+        return ReaderSingleVoiceProfile(offline.name, offline.recipe, offline.sampleRate)
+    }
+
     data class PrivateCacheSelection(
         val plan: ReaderAdaptivePlan,
         val flash: ReaderFlashSrProfile?,
         val emotion: ReaderEmotionProfile?,
         val stress: ReaderContextualStressProfile?,
+        val narrationControl: ReaderNarrationControl? = null,
     )
 
     /** An exact prior recipe can be used for cache lookup only, even after deletion. */
@@ -387,7 +407,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         if (plan.voiceIds.none(::isPrivateServerVoice) || !isAllowed(expected)) return null
         return PrivateCacheSelection(plan, approvedFlashSr(),
             decodeEmotionProfile(prefs.getString("emotion_remote_approved", null)),
-            ReaderContextualStressProfile.decode(prefs.getString("contextual_stress_remote_approved", null)))
+            ReaderContextualStressProfile.decode(prefs.getString("contextual_stress_remote_approved", null)),
+            requestedNarrationControl(expected))
     }
 
     fun remoteVoicePlan(expected: Endpoint): ReaderAdaptivePlan? {

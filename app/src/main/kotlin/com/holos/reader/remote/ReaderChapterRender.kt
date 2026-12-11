@@ -413,6 +413,23 @@ internal fun releaseReaderSaveJob(
     }
 }
 
+/** Verified ordinary single-voice offline identity bound to a downloaded chapter generation. */
+internal data class ReaderSingleVoiceProfile(
+    val voiceId: String,
+    val recipe: String,
+    val sampleRate: Int,
+) {
+    init {
+        require(voiceId.isNotBlank() && recipe.isNotBlank() && sampleRate in 8_000..96_000)
+    }
+}
+
+internal data class PriorOfflineChapter(
+    val wavFile: File,
+    val recordedProfile: ReaderSingleVoiceProfile?,
+    val isLegacyUnknown: Boolean,
+)
+
 /** Private immutable generations within the same directory as the local audio cache. */
 internal class ReaderChapterCache(
     private val directory: File,
@@ -427,6 +444,7 @@ internal class ReaderChapterCache(
     val emotionPacing: ReaderEmotionProfile? = null,
     private val legacyAdaptiveFingerprint: String? = null,
     val narrationControl: ReaderNarrationControl? = null,
+    val singleVoiceProfile: ReaderSingleVoiceProfile? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
@@ -482,16 +500,73 @@ internal class ReaderChapterCache(
     fun find(): File? {
         if (ids.isEmpty()) return null
         val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
-        fun findWithPrefix(key: String): File? = markers.asSequence()
+        val expectedSingle = if (adaptivePlan == null && flashSr == null) singleVoiceProfile else null
+        fun findWithPrefix(key: String, requiredProfile: ReaderSingleVoiceProfile?): File? = markers.asSequence()
             .filter { it.name.length == key.length + 40 + ".wav.ready".length && it.name.startsWith(key) }
             .sortedByDescending(File::lastModified)
-            .map { File(directory, it.name.removeSuffix(".ready")) }
-            .firstOrNull { OfflineAudioCache.validate(it, ids) != null }
+            .mapNotNull { marker ->
+                if (requiredProfile != null && readRecordedSingleVoiceProfile(marker) != requiredProfile) {
+                    return@mapNotNull null
+                }
+                File(directory, marker.name.removeSuffix(".ready")).takeIf {
+                    OfflineAudioCache.validate(it, ids) != null
+                }
+            }
+            .firstOrNull()
         // Previously downloaded audio remains playable on the device without a network request.
-        return findWithPrefix(prefix)
-            ?: legacyAdaptivePrefixes.firstNotNullOfOrNull(::findWithPrefix)
-            ?: if (adaptivePlan == null && flashSr == null && pronunciationRevision == null && emotionPacing == null && narrationControl?.isActive != true) findWithPrefix(legacyPrefix) else null
+        return findWithPrefix(prefix, expectedSingle)
+            ?: legacyAdaptivePrefixes.firstNotNullOfOrNull { findWithPrefix(it, null) }
+            ?: if (expectedSingle == null && adaptivePlan == null && flashSr == null &&
+                pronunciationRevision == null && emotionPacing == null && narrationControl?.isActive != true
+            ) {
+                findWithPrefix(legacyPrefix, null)
+            } else null
     }
+
+    /**
+     * Finds intact prior-recipe or legacy downloads for the same chapter/settings when current-profile
+     * lookup does not match, without ever representing an unknown or old profile as a verified match.
+     */
+    fun findPreviousOrLegacy(): PriorOfflineChapter? {
+        if (ids.isEmpty()) return null
+        val currentMatch = find()
+        val markers = directory.listFiles().orEmpty().filter { it.name.endsWith(".wav.ready") }
+        val candidateKeys = buildList {
+            add(prefix)
+            addAll(legacyAdaptivePrefixes)
+            if (adaptivePlan == null && flashSr == null && pronunciationRevision == null &&
+                emotionPacing == null && narrationControl?.isActive != true
+            ) {
+                add(legacyPrefix)
+            }
+        }
+        return markers.asSequence()
+            .filter { marker ->
+                candidateKeys.any { key ->
+                    marker.name.length == key.length + 40 + ".wav.ready".length && marker.name.startsWith(key)
+                }
+            }
+            .sortedByDescending(File::lastModified)
+            .mapNotNull { marker ->
+                val wav = File(directory, marker.name.removeSuffix(".ready"))
+                if (wav == currentMatch || OfflineAudioCache.validate(wav, ids) == null) return@mapNotNull null
+                val recorded = readRecordedSingleVoiceProfile(marker)
+                PriorOfflineChapter(wav, recorded, isLegacyUnknown = recorded == null)
+            }
+            .firstOrNull()
+    }
+
+    private fun readRecordedSingleVoiceProfile(readyFile: File): ReaderSingleVoiceProfile? = runCatching {
+        val map = HashMap<String, String>()
+        for (line in readyFile.readLines(Charsets.UTF_8)) {
+            val eq = line.indexOf('=')
+            if (eq > 0) map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+        }
+        val voice = map["offlineVoice"]?.takeIf { it.isNotBlank() } ?: return null
+        val recipe = map["offlineRecipe"]?.takeIf { it.isNotBlank() } ?: return null
+        val rate = map["offlineSampleRate"]?.toIntOrNull()?.takeIf { it in 8_000..96_000 } ?: return null
+        ReaderSingleVoiceProfile(voice, recipe, rate)
+    }.getOrNull()
 
     fun publish(
         stagedWav: File,
@@ -559,8 +634,19 @@ internal class ReaderChapterCache(
                     }
                 }
                 checkActive()
+                val stagedReady = OfflineAudioCache.readyFileFor(stagedWav)
+                if (adaptivePlan == null && flashSr == null) {
+                    val existing = stagedReady.readText(Charsets.UTF_8)
+                    val suffix = buildString {
+                        if (existing.isNotEmpty() && !existing.endsWith('\n')) append('\n')
+                        append("offlineVoice=").append(job.offline.voice.voice).append('\n')
+                        append("offlineRecipe=").append(job.offline.voice.recipe).append('\n')
+                        append("offlineSampleRate=").append(job.offline.voice.sampleRate).append('\n')
+                    }
+                    stagedReady.writeText(existing + suffix, Charsets.UTF_8)
+                }
                 val publishReady = {
-                    check(OfflineAudioCache.readyFileFor(stagedWav).renameTo(targetReady))
+                    check(stagedReady.renameTo(targetReady))
                     published = true
                 }
                 if (onCommit != null) {
