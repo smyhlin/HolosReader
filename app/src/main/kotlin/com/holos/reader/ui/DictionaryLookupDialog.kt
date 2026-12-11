@@ -337,7 +337,15 @@ object DictionaryLookupDialog {
             currentResult = res
             selectedEntryIndex = idx.coerceIn(0, (res.entries.size - 1).coerceAtLeast(0))
             val sourceTag = modeBadge ?: if (res.isOfflineLocal) tr("Офлайн", "Offline") else tr("Сервер", "Server")
-            val dirText = "${res.resolvedSourceLang.uppercase()} → ${res.targetLang.uppercase()} · $sourceTag"
+            val truncationSuffix = if (res.truncated) {
+                val note = res.totalMatches?.let { total ->
+                    tr("показано ${res.entries.size} з $total", "showing ${res.entries.size} of $total")
+                } ?: tr("частковий список", "partial results")
+                " · $note"
+            } else {
+                ""
+            }
+            val dirText = "${res.resolvedSourceLang.uppercase()} → ${res.targetLang.uppercase()} · $sourceTag$truncationSuffix"
             dirLabel.text = dirText
 
             altChipsRow.removeAllViews()

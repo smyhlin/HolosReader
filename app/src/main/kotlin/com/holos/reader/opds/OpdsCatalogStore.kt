@@ -110,8 +110,10 @@ internal fun sameOpdsLogin(oldUrl: String, oldUser: String, url: String, user: S
     oldUser == user && runCatching { isSameOrigin(URI(oldUrl), URI(url)) }.getOrDefault(false)
 
 /**
- * Keep the original acquisition identity: the configured URL and account, the exact
- * acquisition URL, and the entry metadata that distinguishes pre-digest editions.
+ * Computes the storage key for an OPDS acquisition. Digest-pinned HolosReaderServer editions are
+ * keyed by catalog, account, acquisition URL, stable entry ID, and digest so metadata-only catalog
+ * edits (summary disambiguation, timestamp mtime, title) keep Open available; legacy and
+ * third-party links remain sensitive to entry metadata.
  */
 internal fun computeOpdsAcquisitionKey(catalogUrl: String, accountName: String, entry: OpdsEntry): String? =
     entry.epub?.let { computeOpdsAcquisitionKey(catalogUrl, accountName, entry, it) }
@@ -122,7 +124,29 @@ private fun computeOpdsAcquisitionKey(
     entry: OpdsEntry,
     acquisition: URI,
 ): String {
-    val fields = listOf(
+    val digest = entry.holosEditionDigest(acquisition)
+    if (digest != null) {
+        return hashIdentityFields(
+            listOf(
+                "holos-edition-v1",
+                catalogUrl,
+                accountName,
+                acquisition.toASCIIString(),
+                entry.id.orEmpty(),
+                digest,
+            ),
+        )
+    }
+    return computeLegacyOpdsAcquisitionKey(catalogUrl, accountName, entry, acquisition)
+}
+
+private fun computeLegacyOpdsAcquisitionKey(
+    catalogUrl: String,
+    accountName: String,
+    entry: OpdsEntry,
+    acquisition: URI,
+): String = hashIdentityFields(
+    listOf(
         catalogUrl,
         accountName,
         acquisition.toASCIIString(),
@@ -131,7 +155,10 @@ private fun computeOpdsAcquisitionKey(
         entry.title.trim(),
         entry.summary.orEmpty().trim(),
         entry.epubLength?.toString().orEmpty(),
-    )
+    ),
+)
+
+private fun hashIdentityFields(fields: List<String>): String {
     val identity = fields.joinToString("") { "${it.length}:$it" }
     return MessageDigest.getInstance("SHA-256")
         .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
@@ -292,19 +319,32 @@ internal class OpdsCatalogStore(
             val exact = history[key]?.let(findAvailableBook)
             if (digest.equals(exact?.contentSha256, ignoreCase = true)) return@synchronized exact
 
-            // Recover exactly the key the old feed used; do not search other catalog/account
-            // histories by digest, and do not change the associated local book or its progress.
+            // Recover pre-#481 metadata-bound pinned keys and pre-#476 legacy unpinned keys within
+            // the same catalog/account scope when the local EPUB digest still matches.
             val legacyUrl = URI(acquisition.toASCIIString().substringBefore('?'))
-            val legacyKey = computeOpdsAcquisitionKey(catalogKey, accountName, entry, legacyUrl)
-            val legacyId = history[legacyKey] ?: return@synchronized null
-            val legacyBook = findAvailableBook(legacyId)
-            if (!digest.equals(legacyBook?.contentSha256, ignoreCase = true)) return@synchronized null
+            val fallbackKeys = listOf(
+                computeLegacyOpdsAcquisitionKey(catalogKey, accountName, entry, acquisition),
+                computeLegacyOpdsAcquisitionKey(catalogKey, accountName, entry, legacyUrl),
+            )
+            var matchedKey: String? = null
+            var matchedBook: BookRecord? = null
+            for (candidateKey in fallbackKeys) {
+                val bookId = history[candidateKey] ?: continue
+                val book = findAvailableBook(bookId) ?: continue
+                if (digest.equals(book.contentSha256, ignoreCase = true)) {
+                    matchedKey = candidateKey
+                    matchedBook = book
+                    break
+                }
+            }
+            val legacyBook = matchedBook ?: return@synchronized null
+            val legacyKey = checkNotNull(matchedKey)
 
             val updated = history.toMutableMap()
             updated.remove(legacyKey)
-            updated[legacyKey] = legacyId // Keep the legacy key even if the history is full.
+            updated[legacyKey] = legacyBook.id // Keep the prior key even if the history is full.
             updated.remove(key)
-            updated[key] = legacyId
+            updated[key] = legacyBook.id
             persistDownloadHistory(updated)
             legacyBook
         }

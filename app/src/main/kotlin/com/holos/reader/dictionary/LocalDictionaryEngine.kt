@@ -77,6 +77,8 @@ data class DictionaryLookupResult(
     val alternatives: List<String>,
     val missingPackMessage: String? = null,
     val isOfflineLocal: Boolean = true,
+    val truncated: Boolean = false,
+    val totalMatches: Int? = null,
 )
 
 interface DictionaryPackSource {
@@ -445,15 +447,12 @@ class LocalDictionaryEngine(
             }
         }
 
-        // R396: Strip surrounding quotes/punctuation while keeping combining acute accent (U+0301) for stressed homograph ranking.
-        val stressedNormalizedInput = UkrainianMorphology.normalizeApostrophes(raw.trim())
-            .trim { ch -> !ch.isLetterOrDigit() && ch != '\u0301' && ch != '\'' && ch != '-' }
-            .lowercase(Locale.ROOT)
-        val orderedEntries = if ('\u0301' in stressedNormalizedInput) {
+        // R396/R483: Strip surrounding quotes/punctuation while keeping combining acute accent (U+0301)
+        // and normalizing canonically equivalent Unicode for stressed homograph ranking.
+        val stressedNormalizedInput = UkrainianMorphology.normalizeForStressedComparison(raw)
+        val orderedEntries = if (UkrainianMorphology.COMBINING_ACUTE in stressedNormalizedInput) {
             matchedEntries.sortedByDescending { entry ->
-                UkrainianMorphology.normalizeApostrophes(entry.stressedHeadword)
-                    .trim { ch -> !ch.isLetterOrDigit() && ch != '\u0301' && ch != '\'' && ch != '-' }
-                    .lowercase(Locale.ROOT) == stressedNormalizedInput
+                UkrainianMorphology.normalizeForStressedComparison(entry.stressedHeadword) == stressedNormalizedInput
             }
         } else {
             matchedEntries

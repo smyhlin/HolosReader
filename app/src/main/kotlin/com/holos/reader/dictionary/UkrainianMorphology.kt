@@ -1,5 +1,6 @@
 package com.holos.reader.dictionary
 
+import java.text.Normalizer
 import java.util.Locale
 
 /**
@@ -14,7 +15,7 @@ import java.util.Locale
  */
 object UkrainianMorphology {
 
-    private const val COMBINING_ACUTE = '\u0301'
+    internal const val COMBINING_ACUTE = '\u0301'
 
     enum class MatchKind {
         EXACT,
@@ -60,11 +61,13 @@ object UkrainianMorphology {
 
     /**
      * Normalizes a single word or short phrase for dictionary/glossary matching:
-     * trims surrounding punctuation, normalizes apostrophes, strips combining acute stress marks,
-     * collapses whitespace, and lowercases with Locale.ROOT (keeping ґ/г, і/и, ї/і, є/е distinct).
+     * composes canonically equivalent Unicode (NFC), normalizes apostrophes, strips combining
+     * acute stress marks, trims surrounding punctuation, collapses whitespace, and lowercases with
+     * Locale.ROOT (keeping ґ/г, і/и, ї/і, є/е and lexical diacritics distinct).
      */
     fun normalizeForLookup(raw: String): String {
-        val cleaned = stripStressMarks(normalizeApostrophes(raw))
+        val precomposed = Normalizer.normalize(normalizeApostrophes(raw), Normalizer.Form.NFC)
+        val cleaned = Normalizer.normalize(stripStressMarks(precomposed), Normalizer.Form.NFC)
             .trim()
             .trim { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
             .trim('\'', '-')
@@ -86,6 +89,17 @@ object UkrainianMorphology {
         }
         return sb.toString().trim()
     }
+
+    /**
+     * Normalizes a word for stressed homograph comparison and cache keying: composes canonically
+     * equivalent Unicode (NFC), normalizes apostrophes, trims outer punctuation while keeping
+     * combining acute stress marks (`\u0301`), and lowercases with Locale.ROOT.
+     */
+    fun normalizeForStressedComparison(raw: String): String =
+        Normalizer.normalize(normalizeApostrophes(raw.trim()), Normalizer.Form.NFC)
+            .trim { ch -> !ch.isLetterOrDigit() && ch != COMBINING_ACUTE && ch != '\'' && ch != '-' }
+            .trim('\'', '-')
+            .lowercase(Locale.ROOT)
 
     fun hasCyrillic(text: String): Boolean =
         text.any { ch -> ch in '\u0400'..'\u04FF' }
@@ -115,7 +129,7 @@ object UkrainianMorphology {
             i++
             while (i < n && isWordBodyChar(text, i)) i++
             var end = i
-            while (end > start && !text[end - 1].isLetterOrDigit() && text[end - 1] != COMBINING_ACUTE) {
+            while (end > start && !text[end - 1].isLetterOrDigit() && !isCombiningMark(text[end - 1])) {
                 end--
             }
             if (end > start) {
@@ -130,9 +144,12 @@ object UkrainianMorphology {
 
     private fun isWordStartChar(ch: Char): Boolean = ch.isLetter()
 
+    private fun isCombiningMark(ch: Char): Boolean =
+        Character.getType(ch) == Character.NON_SPACING_MARK.toInt()
+
     private fun isWordBodyChar(text: String, idx: Int): Boolean {
         val ch = text[idx]
-        if (ch.isLetterOrDigit() || ch == COMBINING_ACUTE) return true
+        if (ch.isLetterOrDigit() || isCombiningMark(ch)) return true
         if (ch == '\'' || ch == '\u2019' || ch == '\u02BC' || ch == '\u0060' || ch == '\u02B9' || ch == '-') {
             val next = idx + 1
             return next < text.length && text[next].isLetter()
