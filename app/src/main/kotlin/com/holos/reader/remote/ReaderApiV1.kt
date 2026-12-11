@@ -1153,10 +1153,13 @@ internal class ReaderApiV1(
                 if (trailing != 0) buffer[0] = buffer[end - 1]
             }
             val bytes = if (demuxStream == null) connection.contentLengthLong else -1L
-            if (frames == 0L) {
+            if (frames == 0L ||
+                (demuxStream == null && ((bytes >= 0 && bytes % 2L != 0L) || (bytes < 0 && trailing != 0)))
+            ) {
                 throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             }
-            if (trailing != 0 || (bytes >= 0 && frames * 2 != bytes) ||
+            if (trailing != 0 ||
+                (bytes >= 0 && frames * 2 != bytes) ||
                 (demuxStream != null && !demuxStream.sawTimingEndFrame)
             ) {
                 throw ReaderApiException(ReaderApiProblem.NETWORK)
