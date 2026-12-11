@@ -219,6 +219,10 @@ class ReaderAudioService : Service() {
                 // satisfy the startForeground() contract before tearing down the service to avoid
                 // RemoteServiceException("Context.startForegroundService() did not then call Service.startForeground()").
                 ensureForegroundIfPending()
+                if (intent.hasExtra(EXTRA_SESSION_GEN) &&
+                    (activeController as? TtsPlaybackController)?.currentSessionGeneration !=
+                    intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
+                ) return START_NOT_STICKY
                 activeController?.stop()
                 abandonAudioFocus()
                 releaseWakeLock()
@@ -654,17 +658,23 @@ class ReaderAudioService : Service() {
             return current == null || current === owner
         }
 
-        fun stopIfOwner(context: Context, owner: MediaPlaybackController?) {
-            if (!shouldStopForOwner(owner)) return
-            stop(context)
+        fun stopIfOwner(context: Context, owner: MediaPlaybackController?, expectedGeneration: Long? = null) {
+            if (!shouldStopForOwner(owner) ||
+                (expectedGeneration != null && (owner as? TtsPlaybackController)?.currentSessionGeneration != expectedGeneration)
+            ) return
+            stopServiceForGeneration(context, expectedGeneration)
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context) = stopServiceForGeneration(context, null)
+
+        private fun stopServiceForGeneration(context: Context, expectedGeneration: Long?) {
             try {
                 if (pendingForegroundStart) {
                     // Never call stopService() on API 26-30 while startForegroundService() is still pending;
                     // route through ACTION_STOP so onStartCommand satisfies startForeground() before stopping.
-                    context.startService(Intent(context, ReaderAudioService::class.java).setAction(ACTION_STOP))
+                    context.startService(Intent(context, ReaderAudioService::class.java).setAction(ACTION_STOP).apply {
+                        if (expectedGeneration != null) putExtra(EXTRA_SESSION_GEN, expectedGeneration)
+                    })
                 } else {
                     context.stopService(Intent(context, ReaderAudioService::class.java))
                 }

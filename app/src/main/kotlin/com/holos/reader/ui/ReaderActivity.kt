@@ -585,7 +585,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         mediaOverlayController.seekToFraction(frac)
                     } else if (currentBlocks.isNotEmpty()) {
                         val target = chapterTimeline.blockIndexForFraction(frac)
-                        startPlaybackAt(target)
+                        seekPlaybackAt(target)
                     }
                 }
             }
@@ -1316,7 +1316,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun isUiVisible(): Boolean = isUiVisible
             override fun onPlayPause() = togglePlayPause()
             override fun onJumpBlock(delta: Int) = jumpBlock(delta)
-            override fun onSeekBlock(blockIndex: Int) = startPlaybackAt(blockIndex)
+            override fun onSeekBlock(blockIndex: Int) = seekPlaybackAt(blockIndex)
             override fun onJumpChapter(delta: Int) = jumpChapter(chapterIndex + delta, autoPlay = controller.isPlaying)
             override fun onPlayPreviousDownload(wavFile: java.io.File) {
                 startPlaybackInternal(
@@ -1351,7 +1351,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
                     mediaOverlayController.setPlaybackSpeed(speed)
                 } else if (controller.isPlaying && !controller.isPaused) {
-                    startPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+                    seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
                 } else if (controller.isPlaying && controller.isPaused) {
                     controller.stop()
                 }
@@ -1984,13 +1984,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         startPlaybackInternal(blockIdx, allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce)
     }
 
+    private fun seekPlaybackAt(blockIdx: Int) {
+        val pinnedWav = controller.explicitLocalWavForChapter(book?.id, chapterIndex)
+        startPlaybackInternal(blockIdx, explicitOfflineWavFile = pinnedWav, offlineOnly = pinnedWav != null)
+    }
+
     private fun startPlaybackInternal(
         blockIdx: Int,
         allowMeteredPcmFallbackOnce: Boolean = false,
         explicitOfflineWavFile: java.io.File? = null,
         offlineOnly: Boolean = false,
     ) {
-        if (currentBlocks.isEmpty()) return
+        if (currentBlocks.isEmpty() || chapterLoadPending) return
         cancelDelayedChapterPlayback()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -2237,9 +2242,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     fun setAudioPlaybackMode(mode: com.holos.reader.tts.AudioPlaybackMode) {
         prefs.audioPlaybackMode = mode
-        if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY) {
+        if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY ||
+            controller.explicitLocalWavForChapter(book?.id, chapterIndex) != null
+        ) {
             controller.stop()
-        } else if (::mediaOverlayController.isInitialized) {
+        }
+        if (mode != com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && ::mediaOverlayController.isInitialized) {
             mediaOverlayController.stop()
         }
     }
@@ -2377,7 +2385,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (next !in currentBlocks.indices) break
             target = next
         }
-        startPlaybackAt(target)
+        seekPlaybackAt(target)
     }
 
     private fun edgeChapter(direction: Int): Int? {
@@ -3230,12 +3238,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onPreparedBlockNarrationConflict(message: String) = showNarrationPlaybackError(message, openSettings = true)
 
     private fun showNarrationPlaybackError(message: String, openSettings: Boolean) {
-        sessionTracker.setAudioBuffering(false)
-        sessionTracker.setAudioPlaying(false)
+        val generation = controller.currentSessionGeneration
         runOnUiThread {
-            ReaderAudioService.stop(this)
+            if (isFinishing || isDestroyed || controller.currentSessionGeneration != generation) return@runOnUiThread
+            sessionTracker.setAudioBuffering(false)
+            sessionTracker.setAudioPlaying(false)
+            ReaderAudioService.stopIfOwner(this, controller, expectedGeneration = generation)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
             miniPlayBtn.contentDescription = tr("Відтворити", "Play")
+            if (!controller.isPlaying && audioSheet.isVisible()) {
+                audioSheet.updateState(activeBlockIndex, isPlaying = false, isPaused = false)
+            }
             if (openSettings) showNarrationSettingsRecovery(this, prefs.effectiveReaderTheme, message)
             else Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
@@ -3254,7 +3267,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 ),
                 Toast.LENGTH_SHORT,
             ).show()
-            startPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+            seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
         }
     }
 
@@ -3441,7 +3454,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             .setItems(labels) { _, which ->
                 prefs.speechSpeed = speeds[which]
                 audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
-                if (controller.isPlaying && !controller.isPaused) startPlaybackAt(activeBlockIndex.coerceAtLeast(0)) else if (controller.isPlaying && controller.isPaused) controller.stop()
+                if (controller.isPlaying && !controller.isPaused) seekPlaybackAt(activeBlockIndex.coerceAtLeast(0)) else if (controller.isPlaying && controller.isPaused) controller.stop()
             }
             .showThemed()
     }

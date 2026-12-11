@@ -129,6 +129,18 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private val activeBlock = AtomicInteger(-1)
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    private data class ExplicitLocalSource(val generation: Long, val chapter: Pair<String, Int>, val wav: File)
+
+    @Volatile private var explicitLocalSource: ExplicitLocalSource? = null
+
+    internal fun explicitLocalWavForChapter(bookId: String?, chapterIndex: Int): File? {
+        val source = explicitLocalSource ?: return null
+        return source.wav.takeIf {
+            source.chapter.first == bookId && source.chapter.second == chapterIndex &&
+                playingFlag.get() && source.generation == sessionGen.get()
+        }
+    }
+
     @Volatile private var diagnosticSystemSession = 0L
     @Volatile private var activeCounters = GenerationCounters()
     private val producedSamplesAtomic = AtomicLong(0L)
@@ -279,11 +291,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         allowMeteredPcmFallbackOnce: Boolean = false,
         offlineOnly: Boolean = false,
     ): Long {
+        // A configured-source request replaces the explicit choice even if preflight rejects it.
+        val replacedExplicitSource = !offlineOnly && explicitLocalSource != null
+        if (replacedExplicitSource) stop()
         if (!offlineOnly) {
             val startingSettings = ReaderServerSettings(appContext)
             val startingEndpoint = startingSettings.forNarration()
             if (startingSettings.hasPreparedBlockNarrationConflict(startingEndpoint)) {
-                stop()
+                if (!replacedExplicitSource) stop()
                 listener?.onPreparedBlockNarrationConflict(preparedBlockNarrationConflictMessage())
                 return 0L
             }
@@ -312,7 +327,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             }
         }
         internalPreviewAudio.bookPlaybackRequested()
-        stop()
+        if (!replacedExplicitSource) stop()
         if (blocks.isEmpty()) return 0L
         if (sleepTracker.consumeIfExpired()) {
             listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
@@ -320,6 +335,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }
 
         val gen = sessionGen.incrementAndGet()
+        if (offlineOnly && offlineWavFile != null && remoteCacheBook != null) {
+            explicitLocalSource = ExplicitLocalSource(gen, remoteCacheBook, offlineWavFile)
+        }
         val genCounters = GenerationCounters()
         activeCounters = genCounters
         val sessionCancel = AtomicBoolean(false)
@@ -383,16 +401,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         }
                     }
                 }
-                if (isCurrent(gen, sessionCancel)) {
-                    stop()
-                    listener?.onError(
-                        AppStrings.t(
-                            appContext,
-                            "Збережене аудіо недоступне або пошкоджене. Завантажте розділ знову.",
-                            "Saved audio is unavailable or corrupted. Please download the chapter again.",
-                        )
-                    )
-                }
+                failOfflinePlayback(
+                    gen, sessionCancel,
+                    AppStrings.t(
+                        appContext,
+                        "Збережене аудіо недоступне або пошкоджене. Завантажте розділ знову.",
+                        "Saved audio is unavailable or corrupted. Please download the chapter again.",
+                    ),
+                )
                 return@Thread
             }
             val remoteSettings = ReaderServerSettings(appContext)
@@ -1215,6 +1231,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         val sampleRate = validated.sampleRate
         val expectedGeneration = OfflineTimingSidecar.extractRemoteGenerationFromFilename(validated.wavFile)
         val chapterTiming = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks, expectedGeneration)
+        if (!isCurrent(gen, sessionCancel)) {
+            readLease.close()
+            return
+        }
         val initialTimingSource = when {
             chapterTiming == null -> TimingSource.ESTIMATED_FALLBACK
             chapterTiming.blocks.any { it.granularity == TimingGranularity.WORD && it.spans.isNotEmpty() } -> TimingSource.VALIDATED_WORD
@@ -1253,8 +1273,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             if (TtsDiagnostics.ENABLED) TtsDiagnostics.enter(diagnosticSession, traceId = diagnosticTraceId)
             try {
                 RandomAccessFile(wavFile, "r").use { raf ->
-                    val dataBytesTotal = (raf.length() - 44L).coerceAtLeast(0L)
-                    val totalSamples = dataBytesTotal / 2L
+                    val totalSamples = validated.totalSamples
+                    if (raf.length() != 44L + totalSamples * 2L) {
+                        throw java.io.EOFException("Offline WAV changed after validation")
+                    }
                     val bufBytes = ByteArray(16384) // 8,192 16-bit samples per chunk (~340 ms)
 
                     var entryPos = firstEntryIdx
@@ -1307,13 +1329,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     }
                 }
             } catch (t: Throwable) {
-                if (isCurrent(gen, sessionCancel)) {
-                    sessionCancel.set(true)
-                    listener?.onError(
-                        AppStrings.t(appContext, "Помилка офлайн-аудіо: ", "Offline audio error: ") +
-                            (t.message ?: t.javaClass.simpleName)
-                    )
-                }
+                failOfflinePlayback(
+                    gen, sessionCancel,
+                    AppStrings.t(appContext, "Помилка офлайн-аудіо: ", "Offline audio error: ") +
+                        (t.message ?: t.javaClass.simpleName),
+                )
             } finally {
                 readLease.close()
             }
@@ -1336,6 +1356,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             chapterTiming = chapterTiming,
             onProducerNotStarted = readLease::close,
         )
+    }
+
+    private fun failOfflinePlayback(gen: Long, sessionCancel: AtomicBoolean, message: String) {
+        if (!isCurrent(gen, sessionCancel)) return
+        Handler(Looper.getMainLooper()).post {
+            if (!isCurrent(gen, sessionCancel)) return@post
+            stop()
+            listener?.onError(message)
+        }
     }
 
     private fun launchConsumer(
@@ -1863,7 +1892,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 AppStrings.t(appContext, "Зупинено наприкінці розділу", "Stopped at end of chapter"),
                             )
                         }
-                        listener?.onChapterFinished(stopForSleepTimer = stopForSleep)
+                        Handler(Looper.getMainLooper()).post {
+                            if (isCurrent(gen, sessionCancel)) {
+                                explicitLocalSource = null
+                                listener?.onChapterFinished(stopForSleepTimer = stopForSleep)
+                            }
+                        }
                     } else {
                         listener?.onPlaybackStateChanged(
                             false,
@@ -1974,7 +2008,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }
         val rewindListener = listener
         if (!nowPaused && rewindListener != null && shouldSmartRewind()) {
-            stop()
+            // Keep an explicit WAV available until the reader resolves this same-chapter restart.
+            if (explicitLocalSource == null) stop()
             rewindListener.onLongResumeRewind(sessionGen.get())
             return false
         }
@@ -2027,6 +2062,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     override fun stop() {
         val prevGen = sessionGen.get()
         sessionGen.incrementAndGet()
+        explicitLocalSource = null
         focusGate.cancel(prevGen)
         cancelScheduledSleep()
         activeCancel?.set(true)

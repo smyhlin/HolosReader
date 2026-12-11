@@ -2,19 +2,25 @@ package com.holos.reader.remote
 
 import android.app.Instrumentation
 import android.content.Intent
+import android.media.session.MediaController
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ListView
+import android.widget.SeekBar
 import android.widget.TextView
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.OfflineTimingSidecar
 import com.holos.reader.tts.PlaybackTimingResolver
+import com.holos.reader.tts.ReaderAudioService
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.TimingCapability
 import com.holos.reader.tts.TimingGranularity
@@ -26,7 +32,11 @@ import com.holos.reader.ui.ReaderActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.RandomAccessFile
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -653,6 +663,7 @@ internal object RealServerTimingE2eInstrumentedTest {
     fun runPreviousDownloadPhase(
         instrumentation: Instrumentation,
         tag: String,
+        serverReachable: Boolean,
     ) {
         val target = instrumentation.targetContext
         val receiptFile = File(target.filesDir, "c14_save_receipt_$tag.json")
@@ -663,8 +674,11 @@ internal object RealServerTimingE2eInstrumentedTest {
         val expectedGeneration = receipt.getString("generation")
 
         val wavFile = File(TtsPlaybackController.offlineDir(target), expectedWavName)
-        check(wavFile.isFile) { "Missing saved WAV ${wavFile.name}" }
-        val markerFile = File(wavFile.parentFile, "${wavFile.name}.ready")
+        val blockIds = listOf(0, 1, 2)
+        val savedWav = checkNotNull(OfflineAudioCache.validate(wavFile, blockIds)) { "Invalid saved WAV ${wavFile.name}" }
+        check(savedWav.sampleRate == receipt.getInt("sampleRate"))
+        check(sha256File(wavFile) == receipt.getString("wavSha256")) { "Staged WAV differs from save receipt" }
+        val markerFile = OfflineAudioCache.readyFileFor(wavFile)
         check(markerFile.isFile) { "Missing saved WAV ready marker ${markerFile.name}" }
         val originalMarkerText = markerFile.readText(Charsets.UTF_8)
 
@@ -672,10 +686,14 @@ internal object RealServerTimingE2eInstrumentedTest {
         val savedServerPrefs = com.holos.reader.test.SharedPrefsSnapshot.capture(target, "reader_server")
 
         var activity: ReaderActivity? = null
+        var currentFixture: File? = null
+        val unavailableWav = File(wavFile.parentFile, "$expectedWavName.r500-unavailable")
+        check(!unavailableWav.exists())
         try {
             val prefs = ReaderPreferences(target)
             prefs.appLanguage = AppStrings.LANG_EN
             prefs.speechSpeed = FIXTURE_SPEED
+            prefs.autoAdvanceChapter = false
 
             val markerMap = HashMap<String, String>()
             for (line in originalMarkerText.lines()) {
@@ -693,6 +711,18 @@ internal object RealServerTimingE2eInstrumentedTest {
 
             val settings = ReaderServerSettings(target)
             val endpoint = checkNotNull(settings.configured()) { "Missing configured ReaderServerSettings endpoint" }
+            check(endpoint.origin.address == receipt.getString("origin")) { "Expected the saved WAV's Server origin" }
+            val liveVoice = if (serverReachable) {
+                ReaderApiV1(endpoint.origin, endpoint.token, target).discover().live
+            } else {
+                val origin = endpoint.origin.uri
+                val port = if (origin.port == -1) 443 else origin.port
+                val connectionError = runCatching {
+                    Socket().use { it.connect(InetSocketAddress(origin.host, port), 1_500) }
+                }.exceptionOrNull()
+                check(connectionError is IOException) { "Stop the saved HTTPS endpoint before the offline phase" }
+                null
+            }
             val distinctVoice = ReaderVoice(
                 voice = recordedVoice,
                 recipe = distinctRecipe,
@@ -702,7 +732,7 @@ internal object RealServerTimingE2eInstrumentedTest {
             )
             val controlledCaps = ReaderCapabilities(
                 maxTextCodePoints = 24_000,
-                live = distinctVoice,
+                live = liveVoice ?: distinctVoice,
                 offline = ReaderOfflineVoice(
                     voice = distinctVoice,
                     cacheVersion = 1,
@@ -717,15 +747,35 @@ internal object RealServerTimingE2eInstrumentedTest {
             check(settings.enableNarration(endpoint)) { "enableNarration failed for retest recipe" }
             check(settings.chooseSingleVoice(endpoint)) { "chooseSingleVoice failed for retest recipe" }
             settings.setFlashSr(endpoint, null)
+            check(settings.forNarration()?.origin?.address == endpoint.origin.address)
+            val currentProfile = checkNotNull(settings.verifiedSingleVoiceProfile(endpoint))
+            check(currentProfile.recipe == distinctRecipe)
+            val pronunciationRevision = HolosEngineHolder.getRemotePronunciations(target).revision
+            val mode = if (serverReachable) "reachable" else "offline"
 
-            fun findPreviousDownloadView(act: ReaderActivity): View? {
-                val audioSheetField = ReaderActivity::class.java.getDeclaredField("audioSheet")
-                audioSheetField.isAccessible = true
-                val audioSheet = audioSheetField.get(act)
-                val subTvField = audioSheet.javaClass.getDeclaredField("offlineSubTv")
-                subTvField.isAccessible = true
-                val subTv = subTvField.get(audioSheet) as? TextView ?: return null
-                return subTv.rootView.findViewWithTag("previous_narration_download")
+            fun installCurrentFixture(): File {
+                val generation = sha256Bytes("$expectedGeneration:$distinctRecipe".toByteArray()).take(40)
+                val current = File(wavFile.parentFile, expectedWavName.removeSuffix("$expectedGeneration.wav") + "$generation.wav")
+                val currentIndex = OfflineAudioCache.indexFileFor(current)
+                val currentMarker = OfflineAudioCache.readyFileFor(current)
+                check(!current.exists() && !currentIndex.exists() && !currentMarker.exists())
+                currentFixture = current
+                wavFile.copyTo(current)
+                // Distinct valid PCM under the current profile; retain the real WAV's durations and block index.
+                RandomAccessFile(current, "rw").use { pcm ->
+                    pcm.seek(44L)
+                    val firstPcmByte = pcm.readUnsignedByte()
+                    pcm.seek(44L)
+                    pcm.writeByte(firstPcmByte xor 1)
+                }
+                OfflineAudioCache.indexFileFor(wavFile).copyTo(currentIndex)
+                currentMarker.writeText(
+                    markerWithoutProfile(originalMarkerText) +
+                        "\nofflineVoice=$recordedVoice\nofflineRecipe=$distinctRecipe\nofflineSampleRate=$recordedRate\n",
+                    Charsets.UTF_8,
+                )
+                checkNotNull(OfflineAudioCache.validate(current, blockIds))
+                return current
             }
 
             fun collectLabels(view: View): String {
@@ -739,7 +789,7 @@ internal object RealServerTimingE2eInstrumentedTest {
                 return ""
             }
 
-            fun openAndVerifyPreviousDownload(expectLegacy: Boolean) {
+            fun openAndVerifyPreviousDownload(expectLegacy: Boolean, currentWav: File? = null) {
                 val intent = Intent(target, ReaderActivity::class.java)
                     .putExtra(ReaderActivity.EXTRA_BOOK_ID, bookId)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -754,19 +804,49 @@ internal object RealServerTimingE2eInstrumentedTest {
                     ready
                 }
 
+                val cache = ReaderChapterCache(
+                    wavFile.parentFile, bookId, receipt.getInt("chapterIndex"), endpoint.origin,
+                    FIXTURE_SPEED, started.currentBlocksForTest(),
+                    pronunciationRevision = pronunciationRevision, singleVoiceProfile = currentProfile,
+                )
+                check(cache.find() == currentWav) { "Unexpected current-profile cache before the seek scenario" }
+                check(cache.findPreviousOrLegacy()?.wavFile == wavFile) { "Expected the exact previous WAV beside the current profile" }
+
+                val controllerField = ReaderActivity::class.java.getDeclaredField("controller").apply { isAccessible = true }
+                val controller = controllerField.get(started) as TtsPlaybackController
+                val playbackError = AtomicReference<String>()
+                val firstBlocks = java.util.concurrent.ConcurrentHashMap<Long, Int>()
+                val sheetField = ReaderActivity::class.java.getDeclaredField("audioSheet").apply { isAccessible = true }
+                val sheet = sheetField.get(started)
+                fun <T : View> sheetView(name: String, type: Class<T>): T =
+                    type.cast(sheet.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(sheet))!!
+
                 onMain(instrumentation) {
-                    val openMethod = ReaderActivity::class.java.getDeclaredMethod("openAudioSheet")
-                    openMethod.isAccessible = true
-                    openMethod.invoke(started)
+                    val activityListener = checkNotNull(controller.listener)
+                    controller.listener = object : TtsPlaybackController.Listener by activityListener {
+                        override fun onActiveBlockChanged(blockIndex: Int) {
+                            firstBlocks.putIfAbsent(controller.currentSessionGeneration, blockIndex)
+                            activityListener.onActiveBlockChanged(blockIndex)
+                        }
+
+                        override fun onError(message: String) {
+                            activityListener.onError(message)
+                            playbackError.set(message)
+                        }
+                    }
+                    ReaderActivity::class.java.getDeclaredMethod("openAudioSheet").apply { isAccessible = true }.invoke(started)
                 }
 
-                var actionLabel = ""
+                val route = if (expectLegacy) "legacy" else "previous"
+                val cacheCase = if (currentWav == null) "no-current" else "current-available"
+                val initialSession = controller.currentSessionGeneration
+                val subTv = sheetView("offlineSubTv", TextView::class.java)
                 waitUntil(8_000L, { "waiting for AudioSheet previous_narration_download" }) {
                     var clicked = false
                     onMain(instrumentation) {
-                        val actionView = findPreviousDownloadView(started)
+                        val actionView = subTv.rootView.findViewWithTag<View>("previous_narration_download")
                         if (actionView != null && actionView.visibility == View.VISIBLE && actionView.isEnabled) {
-                            actionLabel = collectLabels(actionView)
+                            val actionLabel = collectLabels(actionView)
                             check(!actionLabel.contains("verified", ignoreCase = true)) {
                                 "previous_narration_download mislabeled as verified: $actionLabel"
                             }
@@ -785,46 +865,156 @@ internal object RealServerTimingE2eInstrumentedTest {
                     clicked
                 }
 
-                val controllerField = ReaderActivity::class.java.getDeclaredField("controller").apply { isAccessible = true }
-                val controller = controllerField.get(started) as TtsPlaybackController
-                waitUntil(15_000L, {
-                    "waiting for prior offline playback head>0 (cache=${controller.activeOfflineCacheName}, gen=${controller.activeOfflineGeneration}, head=${controller.consumedFrames})"
-                }) {
-                    var ok = false
-                    onMain(instrumentation) {
-                        ok = controller.consumedFrames > 0L &&
-                            controller.activeOfflineCacheName == expectedWavName &&
-                            controller.activeOfflineGeneration == expectedGeneration
+                fun assertPlaying(
+                    action: String,
+                    before: Long,
+                    block: Int? = null,
+                    expectedWav: File = wavFile,
+                    expectedCacheGeneration: String = expectedGeneration,
+                ) {
+                    var firstPositiveHead = 0L
+                    var advancingHead = 0L
+                    var firstBlock: Int? = null
+                    waitUntil(10_000L, {
+                        "$mode/$route/$cacheCase $action block=$block; actualBlock=${controller.currentBlockIndex} " +
+                            "session=${controller.currentSessionGeneration} cache=${controller.activeOfflineCacheName} " +
+                            "generation=${controller.activeOfflineGeneration} frames=${controller.consumedFrames}"
+                    }) {
+                        check(playbackError.get() == null) { "$mode/$route/$action: ${playbackError.get()}" }
+                        val generation = controller.currentSessionGeneration
+                        val head = controller.consumedFrames
+                        firstBlock = firstBlocks[generation]
+                        if (generation <= before || head <= 0 || firstBlock == null) return@waitUntil false
+                        check(controller.activeOfflineCacheName == expectedWav.name &&
+                            controller.activeOfflineGeneration == expectedCacheGeneration &&
+                            controller.activeOfflineSampleRate == savedWav.sampleRate
+                        ) { "$mode/$route/$action selected ${controller.activeOfflineCacheName} instead of ${expectedWav.name}" }
+                        check(block == null || firstBlock == block) {
+                            "$mode/$route/$action first audible block was $firstBlock, expected $block"
+                        }
+                        if (firstPositiveHead == 0L) firstPositiveHead = head
+                        advancingHead = head
+                        controller.isPlaying && !controller.isPaused && head > firstPositiveHead
                     }
-                    ok
+                    Log.i(TAG, "PREVIOUS_SEEK_OK mode=$mode route=$route cacheCase=$cacheCase action=$action " +
+                        "block=$firstBlock wav=${expectedWav.name} generation=$expectedCacheGeneration " +
+                        "head=$firstPositiveHead->$advancingHead")
                 }
-                onMain(instrumentation) { controller.stop() }
-                onMain(instrumentation) { started.finish() }
+
+                fun scrubTo(block: Int) {
+                    val scrubber = sheetView("scrubber", SeekBar::class.java)
+                    onMain(instrumentation) {
+                        check(scrubber.isShown && scrubber.width > 0 && scrubber.max == blockIds.last())
+                        val usableWidth = scrubber.width - scrubber.paddingLeft - scrubber.paddingRight
+                        val x = scrubber.paddingLeft + usableWidth * block.toFloat() / scrubber.max
+                        val down = SystemClock.uptimeMillis()
+                        for ((action, position) in listOf(
+                            MotionEvent.ACTION_DOWN to scrubber.width / 2f,
+                            MotionEvent.ACTION_MOVE to x,
+                            MotionEvent.ACTION_UP to x,
+                        )) {
+                            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, position, scrubber.height / 2f, 0)
+                            try {
+                                check(scrubber.dispatchTouchEvent(event)) { "Scrubber rejected touch action $action" }
+                            } finally {
+                                event.recycle()
+                            }
+                        }
+                    }
+                }
+
+                assertPlaying("explicit-play", initialSession)
+                var before = controller.currentSessionGeneration
+                val scrubTarget = if (controller.currentBlockIndex == blockIds.last()) 1 else blockIds.last()
+                scrubTo(scrubTarget)
+                assertPlaying("audio-sheet-scrub", before, scrubTarget)
+
+                val mediaToken = checkNotNull(ReaderAudioService.activeSessionToken) { "Missing notification MediaSession" }
+                val media = MediaController(target, mediaToken)
+                waitUntil(3_000L, { "waiting for MediaSession ACTION_SEEK_TO" }) {
+                    ((media.playbackState?.actions ?: 0L) and PlaybackState.ACTION_SEEK_TO) != 0L
+                }
+                before = controller.currentSessionGeneration
+                media.transportControls.seekTo(0)
+                assertPlaying("notification-seek", before, 0)
+
+                before = controller.currentSessionGeneration
+                val nextParagraph = sheetView("lyricNext1", TextView::class.java)
+                onMain(instrumentation) {
+                    check(nextParagraph.text.toString() == BLOCK1_TEXT && nextParagraph.performClick()) {
+                        "Audio sheet did not expose the next paragraph from block 0"
+                    }
+                }
+                assertPlaying("next-paragraph", before, 1)
+
+                if (currentWav != null) {
+                    // Remove only the selected WAV. A valid, selectable current profile remains available.
+                    check(wavFile.renameTo(unavailableWav)) { "Could not make selected WAV unavailable" }
+                    check(cache.find() == currentWav && OfflineAudioCache.validate(wavFile, blockIds) == null)
+                    before = controller.currentSessionGeneration
+                    scrubTo(blockIds.last())
+                    waitUntil(8_000L, { "waiting for explicit local playback error" }) {
+                        playbackError.get() != null
+                    }
+                    check(playbackError.get() == "Saved audio is unavailable or corrupted. Please download the chapter again.") {
+                        "Expected local WAV failure, not another source: ${playbackError.get()}"
+                    }
+                    check(!controller.isPlaying && controller.currentSessionGeneration > before && controller.consumedFrames == 0L) {
+                        "Invalid selected WAV unexpectedly played audio"
+                    }
+                    Log.i(TAG, "PREVIOUS_SEEK_OK mode=$mode route=$route cacheCase=$cacheCase action=unavailable-local-no-fallback")
+
+                    // Make the old WAV valid again so normal Play must actively choose the current source.
+                    check(unavailableWav.renameTo(wavFile)) { "Could not restore selected WAV before normal Play" }
+                    check(cache.findPreviousOrLegacy()?.wavFile == wavFile)
+                    playbackError.set(null)
+                    before = controller.currentSessionGeneration
+                    onMain(instrumentation) { check(sheetView("playCircleBtn", View::class.java).performClick()) }
+                    assertPlaying(
+                        "normal-play-after-error",
+                        before,
+                        expectedWav = currentWav,
+                        expectedCacheGeneration = checkNotNull(OfflineTimingSidecar.extractRemoteGenerationFromFilename(currentWav)),
+                    )
+                }
+                onMain(instrumentation) {
+                    controller.stop()
+                    started.finish()
+                }
                 activity = null
             }
 
-            // 1. Prior distinct-recipe offline download.
+            Log.i(TAG, "PREVIOUS_SEEK_BEGIN mode=$mode tag=$tag")
             openAndVerifyPreviousDownload(expectLegacy = false)
-
-            // 2. Legacy (no offline profile lines in marker).
-            val legacyMarkerText = originalMarkerText
-                .lines()
-                .filterNot { line ->
-                    val trimmed = line.trimStart()
-                    trimmed.startsWith("offlineVoice=") ||
-                        trimmed.startsWith("offlineRecipe=") ||
-                        trimmed.startsWith("offlineSampleRate=")
-                }
-                .joinToString("\n")
-            markerFile.writeText(legacyMarkerText, Charsets.UTF_8)
-            openAndVerifyPreviousDownload(expectLegacy = true)
+            val currentWav = if (serverReachable) installCurrentFixture() else null
+            markerFile.writeText(markerWithoutProfile(originalMarkerText), Charsets.UTF_8)
+            openAndVerifyPreviousDownload(expectLegacy = true, currentWav = currentWav)
         } finally {
             activity?.let { a -> runCatching { onMain(instrumentation) { a.finish() } } }
-            runCatching { markerFile.writeText(originalMarkerText, Charsets.UTF_8) }
-            runCatching { savedServerPrefs.restore() }
-            runCatching { savedReaderPrefs.restore() }
+            try {
+                if (unavailableWav.exists()) check(unavailableWav.renameTo(wavFile)) { "Could not restore saved WAV" }
+                markerFile.writeText(originalMarkerText, Charsets.UTF_8)
+                currentFixture?.let { current ->
+                    OfflineAudioCache.readyFileFor(current).delete()
+                    OfflineAudioCache.indexFileFor(current).delete()
+                    current.delete()
+                }
+            } finally {
+                savedServerPrefs.restore()
+                savedReaderPrefs.restore()
+            }
         }
+        Log.i(TAG, "PREVIOUS_SEEK_COMPLETE mode=${if (serverReachable) "reachable" else "offline"} tag=$tag")
     }
+
+    private fun markerWithoutProfile(text: String): String = text.lineSequence()
+        .filterNot {
+            when (it.substringBefore('=').trim()) {
+                "offlineVoice", "offlineRecipe", "offlineSampleRate" -> true
+                else -> false
+            }
+        }
+        .joinToString("\n")
 
     fun runFallbackAndCancellationPhase(
         instrumentation: Instrumentation,

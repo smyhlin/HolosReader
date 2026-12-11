@@ -100,6 +100,7 @@ class RegressionInstrumentation : Instrumentation() {
     private var realTimingToken: String? = null
     private var realTimingExpectFlashSr: Boolean = false
     private var realTimingUseOpus: Boolean = false
+    private var realTimingPreviousServerReachable: Boolean = false
     private var realTimingTag: String = "24k"
 
     override fun onCreate(arguments: Bundle?) {
@@ -154,6 +155,7 @@ class RegressionInstrumentation : Instrumentation() {
         realTimingToken = arguments?.getString("realTimingToken")?.takeIf { it.isNotBlank() }
         realTimingExpectFlashSr = arguments?.getString("realTimingExpectFlashSr") == "yes"
         realTimingUseOpus = arguments?.getString("realTimingUseOpus") == "yes"
+        realTimingPreviousServerReachable = arguments?.getString("realTimingPreviousServerReachable") == "true"
         realTimingTag = arguments?.getString("realTimingTag")?.takeIf { it.isNotBlank() } ?: "24k"
         start()
     }
@@ -413,7 +415,9 @@ class RegressionInstrumentation : Instrumentation() {
                     RealServerTimingE2eInstrumentedTest.runFallbackAndCancellationPhase(this, realTimingTag)
                 })
                 "previous_download" -> listOf(Case(RealServerTimingE2eInstrumentedTest::class.java.name, "runPreviousDownloadPhase") {
-                    RealServerTimingE2eInstrumentedTest.runPreviousDownloadPhase(this, realTimingTag)
+                    withTemporaryFixtureTrust {
+                        RealServerTimingE2eInstrumentedTest.runPreviousDownloadPhase(this, realTimingTag, realTimingPreviousServerReachable)
+                    }
                 })
                 "live_latency_trace" -> listOf(Case(RemoteLatencyTraceInstrumentedTest::class.java.name, "runLiveLatencyTrace") {
                     withTemporaryFixtureTrust {
