@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.database.DatabaseErrorHandler
+import android.database.DatabaseUtils
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.view.View
@@ -12,7 +14,9 @@ import android.view.ViewGroup
 import android.widget.ListView
 import android.widget.TextView
 import com.holos.reader.epub.AnnotationKind
+import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubStreamingParser
 import com.holos.reader.epub.PublicationLocatorResolver
 import com.holos.reader.epub.SpineItem
@@ -260,6 +264,162 @@ object ReaderSyncInstrumentedTests {
                 check(root.deleteRecursively())
             }
         }
+    }
+
+    fun scopedEntityDeletionQueuesOnlyCommittedTombstones(instrumentation: Instrumentation) {
+        val base = instrumentation.targetContext
+        val root = Files.createTempDirectory(base.cacheDir.toPath(), "sync-delete-").toFile()
+        val ctx = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("${root.name}-$name", mode)
+            override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
+            override fun getCacheDir(): File = root
+            override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
+            override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?): SQLiteDatabase =
+                SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name), factory)
+            override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?, errorHandler: DatabaseErrorHandler?): SQLiteDatabase =
+                SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).path, factory, errorHandler)
+        }
+        try {
+            BookDatabase(ctx).use { db ->
+                val epub = File(root, "deletion.epub")
+                writeRepeatedHrefEpub(epub, editionShift = false)
+                val book = db.importFromUri(android.net.Uri.fromFile(epub), epub.name)
+
+                val origin = ReaderOrigin.parse("https://sync.example.invalid")
+                val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+                val capability = ReaderSyncCapability(ownerScope = "multi-owner-v1", ownerId = "fixture-owner")
+                val caps = ReaderCapabilities(
+                    2000, ReaderVoice("fixture", "recipe", "cpu", 24_000, true), offline = null, sync = capability,
+                )
+                val settings = ReaderServerSettings(ctx)
+                check(settings.saveTested(endpoint, caps, settings.configured()) && settings.enableSync(endpoint))
+                val scope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, capability.ownerId)
+                val target = VerifiedSyncDestination(endpoint, scope, checkNotNull(capability.ownerId))
+                val otherScope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, "other-owner")
+
+                verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.BOOKMARK)
+                verifyScopedDeletion(ctx, db, book, target, otherScope, SyncEntityType.ANNOTATION)
+            }
+        } finally {
+            base.deleteSharedPreferences("${root.name}-reader_server")
+            base.deleteSharedPreferences("${root.name}-holos_reader_prefs")
+            check(root.deleteRecursively())
+        }
+    }
+
+    private fun verifyScopedDeletion(
+        ctx: Context,
+        db: BookDatabase,
+        book: BookRecord,
+        target: VerifiedSyncDestination,
+        otherScope: String,
+        type: SyncEntityType,
+    ) {
+        val sqlite = db.writableDatabase
+        val table = when (type) {
+            SyncEntityType.BOOKMARK -> "bookmarks"
+            SyncEntityType.ANNOTATION -> "annotations"
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+        val syncId = "${type.wire}-bound"
+        val revision = 7L
+        fun addBound(scope: String, rev: Long): Long {
+            val id = when (type) {
+                SyncEntityType.BOOKMARK -> SyncLocalStore.upsertBookmarkBySyncId(
+                    sqlite, syncId, book.id, 0, 0, "Bound bookmark", null, rev, 100L, scope,
+                )
+                SyncEntityType.ANNOTATION -> SyncLocalStore.upsertAnnotationBySyncId(
+                    sqlite, syncId, book.id, AnnotationKind.NOTE, "#FDE047", "Bound note", "quote",
+                    0, 0, 0, 5, null, rev, 100L, scope,
+                )
+                SyncEntityType.POSITION -> error("Positions have no deletable local row")
+            }
+            SyncLocalStore.recordScopedEntityRevision(sqlite, type, syncId, scope, rev, deleted = false)
+            return id
+        }
+        fun localIds(database: SQLiteDatabase): Set<Long> =
+            database.rawQuery("SELECT id FROM $table WHERE book_id = ?", arrayOf(book.id)).use { rows ->
+                buildSet { while (rows.moveToNext()) add(rows.getLong(0)) }
+            }
+
+        val boundId = addBound(target.scope, revision)
+        val otherId = addBound(otherScope, 29L)
+        val unboundId = when (type) {
+            SyncEntityType.BOOKMARK -> {
+                db.addBookmark(book.id, 1, 0, "Local bookmark")
+                checkNotNull(db.findBookmarkId(book.id, 1, 0))
+            }
+            SyncEntityType.ANNOTATION -> db.addAnnotation(BookAnnotation(
+                bookId = book.id, kind = AnnotationKind.NOTE, noteText = "Local note", quote = "quote",
+                spineIndex = 1, blockIndex = 0, startOffset = 0, endOffset = 5,
+            ))
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+
+        // A queued edit must survive if the replacement tombstone and local deletion roll back.
+        val coordinator = ReaderSyncCoordinator.forContext(ctx, db, target)
+        val ref = SyncBookRef(
+            book.id, checkNotNull(book.contentSha256), book.title, book.author, book.lastChapterIndex, book.lastBlockIndex,
+        )
+        val priorEdit = when (type) {
+            SyncEntityType.BOOKMARK -> coordinator.queueBookmarkUpsert(ref, boundId, 0, 0, "Pending bookmark edit")
+            SyncEntityType.ANNOTATION ->
+                coordinator.queueAnnotationUpsert(ref, db.listAnnotations(book.id).single { it.id == boundId })
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+        fun outbox(database: SQLiteDatabase) = SyncLocalStore.listOutbox(database, destinationScope = target.scope).toSet()
+        fun checkOutbox(database: SQLiteDatabase, expected: Set<SyncOutboxEvent>) {
+            check(outbox(database) == expected && DatabaseUtils.queryNumEntries(database, "sync_outbox") == expected.size.toLong()) {
+                "$type deletion changed the outbox outside the expected tombstone"
+            }
+        }
+        val before = outbox(sqlite)
+        check(priorEdit in before)
+        var scheduled: SyncOutboxEvent? = null
+        val deletion = ReaderSyncController.Deletion { appCtx, destination ->
+            check(!sqlite.inTransaction()) { "$type sync was scheduled before deletion committed" }
+            check(appCtx === ctx && destination.matches(target)) { "$type sync was scheduled for the wrong destination" }
+            check(scheduled == null) { "$type sync was scheduled more than once" }
+            SQLiteDatabase.openDatabase(sqlite.path, null, SQLiteDatabase.OPEN_READONLY).use { observer ->
+                check(localIds(observer) == setOf(otherId)) { "$type committed the wrong local deletion" }
+                val tombstone = outbox(observer).single { it.entityType == type }
+                check(tombstone.op == SyncOp.DELETE && tombstone.payloadJson == "{}" && !tombstone.submitted &&
+                    tombstone.destinationScope == target.scope && tombstone.syncId == syncId && tombstone.baseRevision == revision &&
+                    tombstone.bookId == book.id && tombstone.bookSha256 == ref.contentSha256 &&
+                    tombstone.editionGroupId == ref.editionGroupId
+                ) { "Wrong $type tombstone: $tombstone" }
+                checkOutbox(observer, before - priorEdit + tombstone)
+                scheduled = tombstone
+            }
+        }
+        val caller = ContextWrapper(ctx)
+        fun delete(id: Long) = when (type) {
+            SyncEntityType.BOOKMARK -> deletion.deleteBookmark(caller, db, book, id)
+            SyncEntityType.ANNOTATION -> deletion.deleteAnnotation(caller, db, book, id)
+            SyncEntityType.POSITION -> error("Positions have no deletable local row")
+        }
+
+        delete(unboundId)
+        check(scheduled == null && localIds(sqlite) == setOf(boundId, otherId)) { "$type unbound deletion did not stay local" }
+        checkOutbox(sqlite, before)
+
+        // FAIL leaves statement writes intact until the surrounding transaction rolls them back.
+        sqlite.execSQL(
+            "CREATE TRIGGER reject_deletion AFTER DELETE ON $table WHEN OLD.id = $boundId " +
+                "BEGIN SELECT RAISE(FAIL, 'fixture rejects deletion'); END",
+        )
+        val failure = runCatching { delete(boundId) }.exceptionOrNull()
+        check(failure is SQLiteConstraintException && failure.message.orEmpty().contains("fixture rejects deletion")) {
+            "Expected a SQLite deletion failure for $type, got $failure"
+        }
+        check(scheduled == null && localIds(sqlite) == setOf(boundId, otherId)) { "$type failed deletion changed local rows or scheduled sync" }
+        checkOutbox(sqlite, before)
+
+        sqlite.execSQL("DROP TRIGGER reject_deletion")
+        delete(boundId)
+        check(scheduled != null) { "$type successful deletion did not schedule its committed tombstone" }
     }
 
     private fun configureAndEnableSync(context: Context, originUrl: String, token: String) {
