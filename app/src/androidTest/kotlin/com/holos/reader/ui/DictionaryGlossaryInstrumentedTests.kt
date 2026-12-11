@@ -2,7 +2,10 @@ package com.holos.reader.ui
 
 import android.app.AlertDialog
 import android.app.Instrumentation
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
@@ -19,7 +22,6 @@ import com.holos.reader.dictionary.ServerDictionaryCache
 import com.holos.reader.dictionary.ServerLookupOutcome
 import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.epub.BookDatabase
-import android.database.sqlite.SQLiteDatabase
 import com.holos.reader.glossary.BookLocation
 import com.holos.reader.glossary.GlossaryAliasEvidence
 import com.holos.reader.glossary.GlossaryCategory
@@ -41,6 +43,7 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -501,49 +504,27 @@ object DictionaryGlossaryInstrumentedTests {
     }
 
     fun spoilerlessXRayMigrationIdempotencyAndOfflineCheck(inst: Instrumentation) {
-        val ctx = inst.targetContext
-        val tmpDbFile = File(ctx.cacheDir, "xray_v15_upgrade_test.db").apply { delete() }
+        val base = inst.targetContext
+        val root = File(base.cacheDir, "xray-v15-${UUID.randomUUID()}").apply { mkdirs() }
+        val ctx = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = root
+            override fun getDatabasePath(name: String): File = File(root, name)
+        }
         try {
-            // 1. Create a populated v15 schema database (only glossary_entries & glossary_facts)
-            SQLiteDatabase.openOrCreateDatabase(tmpDbFile, null).use { v15 ->
-                v15.version = 15
+            SQLiteDatabase.openOrCreateDatabase(ctx.getDatabasePath("holos_reader.db"), null).use { v15 ->
+                v15.setForeignKeyConstraintsEnabled(true)
+                createV15LibrarySchema(v15)
                 v15.execSQL(
                     """
-                    CREATE TABLE glossary_entries (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        book_id TEXT NOT NULL,
-                        edition_key TEXT NOT NULL,
-                        canonical_name TEXT NOT NULL,
-                        disambiguator TEXT NOT NULL DEFAULT '',
-                        category TEXT NOT NULL DEFAULT 'CHARACTER',
-                        aliases_json TEXT NOT NULL DEFAULT '[]',
-                        first_spine_index INTEGER NOT NULL DEFAULT 0,
-                        first_block_index INTEGER NOT NULL DEFAULT 0,
-                        first_start_offset INTEGER NOT NULL DEFAULT 0,
-                        first_end_offset INTEGER NOT NULL DEFAULT 0,
-                        first_locator_json TEXT,
-                        source_kind TEXT NOT NULL DEFAULT 'MANUAL',
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    )
+                    INSERT INTO books (id, file_name, title, author, language, chapter_count, added_at)
+                    VALUES ('b1', 'legacy.epub', 'Марта', '', 'uk', 3, 1000)
                     """
                 )
                 v15.execSQL(
                     """
-                    CREATE TABLE glossary_facts (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        entry_id INTEGER NOT NULL,
-                        book_id TEXT NOT NULL,
-                        edition_key TEXT NOT NULL,
-                        fact_text TEXT NOT NULL,
-                        excerpt TEXT NOT NULL DEFAULT '',
-                        spine_index INTEGER NOT NULL DEFAULT 0,
-                        block_index INTEGER NOT NULL DEFAULT 0,
-                        start_offset INTEGER NOT NULL DEFAULT 0,
-                        end_offset INTEGER NOT NULL DEFAULT 0,
-                        locator_json TEXT,
-                        created_at INTEGER NOT NULL
-                    )
+                    INSERT INTO bookmarks (id, book_id, chapter_idx, block_idx, excerpt, created_at, sync_id, sync_revision)
+                    VALUES (7, 'b1', 0, 0, 'Лагодила годинник.', 1000, 'bookmark-legacy', 3)
                     """
                 )
                 v15.execSQL(
@@ -560,23 +541,29 @@ object DictionaryGlossaryInstrumentedTests {
                     VALUES (99, 42, 'b1', 'ed1', 'Лагодила годинник.', 0, 0, 1000)
                     """
                 )
+                v15.version = 15
+            }
 
-                // 2. Apply REAL BookDatabase.onUpgrade(v15, 15, 16) in place!
-                val helper = BookDatabase(ctx)
-                helper.onUpgrade(v15, 15, 16)
-                v15.version = 16
+            // Opening the v15 file runs the real SQLiteOpenHelper upgrade to the current version.
+            BookDatabase(ctx).use { helper ->
+                val db = helper.writableDatabase
+                db.rawQuery("SELECT sync_id, sync_revision, sync_owner_scope FROM bookmarks WHERE id = 7", null).use { row ->
+                    check(row.moveToFirst() && row.getString(0) == "bookmark-legacy" && row.getLong(1) == 3L && row.isNull(2)) {
+                        "Upgrade must retain the v15 bookmark without assigning an unverified owner"
+                    }
+                }
 
-                // 3. Verify pre-existing entry & fact survived with exact IDs and conservative legacy projection
-                val entries = GlossaryStore.listEntriesForEdition(v15, "b1", "ed1")
-                val facts = GlossaryStore.listFactsForEdition(v15, "b1", "ed1")
-                check(entries.size == 1 && entries[0].id == 42L) { "Legacy entry lost across v15->v16 migration" }
-                check(facts[42L]?.single()?.id == 99L) { "Legacy fact lost across v15->v16 migration" }
+                // Verify the original glossary rows and conservative projection after migration.
+                val entries = GlossaryStore.listEntriesForEdition(db, "b1", "ed1")
+                val facts = GlossaryStore.listFactsForEdition(db, "b1", "ed1")
+                check(entries.size == 1 && entries[0].id == 42L) { "Legacy entry lost upgrading from v15" }
+                check(facts[42L]?.single()?.id == 99L) { "Legacy fact lost upgrading from v15" }
 
                 val safe = SafeXRayEngine.project(
                     entries = entries,
                     factsByEntryId = facts,
-                    aliasEvidenceByEntryId = GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1"),
-                    metadataEvidenceByEntryId = GlossaryStore.listMetadataEvidenceForEdition(v15, "b1", "ed1"),
+                    aliasEvidenceByEntryId = GlossaryStore.listAliasEvidenceForEdition(db, "b1", "ed1"),
+                    metadataEvidenceByEntryId = GlossaryStore.listMetadataEvidenceForEdition(db, "b1", "ed1"),
                     mentions = emptyList(),
                     cutoff = XRayCutoff.blockStart(1, 0),
                     scope = XRayScope.BOOK_SO_FAR,
@@ -587,7 +574,7 @@ object DictionaryGlossaryInstrumentedTests {
                 check(safe.cards[0].safeDisambiguator.isEmpty()) { "Legacy unanchored disambiguator leaked!" }
                 check(safe.cards[0].establishedAliases.isEmpty()) { "Legacy unanchored alias leaked!" }
 
-                // 4. Verify idempotent alias linking & unlinking
+                // Verify idempotent alias linking & unlinking.
                 val ev = GlossaryAliasEvidence(
                     entryId = 42L,
                     bookId = "b1",
@@ -595,19 +582,19 @@ object DictionaryGlossaryInstrumentedTests {
                     aliasText = "Сова",
                     evidenceLocation = BookLocation(2, 0, 20, 45),
                 )
-                GlossaryStore.linkAliasEvidence(v15, ev)
-                GlossaryStore.linkAliasEvidence(v15, ev) // duplicate repeat must not double count!
-                val links = GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1")[42L].orEmpty()
+                GlossaryStore.linkAliasEvidence(db, ev)
+                GlossaryStore.linkAliasEvidence(db, ev) // duplicate repeat must not double count!
+                val links = GlossaryStore.listAliasEvidenceForEdition(db, "b1", "ed1")[42L].orEmpty()
                 check(links.size == 1) { "Duplicate alias link doubled count: ${links.size}" }
-                GlossaryStore.deleteAliasEvidence(v15, links[0].id)
-                check(GlossaryStore.listAliasEvidenceForEdition(v15, "b1", "ed1")[42L].isNullOrEmpty()) {
+                GlossaryStore.deleteAliasEvidence(db, links[0].id)
+                check(GlossaryStore.listAliasEvidenceForEdition(db, "b1", "ed1")[42L].isNullOrEmpty()) {
                     "Unlinking alias did not remove row"
                 }
                 // Verify unlinked alias does NOT reappear under "Legacy aliases" on reveal!
-                val refreshedEntry = GlossaryStore.listEntriesForEdition(v15, "b1", "ed1").single()
+                val refreshedEntry = GlossaryStore.listEntriesForEdition(db, "b1", "ed1").single()
                 val revealedAfterUnlink = SafeXRayEngine.queryRevealedDetails(
                     entry = refreshedEntry,
-                    facts = GlossaryStore.listFactsForEdition(v15, "b1", "ed1")[42L].orEmpty(),
+                    facts = GlossaryStore.listFactsForEdition(db, "b1", "ed1")[42L].orEmpty(),
                     aliasEvidences = emptyList(),
                     metadataEvidences = emptyList(),
                     cutoff = XRayCutoff.blockStart(1, 0),
@@ -616,22 +603,149 @@ object DictionaryGlossaryInstrumentedTests {
                     "Unlinked alias reappeared under legacyAliases: ${revealedAfterUnlink.legacyAliases}"
                 }
 
-                // 5. Verify canceled + retried chapter indexing has zero duplicate mentions
+                // Verify canceled + retried chapter indexing has zero duplicate mentions.
                 val chBlocks = listOf(XRayBlockText(0, 0, "Марта лагодила годинник біля мосту."))
-                val canceledOk = GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks, isCancelled = { true })
+                val canceledOk = GlossaryStore.indexChapterMentions(db, "b1", "ed1", 4, 0, chBlocks, isCancelled = { true })
                 check(!canceledOk) { "Canceled chapter indexing should return false" }
-                check(!GlossaryStore.isChapterIndexed(v15, "b1", "ed1", 4, 0)) { "Canceled chapter marked indexed" }
+                check(!GlossaryStore.isChapterIndexed(db, "b1", "ed1", 4, 0)) { "Canceled chapter marked indexed" }
 
-                val indexedOk = GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks)
+                val indexedOk = GlossaryStore.indexChapterMentions(db, "b1", "ed1", 4, 0, chBlocks)
                 check(indexedOk) { "Retry after cancellation should succeed" }
-                val count1 = GlossaryStore.listMentionsUpToSpine(v15, "b1", "ed1", 4, 0).size
-                GlossaryStore.indexChapterMentions(v15, "b1", "ed1", 4, 0, chBlocks)
-                val count2 = GlossaryStore.listMentionsUpToSpine(v15, "b1", "ed1", 4, 0).size
+                val count1 = GlossaryStore.listMentionsUpToSpine(db, "b1", "ed1", 4, 0).size
+                GlossaryStore.indexChapterMentions(db, "b1", "ed1", 4, 0, chBlocks)
+                val count2 = GlossaryStore.listMentionsUpToSpine(db, "b1", "ed1", 4, 0).size
                 check(count1 == count2 && count1 > 0) { "Re-indexing chapter duplicated mentions ($count1 vs $count2)" }
             }
         } finally {
-            tmpDbFile.delete()
+            root.deleteRecursively()
         }
+    }
+
+    private fun createV15LibrarySchema(db: SQLiteDatabase) {
+        // Snapshot of BookDatabase.onCreate and its stores at 1f961a7a23082d662874a3b0002d0f5ee7bfd576
+        // (the last revision before the v16 X-Ray migration). Do not use current createTables here.
+        """
+            CREATE TABLE books (
+                id TEXT PRIMARY KEY, file_name TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', language TEXT NOT NULL, cover_file TEXT,
+                chapter_count INTEGER NOT NULL, last_chapter INTEGER NOT NULL DEFAULT 0,
+                last_block INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'UNREAD',
+                tags TEXT NOT NULL DEFAULT '', reading_time_sec INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL, last_read_at INTEGER NOT NULL DEFAULT 0, content_sha256 TEXT,
+                web_content_sha256 TEXT, parser_version INTEGER NOT NULL DEFAULT 1, source_sha256 TEXT,
+                source_charset TEXT, sync_position_revision INTEGER NOT NULL DEFAULT 0, sync_position_locator_json TEXT
+            );
+            CREATE TABLE spine (
+                book_id TEXT NOT NULL, idx INTEGER NOT NULL, item_id TEXT NOT NULL, href TEXT NOT NULL,
+                media_type TEXT NOT NULL, linear INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (book_id, idx)
+            );
+            CREATE TABLE toc (
+                book_id TEXT NOT NULL, ord INTEGER NOT NULL, title TEXT NOT NULL, href TEXT NOT NULL,
+                spine_idx INTEGER NOT NULL, depth INTEGER NOT NULL DEFAULT 0, fragment TEXT, PRIMARY KEY (book_id, ord)
+            );
+            CREATE INDEX idx_toc_spine ON toc(book_id, spine_idx);
+            CREATE INDEX idx_books_sha256 ON books(content_sha256);
+            CREATE INDEX idx_books_web_content ON books(web_content_sha256);
+            CREATE INDEX idx_books_recent ON books(MAX(last_read_at, added_at));
+            CREATE TABLE bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, chapter_idx INTEGER NOT NULL,
+                block_idx INTEGER NOT NULL, excerpt TEXT NOT NULL, created_at INTEGER NOT NULL,
+                locator_json TEXT, sync_id TEXT, sync_revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_bm_book ON bookmarks(book_id);
+            CREATE INDEX idx_bm_sync_id ON bookmarks(sync_id);
+            CREATE TABLE reading_activity (
+                day_key TEXT PRIMARY KEY, seconds INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE book_search_meta (
+                book_id TEXT PRIMARY KEY, content_sha256 TEXT, parser_version INTEGER NOT NULL,
+                indexed_chapters INTEGER NOT NULL DEFAULT 0, total_chapters INTEGER NOT NULL DEFAULT 0,
+                complete INTEGER NOT NULL DEFAULT 0, uses_fts INTEGER NOT NULL DEFAULT 1,
+                missing_chapters INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE book_search_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, spine_idx INTEGER NOT NULL,
+                block_idx INTEGER NOT NULL, norm_text TEXT NOT NULL, raw_text TEXT NOT NULL
+            );
+            CREATE INDEX idx_bsb_book_spine ON book_search_blocks(book_id, spine_idx);
+            CREATE INDEX idx_bsb_book_id ON book_search_blocks(book_id, id);
+            CREATE VIRTUAL TABLE book_search_fts USING fts4(book_id, spine_idx, block_idx, norm_text, tokenize=unicode61);
+            CREATE TABLE annotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'HIGHLIGHT',
+                color_hex TEXT NOT NULL DEFAULT '#FDE047', note_text TEXT NOT NULL DEFAULT '', quote TEXT NOT NULL,
+                spine_idx INTEGER NOT NULL, block_idx INTEGER NOT NULL, start_offset INTEGER NOT NULL DEFAULT 0,
+                end_offset INTEGER NOT NULL DEFAULT 0, locator_json TEXT, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, sync_id TEXT, sync_revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_ann_book_spine ON annotations(book_id, spine_idx, block_idx);
+            CREATE INDEX idx_ann_sync_id ON annotations(sync_id);
+            CREATE TABLE collections (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE book_collections (
+                collection_id TEXT NOT NULL, book_id TEXT NOT NULL, added_at INTEGER NOT NULL,
+                PRIMARY KEY (collection_id, book_id)
+            );
+            CREATE INDEX idx_book_collections_book ON book_collections(book_id);
+            CREATE INDEX idx_book_collections_col ON book_collections(collection_id);
+            CREATE TABLE book_user_metadata (
+                book_id TEXT PRIMARY KEY, title_override TEXT, author_override TEXT, description_override TEXT,
+                series_name TEXT, series_index REAL, series_index_cleared INTEGER NOT NULL DEFAULT 0,
+                imported_series_name TEXT, imported_series_index REAL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE saved_views (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, search_query TEXT NOT NULL DEFAULT '',
+                status_filter TEXT NOT NULL DEFAULT 'ALL', collection_id TEXT, series_filter TEXT,
+                sort_by TEXT NOT NULL DEFAULT 'RECENT', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE reading_activity_modality (
+                day_key TEXT PRIMARY KEY, reading_sec INTEGER NOT NULL DEFAULT 0, listening_sec INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE vocabulary_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, edition_key TEXT NOT NULL,
+                surface_form TEXT NOT NULL, lemma TEXT NOT NULL, stressed_form TEXT NOT NULL DEFAULT '',
+                definition TEXT NOT NULL DEFAULT '', translation TEXT NOT NULL DEFAULT '', source_lang TEXT NOT NULL DEFAULT 'uk',
+                target_lang TEXT NOT NULL DEFAULT 'en', dictionary_name TEXT NOT NULL DEFAULT '',
+                context_snippet TEXT NOT NULL DEFAULT '', spine_index INTEGER NOT NULL DEFAULT 0,
+                block_index INTEGER NOT NULL DEFAULT 0, start_offset INTEGER NOT NULL DEFAULT 0,
+                end_offset INTEGER NOT NULL DEFAULT 0, locator_json TEXT, review_count INTEGER NOT NULL DEFAULT 0,
+                mastered INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX idx_vocab_book ON vocabulary_entries(book_id, updated_at DESC);
+            CREATE INDEX idx_vocab_lemma ON vocabulary_entries(book_id, lemma);
+            CREATE TABLE glossary_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, edition_key TEXT NOT NULL,
+                canonical_name TEXT NOT NULL, disambiguator TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'CHARACTER',
+                aliases_json TEXT NOT NULL DEFAULT '[]', first_spine_index INTEGER NOT NULL DEFAULT 0,
+                first_block_index INTEGER NOT NULL DEFAULT 0, first_start_offset INTEGER NOT NULL DEFAULT 0,
+                first_end_offset INTEGER NOT NULL DEFAULT 0, first_locator_json TEXT, source_kind TEXT NOT NULL DEFAULT 'MANUAL',
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE glossary_facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL, book_id TEXT NOT NULL,
+                edition_key TEXT NOT NULL, fact_text TEXT NOT NULL, excerpt TEXT NOT NULL DEFAULT '',
+                spine_index INTEGER NOT NULL DEFAULT 0, block_index INTEGER NOT NULL DEFAULT 0,
+                start_offset INTEGER NOT NULL DEFAULT 0, end_offset INTEGER NOT NULL DEFAULT 0, locator_json TEXT,
+                created_at INTEGER NOT NULL, FOREIGN KEY(entry_id) REFERENCES glossary_entries(id) ON DELETE CASCADE
+            );
+            CREATE INDEX idx_glossary_entries_edition ON glossary_entries(book_id, edition_key);
+            CREATE INDEX idx_glossary_facts_entry ON glossary_facts(entry_id, spine_index, block_index);
+            CREATE TABLE sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE sync_outbox (
+                event_id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, sync_id TEXT NOT NULL, book_id TEXT NOT NULL,
+                book_sha256 TEXT, edition_group_id TEXT NOT NULL, base_revision INTEGER NOT NULL DEFAULT 0,
+                op TEXT NOT NULL, payload_json TEXT NOT NULL, client_updated_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX idx_sync_outbox_created ON sync_outbox(created_at_ms);
+            CREATE TABLE sync_conflicts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, sync_id TEXT NOT NULL, book_id TEXT NOT NULL,
+                local_json TEXT NOT NULL, remote_json TEXT NOT NULL, remote_device_label TEXT NOT NULL DEFAULT '',
+                remote_updated_at_ms INTEGER NOT NULL DEFAULT 0, server_revision INTEGER NOT NULL DEFAULT 0,
+                resolved INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX idx_sync_conflicts_open ON sync_conflicts(resolved, created_at_ms);
+        """.splitToSequence(';').map(String::trim).filter(String::isNotEmpty).forEach { db.execSQL(it) }
     }
 
     fun spoilerlessXRaySelectionPaginatedAndStrictJumpQualification(inst: Instrumentation) {
