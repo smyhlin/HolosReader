@@ -4,6 +4,10 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.OfflineTimingSidecar
+import com.holos.reader.tts.PlaybackTimingResolver
+import com.holos.reader.tts.TimingCapability
+import com.holos.reader.tts.TimingGranularity
 import com.holos.reader.util.BoundedJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -348,6 +352,140 @@ class SaveTransferRegressionTest {
         }
     }
 
+    @Test
+    fun r485_briefResponseBodyGapAbove12sCompletesOnSameDownloadWhileShortsKeep12sTimeout() = bothSavePaths { fixture ->
+        val old = fixture.seed()
+        var wavRequestTimeoutMs = -1
+        fixture.beforeResponse = { request ->
+            if (!request.path.endsWith("/chapter.wav")) null else {
+                wavRequestTimeoutMs = request.readTimeoutMs
+                fixture.wav.reply {
+                    var gapped = false
+                    fixture.wav.stream(afterRead = { pos, _ ->
+                        if (!gapped && pos >= 1024) {
+                            gapped = true
+                            val gapMs = 15_000
+                            if (gapMs > request.readTimeoutMs) {
+                                throw SocketTimeoutException("Read timed out after ${request.readTimeoutMs}ms during ${gapMs}ms gap")
+                            }
+                            fixture.nanos += TimeUnit.MILLISECONDS.toNanos(gapMs.toLong())
+                        }
+                    })
+                }
+            }
+        }
+        val published = fixture.save()
+        assertEquals(ReaderApiV1.ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS, wavRequestTimeoutMs)
+        assertEquals(1, fixture.requests.count { it.path.endsWith("/chapter.wav") })
+        assertTrue(fixture.requests.filter { it.path.endsWith("/chapter.wav.idx") || it.path.endsWith("/chapter.wav.ready") }
+            .all { it.readTimeoutMs == ReaderApiV1.ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS })
+        assertTrue(fixture.requests.filter { it.path == "/v1/capabilities" || it.jobStatus }
+            .all { it.readTimeoutMs == 12_000 })
+        fixture.assertPlayable(published)
+        fixture.assertPlayable(old)
+    }
+
+    @Test
+    fun r486_fetchesOptionalTimingBeforeSlowAudioCrossesJobExpiryForPcmAndOpus() {
+        for (useOpus in listOf(false, true)) withFixture(prepared = false) { fixture ->
+            val old = fixture.seed()
+            fixture.advertiseTiming = true
+            fixture.useOpus = useOpus
+            fixture.expiresAt = TimeUnit.SECONDS.toNanos(900)
+            if (!useOpus) fixture.wav = SaveWav(totalBytes = 1024 * 1024)
+            fixture.beforeResponse = { request ->
+                val isAudio = request.path.endsWith("/chapter.wav") || request.path.endsWith("/chapter.ogg")
+                if (!isAudio) null else {
+                    if (useOpus) fixture.opusReply {
+                        var pos = 0
+                        val total = fixture.oggBytes.size
+                        object : InputStream() {
+                            override fun read(): Int = throw UnsupportedOperationException()
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                if (pos >= total) return -1
+                                val n = minOf(len, 1024, total - pos)
+                                fixture.oggBytes.copyInto(b, off, pos, pos + n)
+                                pos += n
+                                fixture.nanos += TimeUnit.SECONDS.toNanos(60)
+                                return n
+                            }
+                        }
+                    } else fixture.wav.reply {
+                        fixture.wav.stream(afterRead = { _, count ->
+                            fixture.nanos += count * 1_000_000_000L / 1_024L
+                        })
+                    }
+                }
+            }
+
+            val published = fixture.save()
+            assertTrue("Slow transfer should have crossed 900s Server job expiry", fixture.nanos > TimeUnit.SECONDS.toNanos(900))
+            val expectedAudioName = if (useOpus) "chapter.ogg" else "chapter.wav"
+            val chapterRequests = fixture.requests.filter { it.path.contains("/chapters/") }
+            assertEquals(
+                listOf("chapter.wav.idx", "chapter.wav.ready", TimingCapability.DEFAULT_SIDECAR_NAME, expectedAudioName),
+                chapterRequests.map { it.path.substringAfterLast('/') },
+            )
+            assertEquals(12_000, chapterRequests[2].readTimeoutMs)
+            assertEquals(ReaderApiV1.ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS, chapterRequests[3].readTimeoutMs)
+
+            val sidecarFile = OfflineAudioCache.timingSidecarFileFor(published)
+            assertTrue("Expected published timing sidecar beside WAV", sidecarFile.isFile)
+            val reopened = requireNotNull(OfflineAudioCache.validate(published, listOf(7)))
+            val gen = requireNotNull(OfflineTimingSidecar.extractRemoteGenerationFromFilename(published))
+            val timing = requireNotNull(OfflineTimingSidecar.loadForValidatedChapter(reopened, fixture.blocks, gen))
+            assertEquals(TimingGranularity.SENTENCE, timing.blocksById[7]?.granularity)
+            val span = requireNotNull(PlaybackTimingResolver.resolveAtChapterFrame(reopened, timing, 1L))
+            assertEquals(7, span.blockId)
+            assertEquals(fixture.blocks.single().text, fixture.blocks.single().text.substring(span.wordStart!!, span.wordEnd!!))
+            fixture.assertPlayable(old)
+        }
+    }
+
+    @Test
+    fun r486_optionalTimingFaultsPublishAudioSafelyAndStopCancelsCleanly() {
+        for (fault in listOf("404", "bad_sha", "network", "bad_gen")) withFixture(prepared = false) { fixture ->
+            val old = fixture.seed()
+            fixture.advertiseTiming = true
+            fixture.beforeResponse = { request ->
+                if (!request.path.endsWith("/${TimingCapability.DEFAULT_SIDECAR_NAME}")) null else when (fault) {
+                    "404" -> SaveReply.json(404, """{"error":"not_found"}""")
+                    "bad_sha" -> SaveReply(200, mapOf(
+                        "Content-Type" to "application/json",
+                        "Content-Length" to "2",
+                        "X-Holos-Content-SHA256" to "0".repeat(64),
+                    )) { ByteArrayInputStream("{}".toByteArray()) }
+                    "network" -> throw SocketTimeoutException("Simulated timing read timeout")
+                    else -> SaveReply.artifact("application/json", fixture.sidecarBytes("f".repeat(40)))
+                }
+            }
+            val published = fixture.save()
+            assertTrue(published != old)
+            fixture.assertPlayable(published)
+            assertFalse(OfflineAudioCache.timingSidecarFileFor(published).exists())
+            assertEquals(if (fault == "network") 2 else 1, fixture.requests.count { it.path.endsWith("/${TimingCapability.DEFAULT_SIDECAR_NAME}") })
+            assertEquals(1, fixture.requests.count { it.path.endsWith("/chapter.wav") })
+            fixture.assertPlayable(old)
+        }
+
+        withFixture(prepared = false) { fixture ->
+            val old = fixture.seed()
+            fixture.advertiseTiming = true
+            var stop = false
+            fixture.beforeResponse = { request ->
+                if (request.path.endsWith("/${TimingCapability.DEFAULT_SIDECAR_NAME}")) {
+                    stop = true
+                    throw SocketTimeoutException("Aborted by stop")
+                } else null
+            }
+            assertThrows(InterruptedIOException::class.java) {
+                fixture.save(ReaderRequestCancellation { stop })
+            }
+            assertEquals(0, fixture.requests.count { it.path.endsWith("/chapter.wav") })
+            fixture.assertOnly(old)
+        }
+    }
+
     private fun bothSavePaths(test: (SaveFixture) -> Unit) {
         for (prepared in listOf(false, true)) withFixture(prepared, test)
     }
@@ -372,9 +510,12 @@ class SaveTransferRegressionTest {
         var nanos = 0L
         var expiresAt = Long.MAX_VALUE
         var network = NetworkCost.UNMETERED_WIFI
+        var advertiseTiming = false
+        var useOpus = false
         var wav = SaveWav()
+        val oggBytes = ("OggS-fake-opus-" + "x".repeat(16 * 1024)).encodeToByteArray()
         var beforeResponse: (SaveRequest) -> SaveReply? = { null }
-        private val capabilities = saveCapabilities(voice, recipe, if (prepared) profile else null)
+        private val capabilities get() = saveCapabilities(voice, recipe, if (prepared) profile else null, advertiseTiming, useOpus)
 
         fun start(coordinator: RemoteSaveCoordinator) = requireNotNull(coordinator.start("book", 0, "Chapter", "Connecting", prepared))
         fun find(): File? = if (prepared) emotion.find() else ordinary.find()
@@ -382,7 +523,43 @@ class SaveTransferRegressionTest {
         fun assertOnly(audio: File) {
             assertEquals(audio, find())
             assertPlayable(audio)
-            assertEquals(setOf(audio.name, "${audio.name}.idx", "${audio.name}.ready"), directory.list().orEmpty().toSet())
+            val expectedFiles = mutableSetOf(audio.name, "${audio.name}.idx", "${audio.name}.ready")
+            if (OfflineAudioCache.timingSidecarFileFor(audio).exists()) {
+                expectedFiles += OfflineAudioCache.timingSidecarFileFor(audio).name
+            }
+            assertEquals(expectedFiles, directory.list().orEmpty().toSet())
+        }
+        fun opusReply(openBody: () -> InputStream = { ByteArrayInputStream(oggBytes) }) =
+            SaveReply(200, mapOf(
+                "Content-Type" to "audio/ogg",
+                "Content-Length" to "${oggBytes.size}",
+                "X-Holos-Content-SHA256" to oggBytes.saveSha(),
+            ), openBody)
+        fun sidecarBytes(generation: String): ByteArray {
+            val dataBytes = wav.totalBytes - 44
+            val speechFrames = dataBytes / 2 - 6240
+            val textLen = blocks.single().text.length
+            return """
+                {
+                  "version": 1,
+                  "generation": "$generation",
+                  "sampleRate": 24000,
+                  "dataBytes": $dataBytes,
+                  "blockCount": 1,
+                  "textUnits": "utf16_original",
+                  "blocks": [
+                    {
+                      "blockId": 7,
+                      "granularity": "sentence",
+                      "startFrame": 0,
+                      "speechFrames": $speechFrames,
+                      "spans": [
+                        {"utf16Start": 0, "utf16End": $textLen, "startFrame": 0, "endFrame": $speechFrames}
+                      ]
+                    }
+                  ]
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
         }
         fun seed(): File = save().also {
             assertTrue(OfflineAudioCache.readyFileFor(it).setLastModified(1_000L))
@@ -400,7 +577,9 @@ class SaveTransferRegressionTest {
         } else {
             val api = ReaderApiV1(origin, "token", connect = ::connect)
             ReaderChapterRender(api, transportPolicy = { LiveTransportPolicy.DATA_SAVER }, networkCost = { network },
-                deviceHasOpusDecoder = { false }, deferredReleaseLauncher = { deferred += it }, deferredReleaseSleepMs = {},
+                deviceHasOpusDecoder = { useOpus },
+                decodeOggToWav = { _, wavFile, _, _ -> wavFile.writeBytes(wav.stream().use { it.readBytes() }) },
+                deferredReleaseLauncher = { deferred += it }, deferredReleaseSleepMs = {},
                 sleepMs = {}, artifactNanoTime = { nanos }) { it }
                 .render(ordinary, cancel, { true }, onCommit, progress)
         }
@@ -435,18 +614,31 @@ class SaveTransferRegressionTest {
             check(job.terminal)
             when (path.substringAfterLast('/')) {
                 "chapter.wav.idx" -> SaveReply.artifact("text/plain", wav.index)
-                "chapter.wav.ready" -> SaveReply.artifact("text/plain", wav.ready)
+                "chapter.wav.ready" -> {
+                    val readyBytes = if (!useOpus) wav.ready else {
+                        (String(wav.ready) +
+                            "audioFormat=ogg_opus\naudioFile=chapter.ogg\naudioBytes=${oggBytes.size}\n" +
+                            "audioSha256=${oggBytes.saveSha()}\nindexBytes=${wav.index.size}\nindexSha256=${wav.index.saveSha()}\npreSkip48k=312\n")
+                            .encodeToByteArray()
+                    }
+                    SaveReply.artifact("text/plain", readyBytes)
+                }
+                TimingCapability.DEFAULT_SIDECAR_NAME -> {
+                    val gen = "${job.recipe}:${job.sha}:${job.id}".encodeToByteArray().saveSha().take(40)
+                    SaveReply.artifact("application/json", sidecarBytes(gen))
+                }
+                "chapter.ogg" -> opusReply()
                 "chapter.wav" -> wav.reply()
                 else -> error("Unexpected request: $request")
             }
         }
     }
 
-    private class Job(val path: String, body: ByteArray, prepared: Boolean, recipe: String, profile: ReaderEmotionProfile, val wav: SaveWav) {
+    private class Job(val path: String, body: ByteArray, prepared: Boolean, val recipe: String, profile: ReaderEmotionProfile, val wav: SaveWav) {
         val id = path.substringAfterLast('/')
         var terminal = false
         var cancelRequested = false
-        private val sha = body.saveSha()
+        val sha = body.saveSha()
         private val emotion = if (!prepared) null else BoundedJson(body.decodeToString()).read().let { request ->
             val config = request["config"] as Map<*, *>
             val chapter = request.records("chapters").single()
@@ -456,7 +648,10 @@ class SaveTransferRegressionTest {
                 block.records("segments").map { ReaderEmotionSegment(it["text"] as String, it["voice"] as String,
                     it["recipe"] as String, it["sentenceEnd"] as Boolean) })))
         }
+        private val requestedOpus = !prepared &&
+            ((BoundedJson(body.decodeToString()).read()["config"] as? Map<*, *>)?.get("audioFormat") == LiveAudioFormat.OGG_OPUS.wireName)
         val identity = """"recipe":"${emotion?.first?.profile?.recipe ?: recipe}","requestSha256":"$sha","textMode":"$READER_PREPARED_TEXT_MODE"""" +
+            (if (requestedOpus) ""","audioFormat":"ogg_opus"""" else "") +
             if (emotion == null) "" else ""","emotionRecipe":"${profile.recipe}","pacingInputPlanSha256":"${emotion.inputPlan}","sampleRate":24000,"emotionPreparedBlockVersion":1,"baseSpeedMilli":1000"""
 
         fun status(state: String, completed: Int = if (state == "ready") 1 else 0): String {
@@ -534,7 +729,7 @@ internal class SaveWav(val totalBytes: Int = 44 + (2400 + 6240) * 2, blockId: In
         }
 }
 
-internal data class SaveRequest(val method: String, val path: String, val body: ByteArray) {
+internal data class SaveRequest(val method: String, val path: String, val body: ByteArray, val readTimeoutMs: Int = 0) {
     val jobStatus get() = path.startsWith("/v1/jobs/") && !path.contains("/chapters/")
 }
 
@@ -556,7 +751,7 @@ internal data class SaveReply(val status: Int, val headers: Map<String, String>,
 internal fun saveConnection(uri: URI, respond: (SaveRequest) -> SaveReply): HttpsURLConnection =
     object : HttpsURLConnection(uri.toURL()) {
         private val sent = ByteArrayOutputStream()
-        private val reply by lazy { respond(SaveRequest(requestMethod, uri.path, sent.toByteArray())) }
+        private val reply by lazy { respond(SaveRequest(requestMethod, uri.path, sent.toByteArray(), readTimeout)) }
         override fun connect() = Unit
         override fun disconnect() = Unit
         override fun usingProxy() = false
@@ -570,7 +765,17 @@ internal fun saveConnection(uri: URI, respond: (SaveRequest) -> SaveReply): Http
         override fun getErrorStream() = reply.openBody()
     }
 
-internal fun saveCapabilities(voice: String, recipe: String, profile: ReaderEmotionProfile? = null): String {
+internal fun saveCapabilities(
+    voice: String,
+    recipe: String,
+    profile: ReaderEmotionProfile? = null,
+    advertiseTiming: Boolean = false,
+    advertiseOpus: Boolean = false,
+): String {
+    val timingFields = if (!advertiseTiming) "" else
+        ""","timing":{"version":1,"granularity":"sentence","coordinateSpace":"decoded_presentation_frames","textUnits":"utf16_original","sidecar":"${TimingCapability.DEFAULT_SIDECAR_NAME}"}"""
+    val opusFields = if (!advertiseOpus) "" else
+        ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":24000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"decoded_presentation_frames"}"""
     val descriptor = """"voice":"$voice","recipe":"$recipe","backend":"ort-cpu","sampleRate":24000,"channels":1,
         "format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]"""
     val emotion = if (profile == null) "" else ""","emotionPreparedBlock":{
@@ -583,7 +788,7 @@ internal fun saveCapabilities(voice: String, recipe: String, profile: ReaderEmot
             """{"voice":"$id","recipe":"$rec","backend":"ort-cpu"}"""
         }}]}"""
     return """{"apiVersion":1,"maxTextCodePoints":2000,"live":{$descriptor},"offline":{$descriptor,
-        "cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":16,"maxBlocksPerChapter":64,"maxSegmentsPerBlock":16}$emotion}"""
+        "cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":16,"maxBlocksPerChapter":64,"maxSegmentsPerBlock":16$opusFields$timingFields}$emotion}"""
 }
 
 internal fun ByteArray.saveSha(): String = MessageDigest.getInstance("SHA-256").digest(this).readerHex()

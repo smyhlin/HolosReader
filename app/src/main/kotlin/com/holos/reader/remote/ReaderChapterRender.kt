@@ -713,7 +713,39 @@ internal class ReaderChapterRender(
                 if (state.terminal) throw ReaderSaveException(stage, ReaderSaveProblem.JOB_STOPPED, jobFailure = state.failure)
                 sleepMs(700L)
             }
+            var stagedRawTimingSidecar: File? = null
+            var timingFetched = false
+            val advertisedSidecar = (if (cache.flashSr != null) capabilities.flashSrOfflineVoice?.timing?.sidecar else null)
+                ?: cache.adaptivePlan?.let { plan ->
+                    plan.catalog(capabilities, flash = cache.flashSr != null, offline = true)?.let { cat ->
+                        plan.voiceIds.mapNotNull { cat.offline[it]?.timing?.sidecar }
+                            .takeIf { it.size == plan.voiceIds.size }
+                            ?.distinct()
+                            ?.singleOrNull()
+                    }
+                }
+                ?: offline.voice.timing.sidecar
             for ((i, artifact) in readerRequiredArtifactOrder.withIndex()) {
+                // R486: Fetch advertised optional timing after required metadata (INDEX/READY)
+                // and before WAV/OGG so slow audio downloads cannot outlast the Server job lease.
+                if (artifact == ReaderChapterArtifact.WAV && !timingFetched) {
+                    timingFetched = true
+                    if (advertisedSidecar != null) {
+                        checkActive()
+                        val rawSidecarFile = File(directory, "chapter.wav.timing.v1.json.raw")
+                        val downloaded = try {
+                            retryTransient(cancel) {
+                                api.downloadOptionalTimingSidecar(job, advertisedSidecar, rawSidecarFile, cancel)
+                            }
+                        } catch (_: ReaderApiException) {
+                            rawSidecarFile.delete()
+                            false
+                        }
+                        if (downloaded && rawSidecarFile.isFile) {
+                            stagedRawTimingSidecar = rawSidecarFile
+                        }
+                    }
+                }
                 enter(artifact.saveStage)
                 checkActive()
                 progress(Phase.DOWNLOADING, i, readerRequiredArtifactOrder.size)
@@ -726,25 +758,6 @@ internal class ReaderChapterRender(
                     }
                     api.downloadChapterArtifact(job, artifact, File(directory, artifact.serverFileName(job.audioFormat)),
                         cancel, nanoTime = artifactNanoTime)
-                }
-            }
-            // Optional timing sidecar: fetch if advertised; 404 or sidecar error never fails Save Audio.
-            val advertisedSidecar = (if (cache.flashSr != null) capabilities.flashSrOfflineVoice?.timing?.sidecar else null)
-                ?: offline.voice.timing.sidecar
-            var stagedRawTimingSidecar: File? = null
-            if (advertisedSidecar != null) {
-                checkActive()
-                val rawSidecarFile = File(directory, "chapter.wav.timing.v1.json.raw")
-                val downloaded = try {
-                    retryTransient(cancel) {
-                        api.downloadOptionalTimingSidecar(job, advertisedSidecar, rawSidecarFile, cancel)
-                    }
-                } catch (_: ReaderApiException) {
-                    rawSidecarFile.delete()
-                    false
-                }
-                if (downloaded && rawSidecarFile.isFile) {
-                    stagedRawTimingSidecar = rawSidecarFile
                 }
             }
             enter(ReaderSaveStage.VALIDATE)

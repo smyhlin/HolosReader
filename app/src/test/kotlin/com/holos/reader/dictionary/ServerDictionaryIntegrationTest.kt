@@ -552,4 +552,94 @@ class ServerDictionaryIntegrationTest {
         assertTrue("Expected Unavailable on closed port, got $offlineOut", offlineOut is ServerLookupOutcome.Unavailable)
         assertEquals("читати", (offlineOut as ServerLookupOutcome.Unavailable).fallback.entries.first().lemma)
     }
+
+    @Test
+    fun serverCacheMatchesCanonicallyEquivalentUnicodeWhilePreservingRawQueryAndStress() {
+        val engine = loadBundledEngine()
+        val postCount = AtomicInteger(0)
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { r ->
+                postCount.incrementAndGet()
+                val payload = BoundedJson(r.body).read()
+                val submitted = payload["text"] as? String ?: ""
+                if (UkrainianMorphology.COMBINING_ACUTE in submitted) {
+                    200 to """{"mode":"lookup","status":"found","source_id":"holos-server-uk-en-cc0","source_version":"sha256:v1","translation":"train-stressed","entries":[{"headword":"поїзд","stressed":"пої\u0301зд","lemma":"поїзд","pos":"іменник","definition":"Потяг.","translation":"train-stressed"}]}"""
+                } else {
+                    200 to """{"mode":"lookup","status":"found","source_id":"holos-server-uk-en-cc0","source_version":"sha256:v1","translation":"train","entries":[{"headword":"поїзд","stressed":"поїзд","lemma":"поїзд","pos":"іменник","definition":"Потяг.","translation":"train"}]}"""
+                }
+            },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+
+            // 1. NFC unstressed -> miss (POST #1), preserves raw query on wire
+            val r1 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("поїзд", "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(r1.fromCache)
+            assertEquals("train", r1.translationText)
+            assertTrue(srv.requests.last { it.method == "POST" }.body.contains("\"text\":\"поїзд\""))
+
+            // 2. NFD unstressed -> cache HIT, rebinds raw NFD query for UI/save guards
+            val nfd = "по\u0456\u0308зд"
+            val r2 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest(nfd, "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue(r2.fromCache)
+            assertEquals(nfd, r2.result.query)
+            assertEquals("поїзд", r2.result.normalizedQuery)
+            assertTrue(DictionaryLookupGuard.isSnapshotCoherent(r2.result, nfd, "en"))
+            assertEquals(1, postCount.get())
+
+            // 3. Stressed NFD -> cache MISS (distinct from unstressed), preserves raw stressed NFD on wire
+            val nfdStressed = "по\u0456\u0308\u0301зд"
+            val r3 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest(nfdStressed, "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(r3.fromCache)
+            assertEquals("train-stressed", r3.translationText)
+            assertEquals(2, postCount.get())
+            assertTrue(srv.requests.last { it.method == "POST" }.body.contains("\"text\":\"$nfdStressed\""))
+
+            // 4. Stressed NFC -> cache HIT against stressed NFD entry
+            val nfcStressed = "пої\u0301зд"
+            val r4 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest(nfcStressed, "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue(r4.fromCache)
+            assertEquals(nfcStressed, r4.result.query)
+            assertEquals(2, postCount.get())
+
+            // 5. Distinct letter `і` (`поізд`) -> cache MISS
+            val r5 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("поізд", "uk", "en"), engine, true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(r5.fromCache)
+            assertEquals(3, postCount.get())
+        }
+    }
+
+    @Test
+    fun parsesBoundedServerDictionaryResponseWithTruncationMetadata() {
+        val engine = loadBundledEngine()
+        val entriesJson = (1..100).joinToString(",") { i ->
+            """{"headword":"ключ","stressed":"ключ","lemma":"ключ","pos":"іменник","definition":"Значення $i.","translation":"key $i"}"""
+        }
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = {
+                200 to """{"mode":"lookup","status":"ambiguous","truncated":true,"total_matches":1600,"returned_matches":100,"entries":[$entriesJson]}"""
+            },
+        ).use { srv ->
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val out = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("ключ", "uk", "en"), engine, true, cache = ServerDictionaryCache(),
+            ) as ServerLookupOutcome.Success
+            assertEquals(DictionaryLookupStatus.AMBIGUOUS, out.result.status)
+            assertEquals(100, out.result.entries.size)
+            assertTrue(out.result.truncated)
+            assertEquals(1600, out.result.totalMatches)
+        }
+    }
 }

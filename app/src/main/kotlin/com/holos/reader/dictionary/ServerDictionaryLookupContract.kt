@@ -515,9 +515,10 @@ object OptionalServerDictionaryClient {
         capability: ServerDictionaryCapability,
         disclosure: ServerLookupDisclosure,
     ): ServerDictionaryCacheKey {
-        // Preserve combining acute stress marks in cache key so stressed vs unstressed queries stay distinct
-        val queryKey = if ('\u0301' in disclosure.selectedTextToSend) {
-            UkrainianMorphology.normalizeApostrophes(disclosure.selectedTextToSend.trim()).lowercase(Locale.ROOT)
+        // Preserve combining acute stress marks in cache key so stressed vs unstressed queries stay distinct,
+        // while matching canonically equivalent Unicode forms (NFC/NFD).
+        val queryKey = if (UkrainianMorphology.COMBINING_ACUTE in disclosure.selectedTextToSend) {
+            UkrainianMorphology.normalizeForStressedComparison(disclosure.selectedTextToSend)
         } else {
             UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend)
         }
@@ -581,6 +582,8 @@ object OptionalServerDictionaryClient {
         val sourceVersion = (root["source_version"] as? String)?.trim().orEmpty()
         val topTranslation = (root["translation"] as? String)?.trim().orEmpty()
         val serverStatus = (root["status"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val truncated = (root["truncated"] as? Boolean) ?: false
+        val totalMatches = (root["total_matches"] as? Number)?.toInt()
 
         val entries = ArrayList<DictionaryEntry>(rawEntries.size)
         for (item in rawEntries) {
@@ -638,6 +641,8 @@ object OptionalServerDictionaryClient {
                 else entry.stressedHeadword
             }.distinct(),
             isOfflineLocal = false,
+            truncated = truncated,
+            totalMatches = totalMatches,
         )
         return ParsedServerResponse(
             result = result,

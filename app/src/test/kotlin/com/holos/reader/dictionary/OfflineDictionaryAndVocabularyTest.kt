@@ -277,4 +277,77 @@ class OfflineDictionaryAndVocabularyTest {
             }
         }
     }
+
+    @Test
+    fun canonicallyEquivalentUnicodeMatchesInBothDirectionsWhileKeepingDistinctions() {
+        val ukEnText = listOf(
+            "# id: unicode-uk-en",
+            "# source_lang: uk",
+            "# target_lang: en",
+            "поїзд\tпо́їзд\tіменник\tЗалізничний потяг.\ttrain\t",
+            "мо\u0456\u0308\tмо\u0456\u0308\tзайменник\tНалежні мені.\tmy\t",
+            "м'яч\tм'яч\tіменник\tКуля.\tball\t",
+            "замок\tза\u0301мок\tіменник\tУкріплена споруда.\tcastle\t",
+            "замок\tзамо\u0301к\tіменник\tПристрій для замикання.\tlock\t",
+        ).joinToString("\n")
+        val deUkText = listOf(
+            "# id: unicode-de-uk",
+            "# source_lang: de",
+            "# target_lang: uk",
+            "schön\tschön\tAdjektiv\tАнґенеем.\tгарний\t",
+        ).joinToString("\n")
+
+        val engine = LocalDictionaryEngine(
+            listOf(
+                HdictPack.parse(ByteArrayInputStream(ukEnText.toByteArray(StandardCharsets.UTF_8)), "unicode-uk-en"),
+                HdictPack.parse(ByteArrayInputStream(deUkText.toByteArray(StandardCharsets.UTF_8)), "unicode-de-uk"),
+            ),
+        )
+
+        // 1. NFC pack headword + NFD query (`ї` decomposed as `і` + U+0308)
+        val nfdTrain = "по\u0456\u0308зд"
+        val ukNfc = engine.lookup(DictionaryLookupRequest("поїзд", sourceLang = "uk", targetLang = "en"))
+        val ukNfd = engine.lookup(DictionaryLookupRequest(nfdTrain, sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, ukNfc.status)
+        assertEquals(DictionaryLookupStatus.FOUND, ukNfd.status)
+        assertEquals("train", ukNfd.entries.single().translation)
+        assertEquals(nfdTrain, ukNfd.query)
+        assertEquals("поїзд", ukNfd.normalizedQuery)
+
+        // 2. German NFC pack headword + NFD query (`ö` decomposed as `o` + U+0308)
+        val nfdSchon = "scho\u0308n"
+        val deNfc = engine.lookup(DictionaryLookupRequest("schön", sourceLang = "de", targetLang = "uk"))
+        val deNfd = engine.lookup(DictionaryLookupRequest(nfdSchon, sourceLang = "de", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, deNfc.status)
+        assertEquals(DictionaryLookupStatus.FOUND, deNfd.status)
+        assertEquals("гарний", deNfd.entries.single().translation)
+        assertEquals(nfdSchon, deNfd.query)
+
+        // 3. NFD pack headword (`мої` ending in combining diaeresis) + NFC query
+        val revRes = engine.lookup(DictionaryLookupRequest("мої", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, revRes.status)
+        assertEquals("my", revRes.entries.single().translation)
+
+        // 4. Lexical distinctions remain intact (`ї`/`і`, `ö`/`o`)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("поізд", sourceLang = "uk", targetLang = "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("schon", sourceLang = "de", targetLang = "uk")).status)
+
+        // 5. Apostrophes, outer punctuation, and stressed homograph ranking with NFD
+        val quotedNfd = engine.lookup(DictionaryLookupRequest("«$nfdTrain»", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, quotedNfd.status)
+        assertEquals("train", quotedNfd.entries.single().translation)
+        assertEquals("«$nfdTrain»", quotedNfd.query)
+        assertEquals(
+            "ball",
+            engine.lookup(DictionaryLookupRequest("«м’я\u0301ч»", sourceLang = "uk", targetLang = "en")).entries.single().translation,
+        )
+        val castle = engine.lookup(DictionaryLookupRequest("за\u0301мок", sourceLang = "uk", targetLang = "en"))
+        assertEquals("castle", castle.entries.first().translation)
+        val lock = engine.lookup(DictionaryLookupRequest("замо\u0301к", sourceLang = "uk", targetLang = "en"))
+        assertEquals("lock", lock.entries.first().translation)
+
+        // 6. Paragraph word extraction keeps decomposed combining marks attached to the word
+        val extracted = UkrainianMorphology.extractWords("Він бачив $nfdTrain на вокзалі.")
+        assertTrue(extracted.any { it.raw == nfdTrain })
+    }
 }

@@ -133,6 +133,7 @@ class ReaderSyncTest {
         val conflicts = ArrayList<SyncConflictRecord>()
         private var nextConflictId = 1L
         val posRevs = HashMap<String, Long>()
+        val scopedPosRevs = HashMap<Pair<String, String>, Long>()
         val bookmarks = LinkedHashMap<String, Triple<Int, Int, String>>() // syncId -> (ch, blk, excerpt)
         val bookmarkRevs = HashMap<String, Long>()
         val annotations = LinkedHashMap<String, BookAnnotation>() // syncId -> ann
@@ -187,7 +188,13 @@ class ReaderSyncTest {
             return b.lastChapter to b.lastBlock
         }
         override fun getBookPositionRevision(bookId: String): Long = posRevs[bookId] ?: 0L
+        override fun getPositionRevisionForSyncId(bookId: String, syncId: String, logScope: String): Long =
+            scopedPosRevs[logScope to syncId] ?: 0L
         override fun updatePositionRevision(bookId: String, revision: Long, locatorJson: String?) { posRevs[bookId] = revision }
+        override fun updatePositionRevisionForSyncId(bookId: String, syncId: String, revision: Long, locatorJson: String?, logScope: String) {
+            posRevs[bookId] = revision
+            scopedPosRevs[logScope to syncId] = maxOf(scopedPosRevs[logScope to syncId] ?: 0L, revision)
+        }
         override fun applyRemotePosition(bookId: String, spineIndex: Int, blockIndex: Int, revision: Long, locatorJson: String?, updatedAtMs: Long) {
             books[bookId]?.let { books[bookId] = it.copy(lastChapter = spineIndex, lastBlock = blockIndex) }
             posRevs[bookId] = revision
@@ -654,5 +661,297 @@ class ReaderSyncTest {
         assertEquals(3, syncedOnB.spineIndex)
         assertEquals(1, syncedOnB.blockIndex)
         assertEquals(1, syncedOnB.locator()?.hrefOccurrence)
+    }
+
+    @Test
+    fun backwardConflictKeepLocalIncludesVerifiedLocatorForCrossEditionRelocation() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+        val storeC = FakeSyncBookStore()
+
+        val earlyPassage = "The ferry vanished on the far side of the river."
+        val laterPassage = "The harbor beacon flickered twice through the fog."
+        val spineA = List(3) { SpineItem(it, "s$it", "ch-$it.xhtml", "application/xhtml+xml") }
+        val blocksA2 = List(13) { idx ->
+            val text = when (idx) {
+                3 -> earlyPassage
+                11 -> laterPassage
+                else -> "Edition A paragraph $idx"
+            }
+            ReaderBlock(idx, BlockType.PARAGRAPH, text)
+        }
+        val spineB = List(3) { SpineItem(it, "b$it", "ch-${2 - it}.xhtml", "application/xhtml+xml") }
+        val blocksB0 = List(10) { idx ->
+            val text = when (idx) {
+                8 -> earlyPassage
+                9 -> laterPassage
+                else -> "Edition B paragraph $idx"
+            }
+            ReaderBlock(idx, BlockType.PARAGRAPH, text)
+        }
+
+        val bookA = SyncBookRef("ed-a", "a".repeat(64), "Beacon Novel", "Author", 2, 3)
+        val bookB = SyncBookRef("ed-b", "b".repeat(64), "Beacon Novel", "Author", 0, 9)
+        val bookC = SyncBookRef("ed-c", "b".repeat(64), "Beacon Novel", "Author", 0, 5)
+        storeA.addBook(bookA, spineA, mapOf(2 to blocksA2))
+        storeB.addBook(bookB, spineB, mapOf(0 to blocksB0))
+        storeC.addBook(bookC, spineB, mapOf(0 to blocksB0))
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { POSITION_SCOPE }) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { POSITION_SCOPE }) { server.transport() }
+        val coordC = ReaderSyncCoordinator("dev-c", "C", storeC, { POSITION_SCOPE }) { server.transport() }
+
+        val locA = PublicationLocatorResolver.capturePosition(bookA.bookId, bookA.contentSha256, spineA, 2, blocksA2[3])
+        coordA.queuePositionUpdate(bookA, 2, 3, locA)
+        assertEquals(1, (coordA.syncNow() as SyncRunResult.Synced).applied)
+
+        // B at (0, 9) pulls A's (2, 3) -> relocates to (0, 8), creates backward conflict with local locator for (0, 9).
+        val pulledB = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(1, pulledB.conflicts)
+        assertEquals(0 to 9, storeB.getBookProgress(bookB.bookId))
+        val conflict = storeB.listUnresolvedConflicts().single()
+        val localPayload = (SyncWireCodec.parseJsonObject(conflict.localJson)?.get("payload") as? Map<*, *>)!!
+        val savedLocator = PublicationLocator.fromJson(localPayload["locatorJson"] as? String)
+        assertNotNull(savedLocator)
+        assertEquals(laterPassage, savedLocator!!.quote)
+
+        // Keep Local queues one revision with B's exact SHA and verified locator, then A relocates to (2, 11).
+        assertTrue(coordB.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        val queued = storeB.outbox.values.single()
+        assertEquals(1L, queued.baseRevision)
+        assertEquals(bookB.contentSha256, queued.bookSha256)
+        assertTrue(queued.payloadJson.contains("locatorJson"))
+
+        assertEquals(1, (coordB.syncNow() as SyncRunResult.Synced).applied)
+        coordA.syncNow()
+        assertEquals(2 to 11, storeA.getBookProgress(bookA.bookId))
+
+        // Same-edition control C also moves to (0, 9).
+        coordC.syncNow()
+        assertEquals(0 to 9, storeC.getBookProgress(bookC.bookId))
+    }
+
+    @Test
+    fun legacyBackwardConflictWithoutLocatorRecapturesOnlyForMatchingEdition() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+
+        val laterPassage = "The harbor beacon flickered twice through the fog."
+        val spineA = List(3) { SpineItem(it, "s$it", "ch-$it.xhtml", "application/xhtml+xml") }
+        val blocksA2 = List(13) { ReaderBlock(it, BlockType.PARAGRAPH, if (it == 11) laterPassage else "A $it") }
+        val spineB = List(1) { SpineItem(0, "b0", "ch-2.xhtml", "application/xhtml+xml") }
+        val blocksB0 = List(10) { ReaderBlock(it, BlockType.PARAGRAPH, if (it == 9) laterPassage else "B $it") }
+
+        val bookA = SyncBookRef("ed-a", "a".repeat(64), "Beacon Legacy", "Author", 0, 0)
+        val bookB = SyncBookRef("ed-b", "b".repeat(64), "Beacon Legacy", "Author", 0, 9)
+        storeA.addBook(bookA, spineA, mapOf(2 to blocksA2))
+        storeB.addBook(bookB, spineB, mapOf(0 to blocksB0))
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { POSITION_SCOPE }) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { POSITION_SCOPE }) { server.transport() }
+
+        // Seed revision 1 on Server from A so Keep Local has baseRevision 1.
+        coordA.queuePositionUpdate(bookA, 0, 1)
+        assertEquals(1, (coordA.syncNow() as SyncRunResult.Synced).applied)
+
+        val syncId = SyncWireCodec.positionSyncId(bookB.editionGroupId)
+        val matchingId = storeB.recordConflict(
+            SyncConflictRecord(
+                entityType = SyncEntityType.POSITION,
+                syncId = syncId,
+                bookId = bookB.bookId,
+                localJson = """{"op":"upsert","editionGroupId":"${bookB.editionGroupId}","bookSha256":"${bookB.contentSha256}","payload":{"spineIndex":0,"blockIndex":9}}""",
+                remoteJson = """{"deleted":false,"bookSha256":"${bookA.contentSha256}","payload":{"spineIndex":0,"blockIndex":1}}""",
+                serverRevision = 1L,
+                destinationScope = POSITION_SCOPE,
+            ),
+        )
+        val matchingConflict = storeB.listUnresolvedConflicts().single { it.id == matchingId }
+        assertTrue(coordB.resolveConflict(matchingConflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        val queued = storeB.outbox.values.single()
+        assertTrue(queued.payloadJson.contains(laterPassage))
+        assertEquals(1, (coordB.syncNow() as SyncRunResult.Synced).applied)
+
+        coordA.syncNow()
+        assertEquals(2 to 11, storeA.getBookProgress(bookA.bookId))
+
+        // Negative guard: if conflict's local bookSha256 belongs to a different edition ("c"...),
+        // resolution must NOT recapture a locator from bookB or overwrite bookSha256 with bookB's SHA.
+        val mismatchedId = storeB.recordConflict(
+            SyncConflictRecord(
+                entityType = SyncEntityType.POSITION,
+                syncId = syncId,
+                bookId = bookB.bookId,
+                localJson = """{"op":"upsert","editionGroupId":"${bookB.editionGroupId}","bookSha256":"${"c".repeat(64)}","payload":{"spineIndex":0,"blockIndex":9}}""",
+                remoteJson = """{"deleted":false,"bookSha256":"${bookA.contentSha256}","payload":{"spineIndex":0,"blockIndex":1}}""",
+                serverRevision = 2L,
+                destinationScope = POSITION_SCOPE,
+            ),
+        )
+        val mismatchedConflict = storeB.listUnresolvedConflicts().single { it.id == mismatchedId }
+        assertTrue(coordB.resolveConflict(mismatchedConflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        val mismatchedQueued = storeB.outbox.values.single()
+        assertEquals("c".repeat(64), mismatchedQueued.bookSha256)
+        assertFalse(mismatchedQueued.payloadJson.contains("locatorJson"))
+    }
+
+    @Test
+    fun backwardConflictKeepLocalWithoutTrustworthyPassageDefersOnAlternateEdition() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+        val storeC = FakeSyncBookStore()
+
+        val earlyPassage = "The ferry vanished on the far side of the river."
+        val spineA = List(3) { SpineItem(it, "s$it", "ch-$it.xhtml", "application/xhtml+xml") }
+        val blocksA2 = List(10) { ReaderBlock(it, BlockType.PARAGRAPH, if (it == 3) earlyPassage else "Edition A $it") }
+        val spineB = List(1) { SpineItem(0, "b0", "ch-2.xhtml", "application/xhtml+xml") }
+        // Block 9 on B is blank -> no trustworthy locator can be produced.
+        val blocksB0 = List(10) { ReaderBlock(it, BlockType.PARAGRAPH, when (it) { 8 -> earlyPassage; 9 -> "   "; else -> "B $it" }) }
+
+        val bookA = SyncBookRef("ed-a", "a".repeat(64), "Unlocatable Novel", "Author", 2, 3)
+        val bookB = SyncBookRef("ed-b", "b".repeat(64), "Unlocatable Novel", "Author", 0, 9)
+        val bookC = SyncBookRef("ed-c", "b".repeat(64), "Unlocatable Novel", "Author", 0, 4)
+        storeA.addBook(bookA, spineA, mapOf(2 to blocksA2))
+        storeB.addBook(bookB, spineB, mapOf(0 to blocksB0))
+        storeC.addBook(bookC, spineB, mapOf(0 to blocksB0))
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { POSITION_SCOPE }) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { POSITION_SCOPE }) { server.transport() }
+        val coordC = ReaderSyncCoordinator("dev-c", "C", storeC, { POSITION_SCOPE }) { server.transport() }
+
+        val locA = PublicationLocatorResolver.capturePosition(bookA.bookId, bookA.contentSha256, spineA, 2, blocksA2[3])
+        coordA.queuePositionUpdate(bookA, 2, 3, locA)
+        coordA.syncNow()
+
+        assertEquals(1, (coordB.syncNow() as SyncRunResult.Synced).conflicts)
+        val conflict = storeB.listUnresolvedConflicts().single()
+        assertTrue(coordB.resolveConflict(conflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        assertFalse(storeB.outbox.values.single().payloadJson.contains("locatorJson"))
+        assertEquals(1, (coordB.syncNow() as SyncRunResult.Synced).applied)
+
+        // Alternate edition A must keep (2, 3) rather than trusting B's (0, 9) coordinates.
+        coordA.syncNow()
+        assertEquals(2 to 3, storeA.getBookProgress(bookA.bookId))
+
+        // Same-edition C moves cleanly to (0, 9).
+        coordC.syncNow()
+        assertEquals(0 to 9, storeC.getBookProgress(bookC.bookId))
+    }
+
+    @Test
+    fun pipeInTitleOrAuthorProducesDistinctWorkIdentitiesWhilePreservingUnaffectedIds() {
+        val g1 = SyncWireCodec.editionGroupId("Harbor|Log", "Mira")
+        val g2 = SyncWireCodec.editionGroupId("Harbor", "Log|Mira")
+        val g3 = SyncWireCodec.editionGroupId("Harbor", "Mira")
+        assertTrue(g1 != g2)
+        assertTrue(g1 != g3)
+        assertTrue(g2 != g3)
+
+        val p1 = SyncWireCodec.positionSyncId(g1)
+        val p2 = SyncWireCodec.positionSyncId(g2)
+        val p3 = SyncWireCodec.positionSyncId(g3)
+        assertTrue(p1 != p2 && p1 != p3 && p2 != p3)
+
+        // Matching across normalized editions of the same piped work.
+        assertEquals(g1, SyncWireCodec.editionGroupId("  Harbor|Log ", "MIRA"))
+        assertEquals(p1, SyncWireCodec.positionSyncId(SyncWireCodec.editionGroupId("harbor|log", "  mira  ")))
+
+        // Unaffected metadata preserves exact legacy format.
+        assertEquals("work:dune|frank herbert", SyncWireCodec.editionGroupId("Dune", "Frank Herbert"))
+        assertEquals("work:harbor|mira", g3)
+        assertEquals("work:work2:3:foo|bar", SyncWireCodec.editionGroupId("work2:3:foo", "bar"))
+
+        // Long Unicode metadata with pipe and surrogate pairs stays <= 256 UTF-8 bytes and distinct.
+        val longTitleA = "А".repeat(115) + "\uD83E\uDDED|Б"
+        val longAuthorA = "В"
+        val longTitleB = "А".repeat(115) + "\uD83E\uDDED"
+        val longAuthorB = "Б|В"
+        val lgA = SyncWireCodec.editionGroupId(longTitleA, longAuthorA)
+        val lgB = SyncWireCodec.editionGroupId(longTitleB, longAuthorB)
+        assertTrue(lgA.toByteArray(Charsets.UTF_8).size <= 256)
+        assertTrue(lgB.toByteArray(Charsets.UTF_8).size <= 256)
+        assertTrue(lgA != lgB)
+        assertTrue(SyncWireCodec.positionSyncId(lgA) != SyncWireCodec.positionSyncId(lgB))
+        assertFalse(Character.isHighSurrogate(lgA.substringBefore('#').last()))
+        assertFalse(Character.isHighSurrogate(lgB.substringBefore('#').last()))
+    }
+
+    @Test
+    fun booksWithPipeInMetadataMaintainIndependentRevisionsAcrossOneAndTwoDevices() {
+        val server = InMemorySyncServer()
+        val storeA = FakeSyncBookStore()
+        val storeB = FakeSyncBookStore()
+
+        val book1A = SyncBookRef("b1-a", "1".repeat(64), "Harbor|Log", "Mira", 0, 0)
+        val book2A = SyncBookRef("b2-a", "2".repeat(64), "Harbor", "Log|Mira", 0, 0)
+        val book1B = SyncBookRef("b1-b", "1".repeat(64), "Harbor|Log", "Mira", 0, 0)
+        val book2B = SyncBookRef("b2-b", "2".repeat(64), "Harbor", "Log|Mira", 0, 0)
+
+        // Alternate edition of Book 1 on B (same piped metadata, different SHA) with shared passage.
+        val passage = "At dawn the harbor log noted clear water."
+        val spine1 = listOf(SpineItem(0, "s0", "ch0.xhtml", "application/xhtml+xml"))
+        val blocks1A = List(10) { ReaderBlock(it, BlockType.PARAGRAPH, if (it == 8) passage else "A $it") }
+        val blocks1BAlt = List(12) { ReaderBlock(it, BlockType.PARAGRAPH, if (it == 11) passage else "Alt $it") }
+        val book1BAlt = SyncBookRef("b1-b-alt", "3".repeat(64), "  Harbor|Log ", "MIRA", 0, 0)
+
+        storeA.addBook(book1A, spine1, mapOf(0 to blocks1A))
+        storeA.addBook(book2A, emptyList(), emptyMap())
+        storeB.addBook(book1B, spine1, mapOf(0 to blocks1A))
+        storeB.addBook(book2B, emptyList(), emptyMap())
+
+        // Seed an ambiguous legacy revision under the pre-#484 collided ID; neither book may copy it.
+        val legacyCollidedSyncId = SyncWireCodec.positionSyncId("work:harbor|log|mira")
+        storeA.scopedPosRevs[POSITION_SCOPE to legacyCollidedSyncId] = 9L
+        storeB.scopedPosRevs[POSITION_SCOPE to legacyCollidedSyncId] = 9L
+
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { POSITION_SCOPE }) { server.transport() }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { POSITION_SCOPE }) { server.transport() }
+
+        // Book 1 first write starts at baseRevision 0 -> rev 1; Book 2 first write on B also starts at baseRevision 0 -> rev 1.
+        val ev1 = coordA.queuePositionUpdate(
+            book1A, 0, 8,
+            PublicationLocatorResolver.capturePosition(book1A.bookId, book1A.contentSha256, spine1, 0, blocks1A[8]),
+        )
+        assertEquals(0L, ev1.baseRevision)
+        assertEquals(1, (coordA.syncNow() as SyncRunResult.Synced).applied)
+        assertEquals(1L, storeA.getPositionRevisionForSyncId(book1A.bookId, ev1.syncId, POSITION_SCOPE))
+
+        val ev2 = coordB.queuePositionUpdate(book2B, 0, 3)
+        assertEquals(0L, ev2.baseRevision)
+        assertTrue(ev1.syncId != ev2.syncId)
+        val bSync = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(1, bSync.applied)
+        assertEquals(0, bSync.conflicts)
+        assertEquals(1L, storeB.getPositionRevisionForSyncId(book2B.bookId, ev2.syncId, POSITION_SCOPE))
+
+        // Pull on A receives Book 2 without touching Book 1, then advances Book 1 to rev 2 and Book 2 to rev 2 on same device.
+        coordA.syncNow()
+        assertEquals(0 to 3, storeA.getBookProgress(book2A.bookId))
+        assertEquals(0 to 0, storeA.getBookProgress(book1A.bookId))
+        assertEquals(1L, storeA.getPositionRevisionForSyncId(book2A.bookId, ev2.syncId, POSITION_SCOPE))
+
+        val ev1Next = coordA.queuePositionUpdate(book1A, 0, 9)
+        val ev2Next = coordA.queuePositionUpdate(book2A, 0, 7)
+        assertEquals(1L, ev1Next.baseRevision)
+        assertEquals(1L, ev2Next.baseRevision)
+        val aNext = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(2, aNext.applied)
+        assertEquals(0, aNext.conflicts)
+
+        coordB.syncNow()
+        assertEquals(0 to 9, storeB.getBookProgress(book1B.bookId))
+        assertEquals(0 to 7, storeB.getBookProgress(book2B.bookId))
+
+        // Alternate edition of Book 1 (same piped metadata, different SHA) relocates to block 11 from Book 1's rev 1 locator.
+        val storeAlt = FakeSyncBookStore()
+        storeAlt.addBook(book1BAlt, spine1, mapOf(0 to blocks1BAlt))
+        val coordAlt = ReaderSyncCoordinator("dev-alt", "Alt", storeAlt, { POSITION_SCOPE }) { server.transport() }
+        // Only replay seq 1 (Book 1's anchored checkpoint at block 8) by resetting seq to 0 and checking first event applies.
+        storeAlt.lastSeq = 0L
+        coordAlt.syncNow()
+        assertEquals(0 to 11, storeAlt.getBookProgress(book1BAlt.bookId))
     }
 }
