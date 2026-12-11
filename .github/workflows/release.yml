@@ -1,4 +1,4 @@
-name: Build & Publish Release APK
+name: Build Signed APK Release Draft
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
       - main
     paths-ignore:
       - "**.md"
+      - "docs/**"
       - "LICENSE"
       - ".gitignore"
       - ".editorconfig"
@@ -14,15 +15,37 @@ on:
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
-permissions:
-  contents: write
+concurrency:
+  group: signed-reader-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-release:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out the exact main event commit
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the source and remote release state
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*versionName = "([0-9.]+)"$/\1/p' app/build.gradle.kts)
+          code=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)$/\1/p' app/build.gradle.kts)
+          ./scripts/verify_release_provenance.sh "$version" "$GITHUB_REF" "$GITHUB_SHA" --github
+          printf 'name=%s\ncode=%s\n' "$version" "$code" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -30,81 +53,53 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Read release version and stamp version code
-        id: version
-        run: |
-          VER=$(sed -nE 's/^[[:space:]]*versionName = "([0-9]+[.][0-9]+[.][0-9]+)"$/\1/p' app/build.gradle.kts)
-          [[ "$VER" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          echo "name=$VER" >> "$GITHUB_OUTPUT"
-          sed -i "s/versionCode = [0-9]*/versionCode = $((10 + ${{ github.run_number }}))/" app/build.gradle.kts
-
-      - name: Run Unit Tests
+      - name: Run diagnostic unit tests
         run: ./gradlew :app:testDiagnosticUnitTest
 
-      - name: Build Signed Release APKs (R8 + ABI Splits)
+      - name: Build signed release APKs (R8 and ABI splits)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > /tmp/holos-release.jks
-          KEYSTORE_FILE=/tmp/holos-release.jks ./gradlew :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
-          rm -f /tmp/holos-release.jks
+          [[ "$GITHUB_REF" == refs/heads/main && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [[ -n "${!name}" ]] || { echo "Missing signing configuration: $name" >&2; exit 1; }
+          done
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/holos-release.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset KEYSTORE_BASE64
+          [[ -s "$keystore" ]]
+          KEYSTORE_FILE="$keystore" ./gradlew --no-daemon :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
 
-      - name: Stage APKs and SHA256SUMS
-        id: stage
-        run: |
-          VER="${{ steps.version.outputs.name }}"
-          ARM64_APK="HolosReader-v${VER}-arm64-v8a.apk"
-          UNIV_APK="HolosReader-v${VER}-universal.apk"
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "$ARM64_APK"
-          cp app/build/outputs/apk/release/app-universal-release.apk "$UNIV_APK"
-          sha256sum "$ARM64_APK" "$UNIV_APK" > SHA256SUMS
-          ARM64_SHA=$(awk -v f="$ARM64_APK" '$2==f {print $1}' SHA256SUMS)
-          UNIV_SHA=$(awk -v f="$UNIV_APK" '$2==f {print $1}' SHA256SUMS)
-          ARM64_SIZE=$(stat -c%s "$ARM64_APK" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta')
-          UNIV_SIZE=$(stat -c%s "$UNIV_APK" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta')
-          SUM_SIZE=$(stat -c%s SHA256SUMS)
-          {
-            echo "arm64_name=$ARM64_APK"
-            echo "arm64_sha=$ARM64_SHA"
-            echo "arm64_size=$ARM64_SIZE"
-            echo "univ_name=$UNIV_APK"
-            echo "univ_sha=$UNIV_SHA"
-            echo "univ_size=$UNIV_SIZE"
-            echo "sum_size=$SUM_SIZE"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ steps.version.outputs.name }}
-          name: HolosReader v${{ steps.version.outputs.name }}
-          body: |
-            ## HolosReader v${{ steps.version.outputs.name }}
-
-            **Which APK should I install?**
-            - Most modern Android 10+ phones: download **`${{ steps.stage.outputs.arm64_name }}`** (smaller download).
-            - Older or 32-bit / x86 devices: download **`${{ steps.stage.outputs.univ_name }}`**.
-            - Existing users can update directly inside HolosReader via **Menu → About → Check for updates** (verified automatically against `SHA256SUMS`).
-
-            ## Downloads & SHA-256 Checksums
-
-            | File | Recommended For | Size | SHA-256 |
-            |---|---|---:|---|
-            | `${{ steps.stage.outputs.arm64_name }}` | Modern Android 10+ phones (`arm64-v8a`) | ${{ steps.stage.outputs.arm64_size }} B | `${{ steps.stage.outputs.arm64_sha }}` |
-            | `${{ steps.stage.outputs.univ_name }}` | All Android 10+ devices (Universal) | ${{ steps.stage.outputs.univ_size }} B | `${{ steps.stage.outputs.univ_sha }}` |
-            | `SHA256SUMS` | Checksum verification | ${{ steps.stage.outputs.sum_size }} B | Release SHA-256 manifest |
-
-            **Commit:** `${{ github.sha }}` · **Full Changelog:** https://github.com/${{ github.repository }}/commits/v${{ steps.version.outputs.name }}
-          draft: true
-          files: |
-            HolosReader-v${{ steps.version.outputs.name }}-arm64-v8a.apk
-            HolosReader-v${{ steps.version.outputs.name }}-universal.apk
-            SHA256SUMS
+      - name: Check APK signatures and source-pinned package versions
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          mapfile -t signers < <(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V)
+          apksigner=${signers[-1]}
+          aapt="${apksigner%/*}/aapt"
+          mkdir "$RUNNER_TEMP/reader-assets"
+          for abi in arm64-v8a universal; do
+            apk="app/build/outputs/apk/release/app-${abi}-release.apk"
+            "$apksigner" verify "$apk"
+            badging=$("$aapt" dump badging "$apk")
+            [[ "$badging" == "package: name='com.holos.reader' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]]
+            cp "$apk" "$RUNNER_TEMP/reader-assets/HolosReader-v${VERSION_NAME}-${abi}.apk"
+          done
+
+      - name: Create or verify a GitHub release draft (never publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          ./scripts/verify_release_provenance.sh "$VERSION_NAME" "$GITHUB_REF" "$GITHUB_SHA" --github "$RUNNER_TEMP/reader-assets"

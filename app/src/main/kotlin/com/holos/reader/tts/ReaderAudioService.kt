@@ -87,8 +87,11 @@ class ReaderAudioService : Service() {
         }
     }
 
+    private var isInForeground: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
+        isServiceRunning = true
         createChannel()
         audioManager = getSystemService(AudioManager::class.java)
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
@@ -153,6 +156,7 @@ class ReaderAudioService : Service() {
             })
             session.isActive = true
             mediaSession = session
+            activeSessionToken = session.sessionToken
         } catch (e: Exception) {
             Log.w(TAG, "MediaSession init failed", e)
         }
@@ -211,10 +215,21 @@ class ReaderAudioService : Service() {
                 }
             }
             ACTION_STOP -> {
+                // On API 26-30, if startForegroundService() was called before stop arrived,
+                // satisfy the startForeground() contract before tearing down the service to avoid
+                // RemoteServiceException("Context.startForegroundService() did not then call Service.startForeground()").
+                ensureForegroundIfPending()
+                if (intent.hasExtra(EXTRA_SESSION_GEN) &&
+                    (activeController as? TtsPlaybackController)?.currentSessionGeneration !=
+                    intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
+                ) return START_NOT_STICKY
                 activeController?.stop()
                 abandonAudioFocus()
                 releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (isInForeground) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    isInForeground = false
+                }
                 stopSelf()
             }
             else -> {
@@ -231,17 +246,8 @@ class ReaderAudioService : Service() {
                 if (intent?.hasExtra(EXTRA_SPEED) == true) currentSpeed = intent.getFloatExtra(EXTRA_SPEED, 1.0f)
 
                 updateMediaSessionMetadata(currentTitle, currentSubtitle)
-                val notif = buildNotification(currentTitle, currentSubtitle)
-                var fgOk = false
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                    } else {
-                        startForeground(NOTIF_ID, notif)
-                    }
-                    fgOk = true
-                } catch (e: Exception) {
-                    Log.w(TAG, "startForeground failed", e)
+                val fgOk = promoteToForeground(buildNotification(currentTitle, currentSubtitle))
+                if (!fgOk) {
                     stopSelf()
                 }
                 val sessionGen = intent?.getLongExtra(EXTRA_SESSION_GEN, 0L) ?: 0L
@@ -269,7 +275,33 @@ class ReaderAudioService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun ensureForegroundIfPending() {
+        if (pendingForegroundStart && !isInForeground) {
+            promoteToForeground(buildNotification(currentTitle, currentSubtitle))
+        }
+    }
+
+    private fun promoteToForeground(notif: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            pendingForegroundStart = false
+            isInForeground = true
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground failed", e)
+            pendingForegroundStart = false
+            false
+        }
+    }
+
     override fun onDestroy() {
+        isServiceRunning = false
+        pendingForegroundStart = false
+        isInForeground = false
         try { unregisterReceiver(noisyReceiver) } catch (e: Exception) {
             Log.w(TAG, "unregisterReceiver failed", e)
         }
@@ -282,6 +314,7 @@ class ReaderAudioService : Service() {
             Log.w(TAG, "MediaSession release failed", e)
         }
         mediaSession = null
+        activeSessionToken = null
         super.onDestroy()
     }
 
@@ -412,7 +445,7 @@ class ReaderAudioService : Service() {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, ReaderActivity::class.java).apply {
+            Intent(this, activeNotificationTargetActivity ?: ReaderActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 currentBookId?.let { putExtra(ReaderActivity.EXTRA_BOOK_ID, it) }
             },
@@ -506,7 +539,11 @@ class ReaderAudioService : Service() {
         const val EXTRA_SPEED = "speed"
 
         @Volatile
-        var activeController: TtsPlaybackController? = null
+        var activeController: MediaPlaybackController? = null
+        @Volatile
+        var activeNotificationTargetActivity: Class<out android.app.Activity>? = null
+        @Volatile
+        internal var activeSessionToken: MediaSession.Token? = null
         @Volatile
         var onSkipNextAction: (() -> Unit)? = null
         @Volatile
@@ -529,6 +566,10 @@ class ReaderAudioService : Service() {
         private var currentDurationMs: Long = 0L
         @Volatile
         private var currentSpeed: Float = 1.0f
+        @Volatile
+        internal var isServiceRunning: Boolean = false
+        @Volatile
+        internal var pendingForegroundStart: Boolean = false
 
         fun start(
             context: Context,
@@ -554,11 +595,13 @@ class ReaderAudioService : Service() {
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    pendingForegroundStart = true
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
             } catch (e: Exception) {
+                pendingForegroundStart = false
                 Log.w(TAG, "Unable to start foreground service", e)
                 if (sessionGen > 0L) {
                     activeController?.onAudioFocusDenied(sessionGen)
@@ -587,6 +630,13 @@ class ReaderAudioService : Service() {
             durationMs: Long? = null,
             speed: Float? = null,
         ) {
+            if (title != null) currentTitle = title
+            if (subtitle != null) currentSubtitle = subtitle
+            if (album != null) currentAlbum = album
+            if (positionMs != null) currentPositionMs = positionMs
+            if (durationMs != null) currentDurationMs = durationMs
+            if (speed != null) currentSpeed = speed
+            if (!isServiceRunning && !pendingForegroundStart) return
             try {
                 val intent = Intent(context, ReaderAudioService::class.java).setAction(ACTION_REFRESH).apply {
                     if (title != null) putExtra(EXTRA_TITLE, title)
@@ -602,9 +652,32 @@ class ReaderAudioService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        internal fun shouldStopForOwner(owner: MediaPlaybackController?): Boolean {
+            if (owner == null) return true
+            val current = activeController
+            return current == null || current === owner
+        }
+
+        fun stopIfOwner(context: Context, owner: MediaPlaybackController?, expectedGeneration: Long? = null) {
+            if (!shouldStopForOwner(owner) ||
+                (expectedGeneration != null && (owner as? TtsPlaybackController)?.currentSessionGeneration != expectedGeneration)
+            ) return
+            stopServiceForGeneration(context, expectedGeneration)
+        }
+
+        fun stop(context: Context) = stopServiceForGeneration(context, null)
+
+        private fun stopServiceForGeneration(context: Context, expectedGeneration: Long?) {
             try {
-                context.stopService(Intent(context, ReaderAudioService::class.java))
+                if (pendingForegroundStart) {
+                    // Never call stopService() on API 26-30 while startForegroundService() is still pending;
+                    // route through ACTION_STOP so onStartCommand satisfies startForeground() before stopping.
+                    context.startService(Intent(context, ReaderAudioService::class.java).setAction(ACTION_STOP).apply {
+                        if (expectedGeneration != null) putExtra(EXTRA_SESSION_GEN, expectedGeneration)
+                    })
+                } else {
+                    context.stopService(Intent(context, ReaderAudioService::class.java))
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to stop foreground service", e)
             }

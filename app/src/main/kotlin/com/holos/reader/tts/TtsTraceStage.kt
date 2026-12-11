@@ -35,7 +35,11 @@ internal object TtsTraceStage {
     const val SYSTEM_SAMPLE = 30
     const val TRACK_REFILL = 31
     const val EMOTION_PACING = 32
-    const val STAGE_COUNT = 33
+    const val REMOTE_REQUEST = 33
+    const val REMOTE_HEADERS = 34
+    const val REMOTE_FIRST_PCM = 35
+    const val FIRST_AUDIO_FRAME = 36
+    const val STAGE_COUNT = 37
 }
 
 internal inline fun <T> traceTts(stage: Int, block: () -> T): T {

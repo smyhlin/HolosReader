@@ -73,7 +73,7 @@ internal object ReaderExternalEmotionLab {
             }
             check(finished.receipt.sha256 == "19043c5940e031efea5738a5127d6805b4eac21dff2f0224309dbe1053775305")
             check(finished.receipt.decisions == play.map { it.first })
-            val committed = client.download(finished, directory, ReaderRequestCancellation(), { true })
+            val committed = client.download(finished, directory, ReaderRequestCancellation()) { true }
             check(directory.listFiles().orEmpty().single() == committed)
             for ((i, block) in golden.withIndex()) {
                 val wav = File(File(committed, block.chapter.toString()), "chapter.wav")

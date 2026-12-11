@@ -4,9 +4,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.content.res.ColorStateList
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -15,6 +18,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.holos.reader.epub.BookDatabase
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
@@ -24,6 +28,10 @@ import com.holos.reader.remote.ReaderLanDiscovery
 import com.holos.reader.remote.ReaderLanEmptyReason
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderSyncController
+import com.holos.reader.remote.SyncEntityType
+import com.holos.reader.remote.SyncRunResult
+import com.holos.reader.remote.readingSyncWriteBlockedMessage
 import com.holos.reader.remote.validReaderToken
 import com.holos.reader.tts.ReaderTheme
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,6 +63,9 @@ internal class ReaderServerDialog(
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
         var state: State = if (settings.configured() != null) State.Overview else State.Editor(null)
         var cancelBrowse: (() -> Unit)? = null
+        var backCallback: Any? = null
+        var onEditorBack: () -> Unit = {}
+        var manualSyncRunning = false
         lateinit var dialog: AlertDialog
 
         fun label(size: Float = 14f, muted: Boolean = false) = TextView(activity).apply {
@@ -80,6 +91,16 @@ internal class ReaderServerDialog(
         val credentialSummary = label(muted = true)
         val overviewNotice = label(muted = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val narration = action("")
+        val syncSummary = label(muted = true)
+        val syncWriteStatus = label().apply {
+            text = readingSyncWriteBlockedMessage(activity)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = View.GONE
+        }
+        val syncToggle = action("")
+        val syncNow = action("")
+        val syncRecovery = action(tr("Відновити синхронізацію читання", "Recover reading sync"))
+        val syncReview = action("")
         val overview = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(modeSummary)
@@ -88,6 +109,11 @@ internal class ReaderServerDialog(
             addView(credentialSummary)
             addView(overviewNotice)
             addView(narration, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(syncSummary, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(syncWriteStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(syncToggle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(syncNow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(syncRecovery, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         }
 
         val address = EditText(activity).apply {
@@ -150,6 +176,7 @@ internal class ReaderServerDialog(
                 setPadding(dp(20), 0, dp(20), dp(8))
                 addView(overview)
                 addView(editor)
+                addView(syncReview, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             })
         }
 
@@ -164,6 +191,33 @@ internal class ReaderServerDialog(
             dialog.window?.decorView?.windowToken?.let { keyboard?.hideSoftInputFromWindow(it, 0) }
             address.clearFocus()
             token.clearFocus()
+        }
+
+        fun syncBackCallback() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+            val shouldIntercept = dialog.isShowing && state is State.Editor && settings.configured() != null
+            if (shouldIntercept && backCallback == null) {
+                val callback = OnBackInvokedCallback {
+                    if (state is State.Editor && settings.configured() != null) {
+                        onEditorBack()
+                    }
+                }
+                dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                backCallback = callback
+            } else if (!shouldIntercept && backCallback != null) {
+                (backCallback as? OnBackInvokedCallback)?.let {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+                }
+                backCallback = null
+            }
+        }
+
+        fun renderWriteStatus() {
+            val blocked = state == State.Overview && ReaderSyncController.isWriteBlocked(activity)
+            syncWriteStatus.visibility = if (blocked) View.VISIBLE else View.GONE
         }
 
         fun render() {
@@ -184,6 +238,19 @@ internal class ReaderServerDialog(
             positive.isEnabled = !testing
             negative.text = if (editing == null) tr("Закрити", "Close") else tr("Скасувати", "Cancel")
 
+            val reviewable = runCatching {
+                BookDatabase(activity.applicationContext).use { AnnotationsDialog.listSyncConflicts(it) }
+            }.getOrDefault(emptyList())
+            val count = reviewable.size
+            syncReview.visibility = if (count == 0) View.GONE else View.VISIBLE
+            if (count > 0) {
+                syncReview.text = if (reviewable.all { it.entityType == SyncEntityType.ANNOTATION }) {
+                    tr("Конфлікти нотаток ($count) — переглянути", "Note sync conflicts ($count) — review")
+                } else {
+                    tr("Переглянути зміни синхронізації ($count)", "Review reading sync changes ($count)")
+                }
+            }
+
             if (editing == null && saved != null) {
                 originSummary.text = saved.endpoint.origin.address
                 voiceSummary.text = saved.voice?.let { voice ->
@@ -198,6 +265,34 @@ internal class ReaderServerDialog(
                 credentialSummary.visibility = if (credentialSummary.text.isBlank()) View.GONE else View.VISIBLE
                 narration.text = if (saved.isActive) tr("Озвучувати на пристрої", "Use on-device narration")
                     else tr("Увімкнути віддалене озвучення", "Enable remote narration")
+                val syncAvailable = saved.sync != null && !saved.endpoint.token.isNullOrBlank()
+                val syncActive = syncAvailable && saved.isSyncActive
+                syncSummary.visibility = if (syncAvailable) View.VISIBLE else View.GONE
+                syncToggle.visibility = if (syncAvailable) View.VISIBLE else View.GONE
+                syncNow.visibility = if (syncActive) View.VISIBLE else View.GONE
+                syncNow.isEnabled = !manualSyncRunning
+                syncNow.text = if (manualSyncRunning) tr("Синхронізація…", "Syncing…")
+                    else tr("Синхронізувати зараз", "Sync now")
+                renderWriteStatus()
+                syncRecovery.visibility = if (syncActive) View.VISIBLE else View.GONE
+                if (syncAvailable) {
+                    syncSummary.text = if (saved.isSyncActive) {
+                        tr(
+                            "Синхронізація активна · лише позиція, закладки й нотатки (без EPUB, аудіо та статистики).",
+                            "Reading sync active · position, bookmarks & notes only (excludes EPUBs, audio & stats).",
+                        )
+                    } else {
+                        tr(
+                            "Синхронізація вимкнена (0 запитів) · надсилає лише позицію, закладки й нотатки після увімкнення.",
+                            "Reading sync off (0 requests) · sends only position, bookmarks & notes if enabled.",
+                        )
+                    }
+                    syncToggle.text = if (saved.isSyncActive) {
+                        tr("Вимкнути синхронізацію", "Disable reading sync")
+                    } else {
+                        tr("Увімкнути синхронізацію", "Enable reading sync")
+                    }
+                }
                 overviewNotice.visibility = if (overviewNotice.text.isBlank()) View.GONE else View.VISIBLE
             } else if (editing != null) {
                 address.isEnabled = !testing
@@ -218,6 +313,7 @@ internal class ReaderServerDialog(
                     is Phase.Error -> phase.text
                 }
             }
+            syncBackCallback()
         }
 
         fun clearDraft() {
@@ -252,6 +348,7 @@ internal class ReaderServerDialog(
                 scroll.fullScroll(View.FOCUS_UP)
             }
         }
+        onEditorBack = ::leaveEditor
 
         val built = UiTheme.dialogBuilder(activity, theme)
             .setTitle(tr("Сервер озвучення", "Narration server"))
@@ -264,23 +361,113 @@ internal class ReaderServerDialog(
                 android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
         )
         dialog = UiTheme.showThemedDialog(built, theme)
+        val stopObservingWriteStatus = ReaderSyncController.observeWriteStatus {
+            if (dialog.isShowing) renderWriteStatus()
+        }
         dialog.setOnDismissListener {
+            stopObservingWriteStatus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                (backCallback as? OnBackInvokedCallback)?.let {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+                }
+                backCallback = null
+            }
             clearDraft()
             onDismiss?.invoke()
         }
-        dialog.setOnKeyListener { _, key, event ->
-            if (key != android.view.KeyEvent.KEYCODE_BACK || event.action != android.view.KeyEvent.ACTION_UP ||
-                state !is State.Editor || settings.configured() == null) {
-                false
-            } else {
-                leaveEditor()
-                true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            dialog.setOnKeyListener { _, key, event ->
+                if (key != android.view.KeyEvent.KEYCODE_BACK || event.action != android.view.KeyEvent.ACTION_UP ||
+                    state !is State.Editor || settings.configured() == null) {
+                    false
+                } else {
+                    leaveEditor()
+                    true
+                }
             }
         }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             if (state is State.Editor) leaveEditor() else dialog.dismiss()
         }
 
+        fun runManualSync() {
+            if (manualSyncRunning) return
+            manualSyncRunning = true
+            overviewNotice.text = ""
+            render()
+            ReaderSyncController.syncAsync(activity.applicationContext) { result ->
+                activity.runOnUiThread {
+                    if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                    manualSyncRunning = false
+                    if (state == State.Overview) {
+                        overviewNotice.text = when (result) {
+                            is SyncRunResult.Synced -> tr("Синхронізацію завершено.", "Reading sync complete.")
+                            is SyncRunResult.RecoveryRequired -> result.reason
+                            is SyncRunResult.Offline -> when (result.reason) {
+                                ReaderApiProblem.BUSY.name -> message(ReaderApiProblem.BUSY)
+                                ReaderApiProblem.NETWORK.name -> message(ReaderApiProblem.NETWORK)
+                                ReaderApiProblem.SERVER.name -> message(ReaderApiProblem.SERVER)
+                                else -> tr("Не вдалося завершити синхронізацію. Спробуйте знову.", "Could not finish reading sync. Try again.")
+                            }
+                            is SyncRunResult.WriteBlocked, SyncRunResult.Disabled -> ""
+                        }
+                    }
+                    render()
+                }
+            }
+        }
+
+        syncNow.setOnClickListener { runManualSync() }
+        syncToggle.setOnClickListener {
+            val saved = settings.overview() ?: return@setOnClickListener
+            overviewNotice.text = ""
+            if (saved.isSyncActive) {
+                settings.disableSync()
+                render()
+            } else if (settings.enableSync(saved.endpoint) && !manualSyncRunning) {
+                runManualSync()
+            } else {
+                render()
+            }
+        }
+
+        fun reviewSyncChanges() {
+            AnnotationsDialog.showSyncConflictsDialog(activity, theme) {
+                if (dialog.isShowing) render()
+            }
+        }
+
+        syncReview.setOnClickListener { reviewSyncChanges() }
+        syncRecovery.setOnClickListener {
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(activity, theme)
+                    .setTitle(tr("Відновити синхронізацію читання", "Recover reading sync"))
+                    .setMessage(tr(
+                        "Reader перевірить журнал цього сервера. Старі ненадіслані зміни залишаться на пристрої. Перед надсиланням їх можна переглянути.",
+                        "Reader will verify this server's history. Old unsent changes stay on this device and can be reviewed before sending.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Перевірити й переглянути", "Verify and review")) { _, _ ->
+                        if (!dialog.isShowing || state != State.Overview) return@setPositiveButton
+                        syncRecovery.isEnabled = false
+                        ReaderSyncController.recoverReadingSync(activity.applicationContext) { result, conflicts ->
+                            if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@recoverReadingSync
+                            syncRecovery.isEnabled = true
+                            overviewNotice.text = when (result) {
+                                is SyncRunResult.RecoveryRequired -> result.reason
+                                is SyncRunResult.Offline -> tr("Не вдалося перевірити журнал. Спробуйте знову.", "History could not be verified. Try again.")
+                                is SyncRunResult.Synced -> if (conflicts.isEmpty()) tr("Журнал перевірено; немає змін для перегляду.", "History verified; no changes to review.") else ""
+                                is SyncRunResult.WriteBlocked -> readingSyncWriteBlockedMessage(activity)
+                                SyncRunResult.Disabled -> ""
+                            }
+                            render()
+                            if (conflicts.isNotEmpty() && state == State.Overview) reviewSyncChanges()
+                        }
+                    }
+                    .create(),
+                theme,
+            )
+        }
         narration.setOnClickListener {
             val current = settings.overview() ?: return@setOnClickListener
             if (current.isActive) {

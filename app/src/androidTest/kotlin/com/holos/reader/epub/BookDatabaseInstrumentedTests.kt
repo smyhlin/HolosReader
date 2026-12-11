@@ -4,7 +4,25 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.net.Uri
+import android.os.SystemClock
+import com.holos.reader.remote.ReaderCapabilities
+import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.ReaderSyncCapability
+import com.holos.reader.remote.ReaderSyncCoordinator
+import com.holos.reader.remote.ReaderVoice
+import com.holos.reader.remote.SqliteSyncBookStore
+import com.holos.reader.remote.SyncConflictRecord
+import com.holos.reader.remote.SyncConflictResolution
+import com.holos.reader.remote.SyncEntityType
+import com.holos.reader.remote.SyncOp
+import com.holos.reader.remote.SyncPullResponse
+import com.holos.reader.remote.SyncPushResponse
+import com.holos.reader.remote.SyncRemoteEvent
+import com.holos.reader.remote.SyncTransport
+import com.holos.reader.remote.SyncWireCodec
 import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.web.FeedStore
 import com.holos.reader.web.WebArticles
@@ -45,11 +63,133 @@ object BookDatabaseInstrumentedTests {
             case("explicitRelinkRejectsMismatchAndRestoresOriginal", ::explicitRelinkRejectsMismatchAndRestoresOriginal),
             case("concurrentIdenticalImportsCreateOneBook", ::concurrentIdenticalImportsCreateOneBook),
             case("freshAndUpgradedLibrariesKeepTheContentHashIndex", ::freshAndUpgradedLibrariesKeepTheContentHashIndex),
+            case("version16SyncConflictsKeepLegacyDataAndPersistVerifiedDestination", ::version16SyncConflictsKeepLegacyDataAndPersistVerifiedDestination),
+            case("syncConflictResolutionRollsBackWhenCopyCannotQueue", ::syncConflictResolutionRollsBackWhenCopyCannotQueue),
             case("version3ReimportRetainsBookPositionAndBookmark", ::version3ReimportRetainsBookPositionAndBookmark),
             case("sameLengthDifferentEpubDoesNotClaimLegacyIdentity", ::sameLengthDifferentEpubDoesNotClaimLegacyIdentity),
             case("detachedVersion3RelinkRequiresMatchingSpineAndConfirmation", ::detachedVersion3RelinkRequiresMatchingSpineAndConfirmation),
             case("reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles", ::reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles),
+            case("v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds", ::v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds),
+            case("scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen", ::scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen),
+            case("ordinaryEpubImportReplaysDeferredNoteWithoutNetwork", ::ordinaryEpubImportReplaysDeferredNoteWithoutNetwork),
         )
+    }
+
+    private fun version16SyncConflictsKeepLegacyDataAndPersistVerifiedDestination(f: Fixture) {
+        val book = f.importBook()
+        val v16 = f.db.writableDatabase
+        v16.execSQL("DROP TABLE sync_conflicts")
+        v16.execSQL("DROP TABLE sync_scoped_position_revisions")
+        v16.execSQL("DROP TABLE sync_scoped_entity_revisions")
+        v16.execSQL("""
+            CREATE TABLE sync_conflicts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL,
+                sync_id TEXT NOT NULL, book_id TEXT NOT NULL,
+                local_json TEXT NOT NULL, remote_json TEXT NOT NULL,
+                remote_device_label TEXT NOT NULL DEFAULT '',
+                remote_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                server_revision INTEGER NOT NULL DEFAULT 0,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            )
+        """)
+        v16.execSQL(
+            """
+            INSERT INTO sync_conflicts
+                (entity_type, sync_id, book_id, local_json, remote_json, created_at_ms)
+            VALUES ('annotation', 'ann-legacy', ?, ?, '{}', 1)
+            """,
+            arrayOf(book.id, """{"noteText":"Preserved local edit"}"""),
+        )
+        v16.version = 16
+        f.reopenDatabase()
+
+        val legacy = SyncLocalStore.listUnresolvedConflicts(f.db.readableDatabase).single()
+        equal("ann-legacy", legacy.syncId, "Upgrade preserves unresolved conflict identity")
+        ensure("Preserved local edit" in legacy.localJson, "Upgrade preserves unsent edit")
+        val scope = ReaderSyncCoordinator.computeLogScope("https://fixture.invalid", "multi-owner-v1", "owner-a")
+        equal(0L, SyncLocalStore.getPositionRevisionForSyncId(f.db.readableDatabase, "pos:fixture", scope),
+            "Upgraded libraries have an empty position revision baseline for a verified destination")
+        equal(0L, SyncLocalStore.getScopedEntityRevision(f.db.readableDatabase, SyncEntityType.ANNOTATION, legacy.syncId, scope),
+            "A legacy conflict cannot establish a scoped annotation baseline")
+        val inserted = SyncLocalStore.recordConflict(f.db.writableDatabase, legacy.copy(
+            id = 0,
+            syncId = "ann-scoped",
+            destinationScope = scope,
+        ))
+        ensure(inserted > 0, "Scoped conflict writes must succeed after a v16 upgrade")
+
+        f.reopenDatabase()
+        val conflicts = SyncLocalStore.listUnresolvedConflicts(f.db.readableDatabase).associateBy { it.syncId }
+        equal("default", conflicts.getValue("ann-legacy").destinationScope, "Upgrade does not infer legacy owner")
+        equal(scope, conflicts.getValue("ann-scoped").destinationScope, "Verified destination survives restart")
+    }
+
+    private fun syncConflictResolutionRollsBackWhenCopyCannotQueue(f: Fixture) {
+        val book = f.importBook()
+        val scope = ReaderSyncCoordinator.computeLogScope("https://fixture.invalid", "multi-owner-v1", "owner-a")
+        val otherScope = ReaderSyncCoordinator.computeLogScope("https://fixture.invalid", "multi-owner-v1", "owner-b")
+        val syncId = "ann-shared"
+        val conflictStore = SqliteSyncBookStore(f.db)
+        conflictStore.upsertScopedAnnotation(
+            scope, syncId, book.id, AnnotationKind.NOTE, "#FDE047", "Local edit", "Q", 0, 0, 0, 1, null, 1L, 100L,
+        )
+        conflictStore.upsertScopedAnnotation(
+            otherScope, syncId, book.id, AnnotationKind.NOTE, "#FDE047", "Other owner's edit", "Q", 0, 0, 0, 1, null, 1L, 100L,
+        )
+        conflictStore.recordConflict(
+            SyncConflictRecord(
+                entityType = SyncEntityType.ANNOTATION,
+                syncId = syncId,
+                bookId = book.id,
+                localJson = """{"op":"upsert","editionGroupId":"work:fixture","payload":{"kind":"note","noteText":"Local edit","quote":"Q","endOffset":1}}""",
+                remoteJson = """{"deleted":true,"payload":{}}""",
+                serverRevision = 2L,
+                remoteUpdatedAtMs = 200L,
+                destinationScope = scope,
+            ),
+        )
+        fun noteFor(ownerScope: String, id: String): String? =
+            f.db.readableDatabase.rawQuery(
+                "SELECT note_text FROM annotations WHERE sync_owner_scope = ? AND sync_id = ?",
+                arrayOf(ownerScope, id),
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+        fun tombstoneFor(ownerScope: String): Long = SyncLocalStore.getScopedEntityRevision(
+            f.db.readableDatabase, SyncEntityType.ANNOTATION, syncId, ownerScope, deletedOnly = true,
+        )
+
+        val displayed = conflictStore.listUnresolvedConflicts().single()
+        val transport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse = error("Resolution must not send")
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = error("Resolution must not send")
+        }
+        val coordinator = ReaderSyncCoordinator("dev-fixture", "Fixture", conflictStore, { scope }) { transport }
+        f.db.writableDatabase.execSQL(
+            "CREATE TRIGGER reject_copy BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'fixture rejects copy'); END",
+        )
+        val failure = runCatching { coordinator.resolveConflict(displayed, SyncConflictResolution.KEEP_BOTH) }.exceptionOrNull()
+        ensure(failure is SQLiteException, "Failed copy enqueue must surface a SQLite write failure")
+        equal("Local edit", noteFor(scope, syncId), "Original annotation must survive rollback")
+        equal(2, f.db.listAnnotations(book.id).size, "Failed resolution must not leave a copy")
+        equal(0L, tombstoneFor(scope), "Tombstone must roll back")
+        equal(displayed, conflictStore.listUnresolvedConflicts().single(), "Conflict must remain unresolved")
+        ensure(conflictStore.listOutbox(64, scope).isEmpty(), "Failed resolution must not queue a copy")
+
+        f.db.writableDatabase.execSQL("DROP TRIGGER reject_copy")
+        f.reopenDatabase()
+        val reopenedStore = SqliteSyncBookStore(f.db)
+        val reopened = ReaderSyncCoordinator("dev-fixture", "Fixture", reopenedStore, { scope }) { transport }
+        ensure(reopened.resolveConflict(displayed, SyncConflictResolution.KEEP_BOTH), "Persisted conflict must be retryable")
+        ensure(!reopened.resolveConflict(displayed, SyncConflictResolution.KEEP_BOTH), "A stale card must not resolve twice")
+        ensure(noteFor(scope, syncId) == null, "Accepting deletion removes the original annotation")
+        equal(2L, tombstoneFor(scope), "Accepted tombstone revision persists")
+        equal("Other owner's edit", noteFor(otherScope, syncId), "An identical sync ID in another log must be unaffected")
+        equal(0L, tombstoneFor(otherScope), "Accepting deletion cannot create another owner's tombstone")
+        val copy = reopenedStore.listOutbox(64, scope).single()
+        equal(SyncOp.UPSERT, copy.op, "The local copy is a new upsert")
+        ensure(copy.syncId != syncId, "The local copy must not resurrect the deleted sync identity")
+        equal("Local edit", noteFor(scope, copy.syncId), "Original local text survives in the copy")
     }
 
     private fun reviewedWebArticleCreatesOneOfflineBookPerContent(f: Fixture) {
@@ -111,6 +251,220 @@ object BookDatabaseInstrumentedTests {
         }
     }
 
+    private fun scopedPositionStartsAtZeroAndRetainsSeparateRevisionsAfterReopen(f: Fixture) {
+        val book = f.importBook()
+        val syncId = "pos:sqlite-ci"
+        val ownerA = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://a.example", "multi-owner-v1", "alice",
+        )
+        val ownerB = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://a.example", "multi-owner-v1", "bob",
+        )
+        val otherOrigin = com.holos.reader.remote.ReaderSyncCoordinator.computeLogScope(
+            "https://b.example", "multi-owner-v1", "alice",
+        )
+        fun revision(scope: String) =
+            SyncLocalStore.getPositionRevisionForSyncId(f.db.readableDatabase, syncId, scope)
+
+        equal(0L, revision(ownerA), "An empty verified log starts at revision zero")
+        SyncLocalStore.updatePositionRevisionForSyncId(f.db.writableDatabase, book.id, syncId, 3, null, ownerA)
+        equal(0L, revision(ownerB), "A second owner cannot inherit the first owner's revision")
+        equal(0L, revision(otherOrigin), "The same owner name on another origin is independent")
+        SyncLocalStore.updatePositionRevisionForSyncId(f.db.writableDatabase, book.id, syncId, 1, null, ownerB)
+
+        f.reopenDatabase()
+        equal(3L, revision(ownerA), "Opening the original destination resumes its own revision")
+        equal(1L, revision(ownerB), "Reopening SQLite preserves the second owner's revision")
+        equal(0L, revision(otherOrigin), "Reopening SQLite does not create a baseline for a third destination")
+    }
+
+    private fun ordinaryEpubImportReplaysDeferredNoteWithoutNetwork(f: Fixture) {
+        val origin = ReaderOrigin.parse("https://sync.example.invalid")
+        val endpoint = ReaderServerSettings.Endpoint(origin, "fixture-token")
+        val capability = ReaderSyncCapability(1, "/v1/sync", "multi-owner-v1", 64, 262_144, ownerId = "import-owner")
+        val settings = ReaderServerSettings(f.testContext)
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = ReaderVoice("fixture", "recipe", "cpu", 24_000, true),
+            offline = null,
+            sync = capability,
+        )
+        ensure(settings.saveTested(endpoint, caps, settings.configured()), "Could not store verified sync fixture")
+        ensure(settings.enableSync(endpoint), "Could not enable sync for import fixture")
+
+        val epub = f.epub("offline-import.epub", "Deferred note test")
+        val digest = sha256(epub.readBytes())
+        val scope = ReaderSyncCoordinator.computeLogScope(origin.address, capability.ownerScope, capability.ownerId)
+        val edition = SyncWireCodec.editionGroupId("Deferred note test", "Synthetic Author")
+        val first = SyncRemoteEvent(
+            serverSeq = 1, eventId = "ev-ci-import", deviceId = "other-reader", deviceLabel = "Other Reader",
+            entityType = SyncEntityType.ANNOTATION, syncId = "ann-ci-import", bookSha256 = digest,
+            editionGroupId = edition, op = SyncOp.UPSERT, revision = 1, clientUpdatedAtMs = 1_000,
+            serverReceivedAtMs = 1_000,
+            payloadJson = SyncWireCodec.encodeAnnotationPayload(
+                "note", "#FDE047", "A note from the deferred log", "Synthetic", 0, 0, 0, 9, null,
+            ),
+        )
+        SyncLocalStore.saveDeferredEvent(f.db.writableDatabase, scope, first)
+
+        val book = f.db.importFromUri(Uri.fromFile(epub), epub.name)
+        val deadline = SystemClock.elapsedRealtime() + 5_000L
+        while (SyncLocalStore.listDeferredEventsForBook(f.db.readableDatabase, scope, digest, edition).isNotEmpty() &&
+            SystemClock.elapsedRealtime() < deadline
+        ) {
+            SystemClock.sleep(20)
+        }
+        equal("A note from the deferred log", f.db.listAnnotations(book.id).singleOrNull()?.noteText,
+            "The production import callback must replay the stored note on an unreachable server")
+    }
+
+    private fun v13ToV14ToV15AndFeedV1ToV2UpgradePreservesBookmarksNotesCollectionsAndFeeds(f: Fixture) {
+        // 1. Seed a full library state: book, progress, bookmark, annotation/note, collection, user metadata, saved view
+        val book = f.importBook()
+        f.db.updateProgress(book.id, 1, 3, addSeconds = 95L, event = ProgressEvent.CHECKPOINT, recordedAtMs = 1_710_000_000_000L)
+        f.db.addBookmark(book.id, 1, 3, "Chapter 2 bookmark excerpt")
+        val bmId = f.db.listBookmarks(book.id).single().id
+        val annId = f.db.addAnnotation(
+            BookAnnotation(
+                bookId = book.id,
+                kind = AnnotationKind.NOTE,
+                colorHex = "#FDE047",
+                noteText = "Preserved migration note",
+                quote = "Синтетичний абзац 3",
+                spineIndex = 1,
+                blockIndex = 3,
+                startOffset = 0,
+                endOffset = 10,
+            ),
+        )
+        val col = f.db.createCollection("Sci-Fi Favorites")
+        f.db.addBooksToCollection(col.id, listOf(book.id))
+        f.db.updateBookUserMetadata(
+            bookId = book.id,
+            titleOverride = null,
+            authorOverride = null,
+            descriptionOverride = null,
+            seriesName = "Migration Series",
+            seriesIndex = 1.0,
+        )
+        val savedView = f.db.saveLibraryView(
+            SavedLibraryView(
+                id = "view-migration-1",
+                name = "Series Reading",
+                collectionId = col.id,
+            ),
+        )
+
+        // 2. Simulate upgrading from a v13 database (drop v14/v15 tables, set user_version = 13) -> v15
+        val sqlite = f.db.writableDatabase
+        for (tbl in listOf("vocabulary_entries", "glossary_facts", "glossary_entries", "sync_state", "sync_outbox", "sync_conflicts")) {
+            sqlite.execSQL("DROP TABLE IF EXISTS $tbl")
+        }
+        sqlite.version = 13
+        f.reopenDatabase()
+        equal(15, f.db.readableDatabase.version, "v13 database must upgrade to v15")
+
+        // Verify all v13 user data survived the v13 -> v15 upgrade
+        val afterV13 = checkNotNull(f.db.getBook(book.id))
+        equal(1, afterV13.lastChapterIndex, "v13->v15 chapter progress")
+        equal(3, afterV13.lastBlockIndex, "v13->v15 block progress")
+        val bmsAfterV13 = f.db.listBookmarks(book.id)
+        equal(1, bmsAfterV13.size, "v13->v15 bookmark count")
+        equal(bmId, bmsAfterV13.single().id, "v13->v15 bookmark id")
+        equal("Chapter 2 bookmark excerpt", bmsAfterV13.single().excerpt, "v13->v15 bookmark excerpt")
+        val annsAfterV13 = f.db.listAnnotations(book.id)
+        equal(1, annsAfterV13.size, "v13->v15 annotation count")
+        equal(annId, annsAfterV13.single().id, "v13->v15 annotation id")
+        equal("Preserved migration note", annsAfterV13.single().noteText, "v13->v15 note text")
+        equal(listOf(col.id), f.db.listCollections().map { it.id }, "v13->v15 collections")
+        equal(listOf(col.id), f.db.listCollectionIdsForBook(book.id), "v13->v15 book_collections")
+        equal("Migration Series", f.db.getUserMetadata(book.id)?.seriesName, "v13->v15 user metadata")
+        equal(listOf(savedView.id), f.db.listSavedViews().map { it.id }, "v13->v15 saved views")
+
+        // 3. Seed v14 tables (vocabulary_entries + glossary_entries) and simulate v14 -> v15 upgrade
+        val db14 = f.db.writableDatabase
+        db14.execSQL(
+            """INSERT INTO vocabulary_entries(book_id, edition_key, surface_form, lemma, definition, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?)""",
+            arrayOf<Any>(book.id, "ed-1", "світанок", "світанок", "dawn", 1_710_000_000_000L, 1_710_000_000_000L),
+        )
+        db14.execSQL(
+            """INSERT INTO glossary_entries(book_id, edition_key, canonical_name, category, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?)""",
+            arrayOf<Any>(book.id, "ed-1", "Тарас", "CHARACTER", 1_710_000_000_000L, 1_710_000_000_000L),
+        )
+        for (tbl in listOf("sync_state", "sync_outbox", "sync_conflicts")) {
+            db14.execSQL("DROP TABLE IF EXISTS $tbl")
+        }
+        db14.version = 14
+        f.reopenDatabase()
+        equal(15, f.db.readableDatabase.version, "v14 database must upgrade to v15")
+        equal(1L, f.count("vocabulary_entries"), "v14->v15 vocabulary entry survived")
+        equal(1L, f.count("glossary_entries"), "v14->v15 glossary entry survived")
+        equal(0L, f.count("sync_outbox"), "v15 sync_outbox table created")
+        equal(0L, f.count("sync_conflicts"), "v15 sync_conflicts table created")
+        equal(0L, f.count("sync_state"), "v15 sync_state table created")
+
+        // Verify v15 sync columns exist on books, bookmarks, annotations
+        fun colsOf(table: String): Set<String> = f.db.readableDatabase.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            buildSet { while (c.moveToNext()) add(c.getString(1)) }
+        }
+        ensure("sync_position_revision" in colsOf("books") && "sync_position_locator_json" in colsOf("books"), "v15 books sync columns")
+        ensure("sync_id" in colsOf("bookmarks") && "sync_revision" in colsOf("bookmarks"), "v15 bookmarks sync columns")
+        ensure("sync_id" in colsOf("annotations") && "sync_revision" in colsOf("annotations"), "v15 annotations sync columns")
+
+        // 4. Verify FeedStore v1 -> v2 upgrade preserves sources, entries, and read/saved/failed state
+        val feedDbFile = f.testContext.getDatabasePath("reader_feeds_v1_upgrade.db")
+        feedDbFile.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(feedDbFile, null).use { v1 ->
+            v1.execSQL("""
+                CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    error TEXT,
+                    etag TEXT,
+                    modified TEXT
+                )
+            """)
+            v1.execSQL("""
+                CREATE TABLE entries (
+                    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    entry_key TEXT NOT NULL,
+                    url TEXT,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    body TEXT,
+                    html INTEGER NOT NULL,
+                    language TEXT NOT NULL,
+                    refreshed INTEGER NOT NULL,
+                    rank INTEGER NOT NULL,
+                    seen INTEGER NOT NULL DEFAULT 0,
+                    saved INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (source_id, entry_key)
+                )
+            """)
+            v1.execSQL("INSERT INTO sources(id, url, title, checked_at) VALUES(1, 'https://example.invalid/serial', 'Legacy Serial', 1710000000000)")
+            v1.execSQL("INSERT INTO entries(source_id, entry_key, url, title, summary, body, html, language, refreshed, rank, seen, saved, failed) VALUES(1, 'ch1', 'https://example.invalid/ch1', 'Ch 1', 'S1', '<p>Body 1</p>', 1, 'uk', 1710000000000, 1, 1, 1, 0)")
+            v1.execSQL("INSERT INTO entries(source_id, entry_key, url, title, summary, body, html, language, refreshed, rank, seen, saved, failed) VALUES(1, 'ch2', 'https://example.invalid/ch2', 'Ch 2', 'S2', '<p>Body 2</p>', 1, 'uk', 1710000000000, 2, 1, 0, 0)")
+            v1.execSQL("INSERT INTO entries(source_id, entry_key, url, title, summary, body, html, language, refreshed, rank, seen, saved, failed) VALUES(1, 'ch3', 'https://example.invalid/ch3', 'Ch 3', 'S3', '<p>Body 3</p>', 1, 'uk', 1710000000000, 3, 0, 0, 1)")
+            v1.execSQL("INSERT INTO entries(source_id, entry_key, url, title, summary, body, html, language, refreshed, rank, seen, saved, failed) VALUES(1, 'ch4', 'https://example.invalid/ch4', 'Ch 4', 'S4', '<p>Body 4</p>', 1, 'uk', 1710000000000, 4, 0, 0, 0)")
+            v1.version = 1
+        }
+        FeedStore(f.testContext, "reader_feeds_v1_upgrade.db").use { upgradedFeed ->
+            equal(2, upgradedFeed.readableDatabase.version, "FeedStore v1 must upgrade to v2")
+            val source = upgradedFeed.sources().single()
+            equal("Legacy Serial", source.title, "FeedStore v1->v2 source title")
+            val entries = upgradedFeed.entries(source)
+            equal(listOf("Ch 1", "Ch 2", "Ch 3", "Ch 4"), entries.map { it.title }, "FeedStore v1->v2 entry order preserved")
+            ensure(entries[0].saved && entries[0].seen, "FeedStore v1->v2 saved entry preserved")
+            ensure(entries[1].seen && !entries[1].saved, "FeedStore v1->v2 seen entry preserved")
+            ensure(entries[2].failed, "FeedStore v1->v2 failed entry preserved")
+            ensure(!entries[3].seen && !entries[3].saved && !entries[3].failed, "FeedStore v1->v2 unread entry preserved")
+        }
+    }
     private fun reconcilesGeneratedTocWithoutChangingIdenticallyNamedAuthoredTitles(f: Fixture) {
         fun import(authored: Boolean): BookRecord {
             val bytes = epubBytes(title = if (authored) "Authored" else "Generated", authoredFallbackLabels = authored,
@@ -415,7 +769,8 @@ object BookDatabaseInstrumentedTests {
             assertRejected(awaitRelink(session, saved.id, samePaths, confirmedLegacy = false), "confirmation required")
             val restored = awaitRelink(session, saved.id, original, confirmedLegacy = true)
             equal(null, restored.error, "Original relink failed")
-            val verifiedRecord = saved.copy(contentSha256 = sha256(original.readBytes()))
+            val relinkedSha = sha256(original.readBytes())
+            val verifiedRecord = saved.copy(contentSha256 = relinkedSha, sourceSha256 = relinkedSha)
             equal(verifiedRecord, restored.book, "Relink must return the same identity with its new digest")
             equal(verifiedRecord, f.db.getBook(saved.id), "Relink must preserve the original record")
             equal(bookmarks, f.db.listBookmarks(saved.id), "Relink must preserve the original bookmark")
@@ -449,6 +804,8 @@ object BookDatabaseInstrumentedTests {
         val root = File(base.cacheDir, "import-regression-${UUID.randomUUID()}").apply { mkdirs() }
         private val isolated = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                super.getSharedPreferences("${root.name}-$name", mode)
             override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
             override fun getCacheDir(): File = File(root, "cache").apply { mkdirs() }
             override fun getDatabasePath(name: String): File = File(root, "databases/$name").apply { parentFile?.mkdirs() }
@@ -562,6 +919,7 @@ object BookDatabaseInstrumentedTests {
 
         override fun close() {
             db.close()
+            isolated.deleteSharedPreferences("${root.name}-reader_server")
             ensure(root.deleteRecursively(), "Could not remove isolated regression data")
         }
     }

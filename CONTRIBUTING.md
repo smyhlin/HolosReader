@@ -1,24 +1,22 @@
 # Contributing to HolosReader
 
-Contributions, bug reports, and feature ideas are welcome.
+Open changes and pull requests against **`dev`**. **`main`** is the release branch. Builds from development CI and local debug builds are not official APK updates; maintainers publish signed releases separately.
 
-## Branching Model
+## Build locally
 
-- **`dev`** — Primary integration branch for all new features and bug fixes. Pushes and PRs to `dev` run CI APK builds (`build-apk.yml`) without publishing a public Release.
-- **`main`** — Release branch. Merging `dev` into `main` automatically builds and publishes a new GitHub Release (`release.yml`) for in-app updates.
+Use **JDK 17** and install **Android SDK Platform 35** and **Platform-Tools**. Point Gradle to the SDK with `ANDROID_HOME` or `sdk.dir` in a local `local.properties`. The checked-in wrapper pins **Gradle 9.4.1**; use it instead of a system Gradle. The main app compiles and targets API 35 and runs on Android 10+ (API 29). The optional [LiteRT diagnostic build](docs/LITERT.md) has separate requirements.
 
-## Development Rules
+```bash
+git clone https://github.com/smyhlin/HolosReader.git
+cd HolosReader
+./gradlew :app:assembleDebug
+```
 
-Before submitting changes, please review [`AGENTS.md`](AGENTS.md) for the complete architectural and CI constraints. In short:
+The debug APK is under `app/build/outputs/apk/debug/`. Install it on a development device or emulator, not over your official installation: the debug signing key differs from the public release key. The debug build does not need a release keystore.
 
-1. **No AndroidX:** `android.useAndroidX=false` is strictly enforced. Use standard Android Framework APIs only.
-2. **Toolchain:** Target **JDK 17**, **Android SDK 35** (`minSdk 29`), and **Gradle 8.11.1** (`./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`).
-3. **Preserve Asset Compression Settings:** Keep `gz` and `onnx` uncompressed in `app/build.gradle.kts` (`noCompress`).
-4. **Formatting:** Follow `.editorconfig` (UTF-8, LF, 4-space indentation for Kotlin/XML, 2-space for YAML/JSON).
+## Before opening a pull request
 
-## Submitting a Pull Request
-
-1. Fork the repository and create a topic branch from `dev` (e.g., `feat/...` or `fix/...`).
-2. Keep commits focused and descriptive (e.g., `feat(ui): ...`, `fix(tts): ...`, `docs: ...`).
-3. Verify the APK builds cleanly with `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`.
-4. Open a pull request targeting **`dev`** describing the change and any visual or behavioral impact.
+- Read [AGENTS.md](AGENTS.md) and the [architecture map](docs/ARCHITECTURE.md). Production UI and media code use Android Framework APIs without AndroidX. Keep `gz` and `onnx` uncompressed in the APK.
+- Test the affected behavior. For local checks, use `./gradlew :app:testDiagnosticUnitTest --tests 'package.TestClass'` with the relevant test class, `:app:lintDebug` for Android lint, or an emulator on a device-facing change.
+- In a bug report, give the app version, Android version, a minimal reproduction and what you expected. Use a synthetic book, recording or server fixture; don't share private publications, voice samples, logins or tokens.
+- Update the English and Ukrainian guides together when user flows change. If the UI changed, attach screenshots of the real app using data safe to share.

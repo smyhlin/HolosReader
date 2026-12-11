@@ -5,6 +5,7 @@ import com.holos.reader.util.BoundedJson
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
@@ -18,6 +19,7 @@ import javax.net.ssl.HttpsURLConnection
 /** Guarded experiment: never called by ordinary Reader discovery, settings, Play, or Save. */
 internal class ReaderEmotionClient(
     origin: ReaderOrigin, token: String, private val selected: ReaderEmotionProfile,
+    private val artifactNanoTime: () -> Long = System::nanoTime,
     connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
     init { require(!origin.isPrivateLanHttp && token.isNotBlank()) }
@@ -139,7 +141,10 @@ internal class ReaderEmotionClient(
 
     /** Only the complete verified job generation is returned; staging is privately deleted on any failure. */
     fun download(
-        finished: Status.Finished, directory: File, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean,
+        finished: Status.Finished, directory: File, cancel: ReaderRequestCancellation,
+        transfer: (ReaderChapterArtifact, () -> Unit) -> Unit = { _, download -> download() },
+        beforeValidate: () -> Unit = {},
+        mayContinue: () -> Boolean,
     ): File {
         val job = finished.job
         verify(job.first)
@@ -147,15 +152,25 @@ internal class ReaderEmotionClient(
         checkActive(cancel, mayContinue)
         val stage = Files.createTempDirectory(directory.toPath(), ".emotion-stage-").toFile()
         try {
-            for (chapter in finished.receipt.chapters) {
+            val chapters = finished.receipt.chapters
+            val targets = chapters.map { chapter ->
                 checkActive(cancel, mayContinue)
-                val target = File(stage, chapter.chapter.toString())
-                emotionRequire(target.mkdir())
-                for (artifact in chapter.artifacts) {
+                File(stage, chapter.chapter.toString()).also { emotionRequire(it.mkdir()) }
+            }
+            // Receipts use the wire enum order; fetch required metadata before taking the long WAV lease.
+            for (type in readerRequiredArtifactOrder) {
+                for (i in chapters.indices) {
                     checkActive(cancel, mayContinue)
-                    downloadArtifact(job, chapter.chapter, artifact, File(target, artifact.type.nameOnServer), cancel, mayContinue)
+                    val chapter = chapters[i]
+                    transfer(type) {
+                        val artifact = chapter.artifacts[type.ordinal]
+                        downloadArtifact(job, chapter.chapter, artifact, File(targets[i], type.nameOnServer), cancel, mayContinue)
+                    }
                 }
-                val wav = File(target, ReaderChapterArtifact.WAV.nameOnServer)
+            }
+            beforeValidate()
+            for ((i, chapter) in chapters.withIndex()) {
+                val wav = File(targets[i], ReaderChapterArtifact.WAV.nameOnServer)
                 validateWav(wav, job.blocks.filter { it.chapter == chapter.chapter }.map { it.block }, cancel, mayContinue)
             }
             val destination = File(directory, "emotion-${finished.receipt.sha256.take(16)}-${UUID.randomUUID()}")
@@ -173,26 +188,54 @@ internal class ReaderEmotionClient(
 
     fun release(job: ReaderEmotionJob, cancel: ReaderRequestCancellation) {
         verify(job.first)
-        api.request(job.path, "application/json", null, cancel, method = "DELETE", successCode = 202, allowMissing = true) { _, _ -> Unit }
+        api.request(job.path, "application/json", null, cancel, method = "DELETE", successCode = 202) { _, _ -> Unit }
     }
 
     private fun downloadArtifact(job: ReaderEmotionJob, chapter: Int, artifact: ReaderEmotionArtifact,
                                  file: File, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean) {
         val mime = if (artifact.type == ReaderChapterArtifact.WAV) "audio/wav" else "text/plain"
-        api.request("${job.path}/chapters/$chapter/${artifact.type.nameOnServer}", mime, null, cancel) { connection, input ->
+        api.request(
+            "${job.path}/chapters/$chapter/${artifact.type.nameOnServer}",
+            mime,
+            null,
+            cancel,
+            readTimeoutMillis = ReaderApiV1.ARTIFACT_DOWNLOAD_SOCKET_READ_TIMEOUT_MS,
+        ) { connection, input ->
             emotionRequire(connection.mime() == mime && connection.validEncoding() &&
                 canonicalInteger(connection.getHeaderField("Content-Length")) == artifact.bytes &&
                 connection.getHeaderField("X-Holos-Content-SHA256") == artifact.sha256)
             val sha = MessageDigest.getInstance("SHA-256")
-            FileOutputStream(file).use { output ->
+            val destination = try {
+                FileOutputStream(file)
+            } catch (failure: IOException) {
+                throw ReaderLocalStorageException(failure)
+            }
+            destination.use { output ->
                 var total = 0L
-                readChecked(input, artifact.bytes, cancel, mayContinue, 10L * 60L * 1_000_000_000L) { bytes, count ->
+                readChecked(
+                    input,
+                    artifact.bytes,
+                    cancel,
+                    mayContinue,
+                    duration = ReaderApiV1.ARTIFACT_DOWNLOAD_MAX_TOTAL_NS,
+                    stallTimeoutNs = ReaderApiV1.ARTIFACT_DOWNLOAD_STALL_TIMEOUT_NS,
+                    nanoTime = artifactNanoTime,
+                ) { bytes, count ->
                     total += count
                     sha.update(bytes, 0, count)
-                    output.write(bytes, 0, count)
+                    try {
+                        output.write(bytes, 0, count)
+                    } catch (failure: IOException) {
+                        throw ReaderLocalStorageException(failure)
+                    }
                 }
-                emotionRequire(total == artifact.bytes.toLong() && sha.digest().readerHex() == artifact.sha256)
-                output.fd.sync()
+                if (total != artifact.bytes.toLong()) throw ReaderApiException(ReaderApiProblem.NETWORK)
+                emotionRequire(sha.digest().readerHex() == artifact.sha256)
+                try {
+                    output.fd.sync()
+                } catch (failure: IOException) {
+                    throw ReaderLocalStorageException(failure)
+                }
             }
         }
     }
@@ -246,19 +289,31 @@ private fun checkActive(cancel: ReaderRequestCancellation, mayContinue: () -> Bo
 
 private fun readChecked(
     input: InputStream, limit: Int, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean,
-    duration: Long, each: (ByteArray, Int) -> Unit,
+    duration: Long, stallTimeoutNs: Long = duration, nanoTime: () -> Long = System::nanoTime,
+    each: (ByteArray, Int) -> Unit,
 ) {
     val bytes = ByteArray(8192)
     var read = 0L
-    val started = System.nanoTime()
+    val started = nanoTime()
+    var lastProgress = started
+    fun checkDeadline(now: Long) {
+        if (now - started >= duration || now - lastProgress >= stallTimeoutNs) {
+            throw ReaderApiException(ReaderApiProblem.NETWORK)
+        }
+    }
     while (true) {
         checkActive(cancel, mayContinue)
-        emotionRequire(System.nanoTime() - started <= duration)
+        checkDeadline(nanoTime())
         val count = input.read(bytes)
         checkActive(cancel, mayContinue)
+        val now = nanoTime()
+        checkDeadline(now)
         if (count < 0) break
         read += count
         emotionRequire(read <= limit)
-        if (count > 0) each(bytes, count)
+        if (count > 0) {
+            lastProgress = now
+            each(bytes, count)
+        }
     }
 }

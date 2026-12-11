@@ -64,9 +64,36 @@ class EpubSession(private val epubFile: File) : Closeable {
 
     @Volatile
     private var fontScanned = false
+    @Volatile
+    private var packageMetaScanned = false
     private var embeddedRegularFont: Typeface? = null
     private var embeddedBoldFont: Typeface? = null
     private var cssHintFamily: Typeface? = null
+    @Volatile
+    var embeddedFontFallbackUsed: Boolean = false
+        private set
+    @Volatile
+    private var cachedPageProgressionDirection: TextDirectionHint = TextDirectionHint.AUTO
+    @Volatile
+    private var cachedUniqueIdentifier: String? = null
+
+    fun resolvePageProgressionDirection(): TextDirectionHint {
+        ensurePackageMetaLoaded()
+        return cachedPageProgressionDirection
+    }
+
+    private fun ensurePackageMetaLoaded() {
+        if (packageMetaScanned) return
+        try {
+            val meta = EpubStreamingParser.parsePackage(epubFile)
+            cachedPageProgressionDirection = meta.pageProgressionDirection
+            cachedUniqueIdentifier = meta.uniqueIdentifier ?: meta.identifiers.firstOrNull()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse OPF package metadata for typography/progression", e)
+        } finally {
+            packageMetaScanned = true
+        }
+    }
 
     val isRetired: Boolean
         get() = synchronized(stateLock) { retired }
@@ -100,6 +127,7 @@ class EpubSession(private val epubFile: File) : Closeable {
         maxWidthPx: Int,
         maxHeightPx: Int = (maxWidthPx.coerceAtLeast(64) * 3).coerceAtMost(4096),
     ): Bitmap? {
+        if (EpubSvgAndImageHelper.isRemoteOrUnsafeUri(entryPath)) return null
         val safeMaxWidth = maxWidthPx.coerceIn(64, 2048)
         val safeMaxHeight = maxHeightPx.coerceIn(64, 4096)
         val key = "$entryPath@${safeMaxWidth}x$safeMaxHeight"
@@ -113,6 +141,34 @@ class EpubSession(private val epubFile: File) : Closeable {
         } ?: return null
 
         return try {
+            val maxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / 4L)
+                .coerceIn(500_000L, BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
+
+            if (EpubSvgAndImageHelper.isSvgEntry(entryPath, bytes)) {
+                val svgBmp = EpubSvgRenderer.renderSvgToBitmap(
+                    svgBytes = bytes,
+                    svgEntryPath = entryPath,
+                    maxWidthPx = safeMaxWidth,
+                    maxHeightPx = safeMaxHeight,
+                    maxPixels = maxHeapPixels,
+                    loadLocalAsset = { localEntry ->
+                        if (EpubSvgAndImageHelper.isRemoteOrUnsafeUri(localEntry)) {
+                            null
+                        } else {
+                            try {
+                                borrowZip { z -> EpubStreamingParser.extractEntryBytes(z, localEntry) }
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
+                    },
+                ) ?: return null
+                if (!isRetired) {
+                    bitmapCache.put(key, svgBmp)
+                }
+                return svgBmp
+            }
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -121,7 +177,7 @@ class EpubSession(private val epubFile: File) : Closeable {
                 entryPath.endsWith(".webp", ignoreCase = true) ||
                 entryPath.endsWith(".gif", ignoreCase = true)
             val bytesPerPx = if (hasAlpha) 4L else 2L
-            val maxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / bytesPerPx)
+            val rasterMaxHeapPixels = ((Runtime.getRuntime().maxMemory() / 16L) / bytesPerPx)
                 .coerceIn(500_000L, BoundedImageSizing.DEFAULT_MAX_ILLUSTRATION_PIXELS)
 
             val sampleSize = BoundedImageSizing.computeSampleSize(
@@ -129,7 +185,7 @@ class EpubSession(private val epubFile: File) : Closeable {
                 srcHeight = bounds.outHeight,
                 maxWidthPx = safeMaxWidth,
                 maxHeightPx = safeMaxHeight,
-                maxPixels = maxHeapPixels,
+                maxPixels = rasterMaxHeapPixels,
             )
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
@@ -185,6 +241,16 @@ class EpubSession(private val epubFile: File) : Closeable {
         }
 
         if (fontEntries.isNotEmpty()) {
+            val encXml = EpubStreamingParser.extractEntryBytes(z, "META-INF/encryption.xml")
+                ?.let { String(it, Charsets.UTF_8) }
+            val obfuscatedMap = EpubFontObfuscation.parseObfuscatedFontMap(encXml)
+            val uniqueId = if (obfuscatedMap.isNotEmpty()) {
+                ensurePackageMetaLoaded()
+                cachedUniqueIdentifier
+            } else {
+                null
+            }
+
             val regularName = fontEntries.firstOrNull { n ->
                 val l = n.lowercase()
                 !l.contains("bold") && !l.contains("italic") && !l.contains("oblique") && !l.contains("mono")
@@ -197,11 +263,15 @@ class EpubSession(private val epubFile: File) : Closeable {
 
             val fontDir = File(cacheDir, "epub_fonts").apply { mkdirs() }
             val bookPrefix = (epubFile.name + "_" + epubFile.length()).hashCode().toUInt().toString(16)
-            embeddedRegularFont = extractAndLoadFont(z, fontDir, bookPrefix, regularName)
+            embeddedRegularFont = extractAndLoadFont(z, fontDir, bookPrefix, regularName, obfuscatedMap, uniqueId)
             if (boldName != null) {
-                embeddedBoldFont = extractAndLoadFont(z, fontDir, bookPrefix, boldName)
+                embeddedBoldFont = extractAndLoadFont(z, fontDir, bookPrefix, boldName, obfuscatedMap, uniqueId)
             }
-            if (embeddedRegularFont != null) return
+            if (embeddedRegularFont != null) {
+                embeddedFontFallbackUsed = false
+                return
+            }
+            embeddedFontFallbackUsed = true
         }
 
         for (cssName in cssEntries.take(4)) {
@@ -219,13 +289,31 @@ class EpubSession(private val epubFile: File) : Closeable {
         }
     }
 
-    private fun extractAndLoadFont(z: ZipFile, fontDir: File, bookPrefix: String, entryName: String): Typeface? {
+    private fun extractAndLoadFont(
+        z: ZipFile,
+        fontDir: File,
+        bookPrefix: String,
+        entryName: String,
+        obfuscatedMap: Map<String, EpubFontObfuscation.Algorithm>,
+        uniqueIdentifier: String?,
+    ): Typeface? {
         return try {
+            val algo = obfuscatedMap[entryName.lowercase()]
             val safeName = entryName.substringAfterLast('/').replace(RE_UNSAFE_FILE_NAME, "_")
-            val target = File(fontDir, "${bookPrefix}_$safeName")
+            val suffix = if (algo != null) "_deobf" else ""
+            val target = File(fontDir, "${bookPrefix}${suffix}_$safeName")
             if (!target.exists() || target.length() == 0L) {
-                val bytes = EpubStreamingParser.extractEntryBytes(z, entryName) ?: return null
-                target.writeBytes(bytes)
+                val rawBytes = EpubStreamingParser.extractEntryBytes(z, entryName) ?: return null
+                val finalBytes = if (algo != null) {
+                    EpubFontObfuscation.transformFontBytes(rawBytes, algo, uniqueIdentifier) ?: return null
+                } else {
+                    rawBytes
+                }
+                if (!EpubFontObfuscation.isValidSfntHeader(finalBytes)) {
+                    Log.w(TAG, "Embedded font $entryName has invalid SFNT header after deobfuscation; falling back")
+                    return null
+                }
+                target.writeBytes(finalBytes)
             }
             Typeface.createFromFile(target)
         } catch (e: Exception) {

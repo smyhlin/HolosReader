@@ -12,11 +12,11 @@ Instructions, architectural constraints, and operational caveats for AI agents a
 - **SDK & Toolchain:**
   - `compileSdk = 35`, `targetSdk = 35`, `minSdk = 29` (Android 10+).
   - Java / Kotlin JVM target: **17**.
-  - **Gradle Wrapper (`./gradlew`):** Bundled Gradle **8.11.1** wrapper (`./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`).
+  - **Gradle Wrapper (`./gradlew`):** Bundled Gradle **9.4.1** wrapper, Android Gradle Plugin **9.2.0** (`./gradlew :app:testDiagnosticUnitTest :app:lintDebug :app:assembleDebug`).
   - Keep `androidResources { noCompress += listOf("gz", "onnx") }` intact in `app/build.gradle.kts` so bundled G2P dictionaries and `accentor-lite.onnx` remain memory-mappable.
 - **Persistent Release Signing & R8 + ABI Splits:**
   - `release.yml` signs `assembleRelease` (`isMinifyEnabled = true`, `isShrinkResources = true`, `-PenableAbiSplits=true`) using the persistent keystore stored in GitHub Secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`; local backup outside git at `/volume/Projects/.secrets/holosreader-release.jks`).
-  - Emits slim `arm64-v8a` + `universal` APKs plus `SHA256SUMS`; `GitHubUpdater.kt` automatically picks the device's matching ABI first.
+  - Emits slim `arm64-v8a` and `universal` APKs, `SHA256SUMS` for updater verification, and `SOURCE.json` recording the tag, source commit, Android version and asset hashes. Ordinary CI uses only the debug key.
 
 ---
 
@@ -24,10 +24,15 @@ Instructions, architectural constraints, and operational caveats for AI agents a
 
 - **Do NOT use `android-actions/setup-android@v3` with default inputs:**
   - On `ubuntu-latest`, `setup-android@v3` defaults to `packages: tools platform-tools`, which fails immediately (`Warning: Failed to find package 'tools'`).
-  - `ubuntu-latest` already has Android SDK 35 preinstalled. Use `gradle/actions/setup-gradle@v4` with `gradle-version: "8.11.1"` (matching `build-apk.yml`).
-- **Automated Release Versioning (`.github/workflows/release.yml`):**
-  - On every push to `main`, `release.yml` stamps `versionName = "5.1.${{ github.run_number }}"` and `versionCode = $((10 + ${{ github.run_number }}))` in `app/build.gradle.kts`, builds `:app:assembleDebug`, and publishes `HolosReader-v5.1.${{ github.run_number }}.apk` as the latest GitHub Release (`make_latest: true`) using `GITHUB_TOKEN` (`permissions: contents: write`).
+  - `ubuntu-latest` already has Android SDK 35 preinstalled. Use `gradle/actions/setup-gradle@v6` (matching `build-apk.yml` and `release.yml`).
+- **Release Versioning (`.github/workflows/release.yml`):**
+  - Commit both `versionName` (`X.Y.Z`) and a strictly increasing `versionCode` in `app/build.gradle.kts`; don't derive either from the run number. Add a matching `## vX.Y.Z` section to `CHANGELOG.md`.
+  - Push or dispatch from `main`. `verify_release_provenance.sh` checks the exact checkout, the current main tip, and tag/release ownership before signing and again before drafting. Published releases are read-only. Keep one versioned draft open at a time. A same-source draft is accepted only if all asset digests match; incomplete or differing drafts need manual review.
+  - `GITHUB_TOKEN` with `contents: write` creates a draft against the full checkout SHA, with no tag creation or publication by the workflow. If GitHub denies targeting a commit that is no longer the default-branch tip, rerun from the current `main` rather than widening credentials.
   - `GitHubUpdater.kt` polls `https://api.github.com/repos/smyhlin/HolosReader/releases/latest` (zero-login) and triggers installation through `ApkFileProvider.kt` (`com.holos.reader.apkprovider`).
+- **CI Emulator & Heap Gates (`.github/workflows/build-apk.yml`):**
+  - `build` runs `py_compile tools/*.py`, `python3 -m unittest discover -s tools/tests -p 'test_release_provenance.py'`, `:app:testDiagnosticUnitTest :app:lintDebug`, `StreamingPortableBackupTest` under `-PreaderUnitTestMaxHeap=256m`, `:app:assembleDebug`, and debug-signed `:app:assembleRelease -PenableAbiSplits=true`.
+  - `android-regressions` runs targeted SQLite upgrade, portable backup, sync, and dictionary instrumentation tests on an API 30 x86_64 emulator on `pull_request`.
 
 ---
 
@@ -65,14 +70,17 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
   - `ReaderPreferences.kt`: Persistent settings (`fullscreenMode = true`, `footerTapHidden`, `dismissedUpdateTag`, etc.).
   - `ReaderAudioService.kt`: Foreground TTS playback, `MediaSession` with `Icon.createWithResource` actions, cached cover art (`ALBUM_ART` / `DISPLAY_ICON` / `setLargeIcon`), live spoken snippet + chapter subtitle, `METADATA_KEY_DURATION` + `ACTION_SEEK_TO`, `VISIBILITY_PUBLIC`.
 - **Auto-Updater:** `GitHubUpdater.kt`, `ApkFileProvider.kt`.
+- **Remote Server, Sync & Backups:**
+  - `com.holos.reader.remote`: `ReaderApiV1.kt`, `ReaderServerSettings.kt`, `ReaderSyncCoordinator.kt`, `ReaderSyncController.kt`, `ReaderSyncModels.kt`, `ReaderEmotionClient.kt`, `RemoteSaveService.kt`, `ReaderChapterRender.kt`.
+  - `PortableLibraryBackup.kt`, `SqliteLibraryBackupStore.kt`, `AnnotationsDialog.kt`, `OpdsLibraryDialog.kt`, `LocalDictionaryEngine.kt`.
 
 ---
 
 ## 5. Branching & Release Workflow
 
 - **`dev` (active development branch):** Default branch for all feature work, experiments, and bug fixes. Every push to `dev` runs `.github/workflows/build-apk.yml` and uploads a test APK artifact (`HolosReader-EPUB3-HolosTTS-apk`) without publishing a public GitHub Release.
-- **`main` (release branch):** Reserved for tested, ready-to-ship builds. Merging `dev` → `main` triggers `.github/workflows/release.yml`, which auto-stamps `versionName`, generates `SHA256SUMS`, and publishes the APK to GitHub Releases for zero-login in-app updates.
-- **Docs-only commits on `main`:** `.github/workflows/release.yml` ignores `**.md`, `LICENSE`, `.gitignore`, `.editorconfig`, `.gitattributes`, `.github/ISSUE_TEMPLATE/**`, and `.github/workflows/build-apk.yml` so documentation updates never cut spurious releases.
+- **`main` (release branch):** Reserved for tested, ready-to-ship builds. Merging `dev` → `main` triggers a signed draft, not an update for users. After the workflow completes, a maintainer reviews the draft commit and hashes, checks certificate continuity and an in-place APK upgrade, then publishes explicitly. Do not edit or publish while the draft is being created.
+- **Docs-only commits on `main`:** Markdown, `docs/**` (including screenshots), and the administrative paths listed in `release.yml` do not trigger the release workflow on push.
 
 ---
 
@@ -100,7 +108,7 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
   - Supertonic 3 bilingual English span preservation before Ukrainian transliteration, reference Holos monosyllable phonetics, user stress override precedence, caller-coordinate UTF-16 `UnigramTokenizer` spans, multi-label sigmoid emotion head with neutral/abstain policy, APK-version bundled G2P refresh, bounded 16 MB WAV voice enrollment, and HTTP 206 `Content-Range` verification.
 - **UI, Verified APK Handoff & Release Packaging (H29–H35):**
   - `PillSliderView` reverts on `ACTION_CANCEL`, exact ±0.10 line spacing steps, exact ABI token matching (fail-closed) in `GitHubUpdater`, and `-PrequireReleaseSigning=true` fail-closed Gradle gate.
-  - **Verification boundary:** All JVM unit tests, Android Lint, debug APK, and signed R8 + ABI-split release APKs are verified in GitHub Actions (`Build HolosReader APK`); stock API 29 & Android 15 16 KiB physical handset checks remain device-stage checks.
+  - **Verification boundary:** `Build HolosReader APK` checks JVM unit tests, Android Lint, debug APK, and a debug-signed R8/ABI smoke build; only the main-branch release workflow signs with the production key. Stock API 29 and Android 15 16 KiB physical handset checks remain device-stage checks.
 
 ---
 
@@ -116,6 +124,6 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
   - `OfflineStorageManager.kt` & `AudioCacheRecipe.kt` (v4): Per-book offline storage inventory, live playback/render lease protection during cleanup/pruning, and immutable v4 cache recipes keyed to the leased `engine.modelId`.
   - `PlaybackFocusGate` & `EngineLeasePool` (engine + all 3 add-ons): Generation-aware foreground/focus handshake, paragraph-level `MediaSession` refresh without restarting foreground service, and generation-scoped sleep scheduler shut down on reader disposal.
   - Virtualized `LibraryActivity.kt`: Framework `GridView`/`ListView` with `BaseAdapter`, 200 ms debounced async search, search-scoped bulk actions, serialized batch import, and deferred update prompts until Library focus.
-- **JVM Unit Test Gotchas (`:app:testDebugUnitTest`):**
+- **JVM Unit Test Gotchas (`:app:testDiagnosticUnitTest`):**
   - Avoid `org.json.JSONObject` in pure-JVM production code (throws `Method ... not mocked` against `android.jar` stubs).
   - Avoid `com.sun.net.httpserver.HttpServer` in unit tests (hidden by `android.jar` bootclasspath); use `java.net.ServerSocket`.

@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import com.holos.reader.remote.ReaderApiV1
 import com.holos.reader.remote.ReaderServerSettings
+import com.holos.reader.remote.LiveTransportPolicy
 import com.holos.reader.remote.needsExplicitSingleVoice
 import com.holos.reader.remote.needsFlashSrChoice
 
@@ -46,6 +47,19 @@ import com.holos.reader.tts.ReaderTheme
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+internal fun showNarrationSettingsRecovery(activity: Activity, theme: ReaderTheme, message: String) {
+    fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
+    UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, theme)
+        .setTitle(tr("Налаштування озвучення", "Audio Settings"))
+        .setMessage(message)
+        .setNegativeButton(tr("Скасувати", "Cancel"), null)
+        .setPositiveButton(tr("Налаштування", "Settings")) { _, _ ->
+            activity.startActivity(Intent(activity, ReaderSettingsActivity::class.java)
+                .putExtra(ReaderSettingsActivity.EXTRA_TAB_INDEX, 4)
+                .putExtra(ReaderSettingsActivity.EXTRA_AS_SHEET, true))
+        }, theme)
+}
 
 /**
  * Unified 5-tab Reader & TTS Settings screen (v5.1):
@@ -105,7 +119,9 @@ class ReaderSettingsActivity : Activity() {
 
     private val dp get() = resources.displayMetrics.density
     private fun d(v: Int): Int = (v * dp).toInt()
-    private val p get() = UiTheme.palette(prefs.theme)
+    private val activeTheme: ReaderTheme
+        get() = if (asBottomSheet) prefs.effectiveReaderTheme else prefs.theme
+    private val p get() = if (asBottomSheet) UiTheme.readerPalette(prefs) else UiTheme.palette(prefs.theme)
     private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -192,7 +208,7 @@ class ReaderSettingsActivity : Activity() {
         if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
-            UiTheme.applySystemBars(this, prefs.theme)
+            UiTheme.applySystemBars(this, pal)
         }
         val activeTab = tabs[activeTabIndex]
 
@@ -200,7 +216,7 @@ class ReaderSettingsActivity : Activity() {
         rootFrame = FrameLayout(this).apply {
             fitsSystemWindows = !asBottomSheet
             if (asBottomSheet) {
-                setBackgroundColor(UiTheme.modalScrimColor(prefs.theme))
+                setBackgroundColor(UiTheme.modalScrimColor(pal))
                 setOnClickListener { finish() }
             } else {
                 setBackgroundColor(pal.canvasBg)
@@ -227,8 +243,9 @@ class ReaderSettingsActivity : Activity() {
             }
         )
 
-        val backBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 6) { finish() }.apply {
+        val backBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 12) { finish() }.apply {
             setColorFilter(pal.primaryText)
+            contentDescription = tr("Закрити", "Close")
         }
         val titleTv = TextView(this).apply {
             text = tr(activeTab.titleUk, activeTab.titleEn)
@@ -240,9 +257,9 @@ class ReaderSettingsActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(backBtn, LinearLayout.LayoutParams(d(38), d(38)))
+            addView(backBtn, LinearLayout.LayoutParams(d(48), d(48)))
             addView(titleTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(View(this@ReaderSettingsActivity), LinearLayout.LayoutParams(d(38), d(1)))
+            addView(View(this@ReaderSettingsActivity), LinearLayout.LayoutParams(d(48), d(1)))
         }
         headerZone.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
 
@@ -338,7 +355,7 @@ class ReaderSettingsActivity : Activity() {
         }
         rootCol.addView(downloadStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
         renderDownloadStatus(ModelDownloadService.status)
-        downloadQueue = DownloadQueueView(this) { prefs.theme }
+        downloadQueue = DownloadQueueView(this) { activeTheme }
         rootCol.addView(downloadQueue, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         contentHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -411,10 +428,7 @@ class ReaderSettingsActivity : Activity() {
             background = UiTheme.rounded(p.cardBg, d(16).toFloat(), p.divider, 1)
         }
         fun refreshPreview() {
-            val sample = tr(
-                "Навичка II «Бенкет»: Зайці 3-го рівня тепер ледве могли подряпати її — оболонка стала майже невразливою.",
-                "Skill II «Feast»: Level 3 rabbits could barely scratch it now — the shell had become nearly impervious.",
-            )
+            val sample = ReaderFontCatalog.previewSample(AppStrings.isEnglish(this))
             val ssb = SpannableStringBuilder(sample)
             if (prefs.bionicReading) BionicTextHelper.applyBionic(ssb)
             previewTv.text = ssb
@@ -433,6 +447,15 @@ class ReaderSettingsActivity : Activity() {
                 ),
                 initial = prefs.overrideBookFont,
                 onChanged = { prefs.overrideBookFont = it; refreshPreview() },
+            ),
+            toggleRow(
+                label = tr("Стилі видавця (EPUB CSS)", "Respect Publisher Styles"),
+                subtitle = tr(
+                    "Вимкнено: ваші поля, відступи, інтервал і вирівнювання перевизначають CSS книги",
+                    "Off: user margins, indents, line height, and alignment override book CSS",
+                ),
+                initial = prefs.respectPublisherStyles,
+                onChanged = { prefs.respectPublisherStyles = it; refreshPreview() },
             ),
         )))
 
@@ -453,28 +476,11 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Книжкові шрифти та читання", "Reading Fonts")))
+        val isEnglish = AppStrings.isEnglish(this)
         val packagedFonts = try { assets.list("fonts")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
-        val candidateBundled = listOf(
-            Triple("NOTO_SERIF", "NotoSerif-Regular.ttf", tr("Noto Serif (книжковий)", "Noto Serif (Book)")),
-            Triple("NOTO_SERIF_DISPLAY", "NotoSerifDisplay-Regular.ttf", tr("Noto Serif Display (літературний)", "Noto Serif Display (Editorial)")),
-            Triple("DEJAVU_SERIF", "DejaVuSerif.ttf", tr("DejaVu Serif (e-ink стиль)", "DejaVu Serif (E-Ink)")),
-            Triple("LIBERATION_SERIF", "LiberationSerif-Regular.ttf", tr("Liberation Serif (друкована книга)", "Liberation Serif (Classic Print)")),
-            Triple("CARLITO", "Carlito-Regular.ttf", tr("Carlito (м’який без засічок)", "Carlito (Soft Sans)")),
-            Triple("NOTO_SANS", "NotoSans-Regular.ttf", tr("Noto Sans (сучасний)", "Noto Sans (Modern)")),
-            Triple("DEJAVU_SANS", "DejaVuSans.ttf", tr("DejaVu Sans (широкий)", "DejaVu Sans (Wide)")),
-            Triple("NOTO_MONO", "NotoSansMono-Regular.ttf", tr("Noto Sans Mono (моноширинний)", "Noto Sans Mono (Monospace)")),
-        )
-        val platformOptions = listOf(
-            "SANS" to tr("Системний без засічок (Sans)", "System Sans-Serif"),
-            "SERIF" to tr("Системний із засічками (Serif)", "System Serif"),
-            "MONO" to tr("Системний моноширинний (Mono)", "System Monospace"),
-        )
-        val availableBundled = candidateBundled.filter { it.second in packagedFonts }.map { it.first to it.third }
-        val fontOptions = availableBundled + platformOptions
+        val fontOptions = ReaderFontCatalog.availableOptions(packagedFonts).map { it.key to it.label(isEnglish) }
         val familyLabels = fontOptions.toMap()
-        fun currentFontKey(): String = prefs.fontFamily.let {
-            if (it in familyLabels) it else platformFontKey(it)
-        }
+        fun currentFontKey(): String = ReaderFontCatalog.effectiveFontKey(prefs.fontFamily, familyLabels.keys)
         host.addView(groupedCard(listOf(
             pickerRow(
                 label = tr("Основний шрифт", "Preferred Font"),
@@ -482,9 +488,9 @@ class ReaderSettingsActivity : Activity() {
                 options = fontOptions,
                 selectedKey = ::currentFontKey,
                 itemIcon = { R.drawable.ic_font },
-                itemSample = tr("Плавне читання щодня · Ґґ Єє Іі Її", "Clear reading every day · Ґґ Єє Іі Її"),
+                itemSample = ReaderFontCatalog.pickerSample(isEnglish),
                 itemTypeface = { key -> resolveFontAsset(this, key) },
-                currentTypeface = { resolveFontAsset(this, prefs.fontFamily) },
+                currentTypeface = { resolveFontAsset(this, currentFontKey()) },
                 onPicked = { prefs.fontFamily = it; refreshPreview() },
             ),
             toggleRow(
@@ -595,7 +601,48 @@ class ReaderSettingsActivity : Activity() {
     // ==================== TAB 2: THEME ====================
     private fun renderThemeTab(host: LinearLayout) {
         val themes = ReaderTheme.values().toList()
-        host.addView(sectionLabel(tr("Кольорова тема (${themes.size} палітр)", "Color Theme (${themes.size} palettes)")))
+        val editingIndependentReader = asBottomSheet && !prefs.readerThemeFollowsLibrary
+        val headerTitle = if (editingIndependentReader) {
+            tr("Тема читача (окрема від бібліотеки)", "Reader Theme (independent of Library)")
+        } else {
+            tr("Кольорова тема (${themes.size} палітр)", "Color Theme (${themes.size} palettes)")
+        }
+        host.addView(sectionLabel(headerTitle))
+
+        if (asBottomSheet) {
+            val scopeRows = mutableListOf<View>(
+                toggleRow(
+                    label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
+                    subtitle = tr("Вимкніть, щоб налаштувати окрему палітру або фон читача", "Turn off to keep an independent palette or background for the reader"),
+                    initial = prefs.readerThemeFollowsLibrary,
+                    onChanged = { follow ->
+                        if (follow) {
+                            prefs.readerThemeFollowsLibrary = true
+                        } else if (prefs.readerThemeOverride == null) {
+                            prefs.readerThemeOverride = prefs.theme
+                        } else {
+                            prefs.readerThemeFollowsLibrary = false
+                        }
+                        rebuildFullUi()
+                    },
+                )
+            )
+            if (editingIndependentReader) {
+                scopeRows.add(
+                    actionRow(
+                        label = tr("Скинути тему читача", "Reset Reader theme"),
+                        subtitle = tr("Повернути тему, власну палітру та фон читача до бібліотеки", "Reset Reader theme, custom palette, and background to match Library"),
+                        trailing = tr("Скинути", "Reset"),
+                        onClick = {
+                            ReaderBackgroundStore.clearAllReaderBackgrounds(this, prefs)
+                            prefs.resetReaderThemeToLibrary()
+                            rebuildFullUi()
+                        },
+                    )
+                )
+            }
+            host.addView(groupedCard(scopeRows))
+        }
 
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var idx = 0
@@ -608,11 +655,14 @@ class ReaderSettingsActivity : Activity() {
                 if (idx < themes.size) {
                     val t = themes[idx]
                     val tp = UiTheme.palette(t)
-                    val selected = t == prefs.theme
+                    val selected = !(asBottomSheet && prefs.effectiveReaderCustomPaletteActive) && t == activeTheme
                     val tile = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
+                        minimumHeight = d(48)
                         setPadding(d(8), d(14), d(8), d(14))
+                        isSelected = selected
+                        contentDescription = AppStrings.themeLabel(this@ReaderSettingsActivity, t)
                         background = UiTheme.rounded(
                             tp.canvasBg,
                             d(14).toFloat(),
@@ -634,7 +684,12 @@ class ReaderSettingsActivity : Activity() {
                             setPadding(0, d(3), 0, 0)
                         })
                         setOnClickListener {
-                            prefs.theme = t
+                            if (asBottomSheet && !prefs.readerThemeFollowsLibrary) {
+                                prefs.readerCustomPaletteEnabled = false
+                                prefs.readerThemeOverride = t
+                            } else {
+                                prefs.theme = t
+                            }
                             rebuildFullUi()
                         }
                     }
@@ -650,21 +705,648 @@ class ReaderSettingsActivity : Activity() {
             topMargin = d(8); bottomMargin = d(12)
         })
 
+        if (asBottomSheet) {
+            renderCustomReaderPaletteSection(host)
+            renderReaderBackgroundSection(host)
+        }
+        host.addView(sectionLabel(tr("Лінійка читання", "Reading Ruler")))
+        val rulerRows = ArrayList<View>()
+        rulerRows.add(
+            toggleRow(
+                label = tr("Лінійка читання", "Reading Ruler"),
+                subtitle = tr("Рухома смуга для фокусування на рядках під час читання", "Movable line band for focused manual reading"),
+                initial = prefs.readingRulerEnabled,
+                onChanged = {
+                    prefs.readingRulerEnabled = it
+                    rebuildFullUi()
+                },
+            ).apply { tag = "settings_reading_ruler_toggle" },
+        )
+        if (prefs.readingRulerEnabled) {
+            rulerRows.add(
+                stepperRow(
+                    label = tr("Кількість рядків", "Line Count"),
+                    valueText = { "${prefs.readingRulerLineCount}" },
+                    onMinus = { prefs.readingRulerLineCount -= 1 },
+                    onPlus = { prefs.readingRulerLineCount += 1 },
+                ).apply { tag = "settings_reading_ruler_lines" },
+            )
+            rulerRows.add(
+                colorSwatchRow(
+                    label = tr("Колір лінійки", "Ruler Color"),
+                    swatches = intArrayOf(
+                        0xFF4F8BFF.toInt(),
+                        0xFFFACC15.toInt(),
+                        0xFF06B6D4.toInt(),
+                        0xFFF472B6.toInt(),
+                        0xFF4ADE80.toInt(),
+                        0xFF94A3B8.toInt(),
+                    ),
+                    selectedColor = { prefs.readingRulerColor },
+                    onPicked = { prefs.readingRulerColor = it },
+                ).apply { tag = "settings_reading_ruler_color" },
+            )
+            rulerRows.add(
+                stepperRow(
+                    label = tr("Прозорість", "Opacity"),
+                    valueText = { "${prefs.readingRulerOpacityPct}%" },
+                    onMinus = { prefs.readingRulerOpacityPct -= 5 },
+                    onPlus = { prefs.readingRulerOpacityPct += 5 },
+                ).apply { tag = "settings_reading_ruler_opacity" },
+            )
+        }
+        host.addView(groupedCard(rulerRows))
+
         host.addView(sectionLabel(tr("Ілюстрації та діалоги", "Illustrations & Dialogue")))
-        host.addView(groupedCard(listOf(
+        val dialogueRows = ArrayList<View>()
+        dialogueRows.add(
             toggleRow(
                 label = tr("Інвертувати зображення у темній темі", "Invert Images in Dark Mode"),
                 subtitle = tr("Корисно для чорно-білих схем і діаграм", "Helpful for black-and-white diagrams"),
                 initial = prefs.invertImagesInDark,
                 onChanged = { prefs.invertImagesInDark = it },
             ),
+        )
+        dialogueRows.add(
             toggleRow(
-                label = tr("Підсвічувати діалоги (—)", "Highlight Dialogues (—)"),
-                subtitle = tr("М’який акцент на репліках прямої мови в тексті", "Subtle accent tint on spoken dialogue lines"),
+                label = tr("Підсвічувати діалоги (— / «»)", "Highlight Dialogues (— / «»)"),
+                subtitle = tr("Виділяти лише репліки прямої мови без слів автора", "Style only spoken dialogue spans, leaving attributions plain"),
                 initial = prefs.highlightDialogues,
-                onChanged = { prefs.highlightDialogues = it },
-            ),
+                onChanged = {
+                    prefs.highlightDialogues = it
+                    rebuildFullUi()
+                },
+            ).apply { tag = "settings_dialogue_highlight_toggle" },
+        )
+        if (prefs.highlightDialogues) {
+            dialogueRows.add(
+                toggleRow(
+                    label = tr("Фон реплік", "Dialogue Background"),
+                    subtitle = tr("М’яке тло під прямими репліками", "Subtle background tint behind spoken spans"),
+                    initial = prefs.dialogueBackgroundEnabled,
+                    onChanged = {
+                        prefs.dialogueBackgroundEnabled = it
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "settings_dialogue_bg_toggle" },
+            )
+            if (prefs.dialogueBackgroundEnabled) {
+                dialogueRows.add(
+                    colorSwatchRow(
+                        label = tr("Колір фону реплік", "Background Color"),
+                        swatches = intArrayOf(
+                            0,
+                            0xFF4F8BFF.toInt(),
+                            0xFFFACC15.toInt(),
+                            0xFF06B6D4.toInt(),
+                            0xFFF472B6.toInt(),
+                            0xFF4ADE80.toInt(),
+                        ),
+                        selectedColor = { prefs.dialogueBackgroundColor },
+                        onPicked = { prefs.dialogueBackgroundColor = it },
+                        defaultSwatchPreview = p.accentBlue,
+                    ).apply { tag = "settings_dialogue_bg_color" },
+                )
+            }
+            dialogueRows.add(
+                colorSwatchRow(
+                    label = tr("Колір тексту реплік", "Text Color"),
+                    swatches = intArrayOf(
+                        0,
+                        0xFF60A5FA.toInt(),
+                        0xFF2DD4BF.toInt(),
+                        0xFFF59E0B.toInt(),
+                        0xFFF472B6.toInt(),
+                        0xFF4ADE80.toInt(),
+                    ),
+                    selectedColor = { prefs.dialogueTextColor },
+                    onPicked = { prefs.dialogueTextColor = it },
+                    defaultSwatchPreview = p.primaryText,
+                ).apply { tag = "settings_dialogue_text_color" },
+            )
+            val weightLabels = mapOf(
+                "NORMAL" to tr("Звичайний", "Normal"),
+                "MEDIUM" to tr("Напівжирний", "Medium"),
+                "BOLD" to tr("Жирний", "Bold"),
+            )
+            dialogueRows.add(
+                pickerRow(
+                    label = tr("Насиченість тексту реплік", "Dialogue Font Weight"),
+                    currentLabel = { weightLabels[prefs.dialogueFontWeight] ?: tr("Звичайний", "Normal") },
+                    options = listOf(
+                        "NORMAL" to tr("Звичайний", "Normal"),
+                        "MEDIUM" to tr("Напівжирний", "Medium"),
+                        "BOLD" to tr("Жирний", "Bold"),
+                    ),
+                    selectedKey = { prefs.dialogueFontWeight },
+                    onPicked = { prefs.dialogueFontWeight = it },
+                ).apply { tag = "settings_dialogue_weight" },
+            )
+        }
+        host.addView(groupedCard(dialogueRows))
+    }
+
+    private enum class CustomColorRole { BACKGROUND, TEXT, ACCENT }
+
+    private fun contrastBadgeText(assessment: ContrastAssessment): String {
+        val ratio = String.format(Locale.US, "%.1f:1", assessment.textRatio)
+        val accentRatio = String.format(Locale.US, "%.1f:1", assessment.accentRatio)
+        val levelLabel = when (assessment.textLevel) {
+            WcagContrastLevel.AAA -> tr("WCAG AAA · відмінно", "WCAG AAA · excellent")
+            WcagContrastLevel.AA -> tr("WCAG AA · добре", "WCAG AA · good")
+            WcagContrastLevel.LARGE_TEXT -> tr("⚠ Низький контраст (лише великий шрифт)", "⚠ Low contrast (large text only)")
+            WcagContrastLevel.LOW -> tr("⚠ Низький контраст — важко читати", "⚠ Low contrast — hard to read")
+        }
+        val accentLabel = tr("Акцент $accentRatio", "Accent $accentRatio")
+        return "$ratio · $levelLabel · $accentLabel"
+    }
+
+    private fun renderCustomReaderPaletteSection(host: LinearLayout) {
+        host.addView(sectionLabel(tr("Власна палітра читача", "Custom Reader Palette")))
+
+        val previewBg = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomBgColor else p.canvasBg
+        val previewText = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomTextColor else p.primaryText
+        val previewAccent = if (prefs.effectiveReaderCustomPaletteActive) prefs.readerCustomAccentColor else p.accentBlue
+        val assessment = ReaderCustomPalettePolicy.assessContrast(previewBg, previewText, previewAccent)
+
+        // Live preview card with active texture/image + dimming veil
+        val previewFrame = FrameLayout(this).apply {
+            tag = "custom_palette_live_preview"
+            background = UiTheme.rounded(previewBg, d(14).toFloat(), strokeColor = p.divider, strokeWidthPx = 1)
+            clipToOutline = true
+        }
+        val activeBg = ReaderBackgroundStore.loadActiveBackground(this, prefs)
+        if (activeBg != null) {
+            val previewBgIv = ImageView(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                if (activeBg.tiledDrawable != null) {
+                    background = activeBg.tiledDrawable
+                } else if (activeBg.bitmap != null) {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(activeBg.bitmap)
+                }
+            }
+            val previewDimView = View(this).apply {
+                setBackgroundColor(
+                    ReaderCustomPalettePolicy.dimmingScrimArgb(previewBg, prefs.readerBackgroundDimming)
+                )
+            }
+            previewFrame.addView(previewBgIv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            previewFrame.addView(previewDimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        val previewContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+            addView(TextView(context).apply {
+                text = tr("Розділ 1 · Попередній перегляд", "Chapter 1 · Live Preview")
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(previewAccent)
+            })
+            addView(TextView(context).apply {
+                text = tr(
+                    "Тихі сторінки книги читаються легко, коли контраст тексту достатній.",
+                    "Quiet pages stay effortless to read when text contrast is strong.",
+                )
+                textSize = 15f
+                setTextColor(previewText)
+                setPadding(0, d(6), 0, d(10))
+            })
+            val badgeBg = if (assessment.isLowTextContrast) 0xFF8C1D18.toInt() else 0xFF1B5E20.toInt()
+            addView(TextView(context).apply {
+                tag = "custom_palette_contrast_badge"
+                text = contrastBadgeText(assessment)
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setPadding(d(10), d(6), d(10), d(6))
+                background = UiTheme.rounded(badgeBg, d(10).toFloat())
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        previewFrame.addView(previewContent, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        host.addView(previewFrame, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = d(10)
+        })
+
+        fun colorEditorRow(role: CustomColorRole, label: String, color: Int, viewTag: String): LinearLayout {
+            val hex = ReaderCustomPalettePolicy.formatHexColor(color)
+            return LinearLayout(this).apply {
+                tag = viewTag
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = d(52)
+                isClickable = true
+                isFocusable = true
+                setPadding(d(16), d(10), d(14), d(10))
+                addView(View(context).apply {
+                    background = UiTheme.rounded(color, d(8).toFloat(), strokeColor = p.divider, strokeWidthPx = 1)
+                }, LinearLayout.LayoutParams(d(28), d(28)).apply { rightMargin = d(12) })
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(context).apply {
+                        text = label
+                        textSize = 15f
+                        setTextColor(p.primaryText)
+                    })
+                    addView(TextView(context).apply {
+                        text = hex
+                        textSize = 12f
+                        setTextColor(p.secondaryText)
+                    })
+                }
+                addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(TextView(context).apply {
+                    text = tr("Змінити", "Edit")
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(p.accentBlue)
+                })
+                setOnClickListener { showReaderColorPickerDialog(role) }
+            }
+        }
+
+        host.addView(groupedCard(listOf(
+            toggleRow(
+                label = tr("Увімкнути власну палітру читача", "Use custom Reader palette"),
+                subtitle = tr("Лише для читача; палітра бібліотеки не змінюється", "Reader only; Library palette stays unchanged"),
+                initial = prefs.effectiveReaderCustomPaletteActive,
+                onChanged = { enabled ->
+                    if (enabled) {
+                        prefs.readerThemeFollowsLibrary = false
+                        prefs.readerCustomPaletteEnabled = true
+                    } else {
+                        prefs.readerCustomPaletteEnabled = false
+                    }
+                    rebuildFullUi()
+                },
+            ).apply { tag = "toggle_custom_reader_palette" },
+            colorEditorRow(CustomColorRole.BACKGROUND, tr("Колір фону", "Background color"), prefs.readerCustomBgColor, "custom_color_bg"),
+            colorEditorRow(CustomColorRole.TEXT, tr("Колір тексту", "Text color"), prefs.readerCustomTextColor, "custom_color_text"),
+            colorEditorRow(CustomColorRole.ACCENT, tr("Колір акценту", "Accent color"), prefs.readerCustomAccentColor, "custom_color_accent"),
         )))
+    }
+
+    private fun showReaderColorPickerDialog(role: CustomColorRole) {
+        val roleTitle = when (role) {
+            CustomColorRole.BACKGROUND -> tr("Колір фону читача", "Reader Background Color")
+            CustomColorRole.TEXT -> tr("Колір тексту читача", "Reader Text Color")
+            CustomColorRole.ACCENT -> tr("Колір акценту читача", "Reader Accent Color")
+        }
+        var currentColor = when (role) {
+            CustomColorRole.BACKGROUND -> prefs.readerCustomBgColor
+            CustomColorRole.TEXT -> prefs.readerCustomTextColor
+            CustomColorRole.ACCENT -> prefs.readerCustomAccentColor
+        }
+        val swatches = when (role) {
+            CustomColorRole.BACKGROUND -> intArrayOf(
+                0xFFFFFFFF.toInt(), 0xFFF6EFE0.toInt(), 0xFFEDE4D3.toInt(), 0xFFE8F0E6.toInt(), 0xFF2B2B2E.toInt(),
+                0xFF161618.toInt(), 0xFF000000.toInt(), 0xFF1D241C.toInt(), 0xFF131B26.toInt(), 0xFF2E3440.toInt(),
+            )
+            CustomColorRole.TEXT -> intArrayOf(
+                0xFF141416.toInt(), 0xFF2B2219.toInt(), 0xFF1F2D24.toInt(), 0xFF333333.toInt(), 0xFF555555.toInt(),
+                0xFFFFFFFF.toInt(), 0xFFF2F2F7.toInt(), 0xFFE2ECE0.toInt(), 0xFFE8F0FA.toInt(), 0xFFD8DEE9.toInt(),
+            )
+            CustomColorRole.ACCENT -> intArrayOf(
+                0xFF2962FF.toInt(), 0xFFB06824.toInt(), 0xFF2E7D32.toInt(), 0xFFC2185B.toInt(), 0xFF6A1B9A.toInt(),
+                0xFF5E9BFF.toInt(), 0xFF7CC874.toInt(), 0xFFE86A82.toInt(), 0xFF88C0D0.toInt(), 0xFFFFB74D.toInt(),
+            )
+        }
+
+        val pal = p
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(10))
+        }
+
+        val previewCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(12), d(14), d(12))
+        }
+        val previewAccentTv = TextView(this).apply {
+            text = tr("Розділ 1 · Зразок", "Chapter 1 · Sample")
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        }
+        val previewBodyTv = TextView(this).apply {
+            text = tr("Швидкий попередній перегляд контрасту тексту.", "Live text contrast preview.")
+            textSize = 14f
+            setPadding(0, d(4), 0, d(8))
+        }
+        val contrastTv = TextView(this).apply {
+            tag = "color_picker_contrast_readout"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(d(10), d(5), d(10), d(5))
+        }
+        previewCard.addView(previewAccentTv)
+        previewCard.addView(previewBodyTv)
+        previewCard.addView(contrastTv)
+        col.addView(previewCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
+
+        val hexInput = android.widget.EditText(this).apply {
+            tag = "color_picker_hex_input"
+            hint = "#RRGGBB"
+            setText(ReaderCustomPalettePolicy.formatHexColor(currentColor))
+            setTextColor(pal.primaryText)
+            setHintTextColor(pal.mutedText)
+            isSingleLine = true
+            background = UiTheme.rounded(pal.cardBg, d(10).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+            setPadding(d(12), d(10), d(12), d(10))
+        }
+        val hexErrorTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFFD32F2F.toInt())
+            visibility = View.GONE
+            setPadding(d(4), d(4), d(4), 0)
+        }
+        col.addView(hexInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        col.addView(hexErrorTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+
+        var updatingUi = false
+        val seekBars = ArrayList<android.widget.SeekBar>(3)
+        val channelLabels = ArrayList<TextView>(3)
+
+        fun refreshDialogPreview(syncHex: Boolean, syncSliders: Boolean) {
+            updatingUi = true
+            val bg = if (role == CustomColorRole.BACKGROUND) currentColor else prefs.readerCustomBgColor
+            val tx = if (role == CustomColorRole.TEXT) currentColor else prefs.readerCustomTextColor
+            val ac = if (role == CustomColorRole.ACCENT) currentColor else prefs.readerCustomAccentColor
+            val assess = ReaderCustomPalettePolicy.assessContrast(bg, tx, ac)
+            previewCard.background = UiTheme.rounded(bg, d(12).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+            previewAccentTv.setTextColor(ac)
+            previewBodyTv.setTextColor(tx)
+            contrastTv.text = contrastBadgeText(assess)
+            contrastTv.background = UiTheme.rounded(
+                if (assess.isLowTextContrast) 0xFF8C1D18.toInt() else 0xFF1B5E20.toInt(),
+                d(8).toFloat(),
+            )
+            if (syncHex) {
+                val formatted = ReaderCustomPalettePolicy.formatHexColor(currentColor)
+                if (hexInput.text?.toString() != formatted) {
+                    hexInput.setText(formatted)
+                    hexInput.setSelection(formatted.length)
+                }
+                hexErrorTv.visibility = View.GONE
+            }
+            if (syncSliders && seekBars.size == 3) {
+                val r = Color.red(currentColor)
+                val g = Color.green(currentColor)
+                val b = Color.blue(currentColor)
+                seekBars[0].progress = r
+                seekBars[1].progress = g
+                seekBars[2].progress = b
+                channelLabels[0].text = "R $r"
+                channelLabels[1].text = "G $g"
+                channelLabels[2].text = "B $b"
+            }
+            updatingUi = false
+        }
+
+        // Swatch grid (2 rows of 5)
+        for (rowStart in 0 until swatches.size step 5) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            for (i in rowStart until minOf(rowStart + 5, swatches.size)) {
+                val swatchColor = swatches[i]
+                val swatchBtn = View(this).apply {
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = ReaderCustomPalettePolicy.formatHexColor(swatchColor)
+                    background = UiTheme.rounded(swatchColor, d(10).toFloat(), strokeColor = pal.divider, strokeWidthPx = 1)
+                    setOnClickListener {
+                        currentColor = swatchColor
+                        refreshDialogPreview(syncHex = true, syncSliders = true)
+                    }
+                }
+                row.addView(swatchBtn, LinearLayout.LayoutParams(0, d(40), 1f).apply {
+                    if (i > rowStart) leftMargin = d(8)
+                })
+            }
+            col.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
+        }
+
+        // RGB sliders
+        val names = listOf("R", "G", "B")
+        val initialVals = listOf(Color.red(currentColor), Color.green(currentColor), Color.blue(currentColor))
+        for (idx in 0 until 3) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val labelTv = TextView(this).apply {
+                text = "${names[idx]} ${initialVals[idx]}"
+                textSize = 13f
+                setTextColor(pal.secondaryText)
+                minWidth = d(54)
+            }
+            val sb = android.widget.SeekBar(this).apply {
+                max = 255
+                progress = initialVals[idx]
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (updatingUi) return
+                        val r = seekBars[0].progress
+                        val g = seekBars[1].progress
+                        val b = seekBars[2].progress
+                        currentColor = Color.rgb(r, g, b)
+                        channelLabels[0].text = "R $r"
+                        channelLabels[1].text = "G $g"
+                        channelLabels[2].text = "B $b"
+                        refreshDialogPreview(syncHex = true, syncSliders = false)
+                    }
+                    override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                    override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                })
+            }
+            channelLabels.add(labelTv)
+            seekBars.add(sb)
+            row.addView(labelTv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            row.addView(sb, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            col.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(4) })
+        }
+
+        hexInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (updatingUi) return
+                val parsed = ReaderCustomPalettePolicy.parseHexColor(s?.toString())
+                if (parsed != null) {
+                    currentColor = parsed
+                    hexErrorTv.visibility = View.GONE
+                    refreshDialogPreview(syncHex = false, syncSliders = true)
+                } else {
+                    hexErrorTv.text = tr("Введіть колір у форматі #RRGGBB", "Enter a valid #RRGGBB hex color")
+                    hexErrorTv.visibility = View.VISIBLE
+                }
+            }
+        })
+
+        refreshDialogPreview(syncHex = true, syncSliders = true)
+
+        val scroll = ScrollView(this).apply { addView(col) }
+        val builder = UiTheme.dialogBuilder(this, pal)
+            .setTitle(roleTitle)
+            .setView(scroll)
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                val finalColor = ReaderCustomPalettePolicy.parseHexColor(hexInput.text?.toString()) ?: currentColor
+                prefs.readerThemeFollowsLibrary = false
+                prefs.readerCustomPaletteEnabled = true
+                when (role) {
+                    CustomColorRole.BACKGROUND -> prefs.readerCustomBgColor = finalColor
+                    CustomColorRole.TEXT -> prefs.readerCustomTextColor = finalColor
+                    CustomColorRole.ACCENT -> prefs.readerCustomAccentColor = finalColor
+                }
+                rebuildFullUi()
+            }
+        UiTheme.showThemedDialog(builder, pal)
+    }
+
+    private fun renderReaderBackgroundSection(host: LinearLayout) {
+        host.addView(sectionLabel(tr("Фон сторінки читача", "Reader Surface Background")))
+
+        val activeMode = prefs.effectiveReaderBackgroundMode
+        val storedMode = ReaderBackgroundMode.fromKey(prefs.readerBackgroundMode)
+        val hasLocalPath = !prefs.readerBackgroundImagePath.isNullOrBlank()
+        val hasValidLocal = ReaderBackgroundStore.hasValidStoredLocalImage(prefs)
+
+        val modeChoices = listOf(
+            ReaderBackgroundMode.NONE to tr("Без фону", "None"),
+            ReaderBackgroundMode.TEXTURE_PAPER to tr("Папір", "Paper"),
+            ReaderBackgroundMode.TEXTURE_LINEN to tr("Льон", "Linen"),
+            ReaderBackgroundMode.TEXTURE_PARCHMENT to tr("Пергамент", "Parchment"),
+        )
+        val chipGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(12), d(14), d(12))
+        }
+        for (rowStart in 0 until modeChoices.size step 2) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (i in rowStart until minOf(rowStart + 2, modeChoices.size)) {
+                val (mode, label) = modeChoices[i]
+                val selected = activeMode == mode
+                val chip = TextView(this).apply {
+                    tag = "bg_mode_${mode.key}"
+                    text = label
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    minimumHeight = d(48)
+                    setPadding(d(10), d(10), d(10), d(10))
+                    isSelected = selected
+                    setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(if (selected) p.accentBlue else p.primaryText)
+                    background = UiTheme.rounded(
+                        if (selected) p.activeCardBg else p.sheetBg,
+                        d(12).toFloat(),
+                        strokeColor = if (selected) p.accentBlue else p.divider,
+                        strokeWidthPx = if (selected) d(2) else 1,
+                    )
+                    setOnClickListener {
+                        if (mode != ReaderBackgroundMode.NONE) {
+                            prefs.readerThemeFollowsLibrary = false
+                        }
+                        prefs.readerBackgroundMode = mode.key
+                        rebuildFullUi()
+                    }
+                }
+                row.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (i > rowStart) leftMargin = d(8)
+                })
+            }
+            chipGrid.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                if (rowStart > 0) topMargin = d(8)
+            })
+        }
+
+        val imageSubtitle = when {
+            activeMode == ReaderBackgroundMode.LOCAL_IMAGE && hasValidLocal ->
+                tr("Активне · лише на фоні тексту (ілюстрації без змін)", "Active · reading surface only (illustrations unchanged)")
+            storedMode == ReaderBackgroundMode.LOCAL_IMAGE && !hasValidLocal ->
+                tr("Файл недоступний — використовується суцільний фон", "Image unavailable — using solid palette color")
+            else ->
+                tr("Обрати зображення з пристрою (ілюстрації залишаються без змін)", "Choose a local image (book illustrations stay intact)")
+        }
+
+        val bgRows = mutableListOf<View>(
+            chipGrid,
+            actionRow(
+                label = tr("Локальне фонове зображення", "Local background image"),
+                subtitle = imageSubtitle,
+                trailing = tr("Обрати", "Choose"),
+                onClick = { launchAddonFilePicker(REQ_IMPORT_READER_BG, "image/*") },
+            ).apply { tag = "action_import_bg_image" },
+        )
+
+        if (hasLocalPath || storedMode == ReaderBackgroundMode.LOCAL_IMAGE) {
+            bgRows.add(
+                actionRow(
+                    label = tr("Видалити фонове зображення", "Remove background image"),
+                    subtitle = tr("Видаляє збережену копію та повертає суцільний фон", "Deletes saved copy and returns to solid background"),
+                    trailing = tr("Видалити", "Remove"),
+                    onClick = {
+                        ReaderBackgroundStore.removeLocalImage(this, prefs)
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "action_remove_bg_image" }
+            )
+        }
+
+        if (activeMode != ReaderBackgroundMode.NONE) {
+            bgRows.add(
+                stepperRow(
+                    label = tr("Приглушення фону", "Background dimming"),
+                    valueText = { "${prefs.readerBackgroundDimming}%" },
+                    onMinus = {
+                        prefs.readerBackgroundDimming -= ReaderCustomPalettePolicy.DIMMING_STEP_PERCENT
+                        rebuildFullUi()
+                    },
+                    onPlus = {
+                        prefs.readerBackgroundDimming += ReaderCustomPalettePolicy.DIMMING_STEP_PERCENT
+                        rebuildFullUi()
+                    },
+                ).apply { tag = "reader_bg_dimming_row" }
+            )
+        }
+
+        host.addView(groupedCard(bgRows).apply { tag = "reader_background_card" })
+    }
+
+    private fun importReaderBackgroundFromUri(uri: Uri) {
+        val context = applicationContext
+        Thread({
+            val result = ReaderBackgroundStore.importFromUri(context, uri, prefs)
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                when (result) {
+                    is ReaderBackgroundStore.ImportResult.Success -> {
+                        Toast.makeText(
+                            this,
+                            tr("Фонове зображення застосовано (${result.width}×${result.height})", "Background image applied (${result.width}×${result.height})"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        rebuildFullUi()
+                    }
+                    is ReaderBackgroundStore.ImportResult.TooLarge -> {
+                        Toast.makeText(
+                            this,
+                            tr("Зображення занадто велике (ліміт 20 МБ / 64 МП).", "Image is too large (20 MB / 64 MP limit)."),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    is ReaderBackgroundStore.ImportResult.InvalidImage -> {
+                        Toast.makeText(
+                            this,
+                            tr("Не вдалося прочитати зображення — використано суцільний фон.", "Could not decode image — keeping solid background."),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }, "HolosReaderBgImport").start()
     }
 
     // ==================== TAB 3: BEHAVIOR ====================
@@ -780,6 +1462,23 @@ class ReaderSettingsActivity : Activity() {
         )))
 
         host.addView(sectionLabel(tr("Затишок", "Comfort")))
+        val idleTimeoutRow = stepperRow(
+            label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
+            valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
+            onMinus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).lastOrNull { it < cur } ?: 1
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+            onPlus = {
+                if (!prefs.readingTimeTrackingEnabled) return@stepperRow
+                val cur = prefs.readingInactivityTimeoutSec / 60
+                val next = listOf(1, 3, 5, 10).firstOrNull { it > cur } ?: 10
+                prefs.readingInactivityTimeoutSec = next * 60
+            },
+        )
+        setStepperRowEnabled(idleTimeoutRow, prefs.readingTimeTrackingEnabled)
         host.addView(groupedCard(listOf(
             toggleRow(
                 label = tr("Легка вібрація", "Gentle haptics"),
@@ -789,6 +1488,108 @@ class ReaderSettingsActivity : Activity() {
                 ),
                 initial = prefs.hapticFeedback,
                 onChanged = { prefs.hapticFeedback = it },
+            ),
+            toggleRow(
+                label = tr("Облік часу читання", "Track reading time"),
+                subtitle = tr("Зупиняти облік після неактивності; накопичена історія зберігається", "Pause accounting while idle; existing history is preserved"),
+                initial = prefs.readingTimeTrackingEnabled,
+                onChanged = { enabled ->
+                    prefs.readingTimeTrackingEnabled = enabled
+                    setStepperRowEnabled(idleTimeoutRow, enabled)
+                },
+            ),
+            idleTimeoutRow,
+            pickerRow(
+                label = tr("Режим верстки", "Reading layout"),
+                subtitle = tr(
+                    "Прокрутка або сторінкова верстка з адаптивним розворотом на широких екранах",
+                    "Scroll or paginated reflow with adaptive two-page spreads on wide screens",
+                ),
+                currentLabel = {
+                    when (prefs.readerLayoutModeEnum) {
+                        ReaderLayoutMode.SCROLL -> tr("Прокрутка", "Scroll")
+                        ReaderLayoutMode.PAGINATED -> tr("Сторінки (1 стор.)", "Paginated (1 page)")
+                        ReaderLayoutMode.PAGINATED_ADAPTIVE -> tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)")
+                    }
+                },
+                options = listOf(
+                    ReaderLayoutMode.SCROLL.key to tr("Прокрутка", "Scroll"),
+                    ReaderLayoutMode.PAGINATED.key to tr("Сторінки (1 стор.)", "Paginated (1 page)"),
+                    ReaderLayoutMode.PAGINATED_ADAPTIVE.key to tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)"),
+                ),
+                selectedKey = { prefs.readerLayoutMode },
+                onPicked = { prefs.readerLayoutMode = it },
+            ).apply { tag = "settings_picker_layout_mode" },
+            toggleRow(
+                label = tr("Профіль E-Ink (мінімум анімацій)", "E-Ink low-motion profile"),
+                subtitle = tr(
+                    "Високий монохромний контраст, без анімацій і зайвих перемалювань, статичні кнопки сторінок",
+                    "High-contrast monochrome palette, no animations or redundant redraws, static page controls",
+                ),
+                initial = prefs.eInkModeEnabled,
+                onChanged = { prefs.eInkModeEnabled = it },
+            ).apply { tag = "settings_toggle_eink_mode" },
+            toggleRow(
+                label = tr("Статичні кнопки сторінок", "Static page buttons"),
+                subtitle = tr(
+                    "Показувати кнопки «Назад / Далі» для E-Ink та TalkBack без свайпів",
+                    "Show Previous / Next page buttons for E-Ink and TalkBack without gestures",
+                ),
+                initial = prefs.eInkStaticControlsEnabled,
+                onChanged = { prefs.eInkStaticControlsEnabled = it },
+            ).apply { tag = "settings_toggle_eink_static_controls" },
+            toggleRow(
+                label = tr("Інвертувати клавіші гучності", "Invert volume page keys"),
+                subtitle = tr(
+                    "Гучність + гортає вперед, Гучність − назад (коли озвучення не грає)",
+                    "Volume Up turns forward, Volume Down turns back (when audio is not playing)",
+                ),
+                initial = prefs.eInkVolumeKeysInverted,
+                onChanged = { prefs.eInkVolumeKeysInverted = it },
+            ).apply { tag = "settings_toggle_eink_invert_volume" },
+            toggleRow(
+                label = tr("Зменшити анімації", "Reduce motion"),
+                subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
+                initial = prefs.reduceMotionEnabled,
+                onChanged = { prefs.reduceMotionEnabled = it },
+            ),
+            toggleRow(
+                label = tr("Прокрутка зонами натискання", "Tap-zone page scroll"),
+                subtitle = tr("Верхня/нижня зони гортають екран; центр керує панелями", "Top/bottom zones page-scroll; center toggles chrome"),
+                initial = prefs.tapZoneScrollEnabled,
+                onChanged = { prefs.tapZoneScrollEnabled = it },
+            ).apply { tag = "settings_toggle_tap_zone_scroll" },
+            toggleRow(
+                label = tr("Гортання розділів свайпом", "Swipe between chapters"),
+                subtitle = tr(
+                    "Горизонтальний свайп переходить між розділами; краї екрана залишено для системного жесту «Назад»",
+                    "Horizontal swipe moves between chapters; screen edges stay reserved for system Back",
+                ),
+                initial = prefs.chapterSwipeEnabled,
+                onChanged = { prefs.chapterSwipeEnabled = it },
+            ).apply { tag = "settings_toggle_chapter_swipe" },
+            toggleRow(
+                label = tr("Годинник і заряд у повноекранному режимі", "Fullscreen clock & battery"),
+                subtitle = tr(
+                    "Компактний індикатор часу й батареї внизу, коли системна панель прихована",
+                    "Compact time and battery indicator in the footer while system bars are hidden",
+                ),
+                initial = prefs.fullscreenStatusOverlayEnabled,
+                onChanged = { prefs.fullscreenStatusOverlayEnabled = it },
+            ).apply { tag = "settings_toggle_fullscreen_status" },
+            toggleRow(
+                label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
+                subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
+                initial = prefs.readerThemeFollowsLibrary,
+                onChanged = { follow ->
+                    if (follow) {
+                        prefs.readerThemeFollowsLibrary = true
+                    } else if (prefs.readerThemeOverride == null) {
+                        prefs.readerThemeOverride = prefs.theme
+                    } else {
+                        prefs.readerThemeFollowsLibrary = false
+                    }
+                },
             ),
             pickerRow(
                 label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
@@ -896,27 +1697,7 @@ class ReaderSettingsActivity : Activity() {
             val result = runCatching {
                 val caps = ReaderApiV1(endpoint.origin, endpoint.token, applicationContext, endpoint.confirmedPlainLan)
                     .discover(request)
-                val catalog = caps.adaptive
-                val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
-                val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
-                fun describe(voices: Collection<com.holos.reader.remote.ReaderVoice>): String =
-                    voices.groupBy { voice ->
-                        voice.model ?: when {
-                            voice.voice.startsWith("holos-uk") -> "holos-tts"
-                            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
-                            else -> voice.backend
-                        }
-                    }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
-                        val name = when (model) {
-                            "holos-tts" -> "Holos FP32"
-                            "supertonic-3" -> "Supertonic 3"
-                            else -> model
-                        }
-                        val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
-                        "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
-                    }
-                tr("Відтворення", "Play") + "\n" + describe(live) + "\n\n" + tr("Зберегти аудіо", "Save Audio") +
-                    "\n" + describe(offline).ifEmpty { tr("Недоступно", "Unavailable") }
+                com.holos.reader.remote.formatServerModelInventory(caps, AppStrings.isEnglish(this))
             }
             runOnUiThread {
                 if (!closed && !isFinishing && !isDestroyed && settings.isAllowed(endpoint)) {
@@ -1034,6 +1815,22 @@ class ReaderSettingsActivity : Activity() {
                     }
                 },
             ),
+            pickerRow(
+                label = tr("Якість потоку сервера", "Server streaming quality"),
+                subtitle = remoteSettings.liveTransportPolicy().summary(en = AppStrings.isEnglish(this)),
+                currentLabel = { remoteSettings.liveTransportPolicy().label(en = AppStrings.isEnglish(this)) },
+                selectedKey = { remoteSettings.liveTransportPolicy().name },
+                options = listOf(
+                    LiveTransportPolicy.AUTOMATIC.name to LiveTransportPolicy.AUTOMATIC.label(en = AppStrings.isEnglish(this)),
+                    LiveTransportPolicy.DATA_SAVER.name to LiveTransportPolicy.DATA_SAVER.label(en = AppStrings.isEnglish(this)),
+                    LiveTransportPolicy.HIGH_QUALITY.name to LiveTransportPolicy.HIGH_QUALITY.label(en = AppStrings.isEnglish(this)),
+                ),
+                onPicked = { key ->
+                    val chosen = LiveTransportPolicy.fromPersisted(key).first
+                    remoteSettings.setLiveTransportPolicy(chosen)
+                    if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                },
+            ).apply { tag = "settings_picker_streaming_quality" },
         )))
 
         host.addView(sectionLabel(if (remote == null) tr("Голос та рушій ONNX", "Voice & ONNX Engine")
@@ -1153,10 +1950,16 @@ class ReaderSettingsActivity : Activity() {
             ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
-                subtitle = tr(
-                    "Поточний диктор: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                    "Active voice: ${HolosVoiceCatalog.displayName(prefs.selectedVoice)}",
-                ),
+                subtitle = run {
+                    val activeVoiceName = if (remote != null) {
+                        val remoteId = savedVoicePlan?.voiceIds?.first() ?: remoteSettings.overview()?.voice?.name
+                        remoteId?.let { HolosVoiceCatalog.displayName(com.holos.reader.remote.remoteVoiceLocalKey(it)) }
+                            ?: tr("Голос сервера", "Server voice")
+                    } else {
+                        HolosVoiceCatalog.displayName(prefs.selectedVoice)
+                    }
+                    tr("Поточний диктор: $activeVoiceName", "Active voice: $activeVoiceName")
+                },
                 trailing = "›",
                 onClick = { startActivity(Intent(this, StressEditorActivity::class.java)) },
             ),
@@ -1214,6 +2017,7 @@ class ReaderSettingsActivity : Activity() {
             val emotionLabel = tr("Динамічні емоції", "Dynamic Emotions")
             val emotionRequested = remoteSettings.emotionWasRequested(remote)
             val emotionActive = remoteSettings.emotionFor(remote) != null
+            val preparedConflict = remoteSettings.hasPreparedBlockNarrationConflict(remote)
             val emotion = remoteSettings.availableEmotionFor(remote)
                 ?.takeUnless { remoteSettings.needsExplicitSingleVoice(remote) }
             addonRows += when {
@@ -1229,11 +2033,14 @@ class ReaderSettingsActivity : Activity() {
                 )
                 emotionRequested -> actionRow(
                     label = emotionLabel,
-                    subtitle = if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
+                    subtitle = if (preparedConflict) tr(
+                        "Несумісно з вибраними параметрами дикції. Вимкніть один із цих режимів.",
+                        "Incompatible with the selected narration controls. Turn off either option.",
+                    ) else if (emotionActive) tr("FP16: темп і паузи для коротких уривків.",
                         "FP16 speed and pauses for short passages.") else tr(
                         "Збережений режим або голос недоступний. Reader не перемкнеться автоматично.",
                         "The saved profile or voice is unavailable. Reader will not switch automatically."),
-                    trailing = if (emotionActive) tr("Увімкнено ›", "On ›")
+                    trailing = if (emotionActive && !preparedConflict) tr("Увімкнено ›", "On ›")
                         else tr("Недоступно · варіанти ›", "Unavailable · options ›"),
                     onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
                 )
@@ -1281,6 +2088,121 @@ class ReaderSettingsActivity : Activity() {
                     "The server does not support this add-on for both playback and Save Audio."),
                 tr("Недоступно", "Unavailable"),
             )
+
+            val controlsTitle = tr("Керування дикцією (v1)", "Narration controls (v1)")
+            val availableControls = remoteSettings.availableNarrationControlsFor(remote)
+            val controlsBlocked = remoteSettings.needsNarrationControlsChoice(remote)
+            if (controlsBlocked) {
+                addonRows += toggleRow(
+                    label = controlsTitle,
+                    subtitle = if (preparedConflict) tr(
+                        "Вимкніть параметри дикції, щоб залишити поблочні «Динамічні емоції», або вимкніть емоції в рядку вище, щоб зберегти параметри дикції.",
+                        "Turn off narration controls to keep prepared-block Dynamic Emotions, or turn off Dynamic Emotions above to keep your controls.",
+                    ) else tr(
+                        "Збережені параметри дикції не підтримуються вибраним голосом або профілем. Повторно перевірте сервер, виберіть сумісний голос або вимкніть параметри.",
+                        "The selected voice or profile does not support the saved narration controls. Test the server again, choose a compatible voice, or turn the controls off.",
+                    ),
+                    initial = true,
+                    onChanged = { on ->
+                        if (!on) remoteSettings.setNarrationControl(remote, null)
+                        refreshNarrationRows(host)
+                    },
+                )
+            } else if (availableControls != null && !remoteSettings.needsExplicitSingleVoice(remote)) {
+                val baseRecipe = availableControls.recipe
+                if (availableControls.supportsRate) {
+                    val minMilli = (availableControls.rateMin * 1000.0).toInt()
+                    val maxMilli = (availableControls.rateMax * 1000.0).toInt()
+                    addonRows += stepperRow(
+                        label = tr("Виразний темп (rate)", "Expressive rate"),
+                        valueText = {
+                            val milli = remoteSettings.narrationControlFor(remote)?.rateMilli
+                            if (milli == null) tr("Типово", "Default")
+                            else String.format(Locale.US, "%.2f×", milli / 1000.0)
+                        },
+                        onMinus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMilli = cur?.rateMilli ?: 1000
+                            val nextMilli = (curMilli - 50).coerceIn(minMilli, maxMilli)
+                            val updatedRate = nextMilli.takeUnless { it == 1000 }
+                            val updated = if (updatedRate == null && cur?.breakMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(updatedRate, cur?.breakMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                        onPlus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMilli = cur?.rateMilli ?: 1000
+                            val nextMilli = (curMilli + 50).coerceIn(minMilli, maxMilli)
+                            val updatedRate = nextMilli.takeUnless { it == 1000 }
+                            val updated = if (updatedRate == null && cur?.breakMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(updatedRate, cur?.breakMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                    )
+                } else {
+                    addonRows += remoteOptionStatus(
+                        tr("Виразний темп (rate)", "Expressive rate"),
+                        tr("Сервер не оголосив підтримку параметра rate для вибраних голосів.",
+                            "The server did not advertise rate support for the selected voices."),
+                        tr("Недоступно", "Unavailable"),
+                    )
+                }
+                if (availableControls.supportsBreakMs) {
+                    val minMs = availableControls.breakMinMs
+                    val maxMs = availableControls.breakMaxMs
+                    addonRows += stepperRow(
+                        label = tr("Пауза після сегмента (breakMs)", "Segment break (breakMs)"),
+                        valueText = {
+                            val ms = remoteSettings.narrationControlFor(remote)?.breakMs
+                            if (ms == null) tr("Типово", "Default") else "${ms} ms"
+                        },
+                        onMinus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMs = cur?.breakMs ?: 0
+                            val nextMs = (curMs - 100).coerceIn(minMs, maxMs)
+                            val updatedMs = nextMs.takeUnless { it == 0 }
+                            val updated = if (cur?.rateMilli == null && updatedMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(cur?.rateMilli, updatedMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                        onPlus = {
+                            val cur = remoteSettings.narrationControlFor(remote)
+                            val curMs = cur?.breakMs ?: 0
+                            val nextMs = (curMs + 100).coerceIn(minMs, maxMs)
+                            val updatedMs = nextMs.takeUnless { it == 0 }
+                            val updated = if (cur?.rateMilli == null && updatedMs == null) null
+                            else com.holos.reader.remote.ReaderNarrationControl(cur?.rateMilli, updatedMs, baseRecipe)
+                            remoteSettings.setNarrationControl(remote, updated)
+                            refreshNarrationRows(host)
+                        },
+                    )
+                } else {
+                    addonRows += remoteOptionStatus(
+                        tr("Пауза після сегмента (breakMs)", "Segment break (breakMs)"),
+                        tr("Сервер не оголосив підтримку параметра breakMs для вибраних голосів.",
+                            "The server did not advertise breakMs support for the selected voices."),
+                        tr("Недоступно", "Unavailable"),
+                    )
+                }
+            } else if (remoteSettings.emotionFor(remote)?.paragraphPacing == false) {
+                addonRows += actionRow(
+                    label = controlsTitle,
+                    subtitle = tr("Вимкніть поблочні «Динамічні емоції», щоб керувати дикцією.",
+                        "Turn off prepared-block Dynamic Emotions to use narration controls."),
+                    trailing = tr("Варіанти ›", "Options ›"),
+                    onClick = { showRemoteEmotionNotice(this, prefs.theme, remoteSettings, remote) { refreshNarrationRows(host) } },
+                )
+            } else {
+                addonRows += remoteOptionStatus(
+                    controlsTitle,
+                    tr("Сервер не оголосив підтримку структурованого керування дикцією (narrationControls v1).",
+                        "This server does not advertise structured narration controls (v1)."),
+                    tr("Недоступно", "Unavailable"),
+                )
+            }
         } else {
 
         // 1. FlashSR 48 kHz upsampler (~0.5 MB direct download)
@@ -1290,8 +2212,8 @@ class ReaderSettingsActivity : Activity() {
                 toggleRow(
                     label = tr("FlashSR 48 кГц апскейлер", "FlashSR 48 kHz Upsampler"),
                     subtitle = tr(
-                        "Піднімає якість звуку HolosTTS з 24 до 48 кГц (~0,5 МБ)",
-                        "Neural super-resolution lifting HolosTTS 24 kHz audio to 48 kHz (~0.5 MB)",
+                        "Піднімає HolosTTS до 48 кГц (~0,5 МБ). Якщо живе озвучення робить паузи на CPU, вимкніть FlashSR або скористайтеся «Зберегти аудіо».",
+                        "Lifts local HolosTTS to 48 kHz (~0.5 MB). If live playback pauses on CPU, turn off FlashSR or use Save Audio.",
                     ),
                     initial = prefs.flashSrEnabled,
                     onChanged = {
@@ -1757,6 +2679,7 @@ class ReaderSettingsActivity : Activity() {
             REQ_IMPORT_VOICE_ENCODER_ONNX -> importAddonFromUri(OnnxAddonId.VOICE_ENCODER, uri)
             REQ_CLONE_WAV -> cloneVoiceFromWavUri(uri)
             REQ_IMPORT_LITERT -> importLiteRt(uri)
+            REQ_IMPORT_READER_BG -> importReaderBackgroundFromUri(uri)
         }
     }
 
@@ -1995,6 +2918,23 @@ class ReaderSettingsActivity : Activity() {
         }
     }
 
+    private fun setStepperRowEnabled(row: LinearLayout, enabled: Boolean) {
+        row.isEnabled = enabled
+        row.alpha = if (enabled) 1f else 0.42f
+        fun applyChildren(group: ViewGroup) {
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i)
+                if (child is android.widget.Button) {
+                    child.isEnabled = enabled
+                    child.isClickable = enabled
+                } else if (child is ViewGroup) {
+                    applyChildren(child)
+                }
+            }
+        }
+        applyChildren(row)
+    }
+
     private fun stepperRow(
         label: String,
         valueText: () -> String,
@@ -2139,7 +3079,7 @@ class ReaderSettingsActivity : Activity() {
                 if (itemIcon != null || unavailableItems.isNotEmpty()) {
                     UiTheme.showIconMenuDialog(
                         this@ReaderSettingsActivity,
-                        prefs.theme,
+                        activeTheme,
                         label,
                         options.map { (key, title) ->
                             val rowTypeface = itemTypeface?.invoke(key)
@@ -2158,14 +3098,14 @@ class ReaderSettingsActivity : Activity() {
                     )
                 } else {
                     val labels = options.map { it.second }.toTypedArray()
-                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, prefs.theme)
+                    val builder = UiTheme.dialogBuilder(this@ReaderSettingsActivity, activeTheme)
                         .setTitle(label)
                         .setSingleChoiceItems(labels, options.indexOfFirst { it.first == selected }) { dialog, which ->
                             dialog.dismiss()
                             pick(options[which].first)
                         }
                         .setNegativeButton(tr("Скасувати", "Cancel"), null)
-                    UiTheme.showThemedDialog(builder, prefs.theme)
+                    UiTheme.showThemedDialog(builder, activeTheme)
                 }
             }
         }
@@ -2253,6 +3193,59 @@ class ReaderSettingsActivity : Activity() {
         return row
     }
 
+    private fun colorSwatchRow(
+        label: String,
+        swatches: IntArray,
+        selectedColor: () -> Int,
+        onPicked: (Int) -> Unit,
+        defaultSwatchPreview: Int = p.accentBlue,
+    ): LinearLayout {
+        val swatchViews = ArrayList<Pair<Int, View>>()
+        fun refreshRings() {
+            val cur = selectedColor()
+            for ((col, v) in swatchViews) {
+                val sel = col == cur
+                val fill = if (col == 0) defaultSwatchPreview else col
+                v.background = UiTheme.rounded(
+                    fill,
+                    d(16).toFloat(),
+                    strokeColor = if (sel) p.primaryText else p.divider,
+                    strokeWidthPx = if (sel) d(2) else 1,
+                )
+            }
+        }
+        val dotsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for (col in swatches) {
+            val dot = View(this).apply {
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (col == 0) tr("За темою", "Theme default") else String.format("#%06X", col and 0xFFFFFF)
+                setOnClickListener {
+                    onPicked(col)
+                    refreshRings()
+                }
+            }
+            swatchViews.add(col to dot)
+            dotsRow.addView(dot, LinearLayout.LayoutParams(d(26), d(26)).apply { leftMargin = d(7) })
+        }
+        refreshRings()
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(16), d(12), d(14), d(12))
+            addView(TextView(context).apply {
+                text = label
+                textSize = 15f
+                setTextColor(p.primaryText)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(dotsRow)
+        }
+    }
+
     private fun quickColorRow(): LinearLayout {
         val swatches = intArrayOf(
             0xFF4F8BFF.toInt(), // Blue
@@ -2308,6 +3301,7 @@ class ReaderSettingsActivity : Activity() {
         private const val REQ_IMPORT_VOICE_ENCODER_ONNX = 9402
         private const val REQ_CLONE_WAV = 9403
         private const val REQ_IMPORT_LITERT = 9404
+        private const val REQ_IMPORT_READER_BG = 9405
                 const val EXTRA_TAB_INDEX = "tab_index"
         const val EXTRA_AS_SHEET = "as_sheet"
         private const val STATE_TAB_SCROLL_POSITIONS = "tab_scroll_positions"
@@ -2316,38 +3310,34 @@ class ReaderSettingsActivity : Activity() {
 
         private val fontCache = ConcurrentHashMap<String, Typeface>()
 
-        private fun platformFontKey(familyKey: String): String = when {
-            familyKey.contains("SERIF") -> "SERIF"
-            familyKey.contains("MONO") -> "MONO"
-            else -> "SANS"
-        }
-
         fun resolveFontAsset(
             context: Context,
             familyKey: String,
             bold: Boolean = false,
         ): Typeface {
-            val assetName = when (familyKey) {
-                "NOTO_SERIF", "SERIF" -> if (bold) "fonts/NotoSerif-Bold.ttf" else "fonts/NotoSerif-Regular.ttf"
-                "NOTO_SERIF_DISPLAY" -> if (bold) "fonts/NotoSerifDisplay-Bold.ttf" else "fonts/NotoSerifDisplay-Regular.ttf"
-                "DEJAVU_SERIF" -> if (bold) "fonts/DejaVuSerif-Bold.ttf" else "fonts/DejaVuSerif.ttf"
-                "LIBERATION_SERIF" -> if (bold) "fonts/LiberationSerif-Bold.ttf" else "fonts/LiberationSerif-Regular.ttf"
-                "NOTO_SANS" -> if (bold) "fonts/NotoSans-Bold.ttf" else "fonts/NotoSans-Regular.ttf"
-                "DEJAVU_SANS" -> if (bold) "fonts/DejaVuSans-Bold.ttf" else "fonts/DejaVuSans.ttf"
-                "NOTO_MONO", "MONO" -> if (bold) "fonts/NotoSansMono-Bold.ttf" else "fonts/NotoSansMono-Regular.ttf"
-                else -> if (bold) "fonts/Carlito-Bold.ttf" else "fonts/Carlito-Regular.ttf"
-            }
-            return fontCache.getOrPut(assetName) {
-                try {
-                    Typeface.createFromAsset(context.applicationContext.assets, assetName)
-                } catch (_: Throwable) {
-                    val fb = when (platformFontKey(familyKey)) {
-                        "SERIF" -> Typeface.SERIF
-                        "MONO" -> Typeface.MONOSPACE
-                        else -> Typeface.SANS_SERIF
-                    }
-                    if (bold) Typeface.create(fb, Typeface.BOLD) else fb
-                }
+            val cacheKey = ReaderFontCatalog.cacheKey(familyKey, bold)
+            return fontCache.getOrPut(cacheKey) {
+                val appAssets = context.applicationContext.assets
+                ReaderFontCatalog.resolveFace(
+                    familyKey = familyKey,
+                    bold = bold,
+                    loadAsset = { assetPath ->
+                        try {
+                            Typeface.createFromAsset(appAssets, assetPath)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    },
+                    synthesizeBold = { regular -> Typeface.create(regular, Typeface.BOLD) },
+                    platformFace = { family, isBold ->
+                        val base = when (family) {
+                            ReaderFontCatalog.PlatformFamily.SERIF -> Typeface.SERIF
+                            ReaderFontCatalog.PlatformFamily.MONO -> Typeface.MONOSPACE
+                            ReaderFontCatalog.PlatformFamily.SANS -> Typeface.SANS_SERIF
+                        }
+                        if (isBold) Typeface.create(base, Typeface.BOLD) else base
+                    },
+                )
             }
         }
 
@@ -2355,11 +3345,11 @@ class ReaderSettingsActivity : Activity() {
             context: Context,
             prefs: ReaderPreferences,
             bookTypeface: Typeface? = null,
-        ): Typeface {
-            if (!prefs.overrideBookFont && bookTypeface != null) {
-                return bookTypeface
-            }
-            return resolveFontAsset(context, prefs.fontFamily, prefs.fontWeight >= 600)
+        ): Typeface = ReaderFontCatalog.resolveEffectiveFace(
+            overrideBookFont = prefs.overrideBookFont,
+            bookFace = bookTypeface,
+        ) {
+            resolveFontAsset(context, prefs.fontFamily, prefs.fontWeight >= 600)
         }
     }
 }

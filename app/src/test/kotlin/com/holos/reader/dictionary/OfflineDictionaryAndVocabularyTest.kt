@@ -1,0 +1,353 @@
+package com.holos.reader.dictionary
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPOutputStream
+
+class OfflineDictionaryAndVocabularyTest {
+
+    private fun loadBundledEngine(): LocalDictionaryEngine {
+        val assetsDir = File("src/main/assets/dictionaries")
+        val ukEn = File(assetsDir, "holos_uk_en_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        val enUk = File(assetsDir, "holos_en_uk_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        return LocalDictionaryEngine(listOf(ukEn, enUk))
+    }
+
+    @Test
+    fun ukApostrophesStressMarksAndInflectionsResolveOffline() {
+        val engine = loadBundledEngine()
+
+        // Apostrophe variants + inflection: м’ячем -> м'яч
+        val ball = engine.lookup(DictionaryLookupRequest("м’ячем", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, ball.status)
+        assertTrue(ball.isOfflineLocal)
+        assertEquals("м'яч", ball.entries.first().lemma)
+        assertTrue(ball.entries.first().translation.contains("ball", ignoreCase = true))
+
+        // Modifier letter apostrophe + inflection: сімʼєю -> сім'я
+        val family = engine.lookup(DictionaryLookupRequest("сімʼєю", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, family.status)
+        assertEquals("сім'я", family.entries.first().lemma)
+        assertTrue(family.entries.first().translation.contains("family", ignoreCase = true))
+
+        // Stress mark + inflection: кни́жками -> книжка
+        val book = engine.lookup(DictionaryLookupRequest("кни́жками", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, book.status)
+        assertEquals("книжка", book.entries.first().lemma)
+        assertTrue(book.entries.first().translation.contains("book", ignoreCase = true))
+
+        // Verb past tense + stress mark: чита́ла -> читати
+        val read = engine.lookup(DictionaryLookupRequest("чита́ла", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, read.status)
+        assertEquals("читати", read.entries.first().lemma)
+        assertTrue(read.entries.first().translation.contains("to read", ignoreCase = true))
+
+        // Stem alternation: столом -> стіл
+        val table = engine.lookup(DictionaryLookupRequest("столом", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, table.status)
+        assertEquals("стіл", table.entries.first().lemma)
+    }
+
+    @Test
+    fun ambiguousLemmasAndStressDisambiguationSurfaceAlternatives() {
+        val engine = loadBundledEngine()
+
+        // Ambiguous inflected form `коси` -> `коса` (braid/scythe) AND `косити` (to mow)
+        val kosy = engine.lookup(DictionaryLookupRequest("коси", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.AMBIGUOUS, kosy.status)
+        val lemmas = kosy.entries.map { it.lemma }.toSet()
+        assertTrue("Expected коса in $lemmas", "коса" in lemmas)
+        assertTrue("Expected косити in $lemmas", "косити" in lemmas)
+        assertTrue(kosy.alternatives.size >= 2)
+
+        // Homographs `замок`: castle vs lock
+        val zamok = engine.lookup(DictionaryLookupRequest("замок", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.AMBIGUOUS, zamok.status)
+        assertEquals(2, zamok.entries.size)
+
+        // Explicit stress mark prioritizes matching homograph first
+        val zamokLock = engine.lookup(DictionaryLookupRequest("замо́к", sourceLang = "uk", targetLang = "en"))
+        assertEquals("замо́к", zamokLock.entries.first().stressedHeadword)
+        assertTrue(zamokLock.entries.first().translation.contains("lock", ignoreCase = true))
+
+        val zamokCastle = engine.lookup(DictionaryLookupRequest("за́мок", sourceLang = "uk", targetLang = "en"))
+        assertEquals("за́мок", zamokCastle.entries.first().stressedHeadword)
+        assertTrue(zamokCastle.entries.first().translation.contains("castle", ignoreCase = true))
+    }
+
+    @Test
+    fun bilingualDirectionAndMissingPackBehaviorAreReadableAndOffline() {
+        val engine = loadBundledEngine()
+
+        // EN -> UK licensed CC0 fixture
+        val enToUk = engine.lookup(DictionaryLookupRequest("shadows", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enToUk.status)
+        assertEquals("en", enToUk.resolvedSourceLang)
+        assertEquals("uk", enToUk.targetLang)
+        assertTrue(enToUk.entries.first().translation.contains("тінь"))
+        assertTrue(enToUk.entries.first().packLicense.contains("CC0"))
+
+        // Missing pack (uk -> de)
+        val missing = engine.lookup(DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "de", preferBilingual = true))
+        assertEquals(DictionaryLookupStatus.MISSING_DICTIONARY, missing.status)
+        assertTrue(missing.entries.isEmpty())
+        assertNotNull(missing.missingPackMessage)
+        assertTrue(missing.missingPackMessage!!.contains("UK → DE"))
+        assertTrue(missing.missingPackMessage!!.contains("StarDict"))
+    }
+
+    @Test
+    fun starDictBinaryAndGzippedPacksParseAndLookup() {
+        val dictText1 = "fortress; castle (StarDict fixture)"
+        val dictText2 = "ball (StarDict fixture)"
+        val b1 = dictText1.toByteArray(StandardCharsets.UTF_8)
+        val b2 = dictText2.toByteArray(StandardCharsets.UTF_8)
+        val dictBytes = b1 + b2
+
+        val idxOut = ByteArrayOutputStream()
+        DataOutputStream(idxOut).use { dos ->
+            dos.write("за́мок".toByteArray(StandardCharsets.UTF_8))
+            dos.writeByte(0)
+            dos.writeInt(0)
+            dos.writeInt(b1.size)
+
+            dos.write("м’яч".toByteArray(StandardCharsets.UTF_8))
+            dos.writeByte(0)
+            dos.writeInt(b1.size)
+            dos.writeInt(b2.size)
+        }
+
+        val ifo = """
+            StarDict's dict ifo file
+            version=2.4.2
+            bookname=Ukrainian-English StarDict Test
+            wordcount=2
+            idxfilesize=${idxOut.size()}
+            sametypesequence=m
+            license=CC0-1.0
+        """.trimIndent()
+
+        // Test uncompressed .dict
+        val pack = StarDictPack.parse(
+            ByteArrayInputStream(ifo.toByteArray(StandardCharsets.UTF_8)),
+            ByteArrayInputStream(idxOut.toByteArray()),
+            ByteArrayInputStream(dictBytes),
+            fallbackId = "stardict-test",
+        )
+        val engine = LocalDictionaryEngine(listOf(pack))
+        val res = engine.lookup(DictionaryLookupRequest("м'ячем", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, res.status)
+        assertTrue(res.entries.first().definition.contains("StarDict fixture"))
+
+        // Test gzipped .dict.dz via directory loader
+        val tmpDir = java.nio.file.Files.createTempDirectory("stardict_dz_test").toFile()
+        try {
+            File(tmpDir, "uk_en.ifo").writeText(ifo, StandardCharsets.UTF_8)
+            File(tmpDir, "uk_en.idx").writeBytes(idxOut.toByteArray())
+            val gzOut = ByteArrayOutputStream()
+            GZIPOutputStream(gzOut).use { it.write(dictBytes) }
+            File(tmpDir, "uk_en.dict.dz").writeBytes(gzOut.toByteArray())
+
+            val loaded = StarDictPack.loadFromDirectory(tmpDir)
+            assertEquals(1, loaded.size)
+            val dzRes = LocalDictionaryEngine(loaded).lookup(DictionaryLookupRequest("замок", sourceLang = "uk", targetLang = "en"))
+            assertEquals(DictionaryLookupStatus.FOUND, dzRes.status)
+            assertTrue(dzRes.entries.first().definition.contains("fortress"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vocabularyExportFormatsMarkdownAndCsvWithContextAndLocation() {
+        val entries = listOf(
+            VocabularyEntry(
+                id = 1L,
+                bookId = "book-1",
+                editionKey = "sha-1",
+                surfaceForm = "м’ячем",
+                lemma = "м'яч",
+                stressedForm = "м'яч",
+                definition = "Пружна куляста іграшка.",
+                translation = "ball",
+                sourceLang = "uk",
+                targetLang = "en",
+                dictionaryName = "Holos CC0",
+                contextSnippet = "Хлопці грали м’ячем на подвір’ї.",
+                spineIndex = 2,
+                blockIndex = 4,
+                reviewCount = 2,
+                mastered = true,
+            )
+        )
+        val md = VocabularyExporter.toMarkdown("Літопис", entries)
+        assertTrue(md.contains("## м'яч"))
+        assertTrue(md.contains("Ch. 3, ¶ 5"))
+        assertTrue(md.contains("ball"))
+        assertTrue(md.contains("Mastered"))
+
+        val csv = VocabularyExporter.toCsv(entries)
+        assertTrue(csv.contains("surface_form,lemma,stressed_form"))
+        assertTrue(csv.contains("м’ячем,м'яч,м'яч,uk,en,ball"))
+    }
+
+    @Test
+    fun optionalServerLookupIsOptInDisclosedAndFallsBackToLocal() {
+        val engine = loadBundledEngine()
+        val req = DictionaryLookupRequest("книжками", sourceLang = "uk", targetLang = "en")
+
+        // 1. Disabled by default -> returns Disabled with local fallback, zero network
+        val disabled = OptionalServerDictionaryClient.lookupWithFallback(
+            config = OptionalServerLookupConfig(enabled = false, baseOrigin = "http://127.0.0.1:1"),
+            request = req,
+            localEngine = engine,
+            userConfirmedDisclosure = false,
+        )
+        assertTrue(disabled is ServerLookupOutcome.Disabled)
+        assertEquals("книжка", (disabled as ServerLookupOutcome.Disabled).fallback.entries.first().lemma)
+
+        // 2. Disclosure explicitly shows exact word and external transfer status
+        val disc = OptionalServerDictionaryClient.buildDisclosure(
+            OptionalServerLookupConfig(enabled = true, baseOrigin = "http://127.0.0.1:9999", allowExternalProviderTransfer = false),
+            req,
+            approvedContext = null,
+        )
+        assertTrue(disc.summaryText().contains("книжками"))
+        assertTrue(disc.summaryText().contains("Disabled"))
+        assertFalse(disc.externalThirdPartyTransfer)
+
+        // 3. Cancellation returns Cancelled with local fallback
+        val cancelled = OptionalServerDictionaryClient.lookupWithFallback(
+            config = OptionalServerLookupConfig(enabled = true, baseOrigin = "http://127.0.0.1:9999"),
+            request = req,
+            localEngine = engine,
+            userConfirmedDisclosure = true,
+            cancelled = AtomicBoolean(true),
+        )
+        assertTrue(cancelled is ServerLookupOutcome.Cancelled)
+        assertEquals("книжка", (cancelled as ServerLookupOutcome.Cancelled).fallback.entries.first().lemma)
+
+        // 4. Local mock server returning HTTP 501 Unsupported -> falls back to local dictionary
+        ServerSocket(0).use { ss ->
+            val t = Thread {
+                ss.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val resp = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    sock.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                }
+            }
+            t.start()
+            val outcome = OptionalServerDictionaryClient.lookupWithFallback(
+                config = OptionalServerLookupConfig(enabled = true, baseOrigin = "http://127.0.0.1:${ss.localPort}"),
+                request = req,
+                localEngine = engine,
+                userConfirmedDisclosure = true,
+            )
+            t.join(2000)
+            assertTrue("Expected Unsupported, got $outcome", outcome is ServerLookupOutcome.Unsupported)
+            assertEquals("книжка", (outcome as ServerLookupOutcome.Unsupported).fallback.entries.first().lemma)
+        }
+    }
+
+    @Test
+    fun dictionaryAndGlossaryCodeNeverLogsPrivatePassages() {
+        val dirs = listOf(
+            File("src/main/kotlin/com/holos/reader/dictionary"),
+            File("src/main/kotlin/com/holos/reader/glossary"),
+        )
+        for (dir in dirs) {
+            dir.listFiles { f -> f.extension == "kt" }?.forEach { file ->
+                val text = file.readText(StandardCharsets.UTF_8)
+                assertFalse("Found android.util.Log in ${file.name}", text.contains("android.util.Log"))
+                assertFalse("Found Log.d/i/w/e in ${file.name}", Regex("\\bLog\\.[diwev]\\(").containsMatchIn(text))
+            }
+        }
+    }
+
+    @Test
+    fun canonicallyEquivalentUnicodeMatchesInBothDirectionsWhileKeepingDistinctions() {
+        val ukEnText = listOf(
+            "# id: unicode-uk-en",
+            "# source_lang: uk",
+            "# target_lang: en",
+            "поїзд\tпо́їзд\tіменник\tЗалізничний потяг.\ttrain\t",
+            "мо\u0456\u0308\tмо\u0456\u0308\tзайменник\tНалежні мені.\tmy\t",
+            "м'яч\tм'яч\tіменник\tКуля.\tball\t",
+            "замок\tза\u0301мок\tіменник\tУкріплена споруда.\tcastle\t",
+            "замок\tзамо\u0301к\tіменник\tПристрій для замикання.\tlock\t",
+        ).joinToString("\n")
+        val deUkText = listOf(
+            "# id: unicode-de-uk",
+            "# source_lang: de",
+            "# target_lang: uk",
+            "schön\tschön\tAdjektiv\tАнґенеем.\tгарний\t",
+        ).joinToString("\n")
+
+        val engine = LocalDictionaryEngine(
+            listOf(
+                HdictPack.parse(ByteArrayInputStream(ukEnText.toByteArray(StandardCharsets.UTF_8)), "unicode-uk-en"),
+                HdictPack.parse(ByteArrayInputStream(deUkText.toByteArray(StandardCharsets.UTF_8)), "unicode-de-uk"),
+            ),
+        )
+
+        // 1. NFC pack headword + NFD query (`ї` decomposed as `і` + U+0308)
+        val nfdTrain = "по\u0456\u0308зд"
+        val ukNfc = engine.lookup(DictionaryLookupRequest("поїзд", sourceLang = "uk", targetLang = "en"))
+        val ukNfd = engine.lookup(DictionaryLookupRequest(nfdTrain, sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, ukNfc.status)
+        assertEquals(DictionaryLookupStatus.FOUND, ukNfd.status)
+        assertEquals("train", ukNfd.entries.single().translation)
+        assertEquals(nfdTrain, ukNfd.query)
+        assertEquals("поїзд", ukNfd.normalizedQuery)
+
+        // 2. German NFC pack headword + NFD query (`ö` decomposed as `o` + U+0308)
+        val nfdSchon = "scho\u0308n"
+        val deNfc = engine.lookup(DictionaryLookupRequest("schön", sourceLang = "de", targetLang = "uk"))
+        val deNfd = engine.lookup(DictionaryLookupRequest(nfdSchon, sourceLang = "de", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, deNfc.status)
+        assertEquals(DictionaryLookupStatus.FOUND, deNfd.status)
+        assertEquals("гарний", deNfd.entries.single().translation)
+        assertEquals(nfdSchon, deNfd.query)
+
+        // 3. NFD pack headword (`мої` ending in combining diaeresis) + NFC query
+        val revRes = engine.lookup(DictionaryLookupRequest("мої", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, revRes.status)
+        assertEquals("my", revRes.entries.single().translation)
+
+        // 4. Lexical distinctions remain intact (`ї`/`і`, `ö`/`o`)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("поізд", sourceLang = "uk", targetLang = "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("schon", sourceLang = "de", targetLang = "uk")).status)
+
+        // 5. Apostrophes, outer punctuation, and stressed homograph ranking with NFD
+        val quotedNfd = engine.lookup(DictionaryLookupRequest("«$nfdTrain»", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, quotedNfd.status)
+        assertEquals("train", quotedNfd.entries.single().translation)
+        assertEquals("«$nfdTrain»", quotedNfd.query)
+        assertEquals(
+            "ball",
+            engine.lookup(DictionaryLookupRequest("«м’я\u0301ч»", sourceLang = "uk", targetLang = "en")).entries.single().translation,
+        )
+        val castle = engine.lookup(DictionaryLookupRequest("за\u0301мок", sourceLang = "uk", targetLang = "en"))
+        assertEquals("castle", castle.entries.first().translation)
+        val lock = engine.lookup(DictionaryLookupRequest("замо\u0301к", sourceLang = "uk", targetLang = "en"))
+        assertEquals("lock", lock.entries.first().translation)
+
+        // 6. Paragraph word extraction keeps decomposed combining marks attached to the word
+        val extracted = UkrainianMorphology.extractWords("Він бачив $nfdTrain на вокзалі.")
+        assertTrue(extracted.any { it.raw == nfdTrain })
+    }
+}

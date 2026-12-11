@@ -4,6 +4,7 @@ import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.URI
 import java.security.cert.Certificate
@@ -100,6 +101,63 @@ class ReaderApiV1Test {
     }
 
     @Test
+    fun syncStorageFullRequiresBoundedJsonOnEventPush() {
+        val full = """{"error":"sync_storage_full"}"""
+        val reply = Reply(507, full)
+        val api = ReaderApiV1(origin, "fixture-token") { uri ->
+            assertEquals("/v1/sync/events", uri.path)
+            reply
+        }
+        val blocked = assertThrows(ReaderApiException::class.java) { api.pushSyncEvents("{}") { true } }
+        assertEquals("POST", reply.requestMethod)
+        assertEquals(ReaderApiProblem.SYNC_STORAGE_FULL, blocked.problem)
+        assertEquals(507, blocked.httpStatus)
+        assertEquals("sync_storage_full", blocked.errorCode)
+
+        for (unrelated in listOf(
+            Reply(507, """{"error":"other_capacity"}"""),
+            Reply(507, full, mime = "text/plain"),
+            Reply(507, full.dropLast(1)),
+            Reply(507, full + " ".repeat(65_536)),
+        )) {
+            val failure = assertThrows(ReaderApiException::class.java) {
+                ReaderApiV1(origin, "fixture-token") { unrelated }.pushSyncEvents("{}") { true }
+            }
+            assertEquals(ReaderApiProblem.SERVER, failure.problem)
+            assertEquals(507, failure.httpStatus)
+        }
+        val unauthenticated = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, null) { Reply(507, full) }.pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.SERVER, unauthenticated.problem)
+        assertEquals(507, unauthenticated.httpStatus)
+
+        val readReply = Reply(507, full)
+        val readFailure = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { readReply }.pullSyncEvents(0) { true }
+        }
+        assertEquals("GET", readReply.requestMethod)
+        assertEquals(ReaderApiProblem.SERVER, readFailure.problem)
+        assertEquals(507, readFailure.httpStatus)
+    }
+
+    @Test
+    fun syncPushStillDistinguishesBusyAndNetworkFailures() {
+        val busy = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { Reply(503, """{"error":"sync_storage_full"}""") }
+                .pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.BUSY, busy.problem)
+        assertEquals(503, busy.httpStatus)
+
+        val network = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") { throw IOException("connection lost") }.pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.NETWORK, network.problem)
+        assertEquals(0, network.httpStatus)
+    }
+
+    @Test
     fun distinguishesTrustAuthenticationAndProtocolFailures() {
         val invalidCert = assertThrows(ReaderApiException::class.java) {
             ReaderApiV1(origin, null) { throw SSLHandshakeException("fixture") }.discover()
@@ -123,6 +181,42 @@ class ReaderApiV1Test {
     }
 
     @Test
+    fun acceptsFullCatalogMixedCapabilitiesOver128KiBAndRejectsOverLimit() {
+        val voiceIds = (listOf("holos-uk", "holos-uk-haska") +
+            (1..25).map { "holos-uk-speaker$it" } +
+            (1..5).map { "supertonic-3-f$it" } +
+            (1..5).map { "supertonic-3-m$it" })
+        fun voiceEntry(id: String, sampleRate: Int, suffix: String): String {
+            val model = if (id.startsWith("supertonic-")) "supertonic-3" else "holos-tts"
+            val gran = if (id.startsWith("supertonic-")) "block" else "sentence"
+            return """{"voice":"$id","model":"$model","recipe":"$id-$suffix","backend":"ort-cpu","sampleRate":$sampleRate,"channels":1,"format":"pcm_s16le","textModes":["reader-prepared-v1"],"audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","bitrateBps":32000,"channels":1,"frameDurationMs":20,"inputSampleRate":$sampleRate,"outputSampleRate":48000},"timing":{"version":1,"granularity":"$gran","coordinateSpace":"decoded_presentation_frames","textUnits":"utf16_original","wireFormat":"framed-v1"},"narrationControls":{"version":1,"optIn":true,"source":"explicit_authored","representation":"structured_json","precedence":"explicit_over_automatic","distinctFromAutomaticEmotion":true,"recipe":"narration-controls-v1","operation":"live","supported":["rate","breakMs"],"bounds":{"rate":{"min":0.5,"max":2.0,"effectiveSpeedMin":0.5,"effectiveSpeedMax":2.5,"mode":"relative_multiplier"},"breakMs":{"min":0,"max":2000,"position":"after"}}}}"""
+        }
+        val prepLive = voiceIds.joinToString(",") { v ->
+            voiceEntry(v, if (v.startsWith("supertonic-")) 44100 else 24000, "prep-live")
+        }
+        val prepOff = voiceIds.joinToString(",") { v ->
+            voiceEntry(v, if (v.startsWith("supertonic-")) 44100 else 24000, "prep-off")
+        }
+        val mixedLive = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "mixed-live") }
+        val mixedOff = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "mixed-off") }
+        val flashLive = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "flash-live") }
+        val flashOff = voiceIds.joinToString(",") { v -> voiceEntry(v, 48000, "flash-off") }
+        val fullBody = """{"apiVersion":1,"maxTextCodePoints":1000,"live":${voiceEntry("holos-uk", 24000, "prep-live")},"offline":{"voice":"holos-uk","model":"holos-tts","recipe":"holos-uk-prep-off","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["reader-prepared-v1"],"cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16},"preparedVoiceCatalog":{"version":1,"offlineRecipe":"prep-cat-r1","live":[$prepLive],"offline":[$prepOff]},"mixedVoiceCatalog":{"version":1,"offlineRecipe":"mixed-cat-r1","live":[$mixedLive],"offline":[$mixedOff]},"mixedFlashVoiceCatalog":{"version":1,"offlineRecipe":"flash-cat-r1","live":[$flashLive],"offline":[$flashOff]}}"""
+        assertTrue("Expected realistic full-catalog payload > 128 KiB, got ${fullBody.length}", fullBody.length > 128 * 1024)
+        val caps = ReaderApiV1(origin, "fixture-token") { Reply(200, fullBody) }.discover()
+        assertEquals(37, caps.adaptive?.live?.size)
+        assertEquals(37, caps.mixedVoices?.live?.size)
+        assertEquals(37, caps.mixedFlashVoices?.live?.size)
+
+        val oversized = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(origin, "fixture-token") {
+                Reply(200, " ".repeat(ReaderApiV1.MAX_CAPABILITIES_BYTES + 1))
+            }.discover()
+        }
+        assertEquals(ReaderApiProblem.INCOMPATIBLE, oversized.problem)
+    }
+
+    @Test
     fun offlineCapabilitiesRetainSeparateRecipeAndExactLimits() {
         val offline = live.dropLast(1).replace("holos-fp32-speaker84-r1", "offline-recipe") +
             ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
@@ -138,17 +232,29 @@ class ReaderApiV1Test {
             ""","cacheVersion":2,"pauseMs":260,"maxRequestBytes":2097152,"maxChapters":256,"maxBlocksPerChapter":1024,"maxSegmentsPerBlock":16}"""
         val plus = live.dropLast(1).replace("24000", "48000").replace("holos-fp32-speaker84-r1", "flash-live") +
             ""","model":"holos","addons":["flashsr"]}"""
+        val opusProfile = ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":48000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"presentation_frames_after_preskip_excluding_end_padding"}"""
         val save = plus.replace("flash-live", "flash-offline")
         fun body(offlineAddons: String) = capabilities(offline = offline).dropLast(1) +
-            ""","audioAddons":{"version":1,"live":[$plus],"offline":$offlineAddons}}"""
+            ""","audioAddons":{"version":1,"live":[${plus.dropLast(1)}$opusProfile}],"offline":$offlineAddons}}"""
         val caps = ReaderApiV1(origin, null) { Reply(200, body("[$save]")) }.discover()
         val flash = checkNotNull(caps.flashSr)
         assertEquals("flash-offline", flash.offlineRecipe)
-        assertNull(ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover().flashSr)
+        assertEquals(flash, ReaderFlashSrProfile.decode(flash.encode()))
+        val descriptor = checkNotNull(ReaderFlashSrProfile.decode(flash.encode())).liveDescriptor(caps)
+        assertTrue(descriptor.supportsOggOpus)
+        assertEquals(48000, descriptor.opusProfile?.inputSampleRate)
+        // R388: Live-only FlashSR (empty offline array) is accepted for Play and rejected for offline Save.
+        val liveOnlyCaps = ReaderApiV1(origin, null) { Reply(200, body("[]")) }.discover()
+        val liveOnlyFlash = checkNotNull(liveOnlyCaps.flashSr)
+        assertFalse(liveOnlyFlash.supportsOffline)
+        liveOnlyFlash.verify(liveOnlyCaps, offline = false)
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
+            liveOnlyFlash.verify(liveOnlyCaps, offline = true)
+        }.problem)
         val reply = Reply(200, "", mime = "audio/pcm", pcm = byteArrayOf(1, 2), recipe = "flash-live",
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000, addons = "flashsr")
         assertTrue(ReaderApiV1(origin, null) { reply }.streamBlock(caps, "Було 12.", 1f, ReaderRequestCancellation(),
-            { it }, { true }, { true }, flashSr = flash) {})
+            { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY) {})
         val body = reply.sent.toString("UTF-8")
         assertTrue(body.contains(""""audioAddonVersion":1,"audioAddons":["flashsr"],"recipe":"flash-live""""))
         assertFalse(body.contains("Було 12."))
@@ -156,8 +262,52 @@ class ReaderApiV1Test {
             textMode = READER_PREPARED_TEXT_MODE, voice = flash.voice, pcmRate = 48000)
         assertEquals(ReaderApiProblem.INCOMPATIBLE, assertThrows(ReaderApiException::class.java) {
             ReaderApiV1(origin, null) { missing }.streamBlock(caps, "Текст.", 1f, ReaderRequestCancellation(),
-                { it }, { true }, { true }, flashSr = flash) { error("Unexpected fallback") }
+                { it }, { true }, { true }, flashSr = flash, liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY) { error("Unexpected fallback") }
         }.problem)
+    }
+
+    @Test fun codecStartupFailureRetriesPcmOnlyWhenDataSaverAllowsIt() {
+        val headPage = ByteArray(47)
+        "OggS".toByteArray(Charsets.US_ASCII).copyInto(headPage)
+        headPage[5] = 2
+        headPage[26] = 1
+        headPage[27] = 19
+        "OpusHead".toByteArray(Charsets.US_ASCII).copyInto(headPage, 28)
+        headPage[36] = 1
+        headPage[37] = 1
+        val caps = ReaderCapabilities(2000, ReaderVoice("voice", "recipe", "cpu", 24000, true,
+            supportsOggOpus = true), null)
+        for (error in listOf(IllegalStateException("codec unavailable"), IllegalArgumentException("codec configuration"))) {
+            for (metered in listOf(false, true)) {
+                val opus = Reply(200, "", "audio/ogg; codecs=opus", pcm = headPage, recipe = "recipe",
+                    textMode = READER_PREPARED_TEXT_MODE, audioFormat = "ogg_opus")
+                val pcm = pcmReply(byteArrayOf(1, 2))
+                val requests = mutableListOf<Reply>()
+                var creations = 0
+                val api = ReaderApiV1(origin, null, createOpusDecoder = { creations++; throw error }) {
+                    val response = when (requests.size) { 0 -> opus; 1 -> pcm; else -> error("Unexpected retry") }
+                    response.also { requests.add(it) }
+                }
+                val output = mutableListOf<Float>()
+                fun play() = api.streamBlock(caps, "Тестове речення.", 1f, ReaderRequestCancellation(),
+                    { it }, { true }, { true }, liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                    isMeteredNetwork = { metered }, deviceHasOpusDecoder = { true }) { output.addAll(it.toList()) }
+                if (metered) {
+                    assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED,
+                        assertThrows(ReaderApiException::class.java) { play() }.problem)
+                    assertEquals(listOf(opus), requests)
+                    assertTrue(output.isEmpty())
+                } else {
+                    assertTrue(play())
+                    assertEquals(listOf(opus, pcm), requests)
+                    assertEquals(listOf(513f / 32768f), output)
+                    assertFalse(pcm.sent.toString("UTF-8").contains("audioFormat"))
+                }
+                assertEquals(1, creations)
+                assertTrue(opus.sent.toString("UTF-8").contains(""""audioFormat":"ogg_opus""""))
+                assertTrue(requests.all { it.closed })
+            }
+        }
     }
 
     @Test fun jointFlashLiveRequiresVersionedVoiceRecipeAnd48kFromBothDirectories() {
@@ -269,7 +419,7 @@ class ReaderApiV1Test {
             ReaderRequestCancellation(), stressifier::stressify, { true }, { true },
         ) { samples += it.size })
         assertEquals(1, samples)
-        val normalized = "ранг чотири, ранг еф еф. одинадцять відсотків: двадцять одна година. " +
+        val normalized = "ранг чотири, ранг е́ф е́ф. одинадцять відсотків: двадцять одна година. " +
             "двадцять другого серпня дві тисячі двадцять п'ятого року. За́мок."
         val expected = stressifier.stressify(normalized)
         assertTrue(expected.contains("Замо́к."))
@@ -384,6 +534,46 @@ class ReaderApiV1Test {
         assertTrue(sample.contentEquals(fixture.sent.toByteArray()))
     }
 
+    @Test
+    fun voiceEnrollmentAcceptsSingleAndMultiOwnerScopesAndRejectsInvalidScope() {
+        val offline = """{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"],"cacheVersion":2,"pauseMs":260,"maxRequestBytes":1048576,"maxChapters":32,"maxBlocksPerChapter":256,"maxSegmentsPerBlock":8}"""
+        val adaptive = """"adaptiveVoices":{"version":1,"live":[{"model":"holos-tts","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}],"offline":[{"model":"holos-tts","voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}],"offlineRecipe":"holos-adaptive-r4"}"""
+        fun capWithEnrollment(extraScope: String): String =
+            capabilities(offline = offline).dropLast(1) + """,""" + adaptive + ""","voiceEnrollment":{"version":1,$extraScope,"mediaType":"audio/wav","encoding":"pcm_s16le","channels":1,"maxBytes":16777216,"minSeconds":2,"maxSeconds":20,"minSampleRate":16000,"maxSampleRate":48000,"operations":["enroll","list","delete"]}}"""
+
+        val single = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"deployment-owner-v1""""))
+        }.discover()
+        assertEquals(ReaderVoiceEnrollment(16_777_216, 2, 20, 16_000, 48_000), single.voiceEnrollment)
+
+        val multi = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"multi-owner-v1","ownerId":"alice""""))
+        }.discover()
+        assertEquals(ReaderVoiceEnrollment(16_777_216, 2, 20, 16_000, 48_000), multi.voiceEnrollment)
+
+        val missingOwnerId = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"multi-owner-v1""""))
+        }.discover()
+        assertNull(missingOwnerId.voiceEnrollment)
+
+        val unknownScope = ReaderApiV1(origin, "fixture-token") {
+            Reply(200, capWithEnrollment(""""ownerScope":"unknown-scope-v2""""))
+        }.discover()
+        assertNull(unknownScope.voiceEnrollment)
+    }
+
+    @Test
+    fun newClientAcceptsMinimalLegacyV1CapabilitiesAndIgnoresUnknownFutureFields() {
+        val legacyBody = """{"apiVersion":1,"maxTextCodePoints":1200,"live":{"voice":"holos-uk","recipe":"holos-v1","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]},"offline":null,"opds":{"version":1},"search":{"version":1},"futureCapability":{"enabled":true}}"""
+        val caps = ReaderApiV1(origin, "fixture-token") { Reply(200, legacyBody) }.discover()
+        assertEquals(1200, caps.maxTextCodePoints)
+        assertEquals("holos-uk", caps.live.voice)
+        assertFalse(caps.live.supportsOggOpus)
+        assertNull(caps.live.narrationControls)
+        assertNull(caps.offline)
+        assertNull(caps.sync)
+        assertNull(caps.voiceEnrollment)
+    }
     private fun capabilities(version: Int = 1, offline: String = "null") =
         """{"apiVersion":$version,"maxTextCodePoints":2000,"live":$live,"offline":$offline}"""
 
@@ -398,11 +588,13 @@ class ReaderApiV1Test {
         private val voice: String? = null,
         private val pcmRate: Int = 24000,
         private val addons: String? = null,
+        private val audioFormat: String = "pcm_s16le",
     ) : HttpsURLConnection(URI("https://reader.example.test").toURL()) {
         var closed = false
         override fun getResponseCode() = status
         val sent = ByteArrayOutputStream()
         override fun getOutputStream() = sent
+        override fun getErrorStream() = if (status >= 400) ByteArrayInputStream(body.toByteArray()) else null
         override fun getInputStream() = object : ByteArrayInputStream(pcm ?: body.toByteArray()) {
             override fun read(b: ByteArray, off: Int, len: Int): Int =
                 super.read(b, off, if (pcm == null) len else minOf(3, len))
@@ -410,7 +602,7 @@ class ReaderApiV1Test {
         override fun getHeaderField(name: String) = when (name) {
             "Content-Type" -> mime
             "Location" -> location
-            "X-Holos-Audio-Format" -> "pcm_s16le"
+            "X-Holos-Audio-Format" -> audioFormat
             "X-Holos-Sample-Rate" -> pcmRate.toString()
             "X-Holos-Channels" -> "1"
             "X-Holos-Recipe" -> recipe

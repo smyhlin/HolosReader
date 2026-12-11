@@ -7,8 +7,15 @@
             android:name="com.holos.reader.tts.ModelDownloadService"
             android:foregroundServiceType="dataSync" />
         <service
+            android:name="com.holos.reader.remote.RemoteSaveService"
+            android:foregroundServiceType="dataSync" />
+        <service
             android:name="com.holos.reader.tts.ReaderAudioService"
             android:foregroundServiceType="mediaPlayback" />
         <service android:name=".tts.HolosTtsService" android:enabled="false" />
+        <provider
+            android:name="com.holos.reader.ui.BlockingPrivateVoiceProvider"
+            android:authorities="${applicationId}.test-private-voice"
+            android:exported="false" />
     </application>
 </manifest>

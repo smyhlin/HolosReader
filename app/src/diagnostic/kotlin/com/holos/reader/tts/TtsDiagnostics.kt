@@ -8,6 +8,7 @@ import com.holos.reader.remote.ReaderJobFailure
 import com.holos.reader.remote.ReaderSaveOutcome
 import com.holos.reader.remote.ReaderSaveProblem
 import com.holos.reader.remote.ReaderSaveStage
+import java.security.SecureRandom
 
 /** Process-local monotonic timings: never accepts user content, paths, or exception strings. */
 internal object TtsDiagnostics {
@@ -16,16 +17,31 @@ internal object TtsDiagnostics {
     private const val SAMPLE_NS = 250_000_000L
     private const val SLOW_NS = 20_000_000L
     private const val WAIT_LOG_NS = 500_000_000L
+    private val traceRandom = SecureRandom()
     private val names = arrayOf(
         "engine_acquire", "engine_init", "stress_init", "adaptive_acquire", "flashsr_acquire",
         "flashsr_init", "emotion_acquire", "emotion_init", "contextual_acquire", "contextual_init",
         "text", "stress", "contextual", "core_encode", "core_stream", "flashsr", "emotion_classify",
         "emotion_async", "queue_put", "queue_take", "track_init", "track_write",
         "track_sample", "track_underrun", "queue_empty", "first_write", "first_buffer", "run_config", "block", "engine_config", "system_sample", "track_refill",
-        "emotion_pacing",
+        "emotion_pacing", "remote_request", "remote_headers", "remote_first_pcm", "first_audio_frame",
     )
 
-    private class Trace(val session: Long, val job: Long) {
+    internal data class TraceEvent(
+        val traceId: String,
+        val stage: Int,
+        val stageName: String,
+        val block: Int,
+        val sinceStartUs: Long,
+        val a: Long,
+        val b: Long,
+        val c: Long,
+    )
+
+    @Volatile
+    var observer: ((TraceEvent) -> Unit)? = null
+
+    private class Trace(val session: Long, val job: Long, val traceId: String) {
         val last = LongArray(TtsTraceStage.STAGE_COUNT)
         val durations = LongArray(TtsTraceStage.STAGE_COUNT)
         val counts = IntArray(TtsTraceStage.STAGE_COUNT)
@@ -42,10 +58,27 @@ internal object TtsDiagnostics {
         Log.i(TAG, "v=1 event=reader_save stage=$stage outcome=$outcome problem=$problem api=$api http_status=$status blocks=$blocks limit=$limit job_failure=$jobFailure")
     }
 
-    fun now(): Long = SystemClock.elapsedRealtimeNanos()
+    fun now(): Long = try {
+        SystemClock.elapsedRealtimeNanos()
+    } catch (_: RuntimeException) {
+        System.nanoTime()
+    }
 
-    fun enter(session: Long, job: Long = 0L) {
-        scope.set(Trace(session, job))
+    fun newTraceId(): String {
+        val bytes = ByteArray(8)
+        traceRandom.nextBytes(bytes)
+        val hex = CharArray(bytes.size * 2)
+        val alphabet = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xff
+            hex[i * 2] = alphabet[v ushr 4]
+            hex[i * 2 + 1] = alphabet[v and 0x0f]
+        }
+        return "hr-${String(hex)}"
+    }
+
+    fun enter(session: Long, job: Long = 0L, traceId: String = "") {
+        scope.set(Trace(session, job, traceId))
     }
 
     fun leave() {
@@ -145,9 +178,25 @@ internal object TtsDiagnostics {
                 }
                 " decision=$decision speed_milli=$b sentence_pause_ms=$c"
             }
+            TtsTraceStage.REMOTE_REQUEST -> " since_start_us=${(end - trace.session) / 1_000} transport=${if (a != 0L) "opus" else "pcm"} sample_rate=$b"
+            TtsTraceStage.REMOTE_HEADERS -> " since_start_us=${(end - trace.session) / 1_000} since_req_us=$a http_status=$b sample_rate=$c"
+            TtsTraceStage.REMOTE_FIRST_PCM -> " since_start_us=${(end - trace.session) / 1_000} since_req_us=$a frames=$b sample_rate=$c"
+            TtsTraceStage.FIRST_AUDIO_FRAME -> " since_start_us=${(end - trace.session) / 1_000} playback_head_u32=$a sample_rate=$b signal=playback_head_gt_zero"
             else -> " a=$a b=$b c=$c"
         }
         log(trace, stage, block, end, fields)
+        observer?.invoke(
+            TraceEvent(
+                traceId = trace.traceId,
+                stage = stage,
+                stageName = names[stage],
+                block = block,
+                sinceStartUs = (end - trace.session) / 1_000,
+                a = a,
+                b = b,
+                c = c,
+            ),
+        )
     }
 
     private fun allowed(trace: Trace, stage: Int, now: Long, minimum: Long): Boolean {
@@ -158,6 +207,7 @@ internal object TtsDiagnostics {
     }
 
     private fun log(trace: Trace, stage: Int, block: Int, now: Long, fields: String) {
-        Log.i(TAG, "v=1 session=${trace.session} t_us=${(now - trace.session) / 1_000} job=${trace.job} block=$block event=${names[stage]}$fields")
+        val tracePart = if (trace.traceId.isNotEmpty()) " trace_id=${trace.traceId}" else ""
+        Log.i(TAG, "v=1 session=${trace.session}$tracePart t_us=${(now - trace.session) / 1_000} job=${trace.job} block=$block event=${names[stage]}$fields")
     }
 }

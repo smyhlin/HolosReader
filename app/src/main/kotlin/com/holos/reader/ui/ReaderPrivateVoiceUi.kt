@@ -1,6 +1,7 @@
 package com.holos.reader.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.net.Uri
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -9,14 +10,88 @@ import android.widget.Toast
 import com.holos.reader.remote.ReaderApiException
 import com.holos.reader.remote.ReaderApiProblem
 import com.holos.reader.remote.ReaderApiV1
+import com.holos.reader.remote.ReaderCapabilities
 import com.holos.reader.remote.ReaderRequestCancellation
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.remote.ReaderVoiceEnrollment
 import com.holos.reader.tts.ReaderPreferences
-import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal sealed class PrivateVoiceMutationOutcome {
+    data class Completed(val message: String, val capabilities: ReaderCapabilities) : PrivateVoiceMutationOutcome()
+    data class ConfirmedRefreshFailed(val message: String, val error: Throwable) : PrivateVoiceMutationOutcome()
+    data class MutationFailed(val error: Throwable) : PrivateVoiceMutationOutcome()
+}
+
+/**
+ * R347: Separate confirmed mutation receipt from follow-up catalog discovery so a failed
+ * refresh never misreports a committed enrollment/deletion or reissues the mutation on retry.
+ */
+internal fun runPrivateVoiceMutation(
+    send: () -> String,
+    discover: () -> ReaderCapabilities,
+): PrivateVoiceMutationOutcome {
+    val message = try {
+        send()
+    } catch (t: Throwable) {
+        return PrivateVoiceMutationOutcome.MutationFailed(t)
+    }
+    return try {
+        PrivateVoiceMutationOutcome.Completed(message, discover())
+    } catch (t: Throwable) {
+        PrivateVoiceMutationOutcome.ConfirmedRefreshFailed(message, t)
+    }
+}
+
+internal class PrivateVoiceSampleChangedException : IOException("Approved voice sample bytes changed or became unavailable")
+
+/**
+ * R377: Bind private voice upload retries to the exact approved WAV bytes and enrollment key,
+ * preventing 409 conflicts when a document provider edits or revokes the URI between retries.
+ */
+internal class PendingPrivateVoiceUpload(val key: String) {
+    private var retainedBytes: ByteArray? = null
+    private var cleared = false
+
+    /** The serial attempt owns the sample until its PUT returns, including on cancellation. */
+    fun <T> withSample(
+        cancel: ReaderRequestCancellation,
+        readUri: () -> ByteArray,
+        send: (ByteArray) -> T,
+    ): T {
+        cancel.check()
+        val sample = synchronized(this) {
+            if (cleared) throw InterruptedIOException()
+            retainedBytes.also { retainedBytes = null }
+        } ?: readUri()
+        try {
+            synchronized(this) {
+                if (cleared) throw InterruptedIOException()
+            }
+            cancel.check()
+            return send(sample)
+        } finally {
+            val retained = synchronized(this) {
+                if (cleared) false else {
+                    retainedBytes = sample
+                    true
+                }
+            }
+            if (!retained) sample.fill(0)
+        }
+    }
+
+    fun clear() {
+        val sample = synchronized(this) {
+            cleared = true
+            retainedBytes.also { retainedBytes = null }
+        }
+        sample?.fill(0)
+    }
+}
 
 internal class ReaderPrivateVoiceUi(
     private val activity: Activity,
@@ -25,15 +100,34 @@ internal class ReaderPrivateVoiceUi(
     private val refresh: () -> Unit,
 ) {
     private val settings = ReaderServerSettings(activity)
-    private data class Selection(val endpoint: ReaderServerSettings.Endpoint, val capability: ReaderVoiceEnrollment)
-    private var pending: Selection? = null
-    private var cancelActive: (() -> Unit)? = null
+    private var pending: ReaderServerSettings.VoiceEnrollmentSelection? = null
+    private var activeUpload: PendingPrivateVoiceUpload? = null
+    private var activeTransfer: Transfer? = null
+    private var closed = false
+
+    private class Transfer(mayContinue: () -> Boolean) {
+        private val cancelled = AtomicBoolean()
+        val request = ReaderRequestCancellation { cancelled.get() || !mayContinue() }
+        val isCancelled: Boolean get() = cancelled.get()
+        var dialog: AlertDialog? = null
+
+        fun stop() {
+            cancelled.set(true)
+            request.disconnect()
+        }
+    }
 
     private fun tr(uk: String, en: String): String = AppStrings.t(activity, uk, en)
 
+    fun savePendingPickerState(): String? = pending?.encode()
+
+    fun restorePendingPickerState(raw: String?) {
+        pending = ReaderServerSettings.VoiceEnrollmentSelection.decode(raw)
+    }
+
     fun pick(endpoint: ReaderServerSettings.Endpoint, capability: ReaderVoiceEnrollment) {
-        if (cancelActive != null || !settings.isAllowed(endpoint)) return
-        pending = Selection(endpoint, capability)
+        if (closed || activeTransfer != null) return
+        pending = settings.selectVoiceEnrollment(endpoint, capability) ?: return notifyPickerSettingsChanged()
         try {
             chooseFile()
         } catch (_: android.content.ActivityNotFoundException) {
@@ -43,10 +137,19 @@ internal class ReaderPrivateVoiceUi(
     }
 
     fun picked(uri: Uri?) {
-        val selection = pending ?: return
+        if (closed) return
+        val selection = pending
         pending = null
-        if (uri == null || !settings.isAllowed(selection.endpoint)) return
-        val address = selection.endpoint.origin.address
+        if (uri == null) return
+        if (selection == null) {
+            notify(tr(
+                "Стан вибору файлу втрачено. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
+                "Voice file selection was interrupted. Open Voices and select the WAV file again.",
+            ))
+            return
+        }
+        val endpoint = settings.resolveVoiceEnrollment(selection) ?: return notifyPickerSettingsChanged()
+        val address = endpoint.origin.address
         val seconds = "${selection.capability.minSeconds}–${selection.capability.maxSeconds}"
         val key = UUID.randomUUID().toString().replace("-", "")
         UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
@@ -56,38 +159,85 @@ internal class ReaderPrivateVoiceUi(
                 "The 16-bit mono PCM WAV ($seconds seconds) will be sent to $address. Your server will create and store a voice embedding. Upload your own recording or a recording you have permission to use.",
             ))
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
-            .setPositiveButton(tr("Надіслати", "Upload")) { _, _ -> upload(selection, uri, key) }, prefs.theme)
+            .setPositiveButton(tr("Надіслати", "Upload")) { _, _ ->
+                if (!closed && activeTransfer == null) {
+                    activeUpload?.clear()
+                    val bound = PendingPrivateVoiceUpload(key)
+                    activeUpload = bound
+                    upload(endpoint, selection, uri, bound)
+                }
+            }, prefs.theme)
     }
 
-    private fun upload(selection: Selection, uri: Uri, key: String) {
-        val starting = tr("Читання файлу…", "Reading WAV…")
-        transfer(selection.endpoint, starting, retry = { upload(selection, uri, key) }) { api, cancel, progress ->
+    private fun upload(
+        endpoint: ReaderServerSettings.Endpoint,
+        selection: ReaderServerSettings.VoiceEnrollmentSelection,
+        uri: Uri,
+        bound: PendingPrivateVoiceUpload,
+    ) {
+        if (activeUpload !== bound) return
+        val abandon: () -> Unit = {
+            bound.clear()
+            if (activeUpload === bound) activeUpload = null
+        }
+        val mayContinue = { settings.isVoiceEnrollmentAllowed(selection) }
+        if (!mayContinue()) {
+            abandon()
+            notifyPickerSettingsChanged()
+            return
+        }
+        transfer(
+            endpoint = endpoint,
+            message = tr("Читання файлу…", "Reading WAV…"),
+            retry = { upload(endpoint, selection, uri, bound) },
+            onConfirmedOrAbandoned = abandon,
+            mayContinue = mayContinue,
+        ) { api, cancel, progress ->
             val current = api.discover(cancel).voiceEnrollment ?: throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (current != selection.capability) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
-            val sample = activity.contentResolver.openInputStream(uri)?.use { input ->
-                val result = ByteArrayOutputStream()
-                val buffer = ByteArray(16 * 1024)
-                while (true) {
-                    cancel.check()
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    if (result.size() + read > current.maxBytes) throw ReaderApiException(ReaderApiProblem.SERVER, 413)
-                    result.write(buffer, 0, read)
-                }
-                if (result.size() < 44) throw ReaderApiException(ReaderApiProblem.SERVER, 422)
-                result.toByteArray()
-            } ?: throw IOException("Unavailable voice file")
-            try {
-                api.enrollVoice(key, sample, current, cancel, { settings.isAllowed(selection.endpoint) }, progress)
-            } finally {
-                sample.fill(0)
+            bound.withSample(cancel, { readSample(uri, current.maxBytes, cancel) }) { sample ->
+                api.enrollVoice(bound.key, sample, current, cancel, mayContinue, progress)
             }
             tr("Власний голос додано.", "Your voice was added.")
         }
     }
 
+    private fun readSample(uri: Uri, limit: Int, cancel: ReaderRequestCancellation): ByteArray {
+        cancel.check()
+        var bytes = ByteArray(minOf(16 * 1024, limit))
+        var size = 0
+        var handedOff = false
+        try {
+            activity.contentResolver.openInputStream(uri)?.use { input ->
+                while (true) {
+                    cancel.check()
+                    if (size == bytes.size) {
+                        val extra = input.read()
+                        cancel.check()
+                        if (extra < 0) break
+                        if (size == limit) throw ReaderApiException(ReaderApiProblem.SERVER, 413)
+                        val previous = bytes
+                        bytes = previous.copyOf(minOf(previous.size * 2, limit))
+                        previous.fill(0)
+                        bytes[size++] = extra.toByte()
+                        continue
+                    }
+                    val read = input.read(bytes, size, bytes.size - size)
+                    if (read < 0) break
+                    size += read
+                }
+            } ?: throw PrivateVoiceSampleChangedException()
+            cancel.check()
+            if (size < 44) throw ReaderApiException(ReaderApiProblem.SERVER, 422)
+            handedOff = size == bytes.size
+            return if (handedOff) bytes else bytes.copyOf(size)
+        } finally {
+            if (!handedOff) bytes.fill(0)
+        }
+    }
+
     fun delete(endpoint: ReaderServerSettings.Endpoint, id: String, name: String, selected: Boolean) {
-        if (cancelActive != null || !settings.isAllowed(endpoint)) return
+        if (closed || activeTransfer != null || !settings.isAllowed(endpoint)) return
         UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
             .setTitle(tr("Видалити голос?", "Delete voice?"))
             .setMessage(tr(
@@ -105,25 +255,93 @@ internal class ReaderPrivateVoiceUi(
     }
 
     fun close() {
+        val transfer = activeTransfer
+        transfer?.stop()
+        activeTransfer = null
+        closed = true
         pending = null
-        cancelActive?.invoke()
+        activeUpload?.clear()
+        activeUpload = null
+        transfer?.dialog?.dismiss()
+    }
+
+    private fun refreshCatalogOnly(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?) {
+        if (closed || activeTransfer != null || !settings.isAllowed(endpoint)) return
+        val transfer = Transfer { settings.isAllowed(endpoint) }
+        activeTransfer = transfer
+        val watcher = settings.watchNarrationEndpoint(endpoint, transfer::stop)
+        val scale = activity.resources.displayMetrics.density
+        val status = TextView(activity).apply {
+            text = tr("Оновлення каталогу голосів…", "Refreshing voice catalog…")
+        }
+        val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            max = 100
+        }
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (24 * scale).toInt()
+            setPadding(padding, padding, padding, 0)
+            addView(status)
+            addView(bar)
+        }
+        val dialog = UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
+            .setView(layout)
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> transfer.stop() }
+            .setOnCancelListener { transfer.stop() }, prefs.theme)
+        transfer.dialog = dialog
+        Thread({
+            val result = runCatching { ReaderApiV1(endpoint.origin, endpoint.token).discover(transfer.request) }
+            watcher.close()
+            activity.runOnUiThread {
+                if (activeTransfer !== transfer) return@runOnUiThread
+                activeTransfer = null
+                if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                if (dialog.isShowing) dialog.dismiss()
+                if (transfer.isCancelled || !settings.isAllowed(endpoint)) return@runOnUiThread
+                result.onSuccess { caps ->
+                    if (settings.saveTested(endpoint, caps, endpoint)) {
+                        refresh()
+                        notify(confirmedMessage ?: tr("Каталог голосів оновлено.", "Voice catalog refreshed."))
+                    }
+                }.onFailure {
+                    showRefreshOnlyRetryDialog(endpoint, confirmedMessage)
+                }
+            }
+        }, "ReaderPrivateVoiceRefresh").start()
+    }
+
+    private fun showRefreshOnlyRetryDialog(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?) {
+        val header = confirmedMessage?.let { "$it\n\n" }.orEmpty()
+        UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
+            .setMessage(
+                header + tr(
+                    "Не вдалося оновити каталог голосів із сервера. Оновіть каталог пізніше — повторно надсилати файл не потрібно.",
+                    "Could not refresh the voice catalog from the server. Refresh the catalog when ready — no re-upload is needed.",
+                ),
+            )
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
+                refreshCatalogOnly(endpoint, confirmedMessage)
+            }, prefs.theme)
     }
 
     private fun transfer(
         endpoint: ReaderServerSettings.Endpoint,
         message: String,
         retry: (() -> Unit)? = null,
+        onConfirmedOrAbandoned: () -> Unit = {},
+        mayContinue: () -> Boolean = { settings.isAllowed(endpoint) },
         send: (ReaderApiV1, ReaderRequestCancellation, (Int, Int) -> Unit) -> String,
     ) {
-        if (cancelActive != null || !settings.isAllowed(endpoint)) return
-        val cancelled = AtomicBoolean()
-        val cancel = ReaderRequestCancellation { cancelled.get() || !settings.isAllowed(endpoint) }
-        val stop: () -> Unit = {
-            cancelled.set(true)
-            cancel.disconnect()
+        if (closed || activeTransfer != null || !mayContinue()) {
+            onConfirmedOrAbandoned()
+            return
         }
-        cancelActive = stop
-        val watcher = settings.watchNarrationEndpoint(endpoint, stop)
+        val transfer = Transfer(mayContinue)
+        val cancel = transfer.request
+        activeTransfer = transfer
+        val watcher = settings.watchNarrationEndpoint(endpoint, transfer::stop)
         val scale = activity.resources.displayMetrics.density
         val status = TextView(activity).apply { text = message }
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -139,43 +357,79 @@ internal class ReaderPrivateVoiceUi(
         }
         val dialog = UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
             .setView(layout)
-            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> stop() }
-            .setOnCancelListener { stop() }, prefs.theme)
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> transfer.stop() }
+            .setOnCancelListener { transfer.stop() }, prefs.theme)
+        transfer.dialog = dialog
         Thread({
-            val result = runCatching {
-                val api = ReaderApiV1(endpoint.origin, endpoint.token)
-                val success = send(api, cancel) { done, total ->
-                    activity.runOnUiThread {
-                        if (!cancelled.get() && dialog.isShowing) {
-                            bar.isIndeterminate = done == total
-                            bar.progress = done * 100 / total
-                            status.text = if (done == total) tr("Сервер створює голос…", "Server is creating your voice…")
-                                else tr("Надсилання зразка…", "Uploading sample…")
+            val api = ReaderApiV1(endpoint.origin, endpoint.token)
+            val outcome = runPrivateVoiceMutation(
+                send = {
+                    send(api, cancel) { done, total ->
+                        activity.runOnUiThread {
+                            if (activeTransfer === transfer && !transfer.isCancelled && dialog.isShowing) {
+                                bar.isIndeterminate = done == total
+                                bar.progress = done * 100 / total
+                                status.text = if (done == total) tr("Сервер створює голос…", "Server is creating your voice…")
+                                    else tr("Надсилання зразка…", "Uploading sample…")
+                            }
                         }
                     }
-                }
-                success to api.discover(cancel)
-            }
+                },
+                discover = { api.discover(cancel) },
+            )
             watcher.close()
             activity.runOnUiThread {
-                cancelActive = null
-                if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                if (activeTransfer !== transfer) return@runOnUiThread
+                activeTransfer = null
+                if (activity.isDestroyed || activity.isFinishing) {
+                    onConfirmedOrAbandoned()
+                    return@runOnUiThread
+                }
                 if (dialog.isShowing) dialog.dismiss()
-                if (cancelled.get() || !settings.isAllowed(endpoint)) return@runOnUiThread
-                result.onSuccess { (success, caps) ->
-                    if (settings.saveTested(endpoint, caps, endpoint)) {
-                        refresh()
-                        notify(success)
+                if (transfer.isCancelled || !mayContinue()) {
+                    onConfirmedOrAbandoned()
+                    return@runOnUiThread
+                }
+                when (outcome) {
+                    is PrivateVoiceMutationOutcome.Completed -> {
+                        onConfirmedOrAbandoned()
+                        if (settings.saveTested(endpoint, outcome.capabilities, endpoint)) {
+                            refresh()
+                            notify(outcome.message)
+                        }
                     }
-                }.onFailure { failure ->
-                    val detail = errorDetail(failure)
-                    val api = failure as? ReaderApiException
-                    if (retry != null && (api?.problem == ReaderApiProblem.NETWORK || api?.httpStatus == 503)) {
-                        UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
-                            .setMessage(detail)
-                            .setNegativeButton(tr("Скасувати", "Cancel"), null)
-                            .setPositiveButton(tr("Повторити", "Retry")) { _, _ -> retry() }, prefs.theme)
-                    } else notify(detail)
+                    is PrivateVoiceMutationOutcome.ConfirmedRefreshFailed -> {
+                        onConfirmedOrAbandoned()
+                        showRefreshOnlyRetryDialog(endpoint, outcome.message)
+                    }
+                    is PrivateVoiceMutationOutcome.MutationFailed -> {
+                        val failure = outcome.error
+                        if (failure is PrivateVoiceSampleChangedException) {
+                            onConfirmedOrAbandoned()
+                            UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
+                                .setMessage(tr(
+                                    "Вибраний WAV-файл змінився або став недоступним. Оновіть каталог, щоб перевірити, чи зберігся голос, або виберіть файл знову.",
+                                    "The selected WAV file changed or is no longer readable. Refresh the catalog to check whether the voice was saved, or pick a file again.",
+                                ))
+                                .setNegativeButton(tr("Закрити", "Close"), null)
+                                .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
+                                    refreshCatalogOnly(endpoint, null)
+                                }, prefs.theme)
+                            return@runOnUiThread
+                        }
+                        val detail = errorDetail(failure)
+                        val apiErr = failure as? ReaderApiException
+                        if (retry != null && (apiErr?.problem == ReaderApiProblem.NETWORK || apiErr?.httpStatus == 503)) {
+                            UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
+                                .setMessage(detail)
+                                .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> onConfirmedOrAbandoned() }
+                                .setOnCancelListener { onConfirmedOrAbandoned() }
+                                .setPositiveButton(tr("Повторити", "Retry")) { _, _ -> retry() }, prefs.theme)
+                        } else {
+                            onConfirmedOrAbandoned()
+                            notify(detail)
+                        }
+                    }
                 }
             }
         }, "ReaderPrivateVoice").start()
@@ -192,6 +446,11 @@ internal class ReaderPrivateVoiceUi(
         else -> tr("Не вдалося оновити власні голоси. Перевірте сервер і повторіть.",
             "Could not update private voices. Check the server and try again.")
     }
+
+    private fun notifyPickerSettingsChanged() = notify(tr(
+        "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
+        "Server settings changed. Open Voices and select the WAV file again.",
+    ))
 
     private fun notify(message: String) = Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
 }

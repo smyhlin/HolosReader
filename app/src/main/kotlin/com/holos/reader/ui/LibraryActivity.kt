@@ -41,9 +41,22 @@ import android.widget.ProgressBar
 import java.util.concurrent.atomic.AtomicLong
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.CheckBox
+import com.holos.reader.epub.BackupCancelledException
+import com.holos.reader.epub.BackupPreview
+import android.widget.HorizontalScrollView
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.LibrarySortAndFilter
+import com.holos.reader.epub.LibrarySortMode
+import com.holos.reader.epub.SavedLibraryView
+import com.holos.reader.epub.SeriesIndexFormatter
+import com.holos.reader.epub.PortableLibraryBackup
 import com.holos.reader.epub.ReadingStatus
+import com.holos.reader.epub.RestoreMode
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
@@ -80,11 +93,19 @@ class LibraryActivity : Activity() {
     private lateinit var db: BookDatabase
     private lateinit var prefs: ReaderPreferences
     private lateinit var importSession: LibraryImportSession
+    private data class RetainedLibraryState(
+        val importSession: LibraryImportSession,
+        var opdsSession: OpdsRetainedSession? = null,
+    )
     private var opdsDialog: OpdsLibraryDialog? = null
+    private var retainedOpdsSession: OpdsRetainedSession? = null
     private var importErrorDialog: AlertDialog? = null
     private var narrationChoiceDialog: AlertDialog? = null
     private var narrationSetupNeeded = false
     private var articleDialog: AlertDialog? = null
+    private var rtfPreviewDialog: AlertDialog? = null
+    internal var txtPreviewDialog: AlertDialog? = null
+        private set
     private var feedDialog: FeedLibraryDialog? = null
     private var restoredSelection: Set<String>? = null
     private var restoredScroll: Parcelable? = null
@@ -92,6 +113,9 @@ class LibraryActivity : Activity() {
     private var loadError = false
     private var miniPlayerDismissed = false
     private lateinit var clearSearch: ImageView
+    private lateinit var collectionChip: TextView
+    private lateinit var savedViewChip: TextView
+    private lateinit var clearFiltersChip: TextView
     private lateinit var libraryStatus: TextView
     private lateinit var emptyState: LinearLayout
     private lateinit var emptyTitle: TextView
@@ -191,7 +215,13 @@ class LibraryActivity : Activity() {
         super.onCreate(savedInstanceState)
         db = BookDatabase(this)
         prefs = ReaderPreferences(this)
-        importSession = lastNonConfigurationInstance as? LibraryImportSession ?: LibraryImportSession(applicationContext)
+        val retained = lastNonConfigurationInstance
+        importSession = when (retained) {
+            is RetainedLibraryState -> retained.importSession
+            is LibraryImportSession -> retained
+            else -> LibraryImportSession(applicationContext)
+        }
+        retainedOpdsSession = (retained as? RetainedLibraryState)?.opdsSession?.takeIf { it.isRestorable() }
         searchQuery = savedInstanceState?.getString("library.search").orEmpty()
         autoOpenedOnce = (savedInstanceState?.getBoolean("library.autoOpened") ?: false) || importSession.state.running
         pendingRelinkBookId = savedInstanceState?.getString("library.relink")
@@ -213,9 +243,36 @@ class LibraryActivity : Activity() {
         if (savedInstanceState?.getBoolean("library.importing") == true && !importSession.state.running && lastNonConfigurationInstance == null) {
             Toast.makeText(this, tr("Імпорт перервано. Уже додані книги збережено; оберіть файли знову, щоб продовжити.", "Import was interrupted. Added books are safe; select the files again to continue."), Toast.LENGTH_LONG).show()
         }
+        retainedOpdsSession?.takeIf { it.isRestorable() }?.let { session ->
+            frameRoot.post {
+                if (!isFinishing && !isDestroyed && session.isRestorable()) {
+                    opdsDialog = createOpdsDialog(session).also { it.restoreFromRetained() }
+                }
+            }
+        }
     }
 
-    override fun onRetainNonConfigurationInstance(): Any = importSession
+    private fun createOpdsDialog(session: OpdsRetainedSession = OpdsRetainedSession()): OpdsLibraryDialog {
+        retainedOpdsSession = session
+        return OpdsLibraryDialog(
+            activity = this,
+            theme = prefs.theme,
+            worker = worker,
+            importEpub = db::importAcquiredEpubWithStatus,
+            refreshLibrary = ::refreshBooks,
+            listLibraryBooks = { db.listBooks() },
+            isBookAvailable = { !db.isDetached(it) },
+            openLibraryBook = { book ->
+                opdsDialog?.close()
+                retainedOpdsSession = null
+                openBook(book)
+            },
+            retainedSession = session,
+        )
+    }
+
+    override fun onRetainNonConfigurationInstance(): Any =
+        RetainedLibraryState(importSession, opdsDialog?.detachForConfigChange() ?: retainedOpdsSession)
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("library.search", searchQuery)
@@ -278,6 +335,7 @@ class LibraryActivity : Activity() {
         canShowDownloadSuccess = true
         applyTheme()
         refreshBooks()
+        com.holos.reader.remote.ReaderSyncController.retryPendingIfOnline(this)
         importSession.attach(::renderImportState)
         if (!autoOpenedOnce && !externalOpenPending && prefs.openLastBookOnStart && intent?.data == null && intent?.action != Intent.ACTION_SEND) {
             autoOpenedOnce = true
@@ -288,6 +346,7 @@ class LibraryActivity : Activity() {
     }
 
     private var canShowDownloadSuccess = false
+    private var syncNetworkCallback: Any? = null
 
     override fun onPause() {
         importSession.detach()
@@ -315,6 +374,7 @@ class LibraryActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        syncNetworkCallback = com.holos.reader.remote.ReaderSyncController.registerNetworkRetryCallback(this)
         ModelDownloadService.observe(
             modelDownloadObserver,
             refreshInstalled = { if (it.isModel) checkModelStatus() },
@@ -330,6 +390,8 @@ class LibraryActivity : Activity() {
     }
 
     override fun onStop() {
+        com.holos.reader.remote.ReaderSyncController.unregisterNetworkRetryCallback(syncNetworkCallback)
+        syncNetworkCallback = null
         ModelDownloadService.removeObserver(modelDownloadObserver)
         ModelDownloadService.removeQueueObserver(queueObserver)
         super.onStop()
@@ -337,11 +399,19 @@ class LibraryActivity : Activity() {
 
     override fun onDestroy() {
         feedDialog?.close()
-        opdsDialog?.close()
+        if (isChangingConfigurations) {
+            retainedOpdsSession = opdsDialog?.detachForConfigChange() ?: retainedOpdsSession
+        } else {
+            opdsDialog?.close()
+            retainedOpdsSession?.cancelAndClear()
+            retainedOpdsSession = null
+        }
         importErrorDialog?.dismiss()
         narrationChoiceDialog?.setOnDismissListener(null)
         narrationChoiceDialog?.dismiss()
         articleDialog?.dismiss()
+        rtfPreviewDialog?.dismiss()
+        txtPreviewDialog?.dismiss()
         importSession.detach()
         if (!isChangingConfigurations) importSession.close()
         queryGen.incrementAndGet()
@@ -516,8 +586,11 @@ class LibraryActivity : Activity() {
             setOnClickListener {
                 when {
                     loadError -> refreshBooks()
-                    searchQuery.isNotBlank() || prefs.statusFilter != "ALL" -> {
+                    searchQuery.isNotBlank() || prefs.statusFilter != "ALL" || prefs.collectionFilter != null || prefs.seriesFilter != null -> {
                         prefs.statusFilter = "ALL"
+                        prefs.collectionFilter = null
+                        prefs.seriesFilter = null
+                        prefs.activeSavedViewId = null
                         searchInput.setText("")
                         refreshBooks()
                     }
@@ -561,8 +634,49 @@ class LibraryActivity : Activity() {
             addView(cancelImport, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         }
         mainCol.addView(importBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(8) })
+        fun makeFilterChip(label: String, desc: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            tag = "pill_bg_chip"
+            minHeight = d(40)
+            gravity = Gravity.CENTER
+            contentDescription = desc
+            setPadding(d(12), d(6), d(12), d(6))
+            setOnClickListener { onClick() }
+        }
+        collectionChip = makeFilterChip(
+            tr("Колекції", "Collections"),
+            tr("Фільтр за колекцією або керування колекціями", "Filter by collection or manage collections"),
+        ) { showCollectionsDialog() }
+        savedViewChip = makeFilterChip(
+            tr("Збережені види", "Saved Views"),
+            tr("Застосувати або зберегти поточний вигляд бібліотеки", "Apply or save the current library view"),
+        ) { showSavedViewsDialog() }
+        clearFiltersChip = makeFilterChip(
+            tr("Скинути фільтри", "Reset filters"),
+            tr("Скинути активні фільтри колекції, серії та статусу", "Reset active collection, series, and status filters"),
+        ) {
+            prefs.statusFilter = "ALL"
+            prefs.collectionFilter = null
+            prefs.seriesFilter = null
+            prefs.activeSavedViewId = null
+            if (searchQuery.isNotEmpty()) searchInput.setText("") else refreshBooks()
+        }.apply { visibility = View.GONE }
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(collectionChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(8) })
+            addView(savedViewChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(8) })
+            addView(clearFiltersChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow, ViewGroup.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        mainCol.addView(chipScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(8) })
         libraryStatus = TextView(this).apply {
-            textSize = 12f; tag = "secondary_icon"; setPadding(d(4), d(12), d(4), d(2))
+            textSize = 12f; tag = "secondary_icon"; setPadding(d(4), d(8), d(4), d(2))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         mainCol.addView(libraryStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -652,15 +766,16 @@ class LibraryActivity : Activity() {
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(actionTile(R.drawable.ic_book, tr("Відкрити", "Open")) {
-                selectedIds.firstOrNull()?.let { id -> db.getBook(id)?.let { openBook(it) } }
+                effectiveSelectedIds().firstOrNull()?.let { id -> db.getBook(id)?.let { openBook(it) } }
                 exitSelectionMode()
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(actionTile(R.drawable.ic_bookmark, tr("Колекції", "Collections")) { showAssignCollectionsDialog() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(actionTile(R.drawable.ic_label, tr("Тег", "Tag")) { showTagSelectedDialog() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(actionTile(R.drawable.ic_check, tr("Статус", "Status")) { showStatusSelectedDialog() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(actionTile(R.drawable.ic_info, tr("Деталі", "Details")) { showSelectedDetailsDialog() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(actionTile(R.drawable.ic_info, tr("Метадані", "Metadata")) { showSelectedDetailsDialog() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(actionTile(R.drawable.ic_delete, tr("Видалити", "Delete"), isDanger = true) { deleteSelectedBooks() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(actionTile(R.drawable.ic_close, tr("Скасувати", "Cancel")) { exitSelectionMode() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
@@ -694,6 +809,10 @@ class LibraryActivity : Activity() {
         fun walk(v: View) {
             when (v.tag) {
                 "pill_bg" -> v.background = UiTheme.rounded(p.cardBg, d(22).toFloat())
+                "pill_bg_chip" -> {
+                    v.background = UiTheme.rounded(p.cardBg, d(16).toFloat(), p.divider, d(1))
+                    (v as? TextView)?.setTextColor(p.primaryText)
+                }
                 "divider_line" -> v.setBackgroundColor(p.divider)
                 "primary_text", "primary_icon" -> {
                     (v as? TextView)?.setTextColor(p.primaryText)
@@ -725,8 +844,15 @@ class LibraryActivity : Activity() {
         val q = searchQuery
         val sort = prefs.sortBy
         val filter = prefs.statusFilter
+        val colFilter = prefs.collectionFilter
+        val serFilter = prefs.seriesFilter
         queryExecutor.execute {
-            val result = runCatching { db.listBooks(q, sort, filter) }
+            val activeCol = colFilter?.let { db.getCollection(it) }
+            val resolvedColId = activeCol?.id
+            if (colFilter != null && resolvedColId == null) {
+                prefs.collectionFilter = null
+            }
+            val result = runCatching { db.listBooks(q, sort, filter, resolvedColId, serFilter) }
             val loaded = result.getOrNull()
             if (queryGen.get() != gen || isFinishing || isDestroyed) return@execute
             runOnUiThread {
@@ -799,11 +925,17 @@ class LibraryActivity : Activity() {
                     "FINISHED" -> tr("Прочитані", "Finished")
                     else -> tr("Усі книги", "All books")
                 }
-                "$filter · ${currentBooks.size}" + if (searchQuery.isNotBlank()) tr(" · Результати пошуку", " · Search results") else ""
+                val colLabel = prefs.collectionFilter?.let { db.getCollection(it)?.name }?.let { " · $it" }.orEmpty()
+                val serLabel = prefs.seriesFilter?.let { " · $it" }.orEmpty()
+                "$filter$colLabel$serLabel · ${currentBooks.size}" + if (searchQuery.isNotBlank()) tr(" · Результати пошуку", " · Search results") else ""
             }
         }
+        val activeColName = prefs.collectionFilter?.let { db.getCollection(it)?.name }
+        collectionChip.text = if (activeColName != null) "${tr("Колекція", "Collection")}: $activeColName" else tr("Колекції", "Collections")
+        val hasAnyFilter = prefs.statusFilter != "ALL" || prefs.collectionFilter != null || prefs.seriesFilter != null || searchQuery.isNotBlank()
+        clearFiltersChip.visibility = if (hasAnyFilter) View.VISIBLE else View.GONE
         if (empty) {
-            val filtered = searchQuery.isNotBlank() || prefs.statusFilter != "ALL"
+            val filtered = hasAnyFilter
             emptyTitle.text = when {
                 loadingBooks -> tr("Відкриваємо бібліотеку", "Opening your library")
                 loadError -> tr("Бібліотека недоступна", "Library unavailable")
@@ -934,7 +1066,8 @@ class LibraryActivity : Activity() {
             }
             titleTv.text = book.title
             titleTv.setTextColor(p.primaryText)
-            metaTv.text = "${book.progressPercent}%  ·  ${book.chapterCount} ${tr("розд.", "ch.")}"
+            val seriesBadge = SeriesIndexFormatter.formatSeriesBadge(book.seriesName, book.seriesIndex)
+            metaTv.text = if (seriesBadge != null) "$seriesBadge · ${book.progressPercent}%" else "${book.progressPercent}%  ·  ${book.chapterCount} ${tr("розд.", "ch.")}"
             metaTv.setTextColor(p.secondaryText)
             describeBook(card, book)
             card.setOnClickListener {
@@ -1065,8 +1198,10 @@ class LibraryActivity : Activity() {
             } else {
                 descTv.visibility = View.GONE
             }
+            val seriesBadge = SeriesIndexFormatter.formatSeriesBadge(book.seriesName, book.seriesIndex)
+            val seriesPrefix = if (seriesBadge != null) "$seriesBadge  ·  " else ""
             val tagSuffix = if (book.tags.isNotBlank()) "  ·  ${book.tags}" else ""
-            metaTv.text = "${book.progressPercent}%  ·  ${book.chapterCount} ${tr("розд.", "ch.")}$tagSuffix"
+            metaTv.text = "$seriesPrefix${book.progressPercent}%  ·  ${book.chapterCount} ${tr("розд.", "ch.")}$tagSuffix"
             metaTv.setTextColor(p.secondaryText)
             if (selectionMode) {
                 val isSel = book.id in selectedIds
@@ -1160,13 +1295,13 @@ class LibraryActivity : Activity() {
             listOf(
                 IconMenuItem(
                     R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub)", "From local file (.epub)"),
-                    AppStrings.t(this, "Обрати один або кілька EPUB на пристрої", "Pick one or more EPUBs on device"),
+                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .md, .html, .rtf)", "From local file (.epub, .fb2, .txt, .md, .html, .rtf)"),
+                    AppStrings.t(this, "Обрати EPUB, FB2, TXT, MD, HTML або RTF на пристрої", "Pick EPUB, FB2, TXT, MD, HTML, or RTF files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
-                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                        putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }, REQ_PICK_FILE)
                 },
@@ -1177,22 +1312,30 @@ class LibraryActivity : Activity() {
                 ) {
                     openFromGoogleDrive()
                 },
-                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з EPUB", "Import EPUB folder"), tr("Пакетне додавання всієї бібліотеки", "Batch import an entire folder")) {
+                IconMenuItem(R.drawable.ic_layout, tr("Імпортувати папку з книгами", "Import book folder"), tr("Пакетне додавання EPUB, FB2, TXT, MD, HTML і RTF з папки (з локальними ілюстраціями)", "Batch import EPUB, FB2, TXT, MD, HTML, and RTF files from a folder (with local images)")) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_DIR)
                 },
                 IconMenuItem(R.drawable.ic_book, tr("Каталоги OPDS", "OPDS catalogs"), tr("Знайти EPUB в онлайн-каталозі", "Find EPUBs in an online catalog")) {
                     opdsDialog?.close()
-                    opdsDialog = OpdsLibraryDialog(this, prefs.theme, worker, db::importAcquiredEpub, ::refreshBooks).also { it.show() }
+                    retainedOpdsSession = null
+                    opdsDialog = createOpdsDialog().also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()
                 },
                 IconMenuItem(R.drawable.ic_bookmark, tr("Підписки на стрічки", "Feed subscriptions"), "RSS · Atom · JSON Feed") {
                     feedDialog?.close()
-                    feedDialog = FeedLibraryDialog(this, prefs.theme, worker, ::webErrorText) { article, ref ->
-                        autoOpenedOnce = true
-                        showArticleReview(importSession.reviewArticle(article, ref))
-                    }.also { it.show() }
+                    feedDialog = FeedLibraryDialog(
+                        activity = this,
+                        theme = prefs.theme,
+                        worker = worker,
+                        errorText = ::webErrorText,
+                        review = { article, ref ->
+                            autoOpenedOnce = true
+                            showArticleReview(importSession.reviewArticle(article, ref))
+                        },
+                        onLibraryChanged = ::refreshBooks,
+                    ).also { it.show() }
                 },
                 IconMenuItem(R.drawable.ic_font, tr("Зі вставленого тексту", "From pasted text"), tr("Створити книгу з буфера обміну", "Create a book from clipboard text")) {
                     showPasteTextDialog()
@@ -1240,6 +1383,79 @@ class LibraryActivity : Activity() {
         articleDialog = showWebArticleReview(this, prefs.theme, draft,
             onCancel = { importSession.discardArticle(draft) },
             onImport = { importSession.importArticle(draft).also { if (!it) showImportBusy() } })
+    }
+
+    private fun showRtfImportPreview(draft: LibraryImportSession.RtfDraft) {
+        if (rtfPreviewDialog?.isShowing == true) return
+        val p = draft.preview
+        val skippedLine = if (p.skippedDestinations.isNotEmpty()) {
+            tr(
+                "\nПропущені непідтримувані блоки: ${p.skippedDestinations.joinToString(", ")}",
+                "\nSkipped unsupported blocks: ${p.skippedDestinations.joinToString(", ")}",
+            )
+        } else {
+            ""
+        }
+        val sampleText = p.sampleParagraphs.joinToString("\n\n")
+        val body = buildString {
+            append(tr("Назва: ${p.title}", "Title: ${p.title}"))
+            p.author?.takeIf { it.isNotBlank() }?.let {
+                append('\n').append(tr("Автор: $it", "Author: $it"))
+            }
+            append('\n').append(
+                tr(
+                    "Кодування: ${p.charsetName} · Розділів: ${p.chapterCount} · Абзаців: ${p.paragraphCount}",
+                    "Encoding: ${p.charsetName} · Chapters: ${p.chapterCount} · Paragraphs: ${p.paragraphCount}",
+                ),
+            )
+            append(skippedLine)
+            if (sampleText.isNotBlank()) {
+                append("\n\n").append(sampleText)
+            }
+        }
+        val colors = UiTheme.palette(prefs.theme)
+        val tv = TextView(this).apply {
+            tag = "rtf_preview_dialog_text"
+            text = body
+            setTextColor(colors.primaryText)
+            setPadding(d(20), d(12), d(20), d(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        rtfPreviewDialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Попередній перегляд RTF", "RTF Import Preview"))
+            .setView(scroll)
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ ->
+                rtfPreviewDialog = null
+                importSession.discardRtf(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            }
+            .setOnCancelListener {
+                rtfPreviewDialog = null
+                importSession.discardRtf(draft)
+            }
+            .setPositiveButton(tr("Імпортувати", "Import")) { _, _ ->
+                if (importSession.confirmRtfImport(draft)) rtfPreviewDialog = null else showImportBusy()
+            }
+            .showThemed()
+    }
+
+    private fun showTxtPreview(draft: LibraryImportSession.TxtImportDraft) {
+        if (txtPreviewDialog?.isShowing == true) return
+        txtPreviewDialog = showTxtEncodingPreviewDialog(
+            activity = this,
+            theme = prefs.theme,
+            draft = draft,
+            onCancel = {
+                txtPreviewDialog = null
+                importSession.discardTxtDraft(draft)
+                Toast.makeText(this, tr("Імпорт скасовано", "Import cancelled"), Toast.LENGTH_SHORT).show()
+            },
+            onConfirm = { charsetOverride ->
+                importSession.confirmTxtImport(draft, charsetOverride).also { started ->
+                    if (started) txtPreviewDialog = null else showImportBusy()
+                }
+            },
+        )
     }
 
     private fun webErrorText(error: WebImportException): String = when (error.problem) {
@@ -1313,8 +1529,17 @@ class LibraryActivity : Activity() {
                 IconMenuItem(R.drawable.ic_book, tr("Сортування: За автором", "Sort: Author"), checked = prefs.sortBy == "AUTHOR") {
                     prefs.sortBy = "AUTHOR"; refreshBooks()
                 },
+                IconMenuItem(R.drawable.ic_bookmark, tr("Сортування: За серіями", "Sort: Series"), checked = prefs.sortBy == LibrarySortMode.SERIES) {
+                    prefs.sortBy = LibrarySortMode.SERIES; refreshBooks()
+                },
                 IconMenuItem(R.drawable.ic_stats, tr("Сортування: За прогресом", "Sort: Progress"), checked = prefs.sortBy == "PROGRESS") {
                     prefs.sortBy = "PROGRESS"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_bookmark, tr("Колекції", "Collections"), tr("Фільтрувати або керувати колекціями", "Filter or manage collections")) {
+                    showCollectionsDialog()
+                },
+                IconMenuItem(R.drawable.ic_layout, tr("Збережені види", "Saved Views"), tr("Швидке перемикання збережених фільтрів", "Switch or save library filter views")) {
+                    showSavedViewsDialog()
                 },
                 IconMenuItem(R.drawable.ic_label, tr("Фільтр статусу", "Status Filter"), tr("Усі / Читаю / Непрочитані / Прочитані", "All / Reading / Unread / Finished")) {
                     showStatusFilterDialog()
@@ -1366,6 +1591,13 @@ class LibraryActivity : Activity() {
                 ) {
                     openModelSelector(isFirstLaunch = false)
                 },
+                IconMenuItem(
+                    R.drawable.ic_download,
+                    tr("Резервна копія та відновлення", "Backup & Restore"),
+                    tr("Портативний архів бібліотеки, нотаток і налаштувань", "Portable library, annotations & settings archive"),
+                ) {
+                    showBackupRestoreDialog()
+                },
                 IconMenuItem(R.drawable.ic_info, tr("Про програму", "About"), tr("GitHub, HolosTTS, словники та джерела", "GitHub, HolosTTS, dictionaries & credits")) {
                     UiTheme.showAboutDialog(this, prefs.theme)
                 },
@@ -1386,14 +1618,247 @@ class LibraryActivity : Activity() {
             .showThemed()
     }
 
+    private fun effectiveSelectedIds(): List<String> =
+        LibrarySortAndFilter.resolveEffectiveBulkSelection(selectedIds, currentBooks)
+
+    private fun showCollectionsDialog() {
+        val collections = db.listCollections()
+        val counts = db.getCollectionBookCounts()
+        val labels = ArrayList<String>()
+        labels.add(tr("Усі книги", "All books"))
+        for (c in collections) {
+            val cnt = counts[c.id] ?: 0
+            val mark = if (prefs.collectionFilter == c.id) "✓ " else ""
+            labels.add("$mark${c.name} ($cnt)")
+        }
+        labels.add(tr("+ Нова колекція", "+ New collection"))
+        if (collections.isNotEmpty()) {
+            labels.add(tr("Керувати колекціями…", "Manage collections…"))
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Колекції", "Collections"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> {
+                        prefs.collectionFilter = null
+                        prefs.activeSavedViewId = null
+                        refreshBooks()
+                    }
+                    which <= collections.size -> {
+                        prefs.collectionFilter = collections[which - 1].id
+                        prefs.activeSavedViewId = null
+                        refreshBooks()
+                    }
+                    which == collections.size + 1 -> showCreateCollectionDialog { created ->
+                        prefs.collectionFilter = created.id
+                        refreshBooks()
+                    }
+                    else -> showManageCollectionsDialog()
+                }
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .showThemed()
+    }
+
+    private fun showCreateCollectionDialog(onCreated: (com.holos.reader.epub.LibraryCollection) -> Unit = {}) {
+        val p = UiTheme.palette(prefs.theme)
+        val et = EditText(this).apply {
+            hint = tr("Назва колекції", "Collection name")
+            setTextColor(p.primaryText)
+            setHintTextColor(p.mutedText)
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Нова колекція", "New Collection"))
+            .setView(et)
+            .setPositiveButton(tr("Створити", "Create")) { _, _ ->
+                val name = et.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    val created = db.createCollection(name)
+                    onCreated(created)
+                }
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .showThemed()
+    }
+
+    private fun showManageCollectionsDialog() {
+        val collections = db.listCollections()
+        if (collections.isEmpty()) return
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Керувати колекціями", "Manage Collections"))
+            .setItems(collections.map { it.name }.toTypedArray()) { _, which ->
+                val col = collections[which]
+                UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(col.name)
+                    .setItems(arrayOf(tr("Перейменувати", "Rename"), tr("Видалити колекцію", "Delete collection"))) { _, action ->
+                        if (action == 0) {
+                            val p = UiTheme.palette(prefs.theme)
+                            val et = EditText(this).apply {
+                                setText(col.name)
+                                setTextColor(p.primaryText)
+                            }
+                            UiTheme.dialogBuilder(this, prefs.theme)
+                                .setTitle(tr("Перейменувати колекцію", "Rename Collection"))
+                                .setView(et)
+                                .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                                    val newName = et.text.toString().trim()
+                                    if (newName.isNotEmpty()) {
+                                        db.renameCollection(col.id, newName)
+                                        refreshBooks()
+                                    }
+                                }
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                                .showThemed()
+                        } else {
+                            UiTheme.dialogBuilder(this, prefs.theme)
+                                .setTitle(tr("Видалити колекцію «${col.name}»?", "Delete collection “${col.name}”?"))
+                                .setMessage(tr("Книги та прогрес читання залишаться у бібліотеці.", "Underlying books and reading progress remain in your library."))
+                                .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
+                                    if (prefs.collectionFilter == col.id) prefs.collectionFilter = null
+                                    db.deleteCollection(col.id)
+                                    refreshBooks()
+                                }
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                                .showThemed()
+                        }
+                    }
+                    .showThemed()
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .showThemed()
+    }
+
+    private fun showSavedViewsDialog() {
+        val views = db.listSavedViews()
+        val labels = ArrayList<String>()
+        for (v in views) {
+            val mark = if (prefs.activeSavedViewId == v.id) "✓ " else ""
+            labels.add("$mark${v.name}")
+        }
+        labels.add(tr("+ Зберегти поточний вигляд", "+ Save current view"))
+        if (views.isNotEmpty()) {
+            labels.add(tr("Видалити збережений вигляд…", "Delete saved view…"))
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Збережені види", "Saved Views"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which < views.size -> {
+                        val v = views[which]
+                        prefs.statusFilter = v.statusFilter
+                        prefs.collectionFilter = v.collectionId
+                        prefs.seriesFilter = v.seriesFilter
+                        prefs.sortBy = v.sortBy
+                        prefs.activeSavedViewId = v.id
+                        if (searchQuery != v.searchQuery) {
+                            searchInput.setText(v.searchQuery)
+                        } else {
+                            refreshBooks()
+                        }
+                    }
+                    which == views.size -> {
+                        val p = UiTheme.palette(prefs.theme)
+                        val et = EditText(this).apply {
+                            hint = tr("Назва вигляду (напр., Фантастика у процесі)", "View name (e.g., Sci-Fi Reading)")
+                            setTextColor(p.primaryText)
+                            setHintTextColor(p.mutedText)
+                        }
+                        UiTheme.dialogBuilder(this, prefs.theme)
+                            .setTitle(tr("Зберегти поточний вигляд", "Save Current View"))
+                            .setView(et)
+                            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                                val name = et.text.toString().trim()
+                                if (name.isNotEmpty()) {
+                                    val saved = db.saveLibraryView(
+                                        SavedLibraryView(
+                                            id = "",
+                                            name = name,
+                                            searchQuery = searchQuery,
+                                            statusFilter = prefs.statusFilter,
+                                            collectionId = prefs.collectionFilter,
+                                            seriesFilter = prefs.seriesFilter,
+                                            sortBy = prefs.sortBy,
+                                        ),
+                                    )
+                                    prefs.activeSavedViewId = saved.id
+                                    Toast.makeText(this, tr("Вигляд збережено", "View saved"), Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                            .showThemed()
+                    }
+                    else -> {
+                        UiTheme.dialogBuilder(this, prefs.theme)
+                            .setTitle(tr("Видалити збережений вигляд", "Delete Saved View"))
+                            .setItems(views.map { it.name }.toTypedArray()) { _, idx ->
+                                val target = views[idx]
+                                db.deleteSavedView(target.id)
+                                if (prefs.activeSavedViewId == target.id) prefs.activeSavedViewId = null
+                                refreshBooks()
+                            }
+                            .showThemed()
+                    }
+                }
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .showThemed()
+    }
+
+    private fun showAssignCollectionsDialog() {
+        val targetIds = effectiveSelectedIds()
+        if (targetIds.isEmpty()) return
+        val collections = db.listCollections()
+        if (collections.isEmpty()) {
+            showCreateCollectionDialog { created ->
+                db.addBooksToCollection(created.id, targetIds)
+                exitSelectionMode()
+                refreshBooks()
+            }
+            return
+        }
+        val names = collections.map { it.name }.toTypedArray()
+        val selectedByBook = targetIds.map { db.listCollectionIdsForBook(it).toSet() }
+        val checked = BooleanArray(collections.size) { idx ->
+            val cid = collections[idx].id
+            selectedByBook.all { cid in it }
+        }
+        val initialChecked = checked.copyOf()
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Колекції (${targetIds.size})", "Collections (${targetIds.size})"))
+            .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setNeutralButton(tr("+ Нова", "+ New")) { _, _ ->
+                showCreateCollectionDialog { created ->
+                    db.addBooksToCollection(created.id, targetIds)
+                    exitSelectionMode()
+                    refreshBooks()
+                }
+            }
+            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                collections.forEachIndexed { idx, col ->
+                    if (checked[idx] != initialChecked[idx]) {
+                        if (checked[idx]) db.addBooksToCollection(col.id, targetIds)
+                        else db.removeBooksFromCollection(col.id, targetIds)
+                    }
+                }
+                exitSelectionMode()
+                refreshBooks()
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .showThemed()
+    }
+
     private fun showTagSelectedDialog() {
+        val targetIds = effectiveSelectedIds()
+        if (targetIds.isEmpty()) return
         val p = UiTheme.palette(prefs.theme)
         val et = EditText(this).apply { hint = tr("Напр.: LitRPG, Ранобе, Улюблене", "e.g.: LitRPG, Light Novel, Favorites"); setTextColor(p.primaryText); setHintTextColor(p.mutedText) }
         UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Додати тег (${selectedIds.size})", "Add Tag (${selectedIds.size})"))
+            .setTitle(tr("Додати тег (${targetIds.size})", "Add Tag (${targetIds.size})"))
             .setView(et)
             .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
-                db.updateTags(selectedIds, et.text.toString())
+                db.updateTags(targetIds, et.text.toString())
                 exitSelectionMode()
                 refreshBooks()
             }
@@ -1402,11 +1867,13 @@ class LibraryActivity : Activity() {
     }
 
     private fun showStatusSelectedDialog() {
+        val targetIds = effectiveSelectedIds()
+        if (targetIds.isEmpty()) return
         val statuses = ReadingStatus.entries.toTypedArray()
         UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Змінити статус (${selectedIds.size})", "Change Status (${selectedIds.size})"))
+            .setTitle(tr("Змінити статус (${targetIds.size})", "Change Status (${targetIds.size})"))
             .setItems(statuses.map { it.label(AppStrings.isEnglish(this)) }.toTypedArray()) { _, which ->
-                db.updateStatus(selectedIds, statuses[which])
+                db.updateStatus(targetIds, statuses[which])
                 exitSelectionMode()
                 refreshBooks()
             }
@@ -1414,21 +1881,109 @@ class LibraryActivity : Activity() {
     }
 
     private fun showSelectedDetailsDialog() {
-        val b = selectedIds.firstOrNull()?.let { db.getBook(it) } ?: return
-        val sizeMb = db.getBookFile(b).length() / (1024.0 * 1024.0)
-        val msg = tr(
-            "Назва: ${b.title}\nАвтор: ${b.author}\nРозділів: ${b.chapterCount}\nПрогрес: ${b.progressPercent}% (розд. ${b.lastChapterIndex + 1})\nСтатус: ${b.status.label(false)}\nТеги: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "Розмір файлу: %.2f МБ", sizeMb),
-            "Title: ${b.title}\nAuthor: ${b.author}\nChapters: ${b.chapterCount}\nProgress: ${b.progressPercent}% (ch. ${b.lastChapterIndex + 1})\nStatus: ${b.status.name}\nTags: ${b.tags.ifBlank { "—" }}\n" + String.format(java.util.Locale.US, "File size: %.2f MB", sizeMb),
-        )
+        val targetIds = effectiveSelectedIds()
+        if (targetIds.isEmpty()) return
+        if (targetIds.size > 1) {
+            val p = UiTheme.palette(prefs.theme)
+            val et = EditText(this).apply {
+                hint = tr("Назва серії (порожньо — прибрати)", "Series name (blank to clear)")
+                setTextColor(p.primaryText)
+                setHintTextColor(p.mutedText)
+            }
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(tr("Призначити серію (${targetIds.size})", "Assign Series (${targetIds.size})"))
+                .setView(et)
+                .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                    val s = et.text.toString().trim()
+                    db.updateBulkSeries(targetIds, s, clearSeriesIndex = s.isEmpty())
+                    exitSelectionMode()
+                    refreshBooks()
+                }
+                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                .showThemed()
+            return
+        }
+        val b = db.getBook(targetIds.first()) ?: return
+        val file = db.getBookFile(b)
+        val sizeBytes = file.length()
+        val colNames = db.listCollections().filter { it.id in b.collectionIds }.joinToString(", ") { it.name }.ifBlank { null }
+        worker.execute {
+            val a11yMeta = runCatching {
+                if (file.exists()) com.holos.reader.epub.EpubStreamingParser.parsePackage(file).accessibility else null
+            }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                BookInfoDialog.show(
+                    activity = this,
+                    theme = prefs.theme,
+                    book = b,
+                    fileSizeBytes = sizeBytes,
+                    accessibilityMetadata = a11yMeta,
+                    onEditMetadata = { showEditMetadataDialog(b) },
+                    collectionNames = colNames,
+                )
+            }
+        }
+    }
+
+    private fun showEditMetadataDialog(book: BookRecord) {
+        val p = UiTheme.palette(prefs.theme)
+        fun field(hintText: String, value: String): EditText = EditText(this).apply {
+            hint = hintText
+            setText(value)
+            setTextColor(p.primaryText)
+            setHintTextColor(p.mutedText)
+        }
+        val titleEt = field(tr("Назва", "Title"), book.title)
+        val authorEt = field(tr("Автор", "Author"), book.author)
+        val seriesEt = field(tr("Серія", "Series"), book.seriesName.orEmpty())
+        val volEt = field(tr("Номер у серії (напр. 1, 1.5, 10)", "Volume number (e.g. 1, 1.5, 10)"), SeriesIndexFormatter.format(book.seriesIndex).orEmpty())
+        val descEt = field(tr("Опис", "Description"), book.description).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 4
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(8), d(16), d(4))
+            addView(titleEt)
+            addView(authorEt)
+            addView(seriesEt)
+            addView(volEt)
+            addView(descEt)
+        }
         UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Деталі книги", "Book Details"))
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
+            .setTitle(tr("Редагувати метадані", "Edit Metadata"))
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNeutralButton(tr("Скинути до імпортованих", "Reset to imported")) { _, _ ->
+                db.clearBookUserMetadata(book.id)
+                exitSelectionMode()
+                refreshBooks()
+            }
+            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
+                val newTitle = titleEt.text.toString().trim()
+                val newAuthor = authorEt.text.toString().trim()
+                val newSeries = seriesEt.text.toString().trim()
+                val rawVol = volEt.text.toString().trim()
+                val parsedVol = SeriesIndexFormatter.parse(rawVol)
+                val newDesc = descEt.text.toString()
+                db.updateBookUserMetadata(
+                    bookId = book.id,
+                    titleOverride = newTitle.takeIf { it != book.importedTitle },
+                    authorOverride = newAuthor.takeIf { it != book.importedAuthor },
+                    descriptionOverride = newDesc.takeIf { it != book.importedDescription },
+                    seriesName = newSeries.takeIf { it != (book.importedSeriesName ?: "") },
+                    seriesIndex = parsedVol,
+                    seriesIndexCleared = rawVol.isEmpty() && book.importedSeriesIndex != null,
+                )
+                exitSelectionMode()
+                refreshBooks()
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
     }
 
     private fun deleteSelectedBooks() {
-        val booksToDelete = selectedIds.toList()
+        val booksToDelete = effectiveSelectedIds()
         if (booksToDelete.isEmpty()) return
         UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Видалити ${booksToDelete.size} книг(и)?", "Delete ${booksToDelete.size} book(s)?"))
@@ -1555,7 +2110,7 @@ class LibraryActivity : Activity() {
 
     private fun openFromGoogleDrive() {
         val gdrivePkg = "com.google.android.apps.docs"
-        val epubMimes = arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream")
+        val epubMimes = com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES
 
         // Tier 1: Direct picker inside the installed Google Drive app
         val directPicker = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -1646,7 +2201,195 @@ class LibraryActivity : Activity() {
                 }
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
+            REQ_EXPORT_BACKUP -> data.data?.let { uri ->
+                val includePubs = pendingBackupIncludePublications
+                pendingBackupIncludePublications = false
+                runPortableBackupExport(uri, includePubs)
+            }
+            REQ_IMPORT_BACKUP -> data.data?.let { uri ->
+                inspectAndConfirmPortableRestore(uri)
+            }
         }
+    }
+
+    private var pendingBackupIncludePublications: Boolean = false
+
+    private fun showBackupRestoreDialog() {
+        val p = UiTheme.palette(prefs.theme)
+        val dp = resources.displayMetrics.density
+        fun d(v: Int) = (v * dp).toInt()
+        val includeEpubsCb = CheckBox(this).apply {
+            text = tr("Додати оригінальні EPUB файли", "Include original EPUB files")
+            setTextColor(p.primaryText)
+            isChecked = false
+        }
+        val infoTv = TextView(this).apply {
+            text = tr(
+                "Експортує прогрес, закладки, нотатки, теги, активність та безпечні налаштування (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nНе включає: авторський глосарій (псевдоніми й факти), картки словника та історію повторень, токени сервера, власні голоси, аудіокеш та ONNX-моделі.",
+                "Exports progress, bookmarks, annotations, tags, activity, and safe preferences (schema v${PortableLibraryBackup.SCHEMA_VERSION}).\nNot included: authored glossary entries/aliases/facts, vocabulary cards and review history, server credentials/tokens, custom voice embeddings, offline audio cache, ONNX models.",
+            )
+            textSize = 13f
+            setTextColor(p.secondaryText)
+            setPadding(0, 0, 0, d(10))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(20), d(12), d(20), d(4))
+            addView(infoTv)
+            addView(includeEpubsCb)
+        }
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Портативна резервна копія", "Portable Library Backup"))
+            .setView(box)
+            .setPositiveButton(tr("Експортувати", "Export Backup")) { _, _ ->
+                pendingBackupIncludePublications = includeEpubsCb.isChecked
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, "holos-library-backup.zip")
+                }, REQ_EXPORT_BACKUP)
+            }
+            .setNeutralButton(tr("Відновити", "Restore")) { _, _ ->
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream"))
+                }, REQ_IMPORT_BACKUP)
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .showThemed()
+    }
+
+    private fun runPortableBackupExport(uri: Uri, includePublications: Boolean) {
+        Thread({
+            try {
+                val out = contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Cannot open backup output")
+                val m = out.use {
+                    PortableLibraryBackup.exportArchive(db.createBackupStore(prefs), it, includePublications)
+                }
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        tr("Збережено: ${m.bookCount} книг, ${m.annotationCount} нотаток", "Backup saved: ${m.bookCount} books, ${m.annotationCount} annotations"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
+                runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
+                runOnUiThread {
+                    Toast.makeText(this, tr("Помилка: ${e.message}", "Backup failed: ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "HolosBackupExport").start()
+    }
+
+    private fun inspectAndConfirmPortableRestore(uri: Uri) {
+        Thread({
+            val tmp = File(cacheDir, "portable-restore-${System.currentTimeMillis()}.zip")
+            try {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open backup file")
+                input.use { src -> FileOutputStream(tmp).use { dst -> src.copyTo(dst) } }
+                val preview = PortableLibraryBackup.inspectArchive(tmp)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) { tmp.delete(); return@runOnUiThread }
+                    showRestorePreviewDialog(tmp, preview)
+                }
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
+                tmp.delete()
+                runOnUiThread {
+                    Toast.makeText(this, tr("Недійсний архів: ${e.message}", "Invalid backup: ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "HolosBackupInspect").start()
+    }
+
+    private fun showRestorePreviewDialog(tmp: File, preview: BackupPreview) {
+        val m = preview.manifest
+        val msg = tr(
+            "Схема v${m.schemaVersion} (${m.createdAt})\nКниг: ${m.bookCount} (EPUB: ${m.publications.size}) · Закладок: ${m.bookmarkCount} · Нотаток: ${m.annotationCount}\nДнів активності: ${m.activityDayCount} · Налаштувань: ${preview.preferenceKeyCount}\nНе входить до архіву: глосарій (псевдоніми й факти) та картки словника з історією повторень.",
+            "Schema v${m.schemaVersion} (${m.createdAt})\nBooks: ${m.bookCount} (EPUBs: ${m.publications.size}) · Bookmarks: ${m.bookmarkCount} · Annotations: ${m.annotationCount}\nActivity days: ${m.activityDayCount} · Preferences: ${preview.preferenceKeyCount}\nNot included in archive: authored glossary aliases/facts and vocabulary cards/review history.",
+        )
+        val legacyNoteWarning = if (m.schemaVersion == 1 && m.annotationCount > 0) tr(
+            "\n\nАрхіви v1 не містять прив’язок нотаток до синхронізації. Відновлені нотатки збережуться окремо й можуть з’явитися поруч із синхронізованими копіями.",
+            "\n\nVersion 1 backups do not store note sync links. Restored notes stay separate and may appear alongside synced copies.",
+        ) else ""
+        UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Попередній перегляд відновлення", "Restore Backup Preview"))
+            .setMessage(msg + legacyNoteWarning)
+            .setPositiveButton(tr("Об'єднати", "Merge")) { _, _ -> executePortableRestore(tmp, RestoreMode.MERGE) }
+            .setNeutralButton(tr("Замінити", "Replace")) { _, _ -> executePortableRestore(tmp, RestoreMode.REPLACE) }
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> tmp.delete() }
+            .setOnCancelListener { tmp.delete() }
+            .showThemed()
+    }
+
+    private fun executePortableRestore(tmp: File, mode: RestoreMode) {
+        val cancelled = AtomicBoolean(false)
+        val dlg = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Відновлення…", "Restoring…"))
+            .setMessage(tr("Транзакційне відновлення бібліотеки…", "Running transactional restore…"))
+            .setNegativeButton(tr("Скасувати", "Cancel")) { _, _ -> cancelled.set(true) }
+            .setCancelable(false)
+            .create()
+        dlg.show()
+        Thread({
+            try {
+                val report = PortableLibraryBackup.restoreArchive(
+                    store = db.createBackupStore(prefs),
+                    archiveFile = tmp,
+                    mode = mode,
+                    restorePreferences = true,
+                    isCancelled = { cancelled.get() },
+                )
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    applyTheme()
+                    refreshBooks()
+                    val summary = tr(
+                        "Готово (${report.mode}): книг +${report.booksCreated}/${report.booksMerged}, нотаток +${report.annotationsAdded}, оновлено ${report.annotationsUpdatedFromBackup}, збережено новіші локальні ${report.annotationsKeptLocalNewer}, конфлікти ${report.annotationsConflictPreserved}",
+                        "Done (${report.mode}): books +${report.booksCreated}/${report.booksMerged} merged, annotations +${report.annotationsAdded}, updated ${report.annotationsUpdatedFromBackup}, kept newer local ${report.annotationsKeptLocalNewer}, conflicts preserved ${report.annotationsConflictPreserved}",
+                    )
+                    val annotationDetails = buildString {
+                        if (report.unlinkedAnnotationsRestored > 0) append(
+                            tr(
+                                "\n\nВідновлено без прив’язки до синхронізації: ${report.unlinkedAnnotationsRestored}. Якщо після синхронізації з’являться дублікати, порівняйте їх у «Виділеннях та нотатках». Лише за потреби видаліть зайву копію з позначкою «Без прив’язки».",
+                                "\n\nRestored without a sync link: ${report.unlinkedAnnotationsRestored}. If sync shows duplicates, compare them in Highlights & notes. Remove the copy marked “Unlinked” only if you no longer need it.",
+                            ),
+                        )
+                        if (report.annotationsSkippedSyncDeleted > 0) append(
+                            tr(
+                                "\n\nНе відновлено нотаток, уже видалених синхронізацією: ${report.annotationsSkippedSyncDeleted}.",
+                                "\n\nNot restored because sync already deleted them: ${report.annotationsSkippedSyncDeleted}.",
+                            ),
+                        )
+                    }
+                    UiTheme.dialogBuilder(this, prefs.theme)
+                        .setTitle(tr("Результат відновлення", "Restore Summary"))
+                        .setMessage(summary + annotationDetails)
+                        .setPositiveButton("OK", null)
+                        .showThemed()
+                }
+            } catch (_: BackupCancelledException) {
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    Toast.makeText(this, tr("Відновлення скасовано; бібліотеку збережено", "Restore cancelled; prior library intact"), Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Throwable) {
+                if (e is Error && e !is OutOfMemoryError) throw e
+                runOnUiThread {
+                    if (dlg.isShowing) dlg.dismiss()
+                    Toast.makeText(this, tr("Помилка відновлення: ${e.message}", "Restore failed (rolled back): ${e.message}"), Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                tmp.delete()
+            }
+        }, "HolosBackupRestore").start()
     }
 
     private fun confirmRelink(bookId: String, uri: Uri) {
@@ -1707,12 +2450,16 @@ class LibraryActivity : Activity() {
         val outcome = importSession.consumeOutcome()
         if (outcome == null) {
             importSession.articleDraft?.let(::showArticleReview)
+            importSession.rtfDraft?.let(::showRtfImportPreview)
+            importSession.txtDraft?.let(::showTxtPreview)
             return
         }
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.txtPreview != null && !outcome.cancelled -> showTxtPreview(outcome.txtPreview)
             outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
+            outcome.rtfPreview != null && !outcome.cancelled -> showRtfImportPreview(importSession.reviewRtf(outcome.rtfPreview))
             outcome.webError != null -> {
                 importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
                     .setTitle(tr("Не вдалося завантажити сторінку", "Could not load the page"))
@@ -1789,7 +2536,7 @@ class LibraryActivity : Activity() {
                         val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
-                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/epub+zip", "application/x-epub+zip", "application/octet-stream"))
+                            putExtra(Intent.EXTRA_MIME_TYPES, com.holos.reader.epub.BookImportRegistry.PICKER_MIME_TYPES)
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(pick, REQ_RELINK_EPUB)
@@ -1800,7 +2547,9 @@ class LibraryActivity : Activity() {
             return
         }
         prefs.lastBookId = book.id
-        startActivity(Intent(this, ReaderActivity::class.java).apply {
+        val isAudiobook = com.holos.reader.audiobook.LocalAudiobookImporter.isAudiobookPackage(db.getBookFile(book))
+        val targetCls = if (isAudiobook) LocalAudiobookActivity::class.java else ReaderActivity::class.java
+        startActivity(Intent(this, targetCls).apply {
             putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
         })
     }
@@ -1809,5 +2558,7 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_FILE = 1001
         private const val REQ_PICK_DIR = 1002
         private const val REQ_RELINK_EPUB = 1003
+        private const val REQ_EXPORT_BACKUP = 1004
+        private const val REQ_IMPORT_BACKUP = 1005
     }
 }

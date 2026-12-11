@@ -64,18 +64,82 @@ object UkrainianTextNormalizer {
     )
 
     private val LETTER_RANKS = mapOf(
-        "A" to "ей",
-        "B" to "бі",
-        "F" to "еф",
-        "FF" to "еф еф",
-        "S" to "ес",
-        "SS" to "ес ес",
+        "A" to "е\u0301й",
+        "B" to "бі\u0301",
+        "C" to "сі\u0301",
+        "D" to "ді\u0301",
+        "E" to "і\u0301",
+        "F" to "е\u0301ф",
+        "FF" to "е\u0301ф е\u0301ф",
+        "G" to "джі\u0301",
+        "S" to "е\u0301с",
+        "SS" to "е\u0301с е\u0301с",
+        "SSS" to "е\u0301с е\u0301с е\u0301с",
+        "EX" to "е\u0301кс",
     )
+    private val ALPHANUMERIC_CODE_LETTERS = mapOf(
+        'A' to "е\u0301й",
+        'B' to "бі\u0301",
+        'C' to "сі\u0301",
+        'D' to "ді\u0301",
+        'E' to "і\u0301",
+        'F' to "е\u0301ф",
+        'G' to "джі\u0301",
+        'H' to "е\u0301йч",
+        'I' to "а\u0301й",
+        'J' to "дже\u0301й",
+        'K' to "ке\u0301й",
+        'L' to "е\u0301л",
+        'M' to "е\u0301м",
+        'N' to "е\u0301н",
+        'O' to "о\u0301у",
+        'P' to "пі\u0301",
+        'Q' to "к'ю\u0301",
+        'R' to "а\u0301р",
+        'S' to "е\u0301с",
+        'T' to "ті\u0301",
+        'U' to "ю\u0301",
+        'V' to "ві\u0301",
+        'W' to "да\u0301блю",
+        'X' to "і\u0301кс",
+        'Y' to "ва\u0301й",
+        'Z' to "зе\u0301т",
+    )
+    // Standalone uppercase Latin single-letter + single-digit prose codes (e.g. F0, F3, B2)
+    private val RE_ALPHANUMERIC_CODE =
+        Regex("""(?<![\p{L}\p{N}_/\\:.-])([A-Z])([0-9])(?![\p{L}\p{N}_/\\:-]|\.[\p{L}\p{N}])""")
     private val RE_NAMED_LETTER_RANK =
-        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг[уаі]?)[ \t]+)([A-Z]+)(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
+        Regex("""(?<![\p{L}\p{N}_/])((?iu:ранг(?:у|а|и|ів|ом)?|ранзі)[ \t]+)([A-ZАВСЕ]+)([+-](?![\p{L}\p{N}]))?(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}])""")
     private val RE_SKILL_RANK_CONTEXT =
-        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t]*|[ \t]+))([^.!?…\r\n;]+)""")
-    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-Z]+)\)""")
+        Regex("""(?<![\p{L}\p{N}_])((?iu:навичка|навички|вміння)(?:[ \t]*:[ \t\r\n]*|[ \t]+))((?:(?!\r?\n\r?\n)[^.!?…])+)""")
+    private val RE_PARENTHETIC_RANK = Regex("""(?<=[\p{IsCyrillic}\p{M}»”])[ \t]*\(([A-ZАВСЕ]+)([+-])?\)""")
+
+    private fun resolveLetterRank(rawCode: String, suffix: String?): String? {
+        val canonical = buildString(rawCode.length) {
+            for (ch in rawCode) {
+                append(
+                    when (ch) {
+                        'А' -> 'A'
+                        'В' -> 'B'
+                        'С' -> 'C'
+                        'Е' -> 'E'
+                        else -> ch
+                    }
+                )
+            }
+        }
+        val base = LETTER_RANKS[canonical] ?: return null
+        return when (suffix) {
+            "+" -> "$base плю\u0301с"
+            "-" -> "$base мі\u0301нус"
+            else -> base
+        }
+    }
+
+    // Contextual locative floor ordinals: "На 3 поверсі" -> "На третьому поверсі"
+    private val RE_FLOOR_LOCATIVE = Regex(
+        """(?iu)(?<![\p{L}\p{N}])(на|у|в)([\p{Zs}\t]+)(\d{1,3})([\p{Zs}\t]+)(по\u0301?версі)(?![\p{L}\p{N}])"""
+    )
 
     // Ukrainian hyphenated ordinals (supports ASCII hyphen, non-breaking hyphen U+2011, en/em-dash, minus; 0..999999)
     private val RE_ORDINAL = Regex(
@@ -117,7 +181,7 @@ object UkrainianTextNormalizer {
     private val RE_RANGE = Regex("(?<!\\d)(\\d+)\\s*[–—-]\\s*(\\d+)(?!\\d)")
     private val RE_HASH_NUM = Regex("#(\\d+)")
     private val RE_INT = Regex("\\d+")
-    private val RE_LATIN_WORD = Regex("[A-Za-z]+")
+    private val RE_LATIN_WORD = Regex("[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+")
     private val RE_ALL_DASHES = Regex("[\\u1806\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015\\u207B\\u208B\\u2212\\u2E3A\\u2E3B]")
 
     private data class CountedUnit(
@@ -189,6 +253,9 @@ object UkrainianTextNormalizer {
         Regex("\\bRPG\\b") to "ар-пі-джі",
         Regex("\\bVR\\b") to "ві-ар",
         Regex("\\bAI\\b") to "ей-ай",
+        Regex("\\bPDF\\b") to "пі-ді-еф",
+        Regex("\\bGPS\\b") to "джі-пі-ес",
+        Regex("\\bUSB\\b") to "ю-ес-бі",
     )
 
     // Standalone Unicode/ASCII symbols frequently used in light novels & system windows
@@ -343,6 +410,20 @@ object UkrainianTextNormalizer {
 
         // 2. NFKC normalization (matches spaces/patriotyk/HolosTTS/app.py), preserving combining acute
         text = Normalizer.normalize(text, Normalizer.Form.NFKC)
+        // R358: Convert Unicode decimal digits (e.g. Arabic-Indic ١٢, Eastern Arabic-Indic ۱۲) to ASCII digits
+        // so all numeric, decimal, date, and unit rules apply identically before prepared-text validation.
+        if (text.any { ch -> ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt() }) {
+            val sb = StringBuilder(text.length)
+            for (ch in text) {
+                if (ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt()) {
+                    val d = Character.digit(ch, 10)
+                    sb.append(if (d in 0..9) ('0'.code + d).toChar() else ch)
+                } else {
+                    sb.append(ch)
+                }
+            }
+            text = sb.toString()
+        }
         text = text.replace("...", "…")
 
         // Resolve separators before amounts, units, and plain numbers take different paths.
@@ -376,7 +457,31 @@ object UkrainianTextNormalizer {
         // 4. Full dates and calendar year phrases.
         text = normalizeCalendarPhrases(text)
 
-        // 5. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
+        // 4b. Contextual locative floor ordinals before general cardinal/ordinal passes.
+        text = RE_FLOOR_LOCATIVE.replace(text) { m ->
+            val floor = m.groupValues[3].toLongOrNull() ?: return@replace m.value
+            if (floor !in 1..999) return@replace m.value
+            val ordinal = UaNumericEngine.ordinal(floor, Case.LOCATIVE, Gender.MASCULINE).toNormalizerApostrophe()
+            "${m.groupValues[1]}${m.groupValues[2]}$ordinal${m.groupValues[4]}${m.groupValues[5]}"
+        }
+
+        // 5a. Letter ranks & skill lists BEFORE Roman numerals so C/D ranks are not read as 100/500
+        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
+            val spoken = resolveLetterRank(match.groupValues[2], match.groupValues[3].ifEmpty { null })
+                ?: return@replace match.value
+            match.groupValues[1] + spoken
+        }
+        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
+            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
+                val spoken = resolveLetterRank(match.groupValues[1], match.groupValues[2].ifEmpty { null })
+                    ?: return@replace match.value
+                val lead = match.value.substringBefore('(').ifEmpty { " " }
+                lead + spoken
+            }
+            context.groupValues[1] + items
+        }
+
+        // 5b. Roman numerals (Latin & Cyrillic І/ІІ/ІІІ) after nouns + standalone II/III/IV..XX + Latin I
         text = RE_CHAPTER_ROMAN.replace(text) { m ->
             val roman = m.groupValues[2].uppercase().replace('І', 'I')
             val num = parseRoman(roman)
@@ -388,17 +493,6 @@ object UkrainianTextNormalizer {
             if (num != null && num in 2..3999) num.toString() else m.value
         }
         text = RE_LATIN_I_NUMERAL.replace(text, "1")
-
-        text = RE_NAMED_LETTER_RANK.replace(text) { match ->
-            LETTER_RANKS[match.groupValues[2]]?.let { match.groupValues[1] + it } ?: match.value
-        }
-        text = RE_SKILL_RANK_CONTEXT.replace(text) { context ->
-            val items = RE_PARENTHETIC_RANK.replace(context.groupValues[2]) { match ->
-                val spoken = LETTER_RANKS[match.groupValues[1]] ?: return@replace match.value
-                match.value.substringBefore('(') + "($spoken)"
-            }
-            context.groupValues[1] + items
-        }
 
         // 6. Ukrainian ordinals (1-й, 2-га, 3-тє, 5-го)
         text = RE_ORDINAL.replace(text) { m ->
@@ -461,6 +555,13 @@ object UkrainianTextNormalizer {
             text = re.replace(text, repl)
         }
 
+        // 11b. Standalone uppercase Latin single-letter + single-digit prose codes (e.g. F0, F3, B2)
+        text = RE_ALPHANUMERIC_CODE.replace(text) { m ->
+            val letter = ALPHANUMERIC_CODE_LETTERS[m.groupValues[1][0]] ?: return@replace m.value
+            val digit = digitToWord(m.groupValues[2][0])
+            "$letter $digit"
+        }
+
         // 12. Hash numbers (#12 -> номер дванадцять), ranges, decimals, remaining integers
         text = RE_HASH_NUM.replace(text) { m -> "номер ${integerToWords(m.groupValues[1])}" }
         text = RE_RANGE.replace(text) { m ->
@@ -482,6 +583,7 @@ object UkrainianTextNormalizer {
 
         // 15. Upstream patriotyk Space prosody rules: unify dashes & convert ` - ` to `: `
         text = RE_ALL_DASHES.replace(text, "-")
+        text = Regex("""\s*\|\s*""").replace(text, "; ")
         text = RE_SPACES.replace(text, " ").trim()
         text = text.replace(" - ", ": ")
         text = Regex("\\s+([,.;:!?…])").replace(text, "$1").replace(",.", ".").replace(";.", ".").trim()
@@ -620,7 +722,31 @@ object UkrainianTextNormalizer {
         Quantity.MANY -> many
     }
 
-    private fun transliterateLatin(word: String): String {
+    private fun foldLatinDiacritics(word: String): String {
+        val special = buildString(word.length + 4) {
+            for (ch in word) {
+                when (ch) {
+                    'Ł', 'ł' -> append('l')
+                    'Đ', 'đ', 'Ð', 'ð' -> append('d')
+                    'Ø', 'ø' -> append('o')
+                    'ß' -> append("ss")
+                    'Æ', 'æ' -> append("ae")
+                    'Œ', 'œ' -> append("oe")
+                    'Þ', 'þ' -> append("th")
+                    else -> append(ch)
+                }
+            }
+        }
+        val nfd = Normalizer.normalize(special, Normalizer.Form.NFD)
+        return buildString(nfd.length) {
+            for (ch in nfd) {
+                if (Character.getType(ch) != Character.NON_SPACING_MARK.toInt()) append(ch)
+            }
+        }
+    }
+
+    private fun transliterateLatin(rawWord: String): String {
+        val word = foldLatinDiacritics(rawWord)
         val lower = word.lowercase()
         val sb = StringBuilder(lower.length * 2)
         var i = 0

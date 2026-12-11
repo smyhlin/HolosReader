@@ -115,7 +115,7 @@ class ReaderAdaptiveVoiceTest {
         assertNotEquals(profile.encode(), alternate.encode())
         assertThrows(ReaderApiException::class.java) { profile.verify(caps) }
         assertEquals(ReaderApiProblem.RECIPE_CHANGED, assertThrows(ReaderApiException::class.java) {
-            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")))
+            profile.verify(supported.copy(adaptiveFlashSr = joint.copy(offlineRecipe = "changed")), offline = true)
         }.problem)
     }
     @Test fun mixedFlashSaveBindsEachRoleAndTheParagraphPacingRecipe() {
@@ -149,4 +149,177 @@ class ReaderAdaptiveVoiceTest {
         }
     }
 
+
+    @Test
+    fun `cache fingerprint ignores unrelated catalog aggregate changes but invalidates on selected recipe or rate change`() {
+        val planCatalogA = ReaderAdaptivePlan(
+            voiceIds = listOf("holos-uk", "holos-uk-f1", "holos-uk-m1"),
+            liveRecipes = listOf("holos-r4", "holos-f1-r4", "holos-m1-r4"),
+            offlineRecipes = listOf("holos-r4", "holos-f1-r4", "holos-m1-r4"),
+            offlineRecipe = "holos-adaptive-catalog-a",
+            liveRate = 24_000,
+            offlineRate = 24_000,
+        )
+        val planCatalogB = planCatalogA.copy(offlineRecipe = "holos-adaptive-catalog-b-with-extra-family")
+        val planChangedRoleRecipe = planCatalogA.copy(offlineRecipes = listOf("holos-r5", "holos-f1-r4", "holos-m1-r4"))
+        val planChangedRate = planCatalogA.copy(offlineRate = 48_000)
+
+        assertEquals(planCatalogA.cacheFingerprint, planCatalogB.cacheFingerprint)
+        assertNotEquals(planCatalogA.legacyCacheFingerprint, planCatalogB.legacyCacheFingerprint)
+        assertNotEquals(planCatalogA.cacheFingerprint, planChangedRoleRecipe.cacheFingerprint)
+        assertNotEquals(planCatalogA.cacheFingerprint, planChangedRate.cacheFingerprint)
+    }
+
+    private fun writeMinimalWav(target: java.io.File, sampleRate: Int, speechFrames: Int, pauseMs: Int) {
+        val pauseFrames = sampleRate * pauseMs / 1000
+        val totalFrames = speechFrames + pauseFrames
+        val dataBytes = totalFrames * 2
+        val bb = java.nio.ByteBuffer.allocate(44 + dataBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+        bb.putInt(36 + dataBytes)
+        bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+        bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+        bb.putInt(16)
+        bb.putShort(1)
+        bb.putShort(1)
+        bb.putInt(sampleRate)
+        bb.putInt(sampleRate * 2)
+        bb.putShort(2)
+        bb.putShort(16)
+        bb.put("data".toByteArray(Charsets.US_ASCII))
+        bb.putInt(dataBytes)
+        repeat(speechFrames) { bb.putShort(1000) }
+        repeat(pauseFrames) { bb.putShort(0) }
+        target.writeBytes(bb.array())
+    }
+
+    private fun preUpgradeLegacyPrefix(
+        bookId: String,
+        chapterIndex: Int,
+        origin: ReaderOrigin,
+        speed: Float,
+        blocks: List<ReaderBlock>,
+        legacyAdaptiveFingerprint: String,
+    ): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        fun add(value: String) {
+            val bytes = value.toByteArray(Charsets.UTF_8)
+            hash.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            hash.update(bytes)
+        }
+        add("reader-api-v1")
+        add(READER_PREPARED_TEXT_MODE)
+        add(READER_PREPARATION_REVISION)
+        add("adaptive-v1")
+        add(legacyAdaptiveFingerprint)
+        add(origin.address)
+        add(speed.toString())
+        for (block in blocks) {
+            add(block.index.toString())
+            add(block.text)
+        }
+        return "${bookId}_ch${chapterIndex}_${hash.digest().readerHex().take(40)}"
+    }
+
+    @Test
+    fun `published on-disk adaptive WAV stays playable after unrelated catalog refresh A to B and rejects recipe or rate or origin change`() {
+        val dir = kotlin.io.path.createTempDirectory("holos-r230-pub-").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://127.0.0.1:8443")
+            val otherOrigin = ReaderOrigin.parse("https://127.0.0.1:9443")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Синтетичний абзац для кешу."))
+            val planA = checkNotNull(catalog.choices()?.plan(listOf("a", "b", "b")))
+            val catalogB = catalog.copy(offlineRecipe = "adaptive-save-r2-extra-family")
+            val planB = checkNotNull(catalogB.choices()?.plan(listOf("a", "b", "b")))
+            val planChangedRecipe = planA.copy(offlineRecipes = listOf("save-a-v2", "save-b", "save-b"))
+            val planChangedRate = planA.copy(offlineRate = 48_000)
+
+            val cacheA = ReaderChapterCache(dir, "book_r230", 0, origin, 1.0f, blocks, adaptivePlan = planA)
+            val cacheB = ReaderChapterCache(dir, "book_r230", 0, origin, 1.0f, blocks, adaptivePlan = planB)
+            val cacheChangedRecipe = ReaderChapterCache(dir, "book_r230", 0, origin, 1.0f, blocks, adaptivePlan = planChangedRecipe)
+            val cacheChangedRate = ReaderChapterCache(dir, "book_r230", 0, origin, 1.0f, blocks, adaptivePlan = planChangedRate)
+            val cacheOtherOrigin = ReaderChapterCache(dir, "book_r230", 0, otherOrigin, 1.0f, blocks, adaptivePlan = planB)
+
+            // Publish through the real production ReaderChapterCache.publish() path (no reflection).
+            val jobA = ReaderChapterJob(0, blocks, 1.0f, caps, offline, planA) { it }
+            val stageDir = java.io.File(dir, "stage").apply { mkdirs() }
+            val tmpWav = java.io.File(stageDir, "staged.wav.part")
+            val stagedWav = java.io.File(stageDir, "staged.wav")
+            val speechFrames = 2400
+            writeMinimalWav(tmpWav, sampleRate = 24_000, speechFrames = speechFrames, pauseMs = offline.pauseMs)
+            val totalFrames = speechFrames + (24_000 * offline.pauseMs / 1000)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = tmpWav,
+                entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0L, speechFrames.toLong())),
+                sampleRate = 24_000,
+                dataBytes = totalFrames * 2L,
+                targetWav = stagedWav,
+            )
+            val published = cacheA.publish(stagedWav, jobA, checkActive = {})
+
+            assertEquals(published, cacheA.find())
+            assertEquals("Unrelated catalog B must reuse published WAV from A", published, cacheB.find())
+            assertNull("Changed selected role recipe must NOT reuse old WAV", cacheChangedRecipe.find())
+            assertNull("Changed output sample rate must NOT reuse old WAV", cacheChangedRate.find())
+            assertNull("Different origin must NOT reuse old WAV", cacheOtherOrigin.find())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `pre-upgrade legacy WAV written under Catalog A stays playable after refresh to Catalog B`() {
+        val dir = kotlin.io.path.createTempDirectory("holos-r230-legacy-").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://127.0.0.1:8443")
+            val otherOrigin = ReaderOrigin.parse("https://127.0.0.1:9443")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Дооновлений кеш розділу."))
+            val planA = checkNotNull(catalog.choices()?.plan(listOf("a", "b", "b")))
+            val planB = planA.copy(offlineRecipe = "adaptive-save-r2-extra-family")
+            val planChangedRecipe = planA.copy(offlineRecipes = listOf("save-a-v2", "save-b", "save-b"))
+            val planChangedRate = planA.copy(offlineRate = 48_000)
+
+            // Stage a real validated WAV/idx/ready under the exact pre-#230 Catalog A filename key.
+            val legacyPrefixA = preUpgradeLegacyPrefix("book_r230", 0, origin, 1.0f, blocks, planA.legacyCacheFingerprint)
+            val stem = "${legacyPrefixA}${"a".repeat(40)}"
+            val wav = java.io.File(dir, "$stem.wav")
+            val tmpWav = java.io.File(dir, "$stem.wav.part")
+            val frames = 2400
+            writeMinimalWav(tmpWav, sampleRate = 24_000, speechFrames = frames, pauseMs = 0)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = tmpWav,
+                entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0L, frames.toLong())),
+                sampleRate = 24_000,
+                dataBytes = frames * 2L,
+                targetWav = wav,
+            )
+
+            // Without approved Catalog A legacy fingerprint, Catalog B alone cannot see pre-upgrade Catalog A WAV.
+            assertNull(ReaderChapterCache(dir, "book_r230", 0, origin, 1.0f, blocks, adaptivePlan = planB).find())
+
+            // ReaderServerSettings derives the approved Catalog A legacy fingerprint ONLY when selected recipes & rate match.
+            val approvedLegacyFp = ReaderServerSettings.legacyAdaptiveFingerprintFor(approved = planA, current = planB)
+            assertEquals(planA.legacyCacheFingerprint, approvedLegacyFp)
+            assertNull(ReaderServerSettings.legacyAdaptiveFingerprintFor(approved = planA, current = planChangedRecipe))
+            assertNull(ReaderServerSettings.legacyAdaptiveFingerprintFor(approved = planA, current = planChangedRate))
+
+            // With approved Catalog A legacy fingerprint passed from ReaderServerSettings, Catalog B reuses the pre-upgrade WAV.
+            val cacheBWithLegacy = ReaderChapterCache(
+                dir, "book_r230", 0, origin, 1.0f, blocks,
+                adaptivePlan = planB,
+                legacyAdaptiveFingerprint = approvedLegacyFp,
+            )
+            assertEquals(wav, cacheBWithLegacy.find())
+
+            // Different origin still isolates cache even with the same legacy fingerprint.
+            val cacheOtherOrigin = ReaderChapterCache(
+                dir, "book_r230", 0, otherOrigin, 1.0f, blocks,
+                adaptivePlan = planB,
+                legacyAdaptiveFingerprint = approvedLegacyFp,
+            )
+            assertNull(cacheOtherOrigin.find())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

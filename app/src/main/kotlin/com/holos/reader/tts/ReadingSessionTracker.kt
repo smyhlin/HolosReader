@@ -15,14 +15,50 @@ import java.util.concurrent.atomic.AtomicLong
 class ReadingSessionTracker(
     private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val maxSingleFlushSec: Long = 1800L,
+    private var inactivityTimeoutMs: Long = 300_000L,
 ) {
+    private var trackingEnabled: Boolean = true
     private var foreground: Boolean = false
     private var audioPlaying: Boolean = false
+    private var audioBuffering: Boolean = false
     private var activeSinceMs: Long = -1L
+    private var lastActivityMs: Long = -1L
     private var accruedMs: Long = 0L
 
     val isAccountingActive: Boolean
-        get() = foreground || audioPlaying
+        get() = trackingEnabled && (foreground || (audioPlaying && !audioBuffering))
+
+    @Synchronized
+    fun setTrackingEnabled(enabled: Boolean): Long {
+        if (trackingEnabled == enabled) return 0L
+        val now = clockMs()
+        accrueLocked(now)
+        trackingEnabled = enabled
+        updateAnchorLocked(now)
+        return if (!enabled) drainAccruedLocked() else 0L
+    }
+
+    @Synchronized
+    fun setInactivityTimeoutMs(timeoutMs: Long) {
+        inactivityTimeoutMs = timeoutMs.coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun recordUserActivity() {
+        val now = clockMs()
+        accrueLocked(now)
+        lastActivityMs = now
+        if (isAccountingActive && activeSinceMs < 0L) activeSinceMs = now
+    }
+
+    @Synchronized
+    fun setAudioBuffering(buffering: Boolean) {
+        if (audioBuffering == buffering) return
+        val now = clockMs()
+        accrueLocked(now)
+        audioBuffering = buffering
+        updateAnchorLocked(now)
+    }
 
     /** Updates foreground state without discarding accrued time (Activity persistence drains via [flushSeconds]). */
     @Synchronized
@@ -81,9 +117,15 @@ class ReadingSessionTracker(
         if (!isAccountingActive) return
         if (activeSinceMs < 0L) {
             activeSinceMs = nowMs
+            if (lastActivityMs < 0L) lastActivityMs = nowMs
             return
         }
-        val deltaMs = (nowMs - activeSinceMs).coerceAtLeast(0L)
+        val effectiveEnd = if (!(audioPlaying && !audioBuffering) && inactivityTimeoutMs > 0L && lastActivityMs >= 0L) {
+            minOf(nowMs, lastActivityMs + inactivityTimeoutMs)
+        } else {
+            nowMs
+        }
+        val deltaMs = (effectiveEnd - activeSinceMs).coerceAtLeast(0L)
         activeSinceMs = nowMs
         accruedMs += deltaMs
     }
@@ -102,6 +144,7 @@ class ReadingSessionTracker(
 
     private fun updateAnchorLocked(nowMs: Long) {
         activeSinceMs = if (isAccountingActive) nowMs else -1L
+        if (foreground) lastActivityMs = nowMs
     }
 }
 
