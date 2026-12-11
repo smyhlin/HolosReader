@@ -1,5 +1,8 @@
 package com.holos.reader.epub
 
+import com.holos.reader.util.BoundedJson
+import java.math.BigDecimal
+
 /**
  * Versioned, revision-safe internal publication locator contract (#187).
  *
@@ -58,33 +61,49 @@ data class PublicationLocator(
 
         fun fromJson(raw: String?): PublicationLocator? {
             if (raw.isNullOrBlank()) return null
-            val fields = parseFlatJsonObject(raw) ?: return null
-            val pub = fields["pub"] as? String ?: return null
-            val href = fields["href"] as? String ?: return null
-            val si = (fields["si"] as? Number)?.toInt() ?: return null
-            val bi = (fields["bi"] as? Number)?.toInt() ?: return null
-            val v = (fields["v"] as? Number)?.toInt() ?: CURRENT_SCHEMA_VERSION
-            val hasOcc = fields.containsKey("occ")
-            val occ = (fields["occ"] as? Number)?.toInt() ?: 0
-            val s = (fields["s"] as? Number)?.toInt() ?: 0
-            val e = (fields["e"] as? Number)?.toInt() ?: s
-            return PublicationLocator(
-                schemaVersion = v,
-                publicationId = pub,
-                contentSha256 = fields["sha"] as? String,
-                spineIndex = si,
-                spineHref = href,
-                hrefOccurrence = occ,
-                blockIndex = bi,
-                anchorId = fields["frag"] as? String,
-                offsetUnit = OffsetUnit.fromWire(fields["unit"] as? String),
-                startOffset = s,
-                endOffset = e,
-                quote = (fields["q"] as? String).orEmpty(),
-                prefixContext = (fields["pre"] as? String).orEmpty(),
-                suffixContext = (fields["suf"] as? String).orEmpty(),
-                hasExplicitOccurrence = hasOcc,
-            )
+            return try {
+                val fields = BoundedJson(raw).read()
+                fun integer(key: String, default: Int? = null): Int? =
+                    if (key in fields) (fields[key] as? BigDecimal)?.intValueExact() else default
+                val pub = fields["pub"] as? String ?: return null
+                val href = fields["href"] as? String ?: return null
+                val si = integer("si") ?: return null
+                val bi = integer("bi") ?: return null
+                val v = integer("v", CURRENT_SCHEMA_VERSION) ?: return null
+                val occ = integer("occ", 0) ?: return null
+                val s = integer("s", 0) ?: return null
+                val e = integer("e", s) ?: return null
+                val unit = OffsetUnit.fromWire(fields["unit"] as? String)
+                if ("unit" in fields && fields["unit"] != unit.wireName) return null
+                if (fields.any { (key, value) ->
+                        when (key) {
+                            "sha", "frag", "q", "pre", "suf" -> value !is String
+                            else -> false
+                        }
+                    }
+                ) return null
+                PublicationLocator(
+                    schemaVersion = v,
+                    publicationId = pub,
+                    contentSha256 = fields["sha"] as? String,
+                    spineIndex = si,
+                    spineHref = href,
+                    hrefOccurrence = occ,
+                    blockIndex = bi,
+                    anchorId = fields["frag"] as? String,
+                    offsetUnit = unit,
+                    startOffset = s,
+                    endOffset = e,
+                    quote = (fields["q"] as? String).orEmpty(),
+                    prefixContext = (fields["pre"] as? String).orEmpty(),
+                    suffixContext = (fields["suf"] as? String).orEmpty(),
+                    hasExplicitOccurrence = "occ" in fields,
+                )
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: ArithmeticException) {
+                null
+            }
         }
 
         private fun jsonStr(value: String): String = buildString(value.length + 2) {
@@ -104,67 +123,6 @@ data class PublicationLocator(
                 }
             }
             append('"')
-        }
-
-        private fun parseFlatJsonObject(input: String): Map<String, Any>? {
-            val s = input.trim()
-            if (!s.startsWith('{') || !s.endsWith('}')) return null
-            val out = LinkedHashMap<String, Any>()
-            var i = 1
-            val n = s.length - 1
-            while (i < n) {
-                while (i < n && (s[i].isWhitespace() || s[i] == ',')) i++
-                if (i >= n) break
-                if (s[i] != '"') return null
-                val (key, nextAfterKey) = readJsonString(s, i) ?: return null
-                i = nextAfterKey
-                while (i < n && s[i].isWhitespace()) i++
-                if (i >= n || s[i] != ':') return null
-                i++
-                while (i < n && s[i].isWhitespace()) i++
-                if (i >= n) return null
-                if (s[i] == '"') {
-                    val (strVal, nextIdx) = readJsonString(s, i) ?: return null
-                    out[key] = strVal
-                    i = nextIdx
-                } else {
-                    val start = i
-                    while (i < n && s[i] != ',' && !s[i].isWhitespace()) i++
-                    val token = s.substring(start, i)
-                    val num = token.toIntOrNull() ?: return null
-                    out[key] = num
-                }
-            }
-            return out
-        }
-
-        private fun readJsonString(s: String, startQuote: Int): Pair<String, Int>? {
-            var i = startQuote + 1
-            val sb = StringBuilder()
-            while (i < s.length) {
-                val ch = s[i++]
-                when (ch) {
-                    '"' -> return sb.toString() to i
-                    '\\' -> {
-                        if (i >= s.length) return null
-                        when (val esc = s[i++]) {
-                            '"', '\\', '/' -> sb.append(esc)
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'u' -> {
-                                if (i + 4 > s.length) return null
-                                val code = s.substring(i, i + 4).toIntOrNull(16) ?: return null
-                                sb.append(code.toChar())
-                                i += 4
-                            }
-                            else -> return null
-                        }
-                    }
-                    else -> sb.append(ch)
-                }
-            }
-            return null
         }
     }
 }
@@ -246,7 +204,7 @@ object PublicationLocatorResolver {
         val spineItem = spine.getOrNull(spineIndex)
         val href = spineItem?.href.orEmpty()
         val occurrence = if (href.isNotEmpty()) {
-            spine.take(spineIndex).count { it.href == href }
+            occurrenceBefore(spine, spineIndex, href)
         } else 0
         val block = blocks.firstOrNull { it.index == blockIndex } ?: blocks.getOrNull(blockIndex)
         val text = block?.text.orEmpty()
@@ -272,6 +230,56 @@ object PublicationLocatorResolver {
         )
     }
 
+    internal fun capturePosition(
+        publicationId: String,
+        contentSha256: String?,
+        spine: List<SpineItem>,
+        spineIndex: Int,
+        block: ReaderBlock,
+    ): PublicationLocator? {
+        val href = spine.getOrNull(spineIndex)?.href?.takeIf { it.length <= 1024 && it.isNotBlank() } ?: return null
+        val text = block.text
+        val end = clampToSafeUtf16Boundary(text, 128)
+        if (end == 0) return null
+        val quote = text.substring(0, end).takeUnless { it.isBlank() } ?: return null
+        val contextEnd = clampToSafeUtf16Boundary(text, end + PublicationLocator.CONTEXT_WINDOW)
+        return PublicationLocator(
+            publicationId = publicationId,
+            contentSha256 = contentSha256,
+            spineIndex = spineIndex,
+            spineHref = href,
+            hrefOccurrence = occurrenceBefore(spine, spineIndex, href),
+            blockIndex = block.index,
+            anchorId = block.anchorId?.takeIf { it.length <= 128 && it.isNotBlank() },
+            endOffset = end,
+            quote = quote,
+            suffixContext = text.substring(end, contextEnd),
+        )
+    }
+
+    internal fun resolveTextAnchor(
+        locator: PublicationLocator,
+        spine: List<SpineItem>,
+        chapterBlocksProvider: (Int) -> List<ReaderBlock>,
+    ): LocatorResolution {
+        if (locator.schemaVersion != PublicationLocator.CURRENT_SCHEMA_VERSION ||
+            locator.publicationId.isBlank() || locator.spineHref.isBlank() || locator.spineIndex < 0 ||
+            locator.blockIndex < 0 || locator.hrefOccurrence < 0 || locator.startOffset < 0 ||
+            locator.endOffset <= locator.startOffset || locator.endOffset - locator.startOffset != locator.quote.length ||
+            locator.quote.isBlank()
+        ) return LocatorResolution.Unresolved("invalid_text_anchor")
+        if (!locator.hasExplicitOccurrence && spine.count { it.href == locator.spineHref } > 1) {
+            return LocatorResolution.Unresolved("spine_occurrence_missing")
+        }
+        return resolveInPublication(locator, spine, chapterBlocksProvider, trustCoordinates = false)
+    }
+
+    private fun occurrenceBefore(spine: List<SpineItem>, spineIndex: Int, href: String): Int {
+        var occurrence = 0
+        for (index in 0 until spineIndex) if (spine[index].href == href) occurrence++
+        return occurrence
+    }
+
     fun resolve(
         locator: PublicationLocator,
         currentPublicationId: String,
@@ -282,12 +290,20 @@ object PublicationLocatorResolver {
         val samePub = locator.publicationId == currentPublicationId ||
             (!locator.contentSha256.isNullOrBlank() && locator.contentSha256 == currentContentSha256)
         if (!samePub) return LocatorResolution.Unresolved("publication_mismatch")
+        return resolveInPublication(locator, spine, chapterBlocksProvider, trustCoordinates = true)
+    }
 
+    private fun resolveInPublication(
+        locator: PublicationLocator,
+        spine: List<SpineItem>,
+        chapterBlocksProvider: (Int) -> List<ReaderBlock>,
+        trustCoordinates: Boolean,
+    ): LocatorResolution {
         val exactSpine = spine.getOrNull(locator.spineIndex)?.takeIf {
             locator.spineHref.isEmpty() || (
                 it.href == locator.spineHref && (
                     !locator.hasExplicitOccurrence ||
-                        spine.take(locator.spineIndex).count { item -> item.href == locator.spineHref } == locator.hrefOccurrence
+                        occurrenceBefore(spine, locator.spineIndex, locator.spineHref) == locator.hrefOccurrence
                     )
                 )
         }
@@ -310,7 +326,7 @@ object PublicationLocatorResolver {
         val blocks = chapterBlocksProvider(resolvedSpineIndex)
         if (blocks.isEmpty()) return LocatorResolution.Unresolved("chapter_empty")
 
-        val directBlock = blocks.firstOrNull { it.index == locator.blockIndex }
+        val directBlock = if (trustCoordinates) blocks.firstOrNull { it.index == locator.blockIndex } else null
         if (directBlock != null) {
             val text = directBlock.text
             if (locator.quote.isEmpty()) {

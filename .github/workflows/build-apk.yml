@@ -136,6 +136,7 @@ jobs:
             'OpdsInstrumentedTests#editionPinnedFeedReusesPersistedBookHistory'
             'DictionaryGlossaryInstrumentedTests#cachedServerLookupBindsCurrentSurfaceAndKeepsOfflineOnMiss'
             'ReaderSyncInstrumentedTests#foregroundReopenAndReconnectPullWithNoLocalEdits'
+            'ReaderSyncInstrumentedTests#scopedEntityDeletionQueuesOnlyCommittedTombstones'
             'PrivateVoiceUploadInstrumentedTests#teardownCancelsBlockedProviderBeforeRelease'
 
       - name: Upload Android regression logs

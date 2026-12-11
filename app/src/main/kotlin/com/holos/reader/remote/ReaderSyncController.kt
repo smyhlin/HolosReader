@@ -48,6 +48,11 @@ internal class ReaderSyncMutationBridge(
 ) {
     fun enqueue(mutation: (ReaderSyncCoordinator) -> Unit): Boolean {
         val target = captureDestination() ?: return false
+        enqueueTo(target, mutation)
+        return true
+    }
+
+    fun enqueueTo(target: VerifiedSyncDestination, mutation: (ReaderSyncCoordinator) -> Unit) {
         executor.execute {
             try {
                 withCoordinator(target, mutation)
@@ -59,7 +64,6 @@ internal class ReaderSyncMutationBridge(
             }
             requestSync(target)
         }
-        return true
     }
 
     fun resolveConflict(conflict: SyncConflictRecord, resolution: SyncConflictResolution, onDone: (Boolean) -> Unit) {
@@ -478,9 +482,20 @@ object ReaderSyncController {
         chapterIndex: Int,
         blockIndex: Int,
         locator: PublicationLocator? = null,
+    ) = onPositionUpdated(context, book, chapterIndex, blockIndex) { locator }
+
+    internal fun onPositionUpdated(
+        context: Context,
+        book: BookRecord,
+        chapterIndex: Int,
+        blockIndex: Int,
+        captureLocator: () -> PublicationLocator?,
     ) {
+        val appCtx = context.applicationContext
+        val target = ReaderSyncCoordinator.verifiedDestination(appCtx) ?: return
+        val locator = captureLocator()
         val ref = bookRef(book)
-        bridge(context.applicationContext).enqueue { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
+        bridge(appCtx).enqueueTo(target) { coord -> coord.queuePositionUpdate(ref, chapterIndex, blockIndex, locator) }
     }
 
     fun onBookmarkAdded(
@@ -498,8 +513,10 @@ object ReaderSyncController {
         }
     }
 
+    private val deletion = Deletion(foregroundSync::requestPending)
+
     fun deleteBookmark(context: Context, db: BookDatabase, book: BookRecord, bookmarkId: Long) =
-        deleteBoundEntity(context, db, book, bookmarkId, SyncEntityType.BOOKMARK) { db.deleteBookmark(bookmarkId) }
+        deletion.deleteBookmark(context, db, book, bookmarkId)
 
     fun onAnnotationSaved(context: Context, book: BookRecord, annotation: BookAnnotation) {
         val ref = bookRef(book)
@@ -507,40 +524,49 @@ object ReaderSyncController {
     }
 
     fun deleteAnnotation(context: Context, db: BookDatabase, book: BookRecord, annotationId: Long) =
-        deleteBoundEntity(context, db, book, annotationId, SyncEntityType.ANNOTATION) { db.deleteAnnotation(annotationId) }
+        deletion.deleteAnnotation(context, db, book, annotationId)
 
-    private fun deleteBoundEntity(
-        context: Context,
-        db: BookDatabase,
-        book: BookRecord,
-        id: Long,
-        type: SyncEntityType,
-        deleteLocal: () -> Unit,
-    ) {
-        val target = ReaderSyncCoordinator.verifiedDestination(context)
-        if (target == null) {
-            deleteLocal()
-            return
-        }
-        val sqlite = db.writableDatabase
-        val queued = SyncLocalStore.inTransaction(sqlite) {
-            // Serialize with an in-flight first binding. Either the row is still unlinked
-            // and no create can follow deletion, or its tombstone becomes durable with it.
-            val syncId = SyncLocalStore.getBoundEntityId(sqlite, type, id, target.scope)
-            if (syncId != null) {
-                val revision = SyncLocalStore.getScopedEntityRevision(sqlite, type, syncId, target.scope)
-                val coord = ReaderSyncCoordinator.forContext(context.applicationContext, db, target)
-                val ref = bookRef(book)
-                when (type) {
-                    SyncEntityType.BOOKMARK -> coord.queueBookmarkDelete(ref, syncId, revision)
-                    SyncEntityType.ANNOTATION -> coord.queueAnnotationDelete(ref, syncId, revision)
-                    SyncEntityType.POSITION -> error("Positions have no local sync binding")
-                }
+    internal class Deletion(private val requestPending: (Context, VerifiedSyncDestination) -> Unit) {
+        fun deleteBookmark(context: Context, db: BookDatabase, book: BookRecord, bookmarkId: Long) =
+            deleteBoundEntity(context, db, book, bookmarkId, SyncEntityType.BOOKMARK) { db.deleteBookmark(bookmarkId) }
+
+        fun deleteAnnotation(context: Context, db: BookDatabase, book: BookRecord, annotationId: Long) =
+            deleteBoundEntity(context, db, book, annotationId, SyncEntityType.ANNOTATION) { db.deleteAnnotation(annotationId) }
+
+        private fun deleteBoundEntity(
+            context: Context,
+            db: BookDatabase,
+            book: BookRecord,
+            id: Long,
+            type: SyncEntityType,
+            deleteLocal: () -> Unit,
+        ) {
+            val target = ReaderSyncCoordinator.verifiedDestination(context)
+            if (target == null) {
+                deleteLocal()
+                return
             }
-            deleteLocal()
-            syncId != null
+            val appCtx = context.applicationContext
+            val sqlite = db.writableDatabase
+            val queued = SyncLocalStore.inTransaction(sqlite) {
+                // Serialize with an in-flight first binding. Either the row is still unlinked
+                // and no create can follow deletion, or its tombstone becomes durable with it.
+                val syncId = SyncLocalStore.getBoundEntityId(sqlite, type, id, target.scope)
+                if (syncId != null) {
+                    val revision = SyncLocalStore.getScopedEntityRevision(sqlite, type, syncId, target.scope)
+                    val coord = ReaderSyncCoordinator.forContext(appCtx, db, target)
+                    val ref = ReaderSyncController.bookRef(book)
+                    when (type) {
+                        SyncEntityType.BOOKMARK -> coord.queueBookmarkDelete(ref, syncId, revision)
+                        SyncEntityType.ANNOTATION -> coord.queueAnnotationDelete(ref, syncId, revision)
+                        SyncEntityType.POSITION -> error("Positions have no local sync binding")
+                    }
+                }
+                deleteLocal()
+                syncId != null
+            }
+            if (queued) requestPending(appCtx, target)
         }
-        if (queued) foregroundSync.requestPending(context.applicationContext, target)
     }
 
     fun onBookImported(context: Context, book: BookRecord) {
