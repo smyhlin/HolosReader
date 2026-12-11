@@ -642,4 +642,101 @@ class ServerDictionaryIntegrationTest {
             assertEquals(1600, out.result.totalMatches)
         }
     }
+
+    @Test
+    fun lookupAdmitsExampleOnlyServerEntryAndCachesItWhileTranslateStillRequiresTranslation() {
+        val engine = loadBundledEngine()
+        val postCount = AtomicInteger(0)
+        val capsJson = """{
+            "apiVersion": 1,
+            "dictionary": {
+                "version": 1,
+                "endpoint": "/v1/dictionary/lookup",
+                "modes": ["lookup", "translate"],
+                "sourceId": "demo",
+                "sourceVersion": "sha256:v1",
+                "sources": [{"id": "demo", "name": "Demo Monolingual", "sourceLang": "en", "targetLang": "en", "localOnly": true}],
+                "languagePairs": [
+                    {"source": "en", "target": "en", "modes": ["lookup"]},
+                    {"source": "en", "target": "uk", "modes": ["lookup", "translate"]}
+                ],
+                "externalTransfer": false,
+                "privacyPolicy": "no_retention_local_only"
+            }
+        }"""
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to capsJson },
+            lookupHandler = { r ->
+                postCount.incrementAndGet()
+                val payload = BoundedJson(r.body).read()
+                when (payload["text"] as? String) {
+                    "quay" -> 200 to """{
+                        "mode":"${payload["mode"]}",
+                        "status":"found",
+                        "source_id":"demo",
+                        "source_version":"sha256:v1",
+                        "entries":[{"headword":"quay","stressed":"quay","lemma":"quay","pos":"noun","definition":"","translation":"","example":"The ferry is at the quay."}]
+                    }"""
+                    "wharf" -> 200 to """{
+                        "mode":"lookup",
+                        "status":"found",
+                        "source_id":"demo",
+                        "source_version":"sha256:v1",
+                        "entries":[{"headword":"wharf","stressed":"wharf","lemma":"wharf","pos":"noun","definition":"A platform built along the water.","translation":"","example":"The ship is by the wharf."}]
+                    }"""
+                    else -> 200 to """{"mode":"lookup","status":"not_found","source_id":"demo","source_version":"sha256:v1","entries":[]}"""
+                }
+            },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+
+            // 1. Lookup admits example-only entry and displays it cleanly.
+            val quayLookup = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("quay", "en", "en"), engine, true, mode = DictionaryLookupMode.LOOKUP, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(quayLookup.fromCache)
+            assertEquals(DictionaryLookupStatus.FOUND, quayLookup.result.status)
+            assertEquals(1, quayLookup.result.entries.size)
+            assertEquals("quay", quayLookup.result.entries.single().headword)
+            assertEquals("", quayLookup.result.entries.single().definition)
+            assertEquals("", quayLookup.result.entries.single().translation)
+            assertEquals("The ferry is at the quay.", quayLookup.result.entries.single().example)
+            assertEquals(1, postCount.get())
+
+            // 2. Cached lookup preserves the example-only entry.
+            val quayCached = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("QUAY", "en", "en"), engine, true, mode = DictionaryLookupMode.LOOKUP, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue(quayCached.fromCache)
+            assertEquals(DictionaryLookupStatus.FOUND, quayCached.result.status)
+            assertEquals("The ferry is at the quay.", quayCached.result.entries.single().example)
+            assertEquals(1, postCount.get())
+
+            // 3. Control with definition + example works as before.
+            val wharfLookup = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("wharf", "en", "en"), engine, true, mode = DictionaryLookupMode.LOOKUP, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertEquals(DictionaryLookupStatus.FOUND, wharfLookup.result.status)
+            assertEquals("A platform built along the water.", wharfLookup.result.entries.single().definition)
+            assertEquals("The ship is by the wharf.", wharfLookup.result.entries.single().example)
+
+            // 4. Genuine no-match still maps to NOT_FOUND and preserves any local fallback via guard.
+            val noMatch = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("shadows", "en", "uk"), engine, true, mode = DictionaryLookupMode.LOOKUP, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertEquals(DictionaryLookupStatus.NOT_FOUND, noMatch.result.status)
+            assertTrue(noMatch.result.entries.isEmpty())
+            val localOffline = engine.lookup(DictionaryLookupRequest("shadows", "en", "uk"))
+            assertEquals(localOffline to true, DictionaryLookupGuard.chooseDisplayResultAfterServerSuccess(noMatch.result, localOffline))
+
+            // 5. Translate mode still requires a translation and never presents an example as one.
+            val quayTranslate = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, DictionaryLookupRequest("quay", "en", "uk"), engine, true, mode = DictionaryLookupMode.TRANSLATE, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertEquals(DictionaryLookupStatus.NOT_FOUND, quayTranslate.result.status)
+            assertTrue(quayTranslate.result.entries.isEmpty())
+            assertEquals("", quayTranslate.translationText)
+        }
+    }
 }

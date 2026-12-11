@@ -164,13 +164,19 @@ private fun hashIdentityFields(fields: List<String>): String {
         .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
-private fun OpdsEntry.holosEditionDigest(acquisition: URI): String? {
+internal fun OpdsEntry.holosEditionDigest(acquisition: URI): String? {
     val bookId = id?.removePrefix("urn:holos:opds:book:") ?: return null
     if (id == bookId || bookId.length != 32 || !bookId.all(::isLowerHex)) return null
     if (acquisition.rawPath != "/v1/opds/books/$bookId/download" || acquisition.rawFragment != null) return null
     val query = acquisition.rawQuery ?: return null
     if (query.length != "sha256=".length + 64 || !query.startsWith("sha256=")) return null
     return query.substringAfter('=').takeIf { it.all(::isLowerHex) }
+}
+
+internal fun OpdsEntry.selectedHolosEditionDigest(origin: URI, feedSourceUrl: URI? = origin): String? {
+    val acquisition = epub ?: return null
+    if (feedSourceUrl == null || !isSameOrigin(origin, feedSourceUrl) || !isSameOrigin(origin, acquisition)) return null
+    return holosEditionDigest(acquisition)
 }
 
 private fun isLowerHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f'

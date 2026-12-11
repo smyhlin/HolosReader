@@ -337,6 +337,162 @@ class OpdsResilienceAndAuthTest {
     }
 
     @Test
+    fun r493_verifiesSelectedHolosEditionAcrossMismatchedMissingMalformedHeadersAndAlternates() {
+        val bookId = "0123456789abcdef".repeat(2)
+        val epubA = "PK-edition-A-epub".toByteArray()
+        val epubB = "PK-edition-B-epub".toByteArray()
+        val shaA = sha256Hex(epubA)
+        val shaB = sha256Hex(epubB)
+        val primaryUrl = source.resolve("/v1/opds/books/$bookId/download?sha256=$shaA")
+        val alternateUrl = URI("https://mirror.example/books/$bookId.epub")
+        val feedXml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <link rel="self" href="$source"/>
+              <link rel="start" href="$source"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookId</id>
+                <title>Edition Test</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="$primaryUrl"/>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="$alternateUrl"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        // 1. Normal edition A with matching X-Holos-Content-SHA256 succeeds.
+        run {
+            val client = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = feedXml)
+                    primaryUrl -> Response(uri, contentType = "application/epub+zip", body = epubA, sha256Header = shaA)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed = client.feed(source)
+            val entry = feed.entries.single()
+            assertArrayEquals(epubA, client.acquireEntry(entry, feed.sourceUrl) { it.readBytes() })
+        }
+
+        // 2. Proxy dropped ?sha256= and Server returned edition B with B's valid response hash:
+        //    must reject immediately before reading/importing and must not fall back to alternate mirror.
+        run {
+            val requested = mutableListOf<URI>()
+            var imported = false
+            val client = OpdsClient(source) { uri ->
+                requested += uri
+                when (uri) {
+                    source -> Response(uri, body = feedXml)
+                    primaryUrl -> Response(uri, contentType = "application/epub+zip", body = epubB, sha256Header = shaB)
+                    else -> error("Must not hit alternate mirror after edition mismatch: $uri")
+                }
+            }
+            val feed = client.feed(source)
+            val entry = feed.entries.single()
+            val error = assertThrows(OpdsEditionMismatchException::class.java) {
+                client.acquireEntry(entry, feed.sourceUrl) {
+                    imported = true
+                    it.readBytes()
+                }
+            }
+            assertEquals(shaA, error.expectedSha256)
+            assertEquals(shaB, error.actualSha256)
+            assertTrue(isOpdsStaleEditionAcquisitionError(client.origin, error))
+            assertFalse(imported)
+            assertEquals(listOf(source, primaryUrl), requested)
+        }
+
+        // 3. Missing or malformed response header still enforces selected edition A against bytes of B.
+        for (badHeader in listOf(null, "not-a-valid-sha256")) {
+            val client = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = feedXml)
+                    primaryUrl -> Response(uri, contentType = "application/epub+zip", body = epubB, sha256Header = badHeader)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed = client.feed(source)
+            val entry = feed.entries.single()
+            var committed = false
+            val error = assertThrows(OpdsEditionMismatchException::class.java) {
+                client.acquireEntry(entry, feed.sourceUrl) { input ->
+                    input.readBytes()
+                    committed = true
+                }
+            }
+            assertEquals(shaA, error.expectedSha256)
+            assertEquals(shaB, error.actualSha256)
+            assertTrue(isOpdsStaleEditionAcquisitionError(client.origin, error))
+            assertFalse(committed)
+        }
+
+        // 4. Primary times out and falls back to alternate link without ?sha256=: selected edition A stays enforced.
+        run {
+            val clientReject = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = feedXml)
+                    primaryUrl -> throw java.net.SocketTimeoutException("primary timeout")
+                    alternateUrl -> Response(uri, contentType = "application/epub+zip", body = epubB, sha256Header = null)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed = clientReject.feed(source)
+            val entry = feed.entries.single()
+            val err = assertThrows(OpdsEditionMismatchException::class.java) {
+                clientReject.acquireEntry(entry, feed.sourceUrl) { it.readBytes() }
+            }
+            assertEquals(shaA, err.expectedSha256)
+            assertEquals(shaB, err.actualSha256)
+
+            val clientAccept = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = feedXml)
+                    primaryUrl -> throw java.net.SocketTimeoutException("primary timeout")
+                    alternateUrl -> Response(uri, contentType = "application/epub+zip", body = epubA, sha256Header = null)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed2 = clientAccept.feed(source)
+            assertArrayEquals(epubA, clientAccept.acquireEntry(feed2.entries.single(), feed2.sourceUrl) { it.readBytes() })
+        }
+
+        // 5. Legacy/third-party entries without a recognized Holos edition hash keep prior behavior.
+        run {
+            val thirdPartyUrl = source.resolve("/third-party/book.epub")
+            val legacyFeedXml = """
+                <feed xmlns="http://www.w3.org/2005/Atom">
+                  <entry>
+                    <id>urn:third-party:book</id>
+                    <title>Third Party</title>
+                    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="$thirdPartyUrl"/>
+                  </entry>
+                </feed>
+            """.trimIndent().toByteArray()
+            val clientNoHeader = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = legacyFeedXml)
+                    thirdPartyUrl -> Response(uri, contentType = "application/epub+zip", body = epubB)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed = clientNoHeader.feed(source)
+            assertArrayEquals(epubB, clientNoHeader.acquireEntry(feed.entries.single(), feed.sourceUrl) { it.readBytes() })
+
+            val clientHeaderMismatch = OpdsClient(source) { uri ->
+                when (uri) {
+                    source -> Response(uri, body = legacyFeedXml)
+                    thirdPartyUrl -> Response(uri, contentType = "application/epub+zip", body = epubB, sha256Header = shaA)
+                    else -> error("Unexpected request: $uri")
+                }
+            }
+            val feed2 = clientHeaderMismatch.feed(source)
+            val err = assertThrows(OpdsChecksumMismatchException::class.java) {
+                clientHeaderMismatch.acquireEntry(feed2.entries.single(), feed2.sourceUrl) { it.readBytes() }
+            }
+            assertFalse(err is OpdsEditionMismatchException)
+            assertFalse(isOpdsStaleEditionAcquisitionError(clientHeaderMismatch.origin, err))
+        }
+    }
+
+    @Test
     fun atomFeedHandlesMissingMetadataAndNativeServer20AuthDocument() {
         val feed = OpdsCatalog.feed("""
             <feed xmlns="http://www.w3.org/2005/Atom">
@@ -369,6 +525,7 @@ class OpdsResilienceAndAuthTest {
         private val errorBody: ByteArray = byteArrayOf(),
         private val declaredLength: Long = -1L,
         private val location: URI? = null,
+        private val sha256Header: String? = null,
     ) : HttpsURLConnection(uri.toURL()) {
         var recordRequest: ((String?) -> Unit)? = null
         private var authorization: String? = null
@@ -382,8 +539,11 @@ class OpdsResilienceAndAuthTest {
             return code
         }
 
-        override fun getHeaderField(name: String?): String? =
-            if (name.equals("Location", ignoreCase = true)) location?.toASCIIString() else null
+        override fun getHeaderField(name: String?): String? = when {
+            name.equals("Location", ignoreCase = true) -> location?.toASCIIString()
+            name.equals("X-Holos-Content-SHA256", ignoreCase = true) -> sha256Header
+            else -> null
+        }
         override fun getContentType() = contentType
         override fun getContentLengthLong() = declaredLength
         override fun getInputStream() = ByteArrayInputStream(body)
@@ -398,5 +558,8 @@ class OpdsResilienceAndAuthTest {
 
     private companion object {
         const val STALE_EDITION_JSON = """{"error":"opds_edition_changed"}"""
+
+        fun sha256Hex(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     }
 }

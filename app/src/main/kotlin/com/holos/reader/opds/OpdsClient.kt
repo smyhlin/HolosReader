@@ -29,14 +29,21 @@ private fun extractOpdsErrorCode(bodyText: String?): String? {
 }
 
 internal fun isOpdsStaleEditionAcquisitionError(origin: URI, error: Throwable): Boolean =
-    error is OpdsHttpException && error.status == 410 && error.errorCode == "opds_edition_changed" &&
-        error.responseUrl?.let { sameOrigin(origin, it) } == true
+    (error is OpdsHttpException && error.status == 410 && error.errorCode == "opds_edition_changed" &&
+        error.responseUrl?.let { sameOrigin(origin, it) } == true) ||
+        error is OpdsEditionMismatchException
 
 internal class OpdsLimitException : IOException("OPDS response exceeds size limit")
-internal class OpdsChecksumMismatchException(
+internal open class OpdsChecksumMismatchException(
     val expectedSha256: String,
     val actualSha256: String,
 ) : IOException("OPDS EPUB checksum mismatch (expected $expectedSha256, got $actualSha256)")
+
+internal class OpdsEditionMismatchException(
+    expectedSha256: String,
+    actualSha256: String,
+    val responseUrl: URI? = null,
+) : OpdsChecksumMismatchException(expectedSha256, actualSha256)
 
 internal fun parseRetryAfterMillis(header: String?, nowMillis: Long = System.currentTimeMillis()): Long? {
     val trimmed = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -94,6 +101,8 @@ internal data class WebDocument(
 private class Sha256VerifyingInputStream(
     private val delegate: InputStream,
     private val expectedSha256: String,
+    private val isSelectedEdition: Boolean = false,
+    private val responseUrl: URI? = null,
 ) : InputStream() {
     private val digest = java.security.MessageDigest.getInstance("SHA-256")
     private var verified = false
@@ -103,6 +112,9 @@ private class Sha256VerifyingInputStream(
         verified = true
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
         if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            if (isSelectedEdition) {
+                throw OpdsEditionMismatchException(expectedSha256, actual, responseUrl)
+            }
             throw OpdsChecksumMismatchException(expectedSha256, actual)
         }
     }
@@ -169,21 +181,39 @@ internal class OpdsClient(
         return feed(url, request)
     }
 
-    fun <T> acquire(url: URI, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T =
-        get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, _, response ->
-            val expectedSha = response.contentSha256
-            val stream = if (!expectedSha.isNullOrBlank()) Sha256VerifyingInputStream(input, expectedSha) else input
-            consume(stream)
+    fun <T> acquire(
+        url: URI,
+        request: OpdsRequest = OpdsRequest(),
+        expectedSha256: String? = null,
+        consume: (InputStream) -> T,
+    ): T = get(url, "application/epub+zip, application/octet-stream", 512L * 1024 * 1024, 300, request) { input, responseUrl, response ->
+        val selectedSha = expectedSha256?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val responseSha = response.contentSha256
+        if (selectedSha != null && responseSha != null && !selectedSha.equals(responseSha, ignoreCase = true)) {
+            throw OpdsEditionMismatchException(selectedSha, responseSha, responseUrl)
         }
+        val effectiveSha = selectedSha ?: responseSha
+        val stream = if (!effectiveSha.isNullOrBlank()) {
+            Sha256VerifyingInputStream(input, effectiveSha, isSelectedEdition = selectedSha != null, responseUrl = responseUrl)
+        } else {
+            input
+        }
+        consume(stream)
+    }
 
-    fun <T> acquireAny(urls: List<URI>, request: OpdsRequest = OpdsRequest(), consume: (InputStream) -> T): T {
+    fun <T> acquireAny(
+        urls: List<URI>,
+        request: OpdsRequest = OpdsRequest(),
+        expectedSha256: String? = null,
+        consume: (InputStream) -> T,
+    ): T {
         require(urls.isNotEmpty()) { "No EPUB acquisition URL" }
         var lastError: Throwable? = null
         for ((index, url) in urls.withIndex()) {
             try {
-                return acquire(url, request, consume)
+                return acquire(url, request, expectedSha256, consume)
             } catch (error: OpdsChecksumMismatchException) {
-                // R344: Never silently fall back to another mirror after an explicit checksum mismatch.
+                // R344/R493: Never silently fall back to another mirror after an explicit checksum/edition mismatch.
                 throw error
             } catch (error: java.net.SocketTimeoutException) {
                 if (request.isCancelled() || index == urls.lastIndex) throw error
@@ -203,6 +233,18 @@ internal class OpdsClient(
         }
         throw lastError ?: IOException("EPUB acquisition failed")
     }
+
+    fun <T> acquireEntry(
+        entry: OpdsEntry,
+        feedSourceUrl: URI? = origin,
+        request: OpdsRequest = OpdsRequest(),
+        consume: (InputStream) -> T,
+    ): T = acquireAny(
+        urls = entry.allEpubLinks,
+        request = request,
+        expectedSha256 = entry.selectedHolosEditionDigest(origin, feedSourceUrl),
+        consume = consume,
+    )
 
     fun <T> document(
         url: URI,

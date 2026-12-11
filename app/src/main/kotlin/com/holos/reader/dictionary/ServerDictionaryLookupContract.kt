@@ -603,7 +603,12 @@ object OptionalServerDictionaryClient {
                 ?: disclosure.sourceLang
             val entryTargetLang = (obj["target_lang"] as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank)
                 ?: disclosure.targetLang
-            if (headword.isNotEmpty() && (def.isNotEmpty() || trans.isNotEmpty())) {
+            val hasDisplayableContent = if (disclosure.mode == DictionaryLookupMode.TRANSLATE) {
+                trans.isNotEmpty()
+            } else {
+                def.isNotEmpty() || trans.isNotEmpty() || ex.isNotEmpty()
+            }
+            if (headword.isNotEmpty() && hasDisplayableContent) {
                 entries.add(
                     DictionaryEntry(
                         headword = headword,

@@ -43,7 +43,9 @@ import com.holos.reader.opds.isSameOrigin
 import com.holos.reader.opds.OpdsCredentialSaveException
 import com.holos.reader.opds.sameOpdsLogin
 import com.holos.reader.opds.OpdsCatalogStore
+import com.holos.reader.opds.OpdsChecksumMismatchException
 import com.holos.reader.opds.OpdsClient
+import com.holos.reader.opds.OpdsEditionMismatchException
 import com.holos.reader.opds.OpdsCoverLoader
 import com.holos.reader.opds.OpdsEntry
 import com.holos.reader.opds.OpdsFeed
@@ -1575,7 +1577,7 @@ internal class OpdsLibraryDialog(
             activity.applicationContext.getSharedPreferences(OpdsCatalogStore.PREFS_NAME, Context.MODE_PRIVATE),
         )
         val job = OpdsTask(
-            action = { client.acquireAny(epubLinks, request) { input -> importEpub(input, displayName) } },
+            action = { client.acquireEntry(entry, originatingPage?.feed?.sourceUrl, request) { input -> importEpub(input, displayName) } },
             settled = {
                 activity.runOnUiThread {
                     if (!activity.isDestroyed && !activity.isFinishing) refreshLibrary()
@@ -2080,6 +2082,14 @@ internal class OpdsLibraryDialog(
         )
         is UnknownHostException -> tr("Не вдалося знайти сервер. Перевірте адресу й підключення до інтернету або VPN.", "The server could not be found. Check the address and your internet or VPN connection.")
         is SocketTimeoutException -> tr("Сервер не відповів вчасно. Перевірте підключення й повторіть.", "The server did not respond in time. Check your connection and retry.")
+        is OpdsEditionMismatchException -> tr(
+            "Сервер повернув інше видання цієї книги, ніж вибране в каталозі. Оновіть каталог і повторіть завантаження.",
+            "The server returned a different edition of this book than selected in the catalog. Refresh the catalog and try again.",
+        )
+        is OpdsChecksumMismatchException -> tr(
+            "Контрольна сума завантаженого EPUB не збіглася з очікуваною. Спробуйте ще раз.",
+            "The downloaded EPUB checksum did not match what the catalog expected. Try again.",
+        )
         is OpdsLimitException -> tr("Файл перевищує ліміт: 2 МБ для каталогу або 512 МБ для EPUB.", "This response is too large: catalogs are limited to 2 MB and EPUBs to 512 MB.")
         is IllegalArgumentException, is org.xml.sax.SAXException, is java.util.zip.ZipException -> tr(
             "Це не підтримуваний каталог OPDS або коректний EPUB. Перевірте посилання. DRM, покупки й позичання не підтримуються.",

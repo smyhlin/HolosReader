@@ -397,6 +397,7 @@ object DictionaryLookupDialog {
                 } else ""
                 translationTv.visibility = if (entry.translation.isNotBlank()) View.VISIBLE else View.GONE
                 definitionTv.text = entry.definition
+                definitionTv.visibility = if (entry.definition.isNotBlank()) View.VISIBLE else View.GONE
                 exampleTv.text = entry.example
                 exampleTv.visibility = if (entry.example.isNotBlank()) View.VISIBLE else View.GONE
             } else if (res.status == DictionaryLookupStatus.MISSING_DICTIONARY) {
@@ -404,6 +405,7 @@ object DictionaryLookupDialog {
                 metaTv.text = dirText
                 translationTv.visibility = View.GONE
                 definitionTv.text = res.missingPackMessage.orEmpty()
+                definitionTv.visibility = View.VISIBLE
                 exampleTv.visibility = View.GONE
             } else {
                 headwordTv.text = res.query.ifBlank { tr("Немає запиту", "No query") }
@@ -417,6 +419,7 @@ object DictionaryLookupDialog {
                     "Ви все одно можете зберегти слово для повторення або додати його в глосарій.",
                     "You can still save this word to vocabulary or add it to the spoiler-aware glossary.",
                 )
+                definitionTv.visibility = View.VISIBLE
                 exampleTv.visibility = View.GONE
             }
             refreshResultActions()
