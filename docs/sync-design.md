@@ -50,6 +50,7 @@ Only the following fields may be transmitted when sync is explicitly enabled:
 - **Locator resolution & repeated spine hrefs:** Reuse `PublicationLocator` (`v=1`) and `PublicationLocatorResolver` from `#187` / backup restore.
   - `spineHref` + `hrefOccurrence` (`occ`, with `hasExplicitOccurrence = true`) disambiguates repeated spine entries pointing to the same XHTML file (e.g., `shared.xhtml` at spine 1 `occ=0` vs. spine 2 `occ=1`).
   - Cross-edition sync re-anchors locators via `PublicationLocatorResolver.resolve(...)` (`Exact` or `Relocated` via `spineHref` + `hrefOccurrence` + `quote`/`prefixContext`/`suffixContext`), never painting or jumping to an unrelated occurrence or wrong block.
+  - Normal reading checkpoints include a bounded text locator when the active chapter provides an anchor. A matching EPUB digest permits numeric position coordinates for older clients; when editions differ or the digest is unknown, Reader leaves the current position unchanged unless it can verify the locator against the local text.
 
 ## 6. Note & Bookmark Identity
 

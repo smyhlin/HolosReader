@@ -199,6 +199,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderSyncInstrumentedTests::class.java.name,
             "foregroundReopenAndReconnectPullWithNoLocalEdits",
         ) { ReaderSyncInstrumentedTests.foregroundReopenAndReconnectPullWithNoLocalEdits(this) } + Case(
+            ReaderSyncInstrumentedTests::class.java.name,
+            "scopedEntityDeletionQueuesOnlyCommittedTombstones",
+        ) { ReaderSyncInstrumentedTests.scopedEntityDeletionQueuesOnlyCommittedTombstones(this) } + Case(
             PrivateVoiceUploadInstrumentedTests::class.java.name,
             "teardownCancelsBlockedProviderBeforeRelease",
         ) { PrivateVoiceUploadInstrumentedTests.teardownCancelsBlockedProviderBeforeRelease(this) } + Case(
