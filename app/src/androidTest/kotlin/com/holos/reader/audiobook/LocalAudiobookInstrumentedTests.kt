@@ -3,25 +3,45 @@ package com.holos.reader.audiobook
 import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.media.MediaPlayer
 import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inspector.WindowInspector
+import android.widget.ListView
+import android.widget.SeekBar
+import android.widget.TextView
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.Mp4M4bMetadata
 import com.holos.reader.tts.NarrationExporter
 import com.holos.reader.tts.OfflineAudioCache
 import com.holos.reader.tts.ReaderAudioService
+import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.LocalAudiobookActivity
+import com.holos.reader.ui.LocalAudiobookTools
+import com.holos.reader.ui.UiTheme
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.FutureTask
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -320,6 +340,293 @@ object LocalAudiobookInstrumentedTests {
         } finally {
             if (createdBookIds.isNotEmpty()) db.deleteBooks(createdBookIds)
             workRoot.deleteRecursively()
+        }
+    }
+
+    private fun <T> Instrumentation.onMain(block: () -> T): T {
+        val task = FutureTask { block() }
+        runOnMainSync(task)
+        return task.get()
+    }
+
+    private fun View.descendants(): Sequence<View> = sequence {
+        yield(this@descendants)
+        if (this@descendants is ViewGroup) {
+            for (i in 0 until childCount) yieldAll(getChildAt(i).descendants())
+        }
+    }
+
+    fun pausedRateChangesAndTimelineInput(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val oldLastBook = prefs.lastBookId
+        val db = BookDatabase(ctx)
+        val store = LocalAudiobookStateStore(ctx)
+        val work = File(ctx.cacheDir, "local_controls_${System.nanoTime()}").apply { mkdirs() }
+        var bookId: String? = null
+        fun close(activity: LocalAudiobookActivity) {
+            inst.onMain { activity.finish() }
+            waitUntil(5_000) { inst.onMain { activity.isDestroyed } }
+        }
+        try {
+            val source = encodeRawAacMp4(
+                work, work, work.name, listOf(12_000L to 330.0, 12_000L to 440.0),
+            )
+            val book = db.importFromUri(Uri.fromFile(source), source.name, mimeType = "audio/mp4")
+            bookId = book.id
+            val intent = Intent(ctx, LocalAudiobookActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(LocalAudiobookActivity.EXTRA_BOOK_ID, book.id)
+            }
+            val activity = inst.startActivitySync(intent) as LocalAudiobookActivity
+            try {
+                val ctrl = checkNotNull(activity.controller)
+                inst.onMain { ctrl.seekToGlobalMs(6_000, autoPlay = true) }
+                // Inspect the actual decoder, not the controller's frozen paused snapshot.
+                val player = inst.onMain {
+                    ctrl.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(ctrl) as MediaPlayer
+                }
+                waitUntil(5_000) {
+                    ReaderAudioService.activeSessionToken != null &&
+                        inst.onMain { player.isPlaying && player.currentPosition >= 6_400 }
+                }
+                val media = MediaController(ctx, checkNotNull(ReaderAudioService.activeSessionToken))
+                fun pause() {
+                    media.transportControls.pause()
+                    waitUntil(5_000) {
+                        ctrl.isPaused && media.playbackState?.state == PlaybackState.STATE_PAUSED &&
+                            inst.onMain { !player.isPlaying }
+                    }
+                    inst.waitForIdleSync()
+                }
+                pause()
+                val pausedMs = inst.onMain { player.currentPosition }
+                val savedMs = ctrl.snapshot().globalPositionMs
+                val views = inst.onMain { activity.window.decorView.descendants().toList() }
+                val chip = views.filterIsInstance<TextView>().single { it.text == "1.0x" }
+                val play = views.filterIsInstance<TextView>().single { it.text.startsWith("▶") }
+                fun selectRate(label: String) {
+                    inst.onMain { check(chip.performClick()) }
+                    inst.waitForIdleSync()
+                    inst.onMain {
+                        val picker = WindowInspector.getGlobalWindowViews().asSequence()
+                            .flatMap { it.descendants() }.filterIsInstance<ListView>()
+                            .single { it.count == 6 && it.adapter.getItem(0) == "0.75x" }
+                        val index = (0 until picker.count).single { picker.adapter.getItem(it) == label }
+                        check(picker.performItemClick(picker.getChildAt(index - picker.firstVisiblePosition), index, picker.getItemIdAtPosition(index)))
+                    }
+                    inst.waitForIdleSync()
+                    inst.onMain { check(chip.text == label) }
+                    check(store.load(book.id)?.playbackSpeed == label.removeSuffix("x").toFloat())
+                }
+                selectRate("1.25x")
+                inst.onMain { check(!player.isPlaying) }
+                selectRate("1.75x")
+                val start = SystemClock.elapsedRealtime()
+                do {
+                    inst.onMain {
+                        check(!player.isPlaying && abs(player.currentPosition - pausedMs) < 100)
+                        check(ctrl.isPaused && ctrl.snapshot().globalPositionMs == savedMs)
+                        check(play.text.startsWith("▶"))
+                    }
+                    check(media.playbackState?.state == PlaybackState.STATE_PAUSED)
+                    SystemClock.sleep(200)
+                } while (SystemClock.elapsedRealtime() - start < 5_000)
+                inst.onMain { check(!player.isPlaying && abs(player.currentPosition - pausedMs) < 100) }
+
+                fun resume(expectedMs: Long) {
+                    val requestedAt = SystemClock.elapsedRealtime()
+                    media.transportControls.play()
+                    waitUntil(5_000) {
+                        media.playbackState?.state == PlaybackState.STATE_PLAYING &&
+                            media.playbackState?.playbackSpeed == ctrl.getCurrentSpeed() && inst.onMain {
+                                player.isPlaying && player.playbackParams.speed == ctrl.getCurrentSpeed() &&
+                                    player.currentPosition > expectedMs + 100 && play.text.startsWith("⏸")
+                            }
+                    }
+                    val actual = inst.onMain { player.currentPosition }
+                    val elapsed = SystemClock.elapsedRealtime() - requestedAt
+                    check(actual <= expectedMs + elapsed * ctrl.getCurrentSpeed() + 400) {
+                        "Resume jumped from $expectedMs to $actual in $elapsed ms"
+                    }
+                }
+                resume(savedMs)
+                selectRate("1.25x")
+                waitUntil(3_000) {
+                    inst.onMain { player.isPlaying && player.playbackParams.speed == 1.25f } &&
+                        media.playbackState?.playbackSpeed == 1.25f
+                }
+                pause()
+                val seek = views.filterIsInstance<SeekBar>().single()
+                val updates = mutableListOf<Long>()
+                val target = inst.onMain {
+                    ctrl.listener = object : LocalAudiobookPlaybackController.Listener by activity {
+                        override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {
+                            updates.add(snapshot.globalPositionMs)
+                            activity.onStateChanged(snapshot)
+                        }
+                    }
+                    exerciseSeekInput(activity, seek, ctrl)
+                }
+                inst.waitForIdleSync()
+                inst.onMain {
+                    ctrl.listener = activity
+                    check(updates.count { it == target } == 1) { "Expected one drag commit to $target, got $updates" }
+                }
+                waitUntil(3_000) { inst.onMain { !player.isPlaying && abs(player.currentPosition - target) < 200 } }
+                check(store.load(book.id)?.globalPositionMs == target)
+                resume(target)
+                pause()
+            } finally {
+                close(activity)
+            }
+
+            waitUntil(5_000) { ReaderAudioService.activeSessionToken == null }
+            val reopened = inst.startActivitySync(intent) as LocalAudiobookActivity
+            try {
+                inst.onMain {
+                    check(reopened.controller?.getCurrentSpeed() == 1.25f)
+                    check(reopened.window.decorView.descendants().filterIsInstance<TextView>().any { it.text == "1.25x" })
+                }
+                val list = inst.onMain { reopened.window.decorView.descendants().filterIsInstance<ListView>().single() }
+                inst.onMain { list.setSelection(list.count - 1) }
+                inst.waitForIdleSync()
+                inst.onMain {
+                    val last = list.count - 1
+                    val chapter = checkNotNull(list.getChildAt(last - list.firstVisiblePosition))
+                    check(chapter.getLocalVisibleRect(Rect()))
+                    check(list.performItemClick(chapter, last, list.getItemIdAtPosition(last)))
+                    check(reopened.controller?.getCurrentChapterIndex() == 1)
+                }
+            } finally {
+                close(reopened)
+            }
+        } finally {
+            prefs.lastBookId = oldLastBook
+            bookId?.let { store.clear(it); db.deleteBooks(listOf(it)) }
+            db.close()
+            work.deleteRecursively()
+        }
+    }
+
+    private fun exerciseSeekInput(
+        activity: LocalAudiobookActivity,
+        bar: SeekBar,
+        controller: LocalAudiobookPlaybackController,
+    ): Long {
+        val total = controller.snapshot().totalDurationMs
+        fun position() = total * bar.progress / bar.max
+        fun commit(action: () -> Boolean) {
+            val before = controller.snapshot().globalPositionMs
+            check(action())
+            check(controller.isPaused && controller.snapshot().globalPositionMs == position() && before != position())
+        }
+        bar.progress = 100
+        check(controller.snapshot().globalPositionMs != position())
+        commit {
+            bar.performAccessibilityAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, Bundle().apply {
+                putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 600f)
+            })
+        }
+        check(bar.progress == 600)
+        commit { bar.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null) }
+        commit { bar.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null) }
+        for (key in listOf(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_LEFT)) {
+            commit { bar.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)) }
+            bar.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+        }
+        val before = controller.snapshot()
+        val down = SystemClock.uptimeMillis()
+        fun touch(action: Int, fraction: Float) {
+            val x = bar.paddingLeft + fraction * (bar.width - bar.paddingLeft - bar.paddingRight)
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, bar.height / 2f, 0)
+            try { check(bar.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        touch(MotionEvent.ACTION_DOWN, 0.6f)
+        touch(MotionEvent.ACTION_MOVE, 0.35f)
+        touch(MotionEvent.ACTION_MOVE, 0.2f)
+        val preview = position()
+        check(controller.snapshot().globalPositionMs == before.globalPositionMs && preview != before.globalPositionMs)
+        activity.onStateChanged(before)
+        check(position() == preview)
+        check(activity.window.decorView.descendants().filterIsInstance<TextView>()
+            .any { it.text == AudiobookTimeline.formatDurationMs(preview) })
+        touch(MotionEvent.ACTION_UP, 0.2f)
+        check(controller.isPaused && controller.snapshot().globalPositionMs == preview)
+        return preview
+    }
+
+    fun narrowToolsRemainTappable(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val language = prefs.appLanguage
+        try {
+            for (lang in listOf(AppStrings.LANG_EN, AppStrings.LANG_UK)) {
+                prefs.appLanguage = lang
+                for (scale in listOf(1f, 1.35f, 2f)) {
+                    val scaled = ctx.createConfigurationContext(Configuration().apply { fontScale = scale })
+                    inst.onMain {
+                        val taps = mutableListOf<String>()
+                        val tools = LocalAudiobookTools(
+                            scaled, UiTheme.palette(prefs.theme),
+                            { taps.add("speed") }, { taps.add("sleep") }, { taps.add("add") }, { taps.add("list") },
+                        )
+                        val buttons = tools.descendants().filterIsInstance<TextView>().toList()
+                        val density = scaled.resources.displayMetrics.density
+                        val off = LocalAudiobookPlaybackController.Snapshot(
+                            false, false, 0, 60_000, 0, "Test", 0, 1.75f, 0, false,
+                        )
+                        for (widthDp in listOf(320, 360)) {
+                            val width = ((widthDp - 32) * density).toInt()
+                            var countdownHeight = 0
+                            for (snapshot in listOf(
+                                off, off.copy(sleepRemainingMs = 3_600_000), off.copy(sleepRemainingMs = 3_599_000),
+                                off.copy(sleepRemainingMs = 1_000), off.copy(sleepEndOfChapter = true),
+                            )) {
+                                tools.render(snapshot)
+                                tools.measure(
+                                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                                )
+                                tools.layout(0, 0, width, tools.measuredHeight)
+                                if (snapshot.sleepRemainingMs > 0) {
+                                    if (countdownHeight == 0) countdownHeight = tools.height
+                                    check(tools.height == countdownHeight) { "Tick resized $lang/$scale/$widthDp" }
+                                }
+                                val sleep = AppStrings.t(scaled, "Сон", "Sleep")
+                                val sleepText = when {
+                                    snapshot.sleepEndOfChapter -> "$sleep\n" + AppStrings.t(scaled, "Розділ", "Chapter")
+                                    snapshot.sleepRemainingMs > 0 -> "$sleep\n" + AudiobookTimeline.formatDurationMs(snapshot.sleepRemainingMs)
+                                    else -> sleep
+                                }
+                                check(buttons.map { it.text.toString() } == listOf(
+                                    "1.75x", sleepText, AppStrings.t(scaled, "+ Закладка", "+ Bookmark"),
+                                    AppStrings.t(scaled, "Закладки", "Bookmarks"),
+                                ))
+                                val rects = mutableListOf<Rect>()
+                                taps.clear()
+                                for (button in buttons) {
+                                    val bounds = Rect().also(button::getDrawingRect)
+                                    tools.offsetDescendantRectToMyCoords(button, bounds)
+                                    check(Rect(0, 0, width, tools.height).contains(bounds)) { "${button.text}: $bounds outside ${width}x${tools.height}" }
+                                    check(rects.none { Rect.intersects(it, bounds) }) {
+                                        "${button.text} at $lang/$scale/$widthDp: $bounds overlaps $rects"
+                                    }
+                                    rects.add(bounds)
+                                    check(button.width >= (48 * density).roundToInt() && button.height >= (48 * density).roundToInt())
+                                    check(button.lineCount == 1 + button.text.count { it == '\n' }) {
+                                        "Wrapped '${button.text}' at $lang/$scale/$widthDp"
+                                    }
+                                    check(button.performClick())
+                                }
+                                check(taps == listOf("speed", "sleep", "add", "list"))
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            prefs.appLanguage = language
         }
     }
 

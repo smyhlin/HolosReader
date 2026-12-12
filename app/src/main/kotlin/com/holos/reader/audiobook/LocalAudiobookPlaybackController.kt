@@ -229,11 +229,12 @@ class LocalAudiobookPlaybackController(
     }
 
     fun setSpeed(speed: Float) {
-        val clamped = speed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
-        currentSpeed = clamped
         synchronized(lock) {
+            currentSpeed = speed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
             val mp = player
-            if (mp != null && isPrepared) {
+            // Nonzero playbackParams starts a prepared MediaPlayer. While paused, only
+            // save the request; resumeIfPaused applies it after focus is granted.
+            if (mp != null && isPrepared && playingFlag.get() && !pausedFlag.get()) {
                 applySpeedLocked(mp)
             }
         }
@@ -334,7 +335,8 @@ class LocalAudiobookPlaybackController(
     override fun stop() {
         synchronized(lock) {
             val mp = player
-            if (mp != null && isPrepared) {
+            // An asynchronous seek while paused may not have reached the decoder yet.
+            if (mp != null && isPrepared && !pausedFlag.get()) {
                 try {
                     val localMs = mp.currentPosition.toLong().coerceAtLeast(0L)
                     currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)

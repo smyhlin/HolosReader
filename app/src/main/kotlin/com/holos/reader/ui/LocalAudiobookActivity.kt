@@ -2,6 +2,7 @@ package com.holos.reader.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -28,6 +29,8 @@ import com.holos.reader.epub.BookRecord
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.util.BitmapDecode
 import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /**
  * Dedicated local authored audiobook player Activity (#214).
@@ -56,11 +59,8 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
     private lateinit var totalTv: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var playPauseBtn: TextView
-    private lateinit var speedBtn: TextView
-    private lateinit var sleepBtn: TextView
-    private lateinit var bookmarkBtn: TextView
-    private lateinit var bookmarksListBtn: TextView
-    private lateinit var chapterListView: ListView
+    private lateinit var tools: LocalAudiobookTools
+    private var displayedChapter = -1
 
     private var userScrubbing = false
     private var chapterAdapter: ArrayAdapter<String>? = null
@@ -184,7 +184,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val backBtn = makeChipButton(tr("← Назад", "← Back")) { finish() }
+        val backBtn = makeChipButton(palette, tr("← Назад", "← Back")) { finish() }
         topRow.addView(backBtn)
 
         badgeTv = TextView(this).apply {
@@ -278,19 +278,26 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
         seekBar = SeekBar(this).apply {
             max = 1000
+            contentDescription = tr("Позиція в аудіокнизі", "Audiobook position")
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        val total = controller?.snapshot()?.totalDurationMs ?: 0L
-                        elapsedTv.text = AudiobookTimeline.formatDurationMs((total * progress) / 1000L)
-                    }
+                override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (fromUser) updatePosition(sb, progress, commit = !userScrubbing)
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) { userScrubbing = true }
-                override fun onStopTrackingTouch(sb: SeekBar?) {
+
+                override fun onStartTrackingTouch(sb: SeekBar) { userScrubbing = true }
+
+                override fun onStopTrackingTouch(sb: SeekBar) {
                     userScrubbing = false
+                    updatePosition(sb, sb.progress, commit = true)
+                }
+
+                private fun updatePosition(sb: SeekBar, progress: Int, commit: Boolean) {
                     val ctrl = controller ?: return
                     val total = ctrl.snapshot().totalDurationMs
-                    if (total > 0L) ctrl.seekToGlobalMs((total * (sb?.progress ?: 0)) / 1000L)
+                    if (total <= 0L) return
+                    val target = total * progress / sb.max
+                    elapsedTv.text = AudiobookTimeline.formatDurationMs(target)
+                    if (commit) ctrl.seekToGlobalMs(target)
                 }
             })
         }
@@ -309,33 +316,36 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        transportRow.addView(makeChipButton("⏮") { controller?.prevChapter() }, makeRowLp(dp(4)))
-        transportRow.addView(makeChipButton("-15s") { controller?.skipRelativeMs(-15_000L) }, makeRowLp(dp(4)))
-        playPauseBtn = makeChipButton(tr("▶ Грати", "▶ Play"), primary = true) { controller?.togglePause() }
-        transportRow.addView(playPauseBtn, makeRowLp(dp(6)))
-        transportRow.addView(makeChipButton("+30s") { controller?.skipRelativeMs(30_000L) }, makeRowLp(dp(4)))
-        transportRow.addView(makeChipButton("⏭") { controller?.nextChapter() }, makeRowLp(dp(4)))
+        fun transport(label: String, description: String, action: () -> Unit) {
+            val button = makeChipButton(palette, label, onClick = action).apply {
+                contentDescription = description
+            }
+            transportRow.addView(button, chipParams(dp(2)))
+        }
+        transport("⏮", tr("Попередній розділ", "Previous chapter")) { controller?.prevChapter() }
+        transport("-15s", tr("Назад на 15 секунд", "Back 15 seconds")) { controller?.skipRelativeMs(-15_000L) }
+        transport("+30s", tr("Уперед на 30 секунд", "Forward 30 seconds")) { controller?.skipRelativeMs(30_000L) }
+        transport("⏭", tr("Наступний розділ", "Next chapter")) { controller?.nextChapter() }
+        playPauseBtn = makeChipButton(palette, tr("▶ Грати", "▶ Play"), primary = true) { controller?.togglePause() }
+        root.addView(playPauseBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(4)
+        })
         root.addView(transportRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(10)
         })
 
-        val toolsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        speedBtn = makeChipButton("1.0x") { showSpeedDialog() }
-        sleepBtn = makeChipButton(tr("Сон", "Sleep")) { showSleepDialog() }
-        bookmarkBtn = makeChipButton(tr("+ Закладка", "+ Bookmark")) {
-            if (addBookmarkAtCurrentPosition()) {
-                Toast.makeText(this, tr("Закладку збережено", "Bookmark saved"), Toast.LENGTH_SHORT).show()
-            }
-        }
-        bookmarksListBtn = makeChipButton(tr("Закладки", "Bookmarks")) { showBookmarksDialog() }
-        toolsRow.addView(speedBtn, makeRowLp(dp(4)))
-        toolsRow.addView(sleepBtn, makeRowLp(dp(4)))
-        toolsRow.addView(bookmarkBtn, makeRowLp(dp(4)))
-        toolsRow.addView(bookmarksListBtn, makeRowLp(dp(4)))
-        root.addView(toolsRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        tools = LocalAudiobookTools(
+            this, palette,
+            onSpeed = ::showSpeedDialog,
+            onSleep = ::showSleepDialog,
+            onBookmark = {
+                if (addBookmarkAtCurrentPosition()) {
+                    Toast.makeText(this, tr("Закладку збережено", "Bookmark saved"), Toast.LENGTH_SHORT).show()
+                }
+            },
+            onBookmarks = ::showBookmarksDialog,
+        )
+        root.addView(tools, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(12)
         })
 
@@ -363,37 +373,44 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
                 return tv
             }
         }
-        chapterListView = ListView(this).apply {
+        // One scrolling surface: large text or warnings must never squeeze chapters to zero height.
+        val chapterList = ListView(this).apply {
+            setBackgroundColor(palette.canvasBg)
+            itemsCanFocus = true
+            // A disabled header is skipped when a keyboard drives the initial selection.
+            addHeaderView(root)
             adapter = chapterAdapter
-            setOnItemClickListener { _, _, position, _ -> controller?.seekToChapter(position, autoPlay = true) }
+            setOnItemClickListener { _, _, position, _ ->
+                if (position >= headerViewsCount) {
+                    controller?.seekToChapter(position - headerViewsCount, autoPlay = true)
+                }
+            }
         }
-        root.addView(chapterListView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
+        setContentView(chapterList)
     }
 
     private fun renderSnapshot(snap: LocalAudiobookPlaybackController.Snapshot) {
-        chapterTitleTv.text = "${snap.chapterIndex + 1}. ${snap.chapterTitle}"
-        elapsedTv.text = AudiobookTimeline.formatDurationMs(snap.globalPositionMs)
+        if (displayedChapter != snap.chapterIndex) {
+            displayedChapter = snap.chapterIndex
+            chapterTitleTv.text = "${snap.chapterIndex + 1}. ${snap.chapterTitle}"
+            chapterAdapter?.notifyDataSetChanged()
+        }
         totalTv.text = AudiobookTimeline.formatDurationMs(snap.totalDurationMs)
-        if (!userScrubbing && snap.totalDurationMs > 0L) {
-            seekBar.progress = ((snap.globalPositionMs * 1000L) / snap.totalDurationMs).toInt().coerceIn(0, 1000)
+        if (!userScrubbing) {
+            elapsedTv.text = AudiobookTimeline.formatDurationMs(snap.globalPositionMs)
+            if (snap.totalDurationMs > 0L) {
+                seekBar.progress = (snap.globalPositionMs.toDouble() * seekBar.max / snap.totalDurationMs).roundToInt()
+            }
         }
         playPauseBtn.text = if (snap.isPlaying && !snap.isPaused) tr("⏸ Пауза", "⏸ Pause") else tr("▶ Грати", "▶ Play")
-        speedBtn.text = String.format(Locale.US, "%.2gx", snap.playbackSpeed)
-        sleepBtn.text = when {
-            snap.sleepEndOfChapter -> tr("Сон: розділ", "Sleep: Ch")
-            snap.sleepRemainingMs > 0L -> tr("Сон: ${AudiobookTimeline.formatDurationMs(snap.sleepRemainingMs)}", "Sleep: ${AudiobookTimeline.formatDurationMs(snap.sleepRemainingMs)}")
-            else -> tr("Сон", "Sleep")
-        }
-        chapterAdapter?.notifyDataSetChanged()
+        tools.render(snap)
     }
 
     private fun showSpeedDialog() {
-        val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
-        val labels = speeds.map { String.format(Locale.US, "%.2gx", it) }.toTypedArray()
+        val labels = localAudiobookSpeeds.map(::localAudiobookSpeedLabel).toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(tr("Швидкість відтворення", "Playback Speed"))
-            .setItems(labels) { _, which -> controller?.setSpeed(speeds[which]) }
+            .setItems(labels) { _, which -> controller?.setSpeed(localAudiobookSpeeds[which]) }
             .show()
     }
 
@@ -450,32 +467,110 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             }
         }
 
-    private fun makeChipButton(label: String, primary: Boolean = false, onClick: () -> Unit): TextView {
-        val d = resources.displayMetrics.density
-        return TextView(this).apply {
-            text = label
-            textSize = 13f
-            setTypeface(if (primary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
-            gravity = Gravity.CENTER
-            setPadding((12 * d).toInt(), (8 * d).toInt(), (12 * d).toInt(), (8 * d).toInt())
-            setTextColor(if (primary) palette.canvasBg else palette.primaryText)
-            background = GradientDrawable().apply {
-                cornerRadius = 16f * d
-                setColor(if (primary) palette.accentBlue else palette.cardBg)
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun makeRowLp(marginPx: Int): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = marginPx
-            rightMargin = marginPx
-        }
-
     private fun tr(uk: String, en: String): String = AppStrings.t(this, uk, en)
 
     companion object {
         const val EXTRA_BOOK_ID = "book_id"
+    }
+}
+
+internal val localAudiobookSpeeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+
+internal fun localAudiobookSpeedLabel(speed: Float): String =
+    String.format(Locale.US, "%.2f", speed).removeSuffix("0") + "x"
+
+private fun Context.makeChipButton(
+    palette: UiPalette,
+    label: String,
+    primary: Boolean = false,
+    onClick: () -> Unit,
+): TextView {
+    val d = resources.displayMetrics.density
+    return TextView(this).apply {
+        text = label
+        textSize = 13f
+        setTypeface(if (primary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+        gravity = Gravity.CENTER
+        minimumHeight = (48 * d).roundToInt()
+        setPadding((4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt())
+        setTextColor(if (primary) palette.canvasBg else palette.primaryText)
+        background = GradientDrawable().apply {
+            cornerRadius = 16f * d
+            setColor(if (primary) palette.accentBlue else palette.cardBg)
+        }
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+}
+
+private fun chipParams(margin: Int) =
+    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+        leftMargin = margin
+        rightMargin = margin
+    }
+
+internal class LocalAudiobookTools(
+    context: Context,
+    palette: UiPalette,
+    onSpeed: () -> Unit,
+    onSleep: () -> Unit,
+    onBookmark: () -> Unit,
+    onBookmarks: () -> Unit,
+) : LinearLayout(context) {
+    private val gap = (2 * resources.displayMetrics.density).roundToInt()
+    private val sleepLabel = AppStrings.t(context, "Сон", "Sleep")
+    private val chapterLabel = AppStrings.t(context, "Розділ", "Chapter")
+    private val speed = context.makeChipButton(palette, localAudiobookSpeedLabel(1f), onClick = onSpeed)
+    private val sleep = context.makeChipButton(palette, sleepLabel, onClick = onSleep)
+    private val add = context.makeChipButton(palette, AppStrings.t(context, "+ Закладка", "+ Bookmark"), onClick = onBookmark)
+    private val list = context.makeChipButton(palette, AppStrings.t(context, "Закладки", "Bookmarks"), onClick = onBookmarks)
+    private val bookmarks = LinearLayout(context).apply { isBaselineAligned = false }
+    private val pairedWidth = 2 * (maxOf(add.requiredWidth(), list.requiredWidth()) + 2 * gap)
+    private var displayedSpeed = 1f
+
+    private fun TextView.requiredWidth() =
+        ceil(paint.measureText(text.toString())).toInt() + paddingLeft + paddingRight
+
+    init {
+        orientation = VERTICAL
+        val playback = LinearLayout(context).apply { isBaselineAligned = false }
+        playback.addView(speed, chipParams(gap))
+        playback.addView(sleep, chipParams(gap))
+        addView(playback)
+        bookmarks.addView(add, chipParams(gap))
+        bookmarks.addView(list, chipParams(gap))
+        addView(bookmarks, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = gap * 2
+        })
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Use the actual scaled label widths, not display width or a font-scale breakpoint.
+        val stack = pairedWidth > MeasureSpec.getSize(widthMeasureSpec)
+        val direction = if (stack) VERTICAL else HORIZONTAL
+        if (bookmarks.orientation != direction) {
+            bookmarks.orientation = direction
+            for (i in 0 until bookmarks.childCount) {
+                val params = bookmarks.getChildAt(i).layoutParams as LayoutParams
+                params.width = if (stack) LayoutParams.MATCH_PARENT else 0
+                params.weight = if (stack) 0f else 1f
+                params.topMargin = if (stack && i > 0) 2 * gap else 0
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    fun render(snapshot: LocalAudiobookPlaybackController.Snapshot) {
+        if (snapshot.playbackSpeed != displayedSpeed) {
+            displayedSpeed = snapshot.playbackSpeed
+            speed.text = localAudiobookSpeedLabel(displayedSpeed)
+        }
+        val status = when {
+            snapshot.sleepEndOfChapter -> chapterLabel
+            snapshot.sleepRemainingMs > 0L -> AudiobookTimeline.formatDurationMs(snapshot.sleepRemainingMs)
+            else -> null
+        }
+        val label = if (status == null) sleepLabel else "$sleepLabel\n$status"
+        if (sleep.text != label) sleep.text = label
     }
 }

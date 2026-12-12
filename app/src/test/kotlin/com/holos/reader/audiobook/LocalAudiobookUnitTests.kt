@@ -2,6 +2,8 @@ package com.holos.reader.audiobook
 
 import com.holos.reader.epub.BookImportRegistry
 import com.holos.reader.tts.Mp4M4bMetadata
+import com.holos.reader.ui.localAudiobookSpeedLabel
+import com.holos.reader.ui.localAudiobookSpeeds
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +25,13 @@ class LocalAudiobookUnitTests {
 
     @get:Rule
     val tempDir = TemporaryFolder()
+
+    @Test
+    fun displayedRatesRoundTripToTheSelectedPlaybackSpeed() {
+        val labels = localAudiobookSpeeds.map(::localAudiobookSpeedLabel)
+        assertEquals(listOf("0.75x", "1.0x", "1.25x", "1.5x", "1.75x", "2.0x"), labels)
+        assertEquals(localAudiobookSpeeds, labels.map { it.removeSuffix("x").toFloat() })
+    }
 
     @Test
     fun m4bExportedByReaderPreservesChaptersAndExportedTtsProvenance() {
