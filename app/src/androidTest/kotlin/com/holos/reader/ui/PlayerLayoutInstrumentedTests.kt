@@ -19,6 +19,7 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.test.SharedPrefsSnapshot
 import com.holos.reader.tts.CustomVoiceLoader
 import com.holos.reader.tts.HolosEngineHolder
+import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.HolosVoiceCatalog
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
@@ -138,6 +139,8 @@ object PlayerLayoutInstrumentedTests {
             val models = sheet.tree().filterIsInstance<TextView>().filter {
                 it.isShown && it.isClickable && it.text.toString() in names
             }.toList()
+            val installed = HolosModelManager.downloadedModels(inst.targetContext)
+            check(models.size == if (installed.size > 1) installed.size else 0)
             if (models.isNotEmpty()) {
                 val active = models.single { it.isSelected }
                 val other = models.first { !it.isSelected }
@@ -192,7 +195,8 @@ object PlayerLayoutInstrumentedTests {
         val scroll = viewport()
         scroll.assertVisible()
         scroll.scrollTo(0, scroll.getChildAt(0).height)
-        check(scroll.scrollY > 0 && !scroll.canScrollVertically(1)) { "Picker did not scroll to the end" }
+        val overflow = scroll.getChildAt(0).height - (scroll.height - scroll.paddingTop - scroll.paddingBottom)
+        check(scroll.scrollY >= overflow && !scroll.canScrollVertically(1)) { "Picker did not reach the end" }
         assertVisible()
         return IntArray(2).also { getLocationOnScreen(it); it[0] += width / 2; it[1] += height / 2 }
     }
