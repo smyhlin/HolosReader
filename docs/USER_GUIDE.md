@@ -14,6 +14,8 @@ Download the `arm64-v8a` APK for a 64-bit ARM phone, or the `universal` APK if y
 
 Replace `your-file.apk` with the filename you downloaded. If the entry is missing or the hashes differ, don't install it. Download both files again from the same release. Open the verified APK in Android and grant the installation permission only to the app you use to open it, if prompted. For later releases, use the library menu **About → Check for updates**; the built-in updater verifies the downloaded APK against the release checksum before opening Android's installer.
 
+If you leave Reader during the download, return to the library and tap **Install** when prompted. Reader rechecks the APK before opening the installer. If the cached file has changed or disappeared, retry the download.
+
 ## Import books and audiobooks
 
 In the library, tap **+** to open **Add Book**. **From local file** uses Android's picker and can select more than one file. **From Google Drive** opens the installed Drive app; **Import book folder** scans the chosen folder and its subfolders. HolosReader keeps its own local copy. Deleting a library entry removes that copy and its library data, not the original file you selected.
@@ -62,6 +64,8 @@ At first launch, choose **On-device narration** or **Not now**. Later, open the 
 Download sizes are shown in the model selector. Downloads can continue via Android's foreground transfer notification while you read or switch apps. Once installed, local voices do not require the network. To use HolosReader in other apps, select it in Android's **Text-to-speech output** settings, if your device exposes them, and test an installed on-device voice there.
 
 ### Player, roles and pronunciation
+
+Use the timeline with touch, a keyboard or accessibility controls. You can change the speed of a paused local audiobook without resuming it. Sleep timers are one-shot: when the time runs out or the selected chapter ends, the picker returns to **No Timeout**.
 
 - Tap **Play** on the mini-player or open the audio sheet. **AUTO** advances chapters; **A–B** repeats a section of the current chapter. Use the speed control, seek bar and sleep timer (including end of chapter). Background playback uses Android media controls, so lock-screen and headset actions depend on Android and the device. You can browse text while listening and use the return-to-narration control to rejoin it.
 - **Adaptive voices** lets you assign a narrator, a dialogue voice and a system/status-box voice. Locally you can mix voices from installed models. Roles are inferred from the book's text and markup, not a character-by-character cast. Compatible remote role assignments depend on what the server advertises.

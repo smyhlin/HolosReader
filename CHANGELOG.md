@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Keep verified update downloads available when you return to the app. Retry a signed release draft without replacing its APKs.
+- Preserve stress rules during previews and glossary drafts after invalid input. Distinguish dotted and plain I in remote translations. Long Unicode device names no longer block Reading Sync.
+- Keep paused audiobooks paused when changing speed. Show exact quarter-step rates, support keyboard and accessibility seeking, and clear expired sleep timers.
+- Follow narration and navigate by the visible spread in paginated mode. Cancel interrupted chapter transitions and sheet drags without carrying motion into the next action.
+- Improve contrast, large-text layouts, reduced-motion behavior and accessible controls in the library, reader, narration player, settings and statistics.
+
 ## v6.1.0
 
 ### Read and organize

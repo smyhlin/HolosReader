@@ -27,7 +27,9 @@ Instructions, architectural constraints, and operational caveats for AI agents a
   - `ubuntu-latest` already has Android SDK 35 preinstalled. Use `gradle/actions/setup-gradle@v6` (matching `build-apk.yml` and `release.yml`).
 - **Release Versioning (`.github/workflows/release.yml`):**
   - Commit both `versionName` (`X.Y.Z`) and a strictly increasing `versionCode` in `app/build.gradle.kts`; don't derive either from the run number. Add a matching `## vX.Y.Z` section to `CHANGELOG.md`.
-  - Push or dispatch from `main`. `verify_release_provenance.sh` checks the exact checkout, the current main tip, and tag/release ownership before signing and again before drafting. Published releases are read-only. Keep one versioned draft open at a time. A same-source draft is accepted only if all asset digests match; incomplete or differing drafts need manual review.
+  - Push or dispatch from `main`. `verify_release_provenance.sh` checks the exact checkout, current main tip, and tag/release ownership before signing and again before drafting. Keep one versioned draft open at a time. Published releases cannot be restaged.
+  - A same-commit draft is verified **without rebuilding**. The guard downloads the four assets by ID, checks GitHub digests and both manifests against the staged bytes and source, and verifies each APK's signature, release certificate, package and Android versions. Never replace an inconsistent draft automatically; investigate manually.
+  - Both staging and retry verification require `ANDROID_HOME` and `RELEASE_CERT_SHA256` (lowercase SHA-256 of the DER certificate, derived from the configured keystore alias in the workflow). The provenance fixtures use JDK `keytool`, SDK Platform 35 and Build Tools under `ANDROID_HOME` to sign and inspect disposable APKs, not production secrets.
   - `GITHUB_TOKEN` with `contents: write` creates a draft against the full checkout SHA, with no tag creation or publication by the workflow. If GitHub denies targeting a commit that is no longer the default-branch tip, rerun from the current `main` rather than widening credentials.
   - `GitHubUpdater.kt` polls `https://api.github.com/repos/smyhlin/HolosReader/releases/latest` (zero-login) and triggers installation through `ApkFileProvider.kt` (`com.holos.reader.apkprovider`).
 - **CI Emulator & Heap Gates (`.github/workflows/build-apk.yml`):**
@@ -69,7 +71,9 @@ When syncing changes from an isolated sandbox VM to GitHub via `@cloudkey`:
 - **TTS & Media Session:**
   - `ReaderPreferences.kt`: Persistent settings (`fullscreenMode = true`, `footerTapHidden`, `dismissedUpdateTag`, etc.).
   - `ReaderAudioService.kt`: Foreground TTS playback, `MediaSession` with `Icon.createWithResource` actions, cached cover art (`ALBUM_ART` / `DISPLAY_ICON` / `setLargeIcon`), live spoken snippet + chapter subtitle, `METADATA_KEY_DURATION` + `ACTION_SEEK_TO`, `VISIBILITY_PUBLIC`.
-- **Auto-Updater:** `GitHubUpdater.kt`, `ApkFileProvider.kt`.
+- **Auto-Updater:** `GitHubUpdater.kt`, `ApkFileProvider.kt`. Never launch an installer from a background or obsolete Activity. Revalidate the staged APK before handing it off.
+- **Reader interactions:** Respect the effective reduced-motion policy, including e-ink and system scale. Treat cancelled gestures as a rollback. Keep keyboard and accessibility actions equivalent to touch, with localized labels and selected states.
+- **Sync:** Apply wire limits to UTF-8 bytes before JSON escaping; never split a Unicode code point or rewrite a queued event to shorten its device label.
 - **Remote Server, Sync & Backups:**
   - `com.holos.reader.remote`: `ReaderApiV1.kt`, `ReaderServerSettings.kt`, `ReaderSyncCoordinator.kt`, `ReaderSyncController.kt`, `ReaderSyncModels.kt`, `ReaderEmotionClient.kt`, `RemoteSaveService.kt`, `ReaderChapterRender.kt`.
   - `PortableLibraryBackup.kt`, `SqliteLibraryBackupStore.kt`, `AnnotationsDialog.kt`, `OpdsLibraryDialog.kt`, `LocalDictionaryEngine.kt`.

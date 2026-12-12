@@ -43,6 +43,12 @@ import com.holos.reader.ui.MarkdownImportInstrumentedTests
 import com.holos.reader.ui.RtfImportInstrumentedTests
 import com.holos.reader.ui.TxtImportInstrumentedTests
 import com.holos.reader.ui.DictionaryGlossaryInstrumentedTests
+import com.holos.reader.ui.PlayerControlsInstrumentedTests
+import com.holos.reader.ui.PlayerLayoutInstrumentedTests
+import com.holos.reader.ui.PlayerRateInstrumentedTests
+import com.holos.reader.ui.SettingsAccessibilityInstrumentedTests
+import com.holos.reader.update.UpdateHandoffInstrumentedTests
+import com.reader.chapterpull.ChapterPullInstrumentedTests
 import com.holos.reader.web.SerialUpdatesInstrumentedTests
 import java.io.PrintWriter
 import java.security.KeyStore
@@ -179,6 +185,8 @@ class RegressionInstrumentation : Instrumentation() {
         // Run catalog cases first so parser static initialization is exercised on a cold process.
         val localCases = OpdsInstrumentedTests.cases(this).map {
             Case(OpdsInstrumentedTests::class.java.name, it.name, it.run)
+        } + ChapterPullInstrumentedTests.cases(this).map {
+            Case(ChapterPullInstrumentedTests::class.java.name, it.name, it.run)
         } + BookDatabaseInstrumentedTests.cases(targetContext).map {
             Case(BookDatabaseInstrumentedTests::class.java.name, it.name, it.run)
         } + LibraryCollectionsSeriesInstrumentedTests.cases(targetContext).map {
@@ -244,6 +252,12 @@ class RegressionInstrumentation : Instrumentation() {
             "oldServer404SidecarFallsBackCleanlyOnDevice",
         ) { TimingSidecarSaveAndReopenInstrumentedTest.oldServer404SidecarFallsBackCleanlyOnDevice(targetContext) } + Case(
             LocalAudiobookInstrumentedTests::class.java.name,
+            "pausedRateChangesAndTimelineInput",
+        ) { LocalAudiobookInstrumentedTests.pausedRateChangesAndTimelineInput(this) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
+            "narrowToolsRemainTappable",
+        ) { LocalAudiobookInstrumentedTests.narrowToolsRemainTappable(this) } + Case(
+            LocalAudiobookInstrumentedTests::class.java.name,
             "exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume",
         ) { LocalAudiobookInstrumentedTests.exportedM4bImportSeekSpeedBookmarkMediaSessionAndColdOfflineResume(this) } + Case(
             LocalAudiobookInstrumentedTests::class.java.name,
@@ -277,6 +291,39 @@ class RegressionInstrumentation : Instrumentation() {
             "verifiesSettingsPersistenceAndNoUnannouncedDowngrade",
         ) { ReaderNarrationControlsInstrumentedTest.verifiesSettingsPersistenceAndNoUnannouncedDowngrade(targetContext) }
         val ordinaryCases = localCases + Case(
+            PlayerControlsInstrumentedTests::class.java.name,
+            "verifiesPlayerControlActions",
+        ) { PlayerControlsInstrumentedTests.verifiesPlayerControlActions(this) } + Case(
+            PlayerLayoutInstrumentedTests::class.java.name,
+            "verifiesPlayerSheetLayout",
+        ) { PlayerLayoutInstrumentedTests.verifiesPlayerSheetLayout(this) } + Case(
+            PlayerRateInstrumentedTests::class.java.name,
+            "verifiesPlayerRateAndLyrics",
+        ) { PlayerRateInstrumentedTests.verifiesPlayerRateAndLyrics(this) } + Case(
+            UpdateHandoffInstrumentedTests::class.java.name,
+            "backgroundAndRecreationKeepVerifiedInstall",
+        ) { UpdateHandoffInstrumentedTests.backgroundAndRecreationKeepVerifiedInstall(this) } + Case(
+            ReaderCustomPaletteBackgroundInstrumentedTests::class.java.name,
+            "librarySearchAndDescriptionsRemainReadable",
+        ) { ReaderCustomPaletteBackgroundInstrumentedTests.librarySearchAndDescriptionsRemainReadable(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "glossaryEntryValidationPreservesDraft",
+        ) { DictionaryGlossaryInstrumentedTests.glossaryEntryValidationPreservesDraft(this) } + Case(
+            DictionaryGlossaryInstrumentedTests::class.java.name,
+            "stressPreviewKeepsSavedRules",
+        ) { DictionaryGlossaryInstrumentedTests.stressPreviewKeepsSavedRules(this) } + Case(
+            SettingsAccessibilityInstrumentedTests::class.java.name,
+            "verifiesColorChoicesAndAnnotationEditing",
+        ) { SettingsAccessibilityInstrumentedTests.verifiesColorChoicesAndAnnotationEditing(this) } + Case(
+            SettingsAccessibilityInstrumentedTests::class.java.name,
+            "verifiesStatisticsKeyboardAndTouch",
+        ) { SettingsAccessibilityInstrumentedTests.verifiesStatisticsKeyboardAndTouch(this) } + Case(
+            SettingsAccessibilityInstrumentedTests::class.java.name,
+            "verifiesSheetGesturesAndMotion",
+        ) { SettingsAccessibilityInstrumentedTests.verifiesSheetGesturesAndMotion(this) } + Case(
+            SettingsAccessibilityInstrumentedTests::class.java.name,
+            "verifiesSettingsTabLayoutsAndRestoration",
+        ) { SettingsAccessibilityInstrumentedTests.verifiesSettingsTabLayoutsAndRestoration(this) } + Case(
             ReaderServerInstrumentedTests::class.java.name,
             "emotionOptInIsExplicitAndScopedToVerifiedDryProfile",
         ) { ReaderServerInstrumentedTests.emotionOptInIsExplicitAndScopedToVerifiedDryProfile(targetContext) } + Case(
@@ -352,6 +399,15 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderChapterSwipeInstrumentedTests::class.java.name,
             "verifyLandscapeNarrationAndGestureMatrix",
         ) { ReaderChapterSwipeInstrumentedTests.verifyLandscapeNarrationAndGestureMatrix(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesWordHighlightsOnVisibleSpread",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesWordHighlightsOnVisibleSpread(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesBookPositionUsesVisibleRenderer",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesBookPositionUsesVisibleRenderer(this) } + Case(
+            PaginatedAndEInkInstrumentedTests::class.java.name,
+            "verifiesGestureEntranceBelongsToCommittedLoad",
+        ) { PaginatedAndEInkInstrumentedTests.verifiesGestureEntranceBelongsToCommittedLoad(this) } + Case(
             PaginatedAndEInkInstrumentedTests::class.java.name,
             "verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation",
         ) { PaginatedAndEInkInstrumentedTests.verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation(this) } + Case(
@@ -496,15 +552,16 @@ class RegressionInstrumentation : Instrumentation() {
                 },
             )
         } else if (externalDictionaryOrigin != null) {
-            listOf(
-                Case(DictionaryGlossaryInstrumentedTests::class.java.name, "optInServerDictionaryAndTranslationLiveJoin") {
-                    DictionaryGlossaryInstrumentedTests.optInServerDictionaryAndTranslationLiveJoin(
-                        this,
-                        serverOrigin = externalDictionaryOrigin!!,
-                        bearerToken = externalDictionaryToken.orEmpty(),
-                    )
-                },
-            )
+            val turkish = testFilter == "optInTurkishTranslationDialogLiveJoin"
+            val name = if (turkish) "optInTurkishTranslationDialogLiveJoin" else "optInServerDictionaryAndTranslationLiveJoin"
+            listOf(Case(DictionaryGlossaryInstrumentedTests::class.java.name, name) {
+                withTemporaryFixtureTrust {
+                    val origin = checkNotNull(externalDictionaryOrigin)
+                    val token = externalDictionaryToken.orEmpty()
+                    if (turkish) DictionaryGlossaryInstrumentedTests.optInTurkishTranslationDialogLiveJoin(this, origin, token)
+                    else DictionaryGlossaryInstrumentedTests.optInServerDictionaryAndTranslationLiveJoin(this, origin, token)
+                }
+            })
         } else if (stageBookmarkReopen) {
             listOf(
                 Case(BookmarkNoteRestoreRemappingInstrumentedTests::class.java.name, "stageBookmarkReopenForForceStop") {
