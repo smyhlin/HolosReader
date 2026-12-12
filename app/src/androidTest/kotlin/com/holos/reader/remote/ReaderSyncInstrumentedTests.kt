@@ -521,6 +521,25 @@ object ReaderSyncInstrumentedTests {
         val db = BookDatabase(ctx)
         try {
             when (phase) {
+                "unicode_device_label" -> {
+                    val api = ReaderApiV1(ReaderOrigin.parse(originUrl), token, ctx.applicationContext, false)
+                    check(api.discover().sync != null)
+                    val id = java.util.UUID.randomUUID().toString()
+                    val event = SyncOutboxEvent(
+                        "ev-$id", SyncEntityType.ANNOTATION, "ann-$id", "book", "a".repeat(64),
+                        "work:test|author", 0, SyncOp.UPSERT,
+                        SyncWireCodec.encodeAnnotationPayload("note", "#FDE047", "Нотатка", "quote", 0, 1, 0, 5, null),
+                        System.currentTimeMillis(),
+                    )
+                    val model = "К".repeat(60)
+                    val batch = SyncWireCodec.encodePushBatch("fixture", "$model (API 35)", listOf(event))
+                    val receipt = api.pushSyncEvents(batch) { true }.results.single()
+                    check(receipt.status == "applied" && receipt.eventId == event.eventId && receipt.revision == 1L)
+                    val saved = api.pullSyncEvents(receipt.serverSeq - 1, limit = 1) { true }.events.single()
+                    check(saved.deviceLabel == "$model (API 35" && saved.eventId == event.eventId)
+                    check(SyncWireCodec.parseJsonObject(saved.payloadJson) == SyncWireCodec.parseJsonObject(event.payloadJson))
+                    check(api.pushSyncEvents(batch) { true }.results.single().status == "duplicate")
+                }
                 "off_zero_requests" -> {
                     val settings = ReaderServerSettings(ctx)
                     settings.disableSync()

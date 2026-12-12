@@ -235,6 +235,7 @@ object SyncWireCodec {
 
     const val MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES = 32_768
     private const val MAX_EDITION_GROUP_UTF8_BYTES = 256
+    private const val MAX_DEVICE_LABEL_UTF8_BYTES = 128
     private val SAFE_ASCII_ID_RE = Regex("^[a-zA-Z0-9._:-]{1,110}$")
 
     fun truncateUtf16Safe(value: String, maxChars: Int): String {
@@ -275,25 +276,35 @@ object SyncWireCodec {
         } else {
             "work:$normTitle|$normAuthor"
         }
-        if (full.toByteArray(Charsets.UTF_8).size <= MAX_EDITION_GROUP_UTF8_BYTES) {
-            return full
-        }
+        if (utf8PrefixEnd(full, MAX_EDITION_GROUP_UTF8_BYTES) == full.length) return full
         val hashSuffix = "#" + sha256Hex(full).take(16)
         val budget = MAX_EDITION_GROUP_UTF8_BYTES - hashSuffix.length
-        val sb = StringBuilder()
-        var usedBytes = 0
-        var i = 0
-        while (i < full.length) {
-            val cp = Character.codePointAt(full, i)
-            val charLen = Character.charCount(cp)
-            val piece = full.substring(i, i + charLen)
-            val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
-            if (usedBytes + pieceBytes > budget) break
-            sb.append(piece)
-            usedBytes += pieceBytes
-            i += charLen
+        return full.substring(0, utf8PrefixEnd(full, budget)) + hashSuffix
+    }
+
+    private fun utf8PrefixEnd(value: String, budget: Int): Int {
+        var remaining = budget
+        var end = 0
+        while (end < value.length) {
+            val cp = value.codePointAt(end)
+            remaining -= when {
+                cp < 0x80 -> 1
+                cp < 0x800 -> 2
+                cp < 0x10000 -> 3
+                else -> 4
+            }
+            if (remaining < 0) break
+            end += Character.charCount(cp)
         }
-        return sb.toString() + hashSuffix
+        return end
+    }
+
+    private fun printableDeviceLabel(label: String): String {
+        val prefix = label.substring(0, utf8PrefixEnd(label, MAX_DEVICE_LABEL_UTF8_BYTES))
+        if (prefix.none { it < ' ' || it == '\u007f' }) return prefix
+        return buildString(prefix.length) {
+            for (ch in prefix) append(if (ch < ' ' || ch == '\u007f') ' ' else ch)
+        }
     }
 
     /**
@@ -414,7 +425,7 @@ object SyncWireCodec {
     }
 
     internal fun pushBatchPrefix(deviceId: String, deviceLabel: String): String =
-        "{\"deviceId\":${jsonStr(deviceId)},\"deviceLabel\":${jsonStr(deviceLabel.take(128))},\"events\":["
+        "{\"deviceId\":${jsonStr(deviceId)},\"deviceLabel\":${jsonStr(printableDeviceLabel(deviceLabel))},\"events\":["
 
     internal fun encodePushEvent(ev: SyncOutboxEvent): String = buildString {
         append("{\"eventId\":").append(jsonStr(ev.eventId))

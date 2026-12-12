@@ -268,6 +268,46 @@ class ReaderAdaptiveVoiceTest {
     }
 
     @Test
+    fun `a private voice used for every role keeps downloads across catalog growth but not a precision change`() {
+        val dir = kotlin.io.path.createTempDirectory("private-precision-").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://127.0.0.1:8443")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Перевірка голосу."))
+            val id = "private-narrator"
+            val base = "holos-custom-" + "a".repeat(64)
+            fun voices(precision: String): ReaderAdaptiveCatalog {
+                val voice = ReaderVoice(id, "$base-$precision-r4", "ort-cpu", 24000, true)
+                return ReaderAdaptiveCatalog(
+                    mapOf(id to voice), mapOf(id to voice.copy(recipe = "${voice.recipe}-vt135")), "adaptive-$precision",
+                )
+            }
+            fun plan(voices: ReaderAdaptiveCatalog) = checkNotNull(voices.choices()?.plan(List(3) { id }))
+            fun cache(voices: ReaderAdaptiveCatalog) =
+                ReaderChapterCache(dir, "private", 0, origin, 1f, blocks, adaptivePlan = plan(voices))
+
+            val fp32 = voices("fp32")
+            val job = ReaderChapterJob(0, blocks, 1f, caps.copy(adaptive = fp32), offline, plan(fp32)) { it }
+            val temp = java.io.File(dir, "private.wav.part")
+            val wav = java.io.File(dir, "private.wav")
+            writeMinimalWav(temp, 24000, 2400, offline.pauseMs)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = temp, entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0, 2400)),
+                sampleRate = 24000, dataBytes = (2400 + 24 * offline.pauseMs) * 2L, targetWav = wav,
+            )
+            val published = cache(fp32).publish(wav, job, checkActive = {})
+            val expanded = fp32.copy(
+                live = fp32.live + ("b" to other), offline = fp32.offline + ("b" to saveOther),
+                offlineRecipe = "adaptive-expanded",
+            )
+            assertEquals(published, cache(expanded).find())
+            assertNull(cache(voices("int8")).find())
+            assertTrue(published.isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `pre-upgrade legacy WAV written under Catalog A stays playable after refresh to Catalog B`() {
         val dir = kotlin.io.path.createTempDirectory("holos-r230-legacy-").toFile()
         try {
