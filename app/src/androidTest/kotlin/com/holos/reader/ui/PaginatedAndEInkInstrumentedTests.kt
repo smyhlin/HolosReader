@@ -3,8 +3,13 @@ package com.holos.reader.ui
 import android.app.Instrumentation
 import android.content.Intent
 import android.os.SystemClock
+import android.text.Editable
+import android.text.Spanned
+import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ListView
 import android.widget.TextView
@@ -12,11 +17,34 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.EpubStreamingParser
 import com.holos.reader.tts.ReaderPreferences
+import com.reader.chapterpull.view.ChapterPullLayout
 import java.io.File
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+
+internal class BookPositionButtons(activity: ReaderActivity) {
+    private val root = activity.window.decorView
+    val undo = root.findViewWithTag<View>("scrub_undo")
+    val redo = root.findViewWithTag<View>("scrub_redo")
+    private val row = undo.parent as ViewGroup
+    private fun button(uk: String, en: String): View {
+        val label = AppStrings.t(root.context, uk, en)
+        return (0 until row.childCount).map { row.getChildAt(it) }.single { it.contentDescription == label }
+    }
+
+    val next = button("Наступна сторінка", "Next page")
+    val previous = button("Попередня сторінка", "Previous page")
+    val forward = button("Вперед на 10 сторінок", "Forward 10 pages")
+    val back = button("Назад на 10 сторінок", "Back 10 pages")
+    val counter = ((row.parent as ViewGroup).getChildAt(0) as ViewGroup).getChildAt(0) as TextView
+
+    init {
+        check(root.findViewWithTag<View>("scrubber_icon").performClick())
+        check(next.isEnabled && previous.isEnabled)
+    }
+}
 
 /**
  * End-to-end AVD instrumentation tests for C05:
@@ -65,7 +93,12 @@ object PaginatedAndEInkInstrumentedTests {
         }
     }
 
-    private fun buildC05FixtureBook(instrumentation: Instrumentation, bookId: String): BookRecord {
+    private fun buildC05FixtureBook(
+        instrumentation: Instrumentation,
+        bookId: String,
+        paragraphCount: Int = 22,
+        missingLastChapter: Boolean = false,
+    ): BookRecord {
         val ctx = instrumentation.targetContext
         val tempDir = File(ctx.cacheDir, "c05_fixtures").apply { mkdirs() }
         val fileName = "$bookId.epub"
@@ -73,7 +106,7 @@ object PaginatedAndEInkInstrumentedTests {
 
         val paragraphs = buildString {
             append("""<h1 id="top">Chapter One</h1>""")
-            for (i in 1..22) {
+            for (i in 1..paragraphCount) {
                 val printAnchor = when (i) {
                     1 -> """<span epub:type="pagebreak" id="p11"></span>"""
                     10 -> """<span epub:type="pagebreak" id="p12"></span>"""
@@ -116,10 +149,12 @@ object PaginatedAndEInkInstrumentedTests {
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
     <item id="ch2" href="ch2_rtl.xhtml" media-type="application/xhtml+xml"/>
+    ${if (missingLastChapter) """<item id="bad" href="missing.xhtml" media-type="application/xhtml+xml"/>""" else ""}
   </manifest>
   <spine>
     <itemref idref="ch1"/>
     <itemref idref="ch2"/>
+    ${if (missingLastChapter) """<itemref idref="bad"/>""" else ""}
   </spine>
 </package>""",
             "OEBPS/nav.xhtml" to """<?xml version="1.0" encoding="UTF-8"?>
@@ -151,6 +186,270 @@ object PaginatedAndEInkInstrumentedTests {
             "Failed to import synthetic C05 EPUB fixture $fileName"
         }
     }
+
+    private fun waitOnMain(instrumentation: Instrumentation, condition: () -> Boolean) {
+        waitUntil {
+            var ready = false
+            onMain(instrumentation) { ready = condition() }
+            ready
+        }
+    }
+
+    private fun withReader(
+        instrumentation: Instrumentation,
+        mode: ReaderLayoutMode,
+        paragraphCount: Int = 22,
+        missingLastChapter: Boolean = false,
+        test: (ReaderActivity, ReaderPreferences, ChapterPullLayout) -> Unit,
+    ) {
+        val ctx = instrumentation.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val layout = prefs.readerLayoutMode
+        val font = prefs.fontSizeSp
+        val eInk = prefs.eInkModeEnabled
+        val reduceMotion = prefs.reduceMotionEnabled
+        val granularity = prefs.ttsHighlightGranularity
+        val style = prefs.ttsHighlightStyle
+        val id = "reader_navigation_${System.nanoTime()}"
+        val book = buildC05FixtureBook(instrumentation, id, paragraphCount, missingLastChapter)
+        try {
+            prefs.readerLayoutModeEnum = mode
+            prefs.fontSizeSp = 19f
+            prefs.eInkModeEnabled = false
+            prefs.reduceMotionEnabled = false
+            prefs.ttsHighlightGranularity = "WORD"
+            val intent = Intent(ctx, ReaderActivity::class.java)
+                .putExtra(ReaderActivity.EXTRA_BOOK_ID, book.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val activity = instrumentation.startActivitySync(intent) as ReaderActivity
+            try {
+                val pull = activity.window.decorView.findViewWithTag<ChapterPullLayout>("reader_chapter_pull_layout")
+                waitOnMain(instrumentation) { pull.pullEnabled() && activity.currentBlocksForTest().isNotEmpty() }
+                test(activity, prefs, pull)
+            } finally {
+                onMain(instrumentation) { activity.finish() }
+                instrumentation.waitForIdleSync()
+            }
+        } finally {
+            prefs.readerLayoutMode = layout
+            prefs.fontSizeSp = font
+            prefs.eInkModeEnabled = eInk
+            prefs.reduceMotionEnabled = reduceMotion
+            prefs.ttsHighlightGranularity = granularity
+            prefs.ttsHighlightStyle = style
+            BookDatabase(ctx).use { it.deleteBooks(listOf(book.id)) }
+            File(ctx.cacheDir, "c05_fixtures/$id.epub").delete()
+        }
+    }
+
+    fun verifiesWordHighlightsOnVisibleSpread(instrumentation: Instrumentation) =
+        withReader(instrumentation, ReaderLayoutMode.PAGINATED) { activity, prefs, _ ->
+            val root = activity.window.decorView
+            val density = activity.resources.displayMetrics.density
+            for (columns in 1..2) {
+                onMain(instrumentation) {
+                    if (columns == 2) activity.setLayoutModeForTest(ReaderLayoutMode.PAGINATED_ADAPTIVE)
+                    activity.setPaginatedViewportForTest((360 * columns * density).toInt(), (240 * density).toInt())
+                }
+                instrumentation.waitForIdleSync()
+                for (reduced in listOf(false, true)) {
+                    for (style in listOf("HIGHLIGHTER", "UNDERLINE", "TEXT_COLOR")) {
+                        onMain(instrumentation) {
+                            prefs.reduceMotionEnabled = reduced
+                            prefs.ttsHighlightStyle = style
+                            val before = activity.capturePaginationDiagnosticSnapshot()
+                            check(before.columnsPerSpread == columns)
+                            val left = root.findViewWithTag<ViewGroup>("reader_paginated_col_left")
+                            val column = if (columns == 1) left else root.findViewWithTag<ViewGroup>("reader_paginated_col_right")
+                            val row = column.getChildAt(0) as HighlightTextView
+                            check(row.isShown)
+                            val block = before.visibleBlockIndices[if (columns == 1) 0 else left.childCount]
+                            val focus = activity.currentFocus
+                            val words = Regex("\\S+").findAll(row.text).take(2).map { it.range }.toList()
+                            check(words.size == 2)
+                            var replacements = 0
+                            val watcher = object : TextWatcher {
+                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { replacements++ }
+                                override fun afterTextChanged(s: Editable?) {}
+                            }
+                            if (style == "TEXT_COLOR") row.addTextChangedListener(watcher)
+                            for (word in words) {
+                                replacements = 0
+                                activity.simulateWordTickForTest(block, word.first, word.last + 1)
+                                if (style == "TEXT_COLOR") {
+                                    check(replacements <= 1) { "Replaced the same rendered text twice for one word" }
+                                    val text = row.text as Spanned
+                                    val span = text.getSpans(0, text.length, ForegroundColorSpan::class.java)
+                                        .single { it.foregroundColor == prefs.ttsHighlightColor }
+                                    check(text.getSpanStart(span) == word.first && text.getSpanEnd(span) == word.last + 1)
+                                } else {
+                                    check(row.currentWordHighlightRange() == word) {
+                                        "No $style update for $word in column $columns (reduceMotion=$reduced)"
+                                    }
+                                }
+                                check(column.getChildAt(0) === row && activity.currentFocus === focus)
+                            }
+                            if (style == "TEXT_COLOR") row.removeTextChangedListener(watcher)
+                            check(activity.capturePaginationDiagnosticSnapshot().wholePageRedrawCount == before.wholePageRedrawCount)
+                        }
+                    }
+                }
+            }
+            onMain(instrumentation) {
+                prefs.ttsHighlightStyle = "HIGHLIGHTER"
+                prefs.reduceMotionEnabled = false
+                activity.setLayoutModeForTest(ReaderLayoutMode.SCROLL)
+            }
+            val list = activity.getBlocksListViewForTest()
+            waitOnMain(instrumentation) { list.isShown && list.childCount > 0 }
+            onMain(instrumentation) {
+                val row = list.getChildAt(0) as HighlightTextView
+                activity.simulateWordTickForTest(list.firstVisiblePosition, 0, 3)
+                check(row.currentWordHighlightRange() == 0..2)
+            }
+        }
+
+    fun verifiesBookPositionUsesVisibleRenderer(instrumentation: Instrumentation) =
+        withReader(instrumentation, ReaderLayoutMode.PAGINATED, paragraphCount = 240) { activity, _, pull ->
+            val density = activity.resources.displayMetrics.density
+            val list = activity.getBlocksListViewForTest()
+            lateinit var buttons: BookPositionButtons
+            fun snapshot() = activity.capturePaginationDiagnosticSnapshot()
+            fun awaitChapter(index: Int) = waitOnMain(instrumentation) {
+                pull.pullEnabled() && activity.getCurrentReadingPositionForTest().first == index
+            }
+            fun checkTurns() {
+                val start = snapshot()
+                val listPosition = list.firstVisiblePosition
+                val footer = activity.window.decorView.findViewWithTag<TextView>("reader_footer_counter")
+                val initialFooter = footer.text.toString()
+                check(!list.isShown && start.currentSpreadIndex < start.totalSpreads - 1)
+                buttons.next.performClick()
+                val advanced = snapshot()
+                check(advanced.currentSpreadIndex == start.currentSpreadIndex + 1 && pull.pullEnabled())
+                check(footer.text.toString() != initialFooter)
+                val saved = activity.captureGestureDiagnosticSnapshot()
+                check(saved.savedChapterIndex == saved.chapterIndex && saved.savedBlockIndex == advanced.anchorBlockIndex)
+                buttons.previous.performClick()
+                check(snapshot().currentSpreadIndex == start.currentSpreadIndex && pull.pullEnabled())
+                check(list.firstVisiblePosition == listPosition)
+            }
+
+            onMain(instrumentation) {
+                buttons = BookPositionButtons(activity)
+                activity.setPaginatedViewportForTest((360 * density).toInt(), (240 * density).toInt())
+                check(!list.canScrollVertically(-1))
+                buttons.previous.performClick()
+                check(snapshot().currentSpreadIndex == 0 && pull.pullEnabled())
+                checkTurns()
+            }
+            waitOnMain(instrumentation) { (buttons.counter.text.toString().substringAfter("/ ").toIntOrNull() ?: 0) > 10 }
+            onMain(instrumentation) {
+                buttons.forward.performClick()
+                val jumped = snapshot().currentSpreadIndex
+                check(jumped > 1 && !buttons.counter.text.startsWith("1 / "))
+                check(buttons.undo.isEnabled && buttons.undo.performClick() && snapshot().currentSpreadIndex == 0)
+                check(buttons.redo.isEnabled && buttons.redo.performClick() && snapshot().currentSpreadIndex == jumped)
+                buttons.back.performClick()
+                check(snapshot().currentSpreadIndex < jumped)
+                activity.setLayoutModeForTest(ReaderLayoutMode.SCROLL)
+                list.setSelectionFromTop(10, 0)
+            }
+            waitOnMain(instrumentation) { list.canScrollVertically(-1) && list.canScrollVertically(1) }
+            onMain(instrumentation) {
+                activity.setLayoutModeForTest(ReaderLayoutMode.PAGINATED_ADAPTIVE)
+                activity.setPaginatedViewportForTest((720 * density).toInt(), (240 * density).toInt())
+                check(snapshot().columnsPerSpread == 2)
+                checkTurns()
+                val current = snapshot()
+                activity.turnPageForTest(current.totalSpreads - 1 - current.currentSpreadIndex)
+                buttons.next.performClick()
+            }
+            awaitChapter(1)
+            onMain(instrumentation) {
+                check(snapshot().isRtl && snapshot().currentSpreadIndex == 0)
+                checkTurns()
+                buttons.previous.performClick()
+            }
+            awaitChapter(0)
+            onMain(instrumentation) {
+                check(snapshot().currentSpreadIndex == snapshot().totalSpreads - 1)
+                buttons.next.performClick()
+            }
+            awaitChapter(1)
+            onMain(instrumentation) {
+                val last = snapshot().totalSpreads - 1
+                activity.turnPageForTest(last)
+                buttons.next.performClick()
+                check(snapshot().currentSpreadIndex == last && pull.pullEnabled())
+            }
+        }
+
+    fun verifiesGestureEntranceBelongsToCommittedLoad(instrumentation: Instrumentation) =
+        withReader(instrumentation, ReaderLayoutMode.SCROLL, missingLastChapter = true) { activity, _, pull ->
+            val root = activity.window.decorView
+            val list = activity.getBlocksListViewForTest()
+            val motionPolicy = pull.reduceMotionProvider
+            var entrances = 0
+            var slidFromBottom = false
+            var slidFromPrevious = false
+            fun awaitChapter(index: Int) = waitOnMain(instrumentation) { activity.isChapterCommittedForTest(index) }
+            onMain(instrumentation) {
+                // Observe the layout's entrance decision even on AVDs with animation scale zero.
+                pull.reduceMotionProvider = { entrances++; motionPolicy() }
+                list.animate().setUpdateListener {
+                    if (list.translationY > 0f && list.alpha < 1f) slidFromBottom = true
+                    if (list.translationX != 0f && list.alpha < 1f &&
+                        (list.translationX > 0f) == pull.isHorizontalSwipeRtl()
+                    ) slidFromPrevious = true
+                }
+            }
+            for (horizontal in listOf(false, true)) {
+                onMain(instrumentation) { activity.jumpToChapterForTesting(1) }
+                awaitChapter(1)
+                onMain(instrumentation) {
+                    check(pull.nextChapter != null)
+                    if (horizontal) checkNotNull(pull.onHorizontalNextChapter).invoke() else checkNotNull(pull.onNextChapter).invoke()
+                    check(!pull.pullEnabled())
+                }
+                awaitChapter(1) // The missing chapter failed without replacing the committed one.
+                onMain(instrumentation) {
+                    val controls = root.findViewWithTag<View>("scrubber_icon").parent as ViewGroup
+                    val label = AppStrings.t(activity, "Зміст і закладки", "Contents and bookmarks")
+                    (0 until controls.childCount).map { controls.getChildAt(it) }
+                        .single { it.contentDescription == label }.performClick()
+                }
+                val toc = root.findViewWithTag<ListView>("toc_list_view")
+                waitOnMain(instrumentation) { toc.isShown && toc.isEnabled && toc.getChildAt(0)?.tag == "toc_chapter_row" }
+                onMain(instrumentation) { toc.performItemClick(toc.getChildAt(0), 0, toc.adapter.getItemId(0)) }
+                awaitChapter(0)
+                onMain(instrumentation) {
+                    check(entrances == 0 && list.translationX == 0f && list.translationY == 0f && list.alpha == 1f)
+                }
+            }
+            onMain(instrumentation) {
+                checkNotNull(pull.onHorizontalNextChapter).invoke()
+                activity.jumpToChapterForTesting(0) // Supersede before the main thread can commit chapter 2.
+            }
+            awaitChapter(0)
+            onMain(instrumentation) {
+                check(entrances == 0)
+                checkNotNull(pull.onNextChapter).invoke()
+            }
+            awaitChapter(1)
+            waitOnMain(instrumentation) { list.translationY == 0f && list.alpha == 1f }
+            onMain(instrumentation) {
+                check(entrances == 1 && (motionPolicy() || slidFromBottom))
+                checkNotNull(pull.onHorizontalPreviousChapter).invoke()
+            }
+            awaitChapter(0)
+            waitOnMain(instrumentation) { list.translationX == 0f && list.alpha == 1f }
+            onMain(instrumentation) {
+                list.animate().setUpdateListener(null)
+                check(entrances == 2 && (motionPolicy() || slidFromPrevious))
+            }
+        }
 
     fun verifiesScrollPaginationAnchorSwitchSpreadRtlAndLayoutInvalidation(instrumentation: Instrumentation) {
         val ctx = instrumentation.targetContext

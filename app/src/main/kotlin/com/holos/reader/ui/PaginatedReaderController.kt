@@ -634,9 +634,12 @@ class PaginatedReaderController(
             stationaryRedrawSkippedCount++
             return
         }
+        val previous = if (prevBlock != activeBlock) renderedBlockViews[prevBlock] else null
+        val active = renderedBlockViews[activeBlock]
+        if (previous == null && active == null) return
         val palette = UiTheme.readerPalette(prefs)
-        renderedBlockViews[prevBlock]?.let { callbacks.updateBlockHighlightInPlace(it, prevBlock, palette) }
-        renderedBlockViews[activeBlock]?.let { callbacks.updateBlockHighlightInPlace(it, activeBlock, palette) }
+        if (previous != null) callbacks.updateBlockHighlightInPlace(previous, prevBlock, palette)
+        if (active != null) callbacks.updateBlockHighlightInPlace(active, activeBlock, palette)
     }
 
     fun hasActiveTextSelection(): Boolean {
