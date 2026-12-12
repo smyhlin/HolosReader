@@ -30,6 +30,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
     private class FakeAudioTrackSink(
         private val maxWriteChunk: Int = Int.MAX_VALUE,
         private val writeDelayMs: Long = 0L,
+        private val playThroughAt: Int? = null,
         private val onWriteAttempt: ((Int) -> Unit)? = null,
     ) : PcmAudioSink {
         private val lock = Any()
@@ -89,6 +90,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
                 for (i in 0 until toWrite) {
                     writtenSamples.add(samples[offset + i])
                 }
+                if (writtenSamples.size == playThroughAt) headFrames = writtenSamples.size.toLong()
                 toWrite
             }
         }
@@ -98,9 +100,178 @@ class PcmConsumerUnderrunAndLifecycleTest {
         FloatArray(length) { i -> ((startIndex + i) % 10_000) / 10_000f }
 
     @Test
+    fun stalledFinalHeadStopsWithoutChapterCreditOrConsumingTimer() {
+        for (live in listOf(false, true)) {
+            val sink = FakeAudioTrackSink(playThroughAt = 24_000)
+            val queue = LinkedBlockingQueue<PlaybackPacket>().apply {
+                add(PlaybackPacket.Audio(3, FloatArray(24_000)))
+                add(PlaybackPacket.Audio(4, FloatArray(24_000)))
+                add(PlaybackPacket.ChapterEnd)
+            }
+            var waitedMs = 0L
+            val counters = GenerationCounters()
+            val lock = ReentrantLock()
+            val consumer = PcmConsumerEngine(
+                sink = sink, sampleRate = 24_000, prebufferMs = if (live) 1200 else 200,
+                recoverFromStarvation = live, queue = queue, gen = 1L, activeGen = AtomicLong(1L),
+                sessionCancel = AtomicBoolean(), pausedFlag = AtomicBoolean(),
+                pauseLock = lock, pauseChanged = lock.newCondition(), counters = counters,
+                waitForDrainPoll = {
+                    waitedMs += it
+                    check(waitedMs <= 1_540L) { "Unbounded drain" }
+                },
+            )
+            consumer.runLoop()
+            assertTrue(waitedMs in 1_500L..1_540L)
+            assertEquals(48_000L, consumer.totalFramesWritten)
+            assertEquals(24_000L, counters.playedFrames.get())
+            assertEquals(AudioTrack.PLAYSTATE_PAUSED, sink.playState)
+
+            // Cover both a pending end-of-chapter timer and unobstructed auto-advance.
+            val timer = SleepDeadlineTracker().apply { setChapterEnd(live) }
+            var event = ProgressEvent.CHECKPOINT
+            var advance = false
+            var errors = 0
+            consumer.drainResult.dispatch(
+                cancelled = false, timer = timer,
+                onComplete = { stopForSleep ->
+                    event = ProgressEvent.AUDIO_CHAPTER_COMPLETE
+                    advance = !stopForSleep
+                },
+                onStopped = { if (it) errors++ },
+            )
+            assertEquals(1, errors)
+            assertEquals(ProgressEvent.CHECKPOINT, event)
+            assertFalse(advance)
+            assertEquals(if (live) SleepDeadlineTracker.END_OF_CHAPTER else 0, timer.selectedPreset)
+            assertEquals(0L, ReadingProgressPolicy.computePagesDelta(event, 0, 3, 0, 3))
+            assertFalse(ReadingProgressPolicy.shouldMarkFinished(event, 0, 1, 3, 5))
+        }
+    }
+
+    @Test
+    fun headReadFailureAfterProgressReportsOnlyOutputError() {
+        var reads = 0
+        val result = drainAudioTrack(
+            writtenFrames = 48_000, sampleRate = 24_000,
+            awaitPlayback = { true },
+            readPosition = { if (++reads == 1) 24_000L else error("Route disconnected") },
+            waitForPoll = { },
+        )
+        val events = mutableListOf<String>()
+        result.dispatch(
+            cancelled = false, timer = SleepDeadlineTracker(),
+            onComplete = { events += "complete" },
+            onStopped = { events += if (it) "error" else "stopped" },
+        )
+        assertEquals(listOf("error"), events)
+    }
+
+    @Test
+    fun recoveringHeadCompletesOnceAtTargetAndConsumesChapterTimer() {
+        var elapsed = 0L
+        val timer = SleepDeadlineTracker().apply { setChapterEnd(true) }
+        val result = drainAudioTrack(
+            writtenFrames = 48_000, sampleRate = 24_000,
+            awaitPlayback = { true },
+            readPosition = {
+                when {
+                    elapsed < 1_480L -> 24_000L
+                    elapsed < 2_960L -> 47_039L
+                    else -> 47_040L
+                }
+            },
+            waitForPoll = { elapsed += it },
+        )
+        val completions = mutableListOf<Boolean>()
+        result.dispatch(
+            cancelled = false, timer = timer,
+            onComplete = { completions += it },
+            onStopped = { error("Unexpected stop") },
+        )
+        assertEquals(2_960L, elapsed)
+        assertEquals(listOf(true), completions)
+        assertEquals(0, timer.selectedPreset)
+    }
+
+    @Test
+    fun pauseLongerThanStallBudgetResumesWithoutPollingPausedHead() {
+        var paused = false
+        var time = 0L
+        val result = drainAudioTrack(
+            writtenFrames = 48_000, sampleRate = 24_000,
+            awaitPlayback = {
+                if (paused) {
+                    time += 10_000L
+                    paused = false
+                }
+                true
+            },
+            readPosition = {
+                check(!paused)
+                if (time < 10_000L) 24_000L else 48_000L
+            },
+            waitForPoll = { time += it; paused = true },
+        )
+        assertEquals(10_040L, time)
+        assertEquals(AudioDrainResult.DRAINED, result)
+    }
+
+    @Test
+    fun sleepExpiryStopsDrainBeforeAnotherHeadRead() {
+        var clock = 0L
+        val timer = SleepDeadlineTracker { clock }.apply { setDelayMs(40) }
+        val result = drainAudioTrack(
+            writtenFrames = 48_000, sampleRate = 24_000,
+            awaitPlayback = { !timer.consumeIfExpired() },
+            readPosition = { if (clock == 0L) 24_000L else 48_000L },
+            waitForPoll = { clock += it },
+        )
+        assertEquals(AudioDrainResult.STOPPED, result)
+        assertEquals(0, timer.selectedPreset)
+    }
+
+    @Test
+    fun cancellationDuringLastReadOrCleanupSuppressesCompletionAndLateErrors() {
+        var active = true
+        val result = drainAudioTrack(
+            writtenFrames = 48_000, sampleRate = 24_000,
+            awaitPlayback = { active },
+            readPosition = { active = false; 48_000L },
+            waitForPoll = { error("Cancelled") },
+        )
+        assertEquals(AudioDrainResult.STOPPED, result)
+        val timer = SleepDeadlineTracker().apply { setChapterEnd(true) }
+        for (outcome in AudioDrainResult.entries) {
+            outcome.dispatch(
+                cancelled = true, timer = timer,
+                onComplete = { error("Completed obsolete playback") },
+                onStopped = { assertFalse(it) },
+            )
+        }
+        assertEquals(SleepDeadlineTracker.END_OF_CHAPTER, timer.selectedPreset)
+    }
+
+    @Test
+    fun shortFinalSeekMustActuallyPlayAndMissingOutputCannotComplete() {
+        var head = 0L
+        val result = drainAudioTrack(
+            writtenFrames = 480, sampleRate = 24_000,
+            awaitPlayback = { true },
+            readPosition = { head },
+            waitForPoll = { head += 240L },
+        )
+        assertEquals(AudioDrainResult.DRAINED, result)
+        assertEquals(480L, head)
+        for (written in listOf(0L, 480L)) {
+            assertEquals(AudioDrainResult.OUTPUT_ERROR, drainAudioTrack(written, 24_000, { true }, { 0L }, {}))
+        }
+    }
+
+    @Test
     fun transientEmptySoftwareQueueWithBufferedAudioTrackDoesNotClassifyAudiblePause() {
         val sampleRate = 24_000
-        val sink = FakeAudioTrackSink()
+        val sink = FakeAudioTrackSink(playThroughAt = 76_800)
         val queue = LinkedBlockingQueue<PlaybackPacket>(48)
         val activeGen = AtomicLong(1L)
         val cancel = AtomicBoolean(false)
@@ -192,7 +363,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
         queue.put(PlaybackPacket.ChapterEnd)
         t.join(5_000)
         assertFalse(t.isAlive)
-        assertTrue(consumer.chapterEndedNaturally)
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
         assertEquals(listOf(1L to true, 1L to false), bufferingEvents)
         assertArrayEquals("Recovered PCM must have zero repeated or dropped samples",
             expected.toFloatArray(), sink.snapshotSamples(), 0f)
@@ -209,6 +380,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
 
         val sink = FakeAudioTrackSink(
             maxWriteChunk = 4_000,
+            playThroughAt = 44_800,
             onWriteAttempt = {
                 if (writeCount.incrementAndGet() == 3) {
                     // Simulate user pause right in the middle of a multi-chunk packet write.
@@ -265,9 +437,8 @@ class PcmConsumerUnderrunAndLifecycleTest {
         }
         t.join(5_000)
         assertFalse(t.isAlive)
-        assertTrue(consumer.chapterEndedNaturally)
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
 
-        sink.advanceHead(20_000L)
         val posAfterResume = consumer.readPlaybackPosition()
         assertTrue("Progress must remain monotonic after resume", posAfterResume >= posDuringPause)
         assertEquals(posAfterResume, counters.playedFrames.get())
@@ -322,7 +493,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
         // must NOT append to Gen 1 sink or corrupt Gen 2 counters.
         gen1Queue.put(PlaybackPacket.Audio(0, uniquePcm(99_000, 4_000)))
         val gen2Counters = GenerationCounters()
-        val gen2Sink = FakeAudioTrackSink()
+        val gen2Sink = FakeAudioTrackSink(playThroughAt = 4_800)
         val gen2Queue = LinkedBlockingQueue<PlaybackPacket>(48)
         val gen2Consumer = PcmConsumerEngine(
             sink = gen2Sink,
@@ -350,14 +521,14 @@ class PcmConsumerUnderrunAndLifecycleTest {
 
         assertEquals("Stopped Gen 1 sink must not receive any additional frames", writtenAtStop, gen1Sink.totalWritten)
         assertArrayEquals("Gen 2 sink must contain strictly Gen 2 PCM", gen2Expected, gen2Sink.snapshotSamples(), 0f)
-        assertEquals(0L, gen2Counters.playedFrames.get())
+        assertEquals(4_800L, gen2Counters.playedFrames.get())
     }
 
     @Test
     fun consumerLimitedBackpressureKeepsAudioTrackFedWithZeroRefillPauses() {
         val sampleRate = 24_000
         // Slow consumer sink (consumer-limited) while producer rapidly fills the software queue.
-        val sink = FakeAudioTrackSink(maxWriteChunk = 4_800, writeDelayMs = 15L)
+        val sink = FakeAudioTrackSink(maxWriteChunk = 4_800, writeDelayMs = 15L, playThroughAt = 48_000)
         val queue = LinkedBlockingQueue<PlaybackPacket>(8)
         val activeGen = AtomicLong(1L)
         val cancel = AtomicBoolean(false)
@@ -394,7 +565,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
         t.join(5_000)
         assertFalse(t.isAlive)
 
-        assertTrue(consumer.chapterEndedNaturally)
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
         assertEquals(totalExpectedFrames, sink.totalWritten)
         assertEquals("Consumer-limited regime must have ZERO refill pauses", 0, consumer.refillPauseCount)
         assertTrue("Software queue should build up under consumer backpressure (maxQueue=${maxObservedQueueSize.get()})",

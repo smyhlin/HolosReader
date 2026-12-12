@@ -35,6 +35,65 @@ internal sealed class PlaybackPacket {
     data object ChapterEnd : PlaybackPacket()
 }
 
+/** End of input alone never authorizes a chapter transition or consumes its sleep timer. */
+internal enum class AudioDrainResult {
+    STOPPED, OUTPUT_ERROR, DRAINED;
+
+    inline fun dispatch(
+        cancelled: Boolean,
+        timer: SleepDeadlineTracker,
+        onComplete: (stopForSleep: Boolean) -> Unit,
+        onStopped: (outputError: Boolean) -> Unit,
+    ) {
+        if (!cancelled && this == DRAINED) {
+            onComplete(timer.consumeChapterEnd())
+        } else {
+            onStopped(!cancelled && this == OUTPUT_ERROR)
+        }
+    }
+}
+
+/** Poll only while playback is active. Paused time never spends the no-progress budget. */
+internal inline fun drainAudioTrack(
+    writtenFrames: Long,
+    sampleRate: Int,
+    awaitPlayback: () -> Boolean,
+    readPosition: () -> Long,
+    waitForPoll: (Long) -> Unit,
+): AudioDrainResult {
+    // A consumer is launched only for speakable content. Empty input here is not a silent chapter.
+    if (writtenFrames <= 0L) return AudioDrainResult.OUTPUT_ERROR
+    val pollMs = 40L
+    val pollFrames = sampleRate * pollMs / 1000L
+    // Allow one polling interval of tail tolerance, but never discount the first interval
+    // (a short seek may contain less than 40 ms of PCM in total).
+    val target = maxOf(writtenFrames - pollFrames, minOf(writtenFrames, pollFrames))
+    var lastPosition = -1L
+    var stalledMs = 0L
+    while (awaitPlayback()) {
+        val position = try {
+            readPosition()
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (_: Exception) {
+            return AudioDrainResult.OUTPUT_ERROR
+        }
+        if (position < 0L || position > writtenFrames) return AudioDrainResult.OUTPUT_ERROR
+        if (position >= target) {
+            return if (awaitPlayback()) AudioDrainResult.DRAINED else AudioDrainResult.STOPPED
+        }
+        if (position > lastPosition) {
+            lastPosition = position
+            stalledMs = 0L
+        } else {
+            stalledMs += pollMs
+            if (stalledMs >= 1_500L) return AudioDrainResult.OUTPUT_ERROR
+        }
+        waitForPoll(pollMs)
+    }
+    return AudioDrainResult.STOPPED
+}
+
 /** Minimal AudioTrack seam allowing deterministic JVM consumer tests without Robolectric/hardware. */
 internal interface PcmAudioSink {
     val playState: Int
@@ -529,6 +588,7 @@ internal class PcmConsumerEngine(
     private val pauseChanged: java.util.concurrent.locks.Condition,
     private val counters: GenerationCounters,
     private val pollTimeoutMs: Long = 20L,
+    private val waitForDrainPoll: (Long) -> Unit = { Thread.sleep(it) },
     private val onBufferingChanged: (Long, Boolean) -> Unit = { _, _ -> },
     private val onQueueEmptySample: (softwareQueuedFrames: Long, audioTrackRemainingFrames: Long, playbackStarted: Boolean, triggeredRefill: Boolean) -> Unit = { _, _, _, _ -> },
 ) {
@@ -542,7 +602,7 @@ internal class PcmConsumerEngine(
         private set
     @Volatile var transientEmptyQueueCount: Int = 0
         private set
-    @Volatile var chapterEndedNaturally: Boolean = false
+    @Volatile var drainResult = AudioDrainResult.STOPPED
         private set
     @Volatile var trackWaitingForPcm: Boolean = false
         private set
@@ -696,7 +756,12 @@ internal class PcmConsumerEngine(
                     }
                     is PlaybackPacket.ChapterEnd -> {
                         if (!playbackStarted && !flushPrebuffer()) break
-                        chapterEndedNaturally = true
+                        drainResult = drainAudioTrack(
+                            totalFramesWritten, sampleRate,
+                            awaitPlayback = { awaitUnpaused() },
+                            readPosition = { readPlaybackPosition() },
+                            waitForPoll = waitForDrainPoll,
+                        )
                         break
                     }
                 }
@@ -705,7 +770,7 @@ internal class PcmConsumerEngine(
             // Cancelled cleanly.
         } finally {
             synchronized(trackLock) {
-                if (trackHasPlayed && !isCurrent()) {
+                if (trackHasPlayed && (!isCurrent() || drainResult != AudioDrainResult.DRAINED)) {
                     try {
                         sink.pause()
                         sink.flush()

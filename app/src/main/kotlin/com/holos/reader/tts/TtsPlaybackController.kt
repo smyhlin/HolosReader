@@ -270,9 +270,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         return true
     }
 
-    private fun finishChapter(gen: Long, sessionCancel: AtomicBoolean) {
+    private fun finishChapter(gen: Long, sessionCancel: AtomicBoolean, stopForSleep: Boolean) {
         if (!isCurrent(gen, sessionCancel)) return
-        val stopForSleep = sleepTracker.consumeChapterEnd()
         if (stopForSleep) {
             listener?.onSleepTimerChanged()
             listener?.onPlaybackStateChanged(
@@ -696,7 +695,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 releaseAllLeases()
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
-                    finishChapter(gen, sessionCancel)
+                    finishChapter(gen, sessionCancel, sleepTracker.consumeChapterEnd())
                 }
                 return@Thread
             }
@@ -1465,7 +1464,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val syncRunning = AtomicBoolean(true)
             var lastEnqueuedBlock = -1
             var totalFramesWritten = 0L
-            var chapterEndedNaturally = false
+            var drainResult = AudioDrainResult.STOPPED
             var legacyUnderruns = 0
             var lastLoggedUnderruns = 0
             var firstWrite = true
@@ -1552,7 +1551,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         }
                         while (true) {
                             val head = pendingMarkers.peek() ?: break
-                            if (playedFrames >= head.startFrame) {
+                            // The head counts played frames; equality means this block is still unheard.
+                            if (playedFrames > head.startFrame) {
                                 if (!isCurrent(gen, sessionCancel)) break
                                 pendingMarkers.poll()
                                 queuedNextBlockAtomic.set(pendingMarkers.peek()?.blockIndex ?: -1)
@@ -1840,49 +1840,27 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         }
                         is PlaybackPacket.ChapterEnd -> {
                             if (!playbackStarted && !flushPrebuffer()) break
-                            chapterEndedNaturally = true
+                            if (!isCurrent(gen, sessionCancel)) break
+                            if (android.os.Build.VERSION.SDK_INT < 31 && totalFramesWritten > 0L &&
+                                totalFramesWritten < track.bufferSizeInFrames
+                            ) {
+                                track.setBufferSizeInFrames(totalFramesWritten.toInt())
+                            }
+                            drainResult = drainAudioTrack(
+                                totalFramesWritten, sampleRate,
+                                awaitPlayback = {
+                                    isCurrent(gen, sessionCancel) && !handleSleepExpiry(sessionCancel) &&
+                                        awaitUnpaused(gen, sessionCancel)
+                                },
+                                readPosition = {
+                                    synchronized(trackLock) {
+                                        if (currentTrack === track) readPlaybackPosition() else -1L
+                                    }
+                                },
+                                waitForPoll = { Thread.sleep(it) },
+                            )
                             break
                         }
-                    }
-                }
-
-                // Drain hardware AudioTrack buffer so final words of chapter are never clipped
-                if (chapterEndedNaturally && isCurrent(gen, sessionCancel) && totalFramesWritten > 0L) {
-                    if (android.os.Build.VERSION.SDK_INT < 31 && totalFramesWritten < track.bufferSizeInFrames) {
-                        track.setBufferSizeInFrames(totalFramesWritten.toInt())
-                    }
-                    var lastPos = -1L
-                    var stalledMs = 0
-                    val targetEnd = (totalFramesWritten - (sampleRate / 25)).coerceAtLeast(0L)
-                    while (isCurrent(gen, sessionCancel)) {
-                        if (handleSleepExpiry(sessionCancel)) {
-                            chapterEndedNaturally = false
-                            break
-                        }
-                        while (pausedFlag.get() && isCurrent(gen, sessionCancel)) {
-                            if (handleSleepExpiry(sessionCancel)) {
-                                chapterEndedNaturally = false
-                                break
-                            }
-                            if (!awaitUnpaused(gen, sessionCancel)) {
-                                chapterEndedNaturally = false
-                                break
-                            }
-                        }
-                        if (!isCurrent(gen, sessionCancel)) break
-                        ensureTrackStarted()
-                        val pos = synchronized(trackLock) {
-                            if (currentTrack !== track) -1L else readPlaybackPosition()
-                        }
-                        if (pos < 0L || pos >= targetEnd) break
-                        if (pos == lastPos) {
-                            stalledMs += 40
-                            if (stalledMs >= 1500) break
-                        } else {
-                            lastPos = pos
-                            stalledMs = 0
-                        }
-                        Thread.sleep(40)
                     }
                 }
             } catch (_: InterruptedException) {
@@ -1914,15 +1892,22 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     listener?.onAudioBufferingChanged(gen, false)
                     playingFlag.set(false)
                     pausedFlag.set(false)
-                    if (chapterEndedNaturally && !sessionCancel.get()) {
-                        finishChapter(gen, sessionCancel)
-                    } else {
-                        listener?.onPlaybackStateChanged(
-                            false,
-                            false,
-                            AppStrings.t(appContext, "Зупинено", "Stopped"),
-                        )
-                    }
+                    queuedNextBlockAtomic.set(-1)
+                    drainResult.dispatch(
+                        cancelled = !isCurrent(gen, sessionCancel),
+                        timer = sleepTracker,
+                        onComplete = { finishChapter(gen, sessionCancel, it) },
+                        onStopped = { outputError ->
+                            listener?.onPlaybackStateChanged(
+                                false,
+                                false,
+                                AppStrings.t(appContext, "Зупинено", "Stopped"),
+                            )
+                            if (outputError && isCurrent(gen, sessionCancel)) {
+                                listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
+                            }
+                        },
+                    )
                 }
             }
         }, "HolosConsumer")
