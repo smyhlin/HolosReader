@@ -1369,6 +1369,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
             }
             override fun onSleepTimerClick() = showSleepDialog()
+            override fun sleepTimerPreset(): Int = controller.sleepTimerPreset
             override fun onSleepTimerMinutesSelected(minutes: Int) {
                 controller.setSleepTimerMinutes(minutes)
             }
@@ -1592,7 +1593,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             chapterPullLayout.palette = ChapterPullPalette(
                 accentArgb = p.accentBlue.toLong() and 0xFFFFFFFFL,
                 badgeAccentArgb = p.accentBlue.toLong() and 0xFFFFFFFFL,
-                onAccentArgb = 0xFFFFFFFFL,
+                onAccentArgb = onAccentColor(p.accentBlue).toLong() and 0xFFFFFFFFL,
                 ringTrackArgb = if (p.isDark) 0x44FFFFFFL else 0x26000000L,
                 ringProgressArgb = p.secondaryText.toLong() and 0xFFFFFFFFL,
                 surfaceContainerArgb = (0xE6000000L or (p.cardBg.toLong() and 0x00FFFFFFL)),
@@ -1977,13 +1978,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun openAudioSheet() {
         miniPlayerPill.visibility = View.VISIBLE
+        val overlayPlaying = mediaOverlayController.isPlaying
         audioSheet.show(
             bookTitle = book?.title.orEmpty(),
             chapterTitle = chapterTitle,
             coverBmp = coverBitmap,
             activeIdx = activeBlockIndex.coerceAtLeast(0),
-            isPlaying = controller.isPlaying,
-            isPaused = controller.isPaused,
+            isPlaying = overlayPlaying || controller.isPlaying,
+            isPaused = if (overlayPlaying) mediaOverlayController.isPaused else controller.isPaused,
         )
         updateReaderCanvasAccessibilityForOverlays()
     }
@@ -3178,6 +3180,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         return ssb
     }
 
+    override fun onSleepTimerChanged() {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::audioSheet.isInitialized) audioSheet.refreshSleepSelection()
+        }
+    }
+
     override fun onChapterFinished(stopForSleepTimer: Boolean) {
         sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
@@ -3200,6 +3208,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             } else {
                 ReaderAudioService.stop(this)
                 miniPlayBtn.setImageResource(R.drawable.ic_play)
+                miniPlayBtn.contentDescription = tr("Відтворити", "Play")
+                if (audioSheet.isVisible()) audioSheet.updateState(activeBlockIndex, isPlaying = false, isPaused = false)
             }
         }
     }

@@ -5,7 +5,6 @@ import android.content.res.ColorStateList
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.MotionEvent
@@ -22,8 +21,10 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -64,6 +65,7 @@ import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosSafeSynthesizer
 import com.holos.reader.tts.HolosVoiceCatalog
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.SleepDeadlineTracker
 import com.holos.reader.tts.PreviewAudioRequests
 import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.TtsModelCatalog
@@ -104,6 +106,7 @@ class AudioSheetController(
         fun onSpeedCycle()
         fun onSpeedChanged(speed: Float)
         fun onSleepTimerClick()
+        fun sleepTimerPreset(): Int = 0
         fun onSleepTimerMinutesSelected(minutes: Int) {}
         fun onSleepAtChapterEndSelected() {}
         fun onFontDelta(deltaSp: Float)
@@ -145,13 +148,12 @@ class AudioSheetController(
     private val playerPage: LinearLayout
     private val playerPageScroll: ScrollView
     private val voicePage: LinearLayout
-    private val speedPage: LinearLayout
+    private val speedPage: ScrollView
     private val sleepPage: LinearLayout
     private lateinit var sleepBackBtn: ImageView
     private lateinit var sleepHeaderTv: TextView
     private lateinit var sleepListContainer: LinearLayout
     private lateinit var sleepListScroll: ScrollView
-    private var activeSleepCode: String = "OFF"
     private var isExpanded: Boolean = false
     private lateinit var lyricActiveScroll: ScrollView
     private lateinit var voiceListScroll: ScrollView
@@ -179,6 +181,7 @@ class AudioSheetController(
     private lateinit var elapsedTv: TextView
     private lateinit var remainingTv: TextView
     private lateinit var scrubber: SeekBar
+    private var draggingScrubber = false
     private lateinit var playCircleBtn: ImageView
     private lateinit var abBtn: TextView
     private lateinit var autoAdvBtn: TextView
@@ -280,14 +283,23 @@ class AudioSheetController(
             addView(playerPage, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         voicePage = buildVoicePage().apply { visibility = View.GONE }
-        speedPage = buildSpeedPage().apply { visibility = View.GONE }
+        speedPage = ScrollView(activity).apply {
+            addView(buildSpeedPage(), FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            visibility = View.GONE
+        }
         sleepPage = buildSleepPage().apply { visibility = View.GONE }
 
         val handle = View(activity).apply { tag = "handle" }
         val handleZone = LinearLayout(activity).apply {
+            tag = "audio_sheet_handle"
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(d(40), d(4), d(40), d(14))
+            gravity = Gravity.CENTER
+            minimumHeight = d(48)
+            isFocusable = true
+            setOnClickListener {
+                resetSheetTranslation()
+                setExpanded(!isExpanded)
+            }
             addView(handle, LinearLayout.LayoutParams(d(42), d(4)))
         }
         attachSheetDragGesture(handleZone)
@@ -311,11 +323,11 @@ class AudioSheetController(
         titleTv.text = bookTitle
         chapterTv.text = chapterTitle
         if (coverBmp != null) coverImg.setImageBitmap(coverBmp)
-        playerPage.visibility = View.VISIBLE
+        playerPageScroll.visibility = View.VISIBLE
         voicePage.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.GONE
-        sheetContainer.translationY = 0f
+        resetSheetTranslation()
         setExpanded(false)
         playerPageScroll.scrollTo(0, 0)
         applyLyricFontSize()
@@ -325,6 +337,8 @@ class AudioSheetController(
     }
 
     fun showVoiceSettings(bookTitle: String, chapterTitle: String, coverBmp: Bitmap?, activeIdx: Int, isPlaying: Boolean, isPaused: Boolean) {
+        resetSheetTranslation()
+        setExpanded(false)
         titleTv.text = bookTitle
         chapterTv.text = chapterTitle
         if (coverBmp != null) coverImg.setImageBitmap(coverBmp)
@@ -334,61 +348,77 @@ class AudioSheetController(
     }
 
     fun hide() {
+        resetSheetTranslation()
+        if (!isVisible()) return
         stopPreview()
-        isExpanded = false
-        sheetContainer.translationY = 0f
         overlayRoot.visibility = View.GONE
         callbacks.onDismiss()
     }
 
+    private fun resetSheetTranslation() {
+        sheetContainer.animate().cancel()
+        sheetContainer.translationY = 0f
+    }
+
     private fun attachSheetDragGesture(dragHandle: View) {
         var startY = 0f
-        dragHandle.setOnTouchListener { _, ev ->
+        var startX = 0f
+        var isTap = false
+        val slop = android.view.ViewConfiguration.get(activity).scaledTouchSlop
+        dragHandle.setOnTouchListener { view, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    resetSheetTranslation()
+                    view.parent.requestDisallowInterceptTouchEvent(true)
                     startY = ev.rawY
-                    true
+                    startX = ev.rawX
+                    isTap = true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dy = ev.rawY - startY
-                    if (dy > 0f) {
-                        sheetContainer.translationY = dy
-                    } else if (!isExpanded) {
-                        sheetContainer.translationY = (dy * 0.25f).coerceAtLeast(-d(36).toFloat())
+                    if (abs(dy) > slop || abs(ev.rawX - startX) > slop) isTap = false
+                    sheetContainer.translationY = when {
+                        dy > 0f -> dy
+                        isExpanded -> 0f
+                        else -> (dy * 0.25f).coerceAtLeast(-d(36).toFloat())
                     }
-                    true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
+                    view.parent.requestDisallowInterceptTouchEvent(false)
+                    resetSheetTranslation()
+                }
+                MotionEvent.ACTION_UP -> {
+                    view.parent.requestDisallowInterceptTouchEvent(false)
                     val dy = ev.rawY - startY
-                    when {
-                        dy < -d(55) && !isExpanded -> {
-                            sheetContainer.animate().translationY(0f).setDuration(160L).start()
-                            setExpanded(true)
-                        }
-                        dy > d(85) && isExpanded -> {
-                            sheetContainer.animate().translationY(0f).setDuration(160L).start()
-                            setExpanded(false)
-                        }
-                        dy > d(85) && !isExpanded -> {
-                            sheetContainer.animate()
-                                .translationY(activity.resources.displayMetrics.heightPixels.toFloat())
-                                .setDuration(180L)
-                                .withEndAction { hide() }
-                                .start()
-                        }
-                        else -> {
-                            sheetContainer.animate().translationY(0f).setDuration(150L).start()
-                        }
+                    if (isTap && abs(dy) <= slop && abs(ev.rawX - startX) <= slop) {
+                        return@setOnTouchListener view.performClick()
                     }
-                    true
+                    val reduceMotion = prefs.shouldReduceMotion(activity)
+                    if (dy > d(85) && !isExpanded) {
+                        if (reduceMotion) hide()
+                        else sheetContainer.animate()
+                            .translationY(sheetContainer.height.toFloat())
+                            .setDuration(180L)
+                            .withEndAction { hide() }
+                            .start()
+                    } else {
+                        if (dy < -d(55) && !isExpanded) setExpanded(true)
+                        else if (dy > d(85) && isExpanded) setExpanded(false)
+                        if (reduceMotion) resetSheetTranslation()
+                        else sheetContainer.animate().translationY(0f).setDuration(160L).start()
+                    }
                 }
-                else -> false
+                else -> return@setOnTouchListener false
             }
+            true
         }
     }
 
     private fun setExpanded(expanded: Boolean) {
         isExpanded = expanded
+        sheetContainer.findViewWithTag<View>("audio_sheet_handle").contentDescription =
+            if (expanded) tr("Згорнути аудіопанель", "Collapse audio sheet")
+            else tr("Розгорнути аудіопанель", "Expand audio sheet")
         val lp = sheetContainer.layoutParams as? FrameLayout.LayoutParams
             ?: FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
         lp.height = if (expanded) MATCH_PARENT else WRAP_CONTENT
@@ -399,15 +429,31 @@ class AudioSheetController(
             slp.height = if (expanded) d(310) else d(145)
             lyricActiveScroll.layoutParams = slp
         }
-        if (::voiceListScroll.isInitialized) {
-            val vlp = voiceListScroll.layoutParams as LinearLayout.LayoutParams
-            vlp.height = if (expanded) d(480) else d(300)
-            voiceListScroll.layoutParams = vlp
+        voiceListScroll.requestLayout()
+        sleepListScroll.requestLayout()
+    }
+
+    // Keep the page header pinned. Everything else, including potentially tall
+    // adaptive controls, shares one viewport bounded by the actual space left.
+    private fun pickerViewport(content: LinearLayout, collapsedHeightDp: Int) = object : ScrollView(activity) {
+        init {
+            addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cap = d(collapsedHeightDp)
+            val constrain = !isExpanded && (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED ||
+                MeasureSpec.getSize(heightMeasureSpec) > cap)
+            super.onMeasure(widthMeasureSpec, if (constrain) MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST) else heightMeasureSpec)
         }
     }
 
     private fun applyLyricFontSize() {
-        val base = prefs.fontSizeSp.coerceIn(14f, 26f)
+        val base = prefs.fontSizeSp
+        fontMinusBtn.isEnabled = base > 14f
+        fontPlusBtn.isEnabled = base < 28f
+        fontMinusBtn.alpha = if (fontMinusBtn.isEnabled) 1f else 0.4f
+        fontPlusBtn.alpha = if (fontPlusBtn.isEnabled) 1f else 0.4f
         lyricActiveCard.textSize = base
         lyricPrev1.textSize = (base - 2f).coerceAtLeast(12f)
         lyricNext1.textSize = (base - 2f).coerceAtLeast(12f)
@@ -416,6 +462,7 @@ class AudioSheetController(
     }
 
     fun destroy() {
+        resetSheetTranslation()
         RemoteSaveService.removeObserver(remoteSaveObserver)
         stopPreview()
         offlineRenderCancel.set(true)
@@ -438,12 +485,15 @@ class AudioSheetController(
             renderActiveLyricCard(-1, -1)
         }
         if (blockChanged && ::lyricActiveScroll.isInitialized) {
-            lyricActiveScroll.post { lyricActiveScroll.scrollTo(0, 0) }
+            lyricActiveScroll.scrollTo(0, 0)
         }
         lyricNext1.text = blocks.getOrNull(idx + 1)?.text.orEmpty()
         lyricNext2.text = blocks.getOrNull(idx + 2)?.text.orEmpty()
 
-        playCircleBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
+        val canPause = isPlaying && !isPaused
+        playCircleBtn.setImageResource(if (canPause) R.drawable.ic_pause else R.drawable.ic_play)
+        playCircleBtn.contentDescription = if (canPause) tr("Пауза", "Pause") else tr("Відтворити", "Play")
+        playCircleBtn.tooltipText = playCircleBtn.contentDescription
         speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
@@ -485,8 +535,11 @@ class AudioSheetController(
         elapsedTv.text = formatTime(elapsedSec)
         remainingTv.text = "-${formatTime(remainSec)}"
 
-        scrubber.max = (blocks.size - 1).coerceAtLeast(1)
-        scrubber.progress = idx
+        if (!draggingScrubber) {
+            scrubber.isEnabled = blocks.size > 1
+            scrubber.max = blocks.lastIndex.coerceAtLeast(1)
+            scrubber.progress = idx
+        }
 
         if (!offlineRendering.get()) {
             val remoteStatus = RemoteSaveService.status
@@ -577,7 +630,7 @@ class AudioSheetController(
     }
 
     fun updateActiveWord(wordStart: Int, wordEnd: Int) {
-        if (overlayRoot.visibility != View.VISIBLE || playerPage.visibility != View.VISIBLE) return
+        if (!isVisible() || playerPageScroll.visibility != View.VISIBLE) return
         renderActiveLyricCard(wordStart, wordEnd)
     }
 
@@ -633,11 +686,14 @@ class AudioSheetController(
         val line = layout.getLineForOffset(wordStart)
         if (line == lastLyricScrollLine) return
         lastLyricScrollLine = line
-        val centerY = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2
+        val centerY = lyricActiveCard.totalPaddingTop + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2
         val targetY = (centerY - lyricActiveScroll.height / 2).coerceIn(
             0, (lyricActiveCard.height - lyricActiveScroll.height).coerceAtLeast(0),
         )
-        if (lyricActiveScroll.scrollY != targetY) lyricActiveScroll.smoothScrollTo(0, targetY)
+        if (lyricActiveScroll.scrollY != targetY) {
+            if (prefs.shouldReduceMotion(activity)) lyricActiveScroll.scrollTo(0, targetY)
+            else lyricActiveScroll.smoothScrollTo(0, targetY)
+        }
     }
 
     fun applyPalette() {
@@ -714,7 +770,8 @@ class AudioSheetController(
         } else {
             UiTheme.rounded(p.sheetBg, d(12).toFloat(), p.divider, 1)
         }
-        adaptiveTogglePill.setTextColor(if (enabled) Color.WHITE else p.secondaryText)
+        adaptiveTogglePill.isSelected = enabled
+        adaptiveTogglePill.setTextColor(if (enabled) onAccentColor(p.accentBlue) else p.secondaryText)
         adaptiveRolesRow.visibility = if (enabled) View.VISIBLE else View.GONE
 
         val remoteMultiModel = remotePlan != null && remotePlan.voiceIds.map(::serverVoiceModel).distinct().size > 1
@@ -727,13 +784,14 @@ class AudioSheetController(
         for ((role, triple) in rolePills) {
             val (pill, titleV, voiceV) = triple
             val active = role == editingRole
+            pill.isSelected = active
             pill.background = UiTheme.rounded(
                 if (active) p.activeCardBg else p.sheetBg,
                 d(10).toFloat(),
                 strokeColor = if (active) p.accentBlue else p.divider,
                 strokeWidthPx = if (active) d(2) else 1,
             )
-            titleV.setTextColor(if (active) p.accentBlue else p.primaryText)
+            titleV.setTextColor(p.primaryText)
             voiceV.text = if (remote != null) {
                 val remoteId = remotePlan?.voiceIds?.get(role.ordinal)
                 if (remoteId == null) tr("Авто", "Auto")
@@ -757,13 +815,14 @@ class AudioSheetController(
         voiceFilterRow.background = UiTheme.rounded(p.cardBg, d(14).toFloat())
         for ((key, tv) in voiceFilterTabs) {
             val active = key == voiceFilter
+            tv.isSelected = active
             tv.background = if (active) UiTheme.rounded(p.playBtnBg, d(10).toFloat()) else null
             tv.setTextColor(if (active) p.playBtnFg else p.secondaryText)
             tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
         }
     }
 
-    private fun applyCardTheme(root: LinearLayout, p: UiPalette) {
+    private fun applyCardTheme(root: ViewGroup, p: UiPalette) {
         for (i in 0 until root.childCount) {
             val child = root.getChildAt(i)
             when (child.tag) {
@@ -779,7 +838,7 @@ class AudioSheetController(
                 "card_title" -> (child as? TextView)?.setTextColor(p.primaryText)
                 "card_sub" -> (child as? TextView)?.setTextColor(p.secondaryText)
             }
-            if (child is LinearLayout) applyCardTheme(child, p)
+            if (child is ViewGroup) applyCardTheme(child, p)
         }
     }
 
@@ -811,6 +870,7 @@ class AudioSheetController(
         }
         fontMinusBtn = TextView(activity).apply {
             text = "A−"
+            contentDescription = tr("Зменшити шрифт", "Decrease font size")
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setPadding(d(8), d(6), d(8), d(6))
@@ -818,6 +878,7 @@ class AudioSheetController(
         }
         fontPlusBtn = TextView(activity).apply {
             text = "A+"
+            contentDescription = tr("Збільшити шрифт", "Increase font size")
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setPadding(d(8), d(6), d(4), d(6))
@@ -852,7 +913,7 @@ class AudioSheetController(
             setOnClickListener { callbacks.onJumpBlock(-1) }
         }
         lyricActiveCard = HighlightTextView(activity).apply {
-            textSize = prefs.fontSizeSp.coerceIn(14f, 26f)
+            textSize = prefs.fontSizeSp
             gravity = Gravity.CENTER
             setLineSpacing(0f, 1.32f)
             setPadding(d(16), d(18), d(16), d(18))
@@ -864,6 +925,12 @@ class AudioSheetController(
             setFadingEdgeLength(d(22))
             isFillViewport = true
             addView(lyricActiveCard, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        lyricActiveScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (lyricWordStart >= 0 && prefs.ttsHighlightGranularity == "WORD") {
+                lastLyricScrollLine = -1
+                scrollLyricsToWord(lyricWordStart)
+            }
         }
         lyricNext1 = lyricView(14f, false, 0.65f, 2).apply {
             setOnClickListener { callbacks.onJumpBlock(+1) }
@@ -886,12 +953,30 @@ class AudioSheetController(
         // 3. Timeline Scrubber
         elapsedTv = TextView(activity).apply { textSize = 11f; text = "0:00" }
         remainingTv = TextView(activity).apply { textSize = 11f; text = "-0:00" }
-        scrubber = SeekBar(activity).apply {
+        scrubber = object : SeekBar(activity) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                // AbsSeekBar also calls onStopTrackingTouch on cancellation.
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL && draggingScrubber) {
+                    draggingScrubber = false
+                    progress = lyricBlockIndex
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
+            contentDescription = tr("Позиція в розділі", "Chapter position")
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {}
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    sb?.progress?.let { callbacks.onSeekBlock(it) }
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    if (fromUser && !draggingScrubber) callbacks.onSeekBlock(p)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar) {
+                    draggingScrubber = true
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    if (!draggingScrubber) return
+                    draggingScrubber = false
+                    callbacks.onSeekBlock(sb.progress)
                 }
             })
         }
@@ -929,16 +1014,25 @@ class AudioSheetController(
                 Toast.LENGTH_SHORT
             ).show()
         }
-        val prevCh = UiTheme.iconView(activity, R.drawable.ic_fast_rewind, padDp = 8, tagName = "icon_btn") { callbacks.onJumpChapter(-1) }
-        val prevPara = UiTheme.iconView(activity, R.drawable.ic_skip_prev, padDp = 8, tagName = "icon_btn") { callbacks.onJumpBlock(-1) }
-        playCircleBtn = ImageView(activity).apply {
-            setImageResource(R.drawable.ic_play)
+        val buttonSemantics = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = android.widget.Button::class.java.name
+            }
+        }
+        fun transportIcon(icon: Int, label: String, action: () -> Unit) =
+            UiTheme.iconView(activity, icon, tagName = "icon_btn", description = label, onClick = action)
+                .apply { accessibilityDelegate = buttonSemantics }
+
+        val prevCh = transportIcon(R.drawable.ic_fast_rewind, tr("Попередній розділ", "Previous chapter")) { callbacks.onJumpChapter(-1) }
+        val prevPara = transportIcon(R.drawable.ic_skip_prev, tr("Попередній абзац", "Previous paragraph")) { callbacks.onJumpBlock(-1) }
+        playCircleBtn = transportIcon(R.drawable.ic_play, tr("Відтворити", "Play"), callbacks::onPlayPause).apply {
+            tag = null
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(d(16), d(16), d(16), d(16))
-            setOnClickListener { callbacks.onPlayPause() }
         }
-        val nextPara = UiTheme.iconView(activity, R.drawable.ic_skip_next, padDp = 8, tagName = "icon_btn") { callbacks.onJumpBlock(+1) }
-        val nextCh = UiTheme.iconView(activity, R.drawable.ic_fast_forward, padDp = 8, tagName = "icon_btn") { callbacks.onJumpChapter(+1) }
+        val nextPara = transportIcon(R.drawable.ic_skip_next, tr("Наступний абзац", "Next paragraph")) { callbacks.onJumpBlock(+1) }
+        val nextCh = transportIcon(R.drawable.ic_fast_forward, tr("Наступний розділ", "Next chapter")) { callbacks.onJumpChapter(+1) }
         abBtn = textTransportBtn("A–B", 11f) {
             val en = AppStrings.isEnglish(activity)
             val p = UiTheme.readerPalette(prefs)
@@ -1286,9 +1380,9 @@ class AudioSheetController(
         voiceBackBtn = UiTheme.iconView(activity, R.drawable.ic_chevron_left, padDp = 6, tagName = "icon_btn") {
             stopPreview()
             voicePage.visibility = View.GONE
-            playerPage.visibility = View.VISIBLE
+            playerPageScroll.visibility = View.VISIBLE
             refreshVoiceCardSummary()
-        refreshMediaOverlayCard()
+            refreshMediaOverlayCard()
         }
         voiceHeaderTv = TextView(activity).apply {
             text = tr("Голоси та озвучка", "Voices & Narration")
@@ -1411,10 +1505,11 @@ class AudioSheetController(
             addView(adaptiveHeaderRow)
             addView(adaptiveRolesRow)
         }
-        page.addView(adaptiveCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+        val controls = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        controls.addView(adaptiveCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         voiceModelRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        page.addView(voiceModelRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
+        controls.addView(voiceModelRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
 
         // Segmented filter: All | Female | Male
         voiceFilterRow = LinearLayout(activity).apply {
@@ -1435,11 +1530,12 @@ class AudioSheetController(
         voiceFilterRow.addView(filterTab(tr("Усі", "All"), "ALL"))
         voiceFilterRow.addView(filterTab(tr("Жіночі", "Female"), "FEMALE"))
         voiceFilterRow.addView(filterTab(tr("Чоловічі", "Male"), "MALE"))
-        page.addView(voiceFilterRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
+        controls.addView(voiceFilterRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = d(10) })
 
         voiceListContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        voiceListScroll = ScrollView(activity).apply { addView(voiceListContainer) }
-        page.addView(voiceListScroll, LinearLayout.LayoutParams(MATCH_PARENT, d(300)))
+        controls.addView(voiceListContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        voiceListScroll = pickerViewport(controls, collapsedHeightDp = 480)
+        page.addView(voiceListScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         return page
     }
 
@@ -1447,7 +1543,7 @@ class AudioSheetController(
         val page = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         speedBackBtn = UiTheme.iconView(activity, R.drawable.ic_chevron_left, padDp = 6, tagName = "icon_btn") {
             speedPage.visibility = View.GONE
-            playerPage.visibility = View.VISIBLE
+            playerPageScroll.visibility = View.VISIBLE
             speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
         }
         speedHeaderTv = TextView(activity).apply {
@@ -1478,7 +1574,7 @@ class AudioSheetController(
             onSpeedLive = { spd ->
                 speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                 speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.readerPalette(prefs))
+                styleSpeedPresets(UiTheme.readerPalette(prefs), spd)
             }
             onSpeedCommitted = { spd ->
                 prefs.speechSpeed = spd
@@ -1520,8 +1616,7 @@ class AudioSheetController(
         return page
     }
 
-    private fun styleSpeedPresets(p: UiPalette) {
-        val cur = prefs.speechSpeed
+    private fun styleSpeedPresets(p: UiPalette, cur: Float = prefs.speechSpeed) {
         for ((spd, tv) in speedPresetBtns) {
             val active = abs(cur - spd) < 0.03f
             tv.background = if (active) {
@@ -1529,12 +1624,14 @@ class AudioSheetController(
             } else {
                 UiTheme.rounded(p.cardBg, d(12).toFloat(), p.divider, 1)
             }
-            tv.setTextColor(if (active) Color.WHITE else p.primaryText)
+            tv.isSelected = active
+            tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            tv.setTextColor(if (active) onAccentColor(p.accentBlue) else p.primaryText)
         }
     }
 
     private fun openSpeedPage() {
-        playerPage.visibility = View.GONE
+        playerPageScroll.visibility = View.GONE
         voicePage.visibility = View.GONE
         sleepPage.visibility = View.GONE
         speedPage.visibility = View.VISIBLE
@@ -1544,7 +1641,7 @@ class AudioSheetController(
     }
 
     private fun openVoicePage() {
-        playerPage.visibility = View.GONE
+        playerPageScroll.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.GONE
         voicePage.visibility = View.VISIBLE
@@ -1554,7 +1651,6 @@ class AudioSheetController(
         if (!adaptive) editingRole = VoiceRole.NARRATOR
         pickerModel = if (remote == null && adaptive) prefs.roleModel(editingRole) else null
         applyPalette()
-        renderVoiceList()
         if (remote != null) {
             previewWorker.execute {
                 val fresh = runCatching {
@@ -1585,7 +1681,7 @@ class AudioSheetController(
         val page = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         sleepBackBtn = UiTheme.iconView(activity, R.drawable.ic_chevron_left, padDp = 6, tagName = "icon_btn") {
             sleepPage.visibility = View.GONE
-            playerPage.visibility = View.VISIBLE
+            playerPageScroll.visibility = View.VISIBLE
         }
         sleepHeaderTv = TextView(activity).apply {
             text = AppStrings.t(activity, "Таймер сну", "Set Timeout")
@@ -1603,19 +1699,33 @@ class AudioSheetController(
         page.addView(topRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
 
         sleepListContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        sleepListScroll = ScrollView(activity).apply { addView(sleepListContainer) }
-        page.addView(sleepListScroll, LinearLayout.LayoutParams(MATCH_PARENT, d(360)))
+        sleepListScroll = pickerViewport(sleepListContainer, collapsedHeightDp = 360)
+        page.addView(sleepListScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         return page
     }
 
     private fun openSleepPage() {
-        playerPage.visibility = View.GONE
+        playerPageScroll.visibility = View.GONE
         voicePage.visibility = View.GONE
         speedPage.visibility = View.GONE
         sleepPage.visibility = View.VISIBLE
         sleepHeaderTv.text = AppStrings.t(activity, "Таймер сну", "Set Timeout")
         applyPalette()
-        renderSleepOptions()
+    }
+
+    internal fun refreshSleepSelection() {
+        if (!isVisible() || sleepPage.visibility != View.VISIBLE) return
+        val preset = callbacks.sleepTimerPreset()
+        val p = UiTheme.readerPalette(prefs)
+        for (index in 0 until sleepListContainer.childCount) {
+            val row = sleepListContainer.getChildAt(index) as LinearLayout
+            val selected = row.tag == preset
+            row.isSelected = selected
+            row.getChildAt(0).visibility = if (selected) View.VISIBLE else View.INVISIBLE
+            val label = row.getChildAt(1) as TextView
+            label.setTextColor(if (selected) p.primaryText else p.secondaryText)
+            label.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        }
     }
 
     private fun renderSleepOptions() {
@@ -1623,24 +1733,24 @@ class AudioSheetController(
         val p = UiTheme.readerPalette(prefs)
         val en = AppStrings.isEnglish(activity)
         val items = listOf(
-            Triple("OFF", if (en) "No Timeout" else "Вимкнено", 0),
-            Triple("CHAPTER", if (en) "End of Chapter" else "Кінець розділу", -1),
-            Triple("1", if (en) "1 minute" else "1 хвилина", 1),
-            Triple("3", if (en) "3 minutes" else "3 хвилини", 3),
-            Triple("5", if (en) "5 minutes" else "5 хвилин", 5),
-            Triple("10", if (en) "10 minutes" else "10 хвилин", 10),
-            Triple("20", if (en) "20 minutes" else "20 хвилин", 20),
-            Triple("30", if (en) "30 minutes" else "30 хвилин", 30),
-            Triple("45", if (en) "45 minutes" else "45 хвилин", 45),
-            Triple("60", if (en) "1 hour" else "1 година", 60),
-            Triple("120", if (en) "2 hours" else "2 години", 120),
-            Triple("180", if (en) "3 hours" else "3 години", 180),
-            Triple("240", if (en) "4 hours" else "4 години", 240),
-            Triple("360", if (en) "6 hours" else "6 годин", 360),
+            0 to if (en) "No Timeout" else "Вимкнено",
+            SleepDeadlineTracker.END_OF_CHAPTER to if (en) "End of Chapter" else "Кінець розділу",
+            1 to if (en) "1 minute" else "1 хвилина",
+            3 to if (en) "3 minutes" else "3 хвилини",
+            5 to if (en) "5 minutes" else "5 хвилин",
+            10 to if (en) "10 minutes" else "10 хвилин",
+            20 to if (en) "20 minutes" else "20 хвилин",
+            30 to if (en) "30 minutes" else "30 хвилин",
+            45 to if (en) "45 minutes" else "45 хвилин",
+            60 to if (en) "1 hour" else "1 година",
+            120 to if (en) "2 hours" else "2 години",
+            180 to if (en) "3 hours" else "3 години",
+            240 to if (en) "4 hours" else "4 години",
+            360 to if (en) "6 hours" else "6 годин",
         )
-        for ((code, label, mins) in items) {
-            val selected = code == activeSleepCode
+        for ((mins, label) in items) {
             val row = LinearLayout(activity).apply {
+                tag = mins
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(d(8), d(13), d(12), d(13))
@@ -1648,31 +1758,27 @@ class AudioSheetController(
                     setImageResource(R.drawable.ic_check)
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setColorFilter(p.primaryText)
-                    visibility = if (selected) View.VISIBLE else View.INVISIBLE
                 }
                 val tv = TextView(activity).apply {
                     text = label
                     textSize = 15.5f
-                    setTextColor(if (selected) p.primaryText else p.secondaryText)
-                    if (selected) setTypeface(null, Typeface.BOLD)
                 }
                 addView(checkIv, LinearLayout.LayoutParams(d(20), d(20)).apply { rightMargin = d(14) })
                 addView(tv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 setOnClickListener {
-                    activeSleepCode = code
-                    if (mins == -1) {
+                    if (mins == SleepDeadlineTracker.END_OF_CHAPTER) {
                         callbacks.onSleepAtChapterEndSelected()
                     } else {
                         callbacks.onSleepTimerMinutesSelected(mins)
                     }
-                    renderSleepOptions()
                     sleepPage.visibility = View.GONE
-                    playerPage.visibility = View.VISIBLE
+                    playerPageScroll.visibility = View.VISIBLE
                     Toast.makeText(activity, label, Toast.LENGTH_SHORT).show()
                 }
             }
             sleepListContainer.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
+        refreshSleepSelection()
     }
 
     private fun displayedNarratorVoice(): String? {
@@ -1804,7 +1910,8 @@ class AudioSheetController(
                     textSize = 12f
                     gravity = Gravity.CENTER
                     setPadding(d(4), d(9), d(4), d(9))
-                    setTextColor(if (selectedModel) Color.WHITE else p.primaryText)
+                    setTextColor(if (selectedModel) onAccentColor(p.accentBlue) else p.primaryText)
+                    setTypeface(null, if (selectedModel) Typeface.BOLD else Typeface.NORMAL)
                     background = UiTheme.rounded(if (selectedModel) p.accentBlue else p.cardBg, d(12).toFloat())
                     isSelected = selectedModel
                     setOnClickListener {
@@ -1908,7 +2015,10 @@ class AudioSheetController(
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(d(9), d(9), d(9), d(9))
                 background = UiTheme.circle(if (isPreviewing) p.accentBlue else p.inlineHighlightBg)
-                setColorFilter(if (isPreviewing) Color.WHITE else p.primaryText)
+                setColorFilter(if (isPreviewing) onAccentColor(p.accentBlue) else p.primaryText)
+                isFocusable = true
+                contentDescription = if (isPreviewing) tr("Зупинити прослуховування", "Stop preview")
+                    else tr("Прослухати голос", "Preview voice")
                 setOnClickListener { toggleVoicePreview(model, voice, remote) }
             }
             previewRowViews[voice] = row to previewBtn
@@ -1956,6 +2066,7 @@ class AudioSheetController(
                 visibility = if (voice == currentForRole) View.VISIBLE else View.INVISIBLE
             }
 
+            row.isSelected = voice == currentForRole
             row.addView(previewBtn, LinearLayout.LayoutParams(d(36), d(36)))
             row.addView(infoCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(checkIv, LinearLayout.LayoutParams(d(22), d(22)))
@@ -1994,7 +2105,7 @@ class AudioSheetController(
         } else {
             stopPreview()
             voicePage.visibility = View.GONE
-            playerPage.visibility = View.VISIBLE
+            playerPageScroll.visibility = View.VISIBLE
         }
     }
 
@@ -2011,7 +2122,9 @@ class AudioSheetController(
             }
             btn.setImageResource(if (playing) R.drawable.ic_stop else R.drawable.ic_play)
             btn.background = UiTheme.circle(if (playing) p.accentBlue else p.inlineHighlightBg)
-            btn.setColorFilter(if (playing) Color.WHITE else p.primaryText)
+            btn.setColorFilter(if (playing) onAccentColor(p.accentBlue) else p.primaryText)
+            btn.contentDescription = if (playing) tr("Зупинити прослуховування", "Stop preview")
+                else tr("Прослухати голос", "Preview voice")
         }
     }
 
@@ -2584,7 +2697,7 @@ class AudioSheetController(
         if (status.terminal == RemoteSaveTerminal.FAILED || status.terminal == RemoteSaveTerminal.TIMED_OUT) {
             activity.runOnUiThread {
                 if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                if (isVisible() && playerPage.visibility == View.VISIBLE) {
+                if (isVisible() && playerPageScroll.visibility == View.VISIBLE) {
                     UiTheme.showThemedDialog(
                         UiTheme.dialogBuilder(activity, UiTheme.readerPalette(prefs))
                             .setTitle(tr("Не вдалося зберегти аудіо", "Could not save audio"))
@@ -2630,7 +2743,9 @@ class AudioSheetController(
         private val minSpeed = 0.5f
         private val maxSpeed = 2.5f
         private val step = 0.05f
+        private val majorLabels = arrayOf("0.5", "1.0", "1.5", "2.0", "2.5")
         private var currentSpeed = 1.1f
+        private var activeLabel = "1.1×"
 
         var onSpeedLive: ((Float) -> Unit)? = null
         var onSpeedCommitted: ((Float) -> Unit)? = null
@@ -2657,6 +2772,7 @@ class AudioSheetController(
 
         fun setSpeed(speed: Float) {
             currentSpeed = snap(speed)
+            activeLabel = String.format(Locale.US, "%.2f×", currentSpeed).replace("0×", "×")
             invalidate()
         }
 
@@ -2681,7 +2797,7 @@ class AudioSheetController(
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val totalSteps = ((maxSpeed - minSpeed) / step).roundToInt()
-            val topLabelY = 22f * dp
+            val tickLabelY = 88f * dp
             val rulerTop = 36f * dp
             val minorH = 14f * dp
             val midH = 20f * dp
@@ -2695,9 +2811,7 @@ class AudioSheetController(
                 when {
                     isMajor -> {
                         canvas.drawLine(x, rulerTop, x, rulerTop + majorH, majorPaint)
-                        if (abs(spd - currentSpeed) > 0.14f) {
-                            canvas.drawText(String.format(Locale.US, "%.1f", spd), x, topLabelY, labelPaint)
-                        }
+                        canvas.drawText(majorLabels[i / 10], x, tickLabelY, labelPaint)
                     }
                     isMid -> canvas.drawLine(x, rulerTop + 2f * dp, x, rulerTop + midH, majorPaint)
                     else -> canvas.drawLine(x, rulerTop + 4f * dp, x, rulerTop + 4f * dp + minorH, minorPaint)
@@ -2707,7 +2821,8 @@ class AudioSheetController(
             // Active thumb indicator + floating speed label
             val cx = xForSpeed(currentSpeed)
             canvas.drawLine(cx, rulerTop - 4f * dp, cx, rulerTop + majorH + 8f * dp, thumbPaint)
-            canvas.drawText(String.format(Locale.US, "%.2f×", currentSpeed).replace("0×", "×"), cx, topLabelY, activeLabelPaint)
+            val inset = (activeLabelPaint.measureText(activeLabel) / 2 + dp).coerceAtMost(width / 2f)
+            canvas.drawText(activeLabel, cx.coerceIn(inset, width - inset), 22f * dp, activeLabelPaint)
         }
 
         private var speedAtDown: Float = 1.0f
@@ -2722,9 +2837,7 @@ class AudioSheetController(
         private fun stepSpeed(target: Float) {
             val s = snap(target.coerceIn(minSpeed, maxSpeed))
             if (abs(s - currentSpeed) >= 0.001f) {
-                currentSpeed = s
-                invalidate()
-                onSpeedLive?.invoke(currentSpeed)
+                setSpeed(s)
                 onSpeedCommitted?.invoke(currentSpeed)
             }
         }
@@ -2768,8 +2881,7 @@ class AudioSheetController(
                     speedAtDown = currentSpeed
                     val s = speedForX(event.x)
                     if (abs(s - currentSpeed) >= 0.001f) {
-                        currentSpeed = s
-                        invalidate()
+                        setSpeed(s)
                         onSpeedLive?.invoke(currentSpeed)
                     }
                     return true
@@ -2778,16 +2890,14 @@ class AudioSheetController(
                     parent?.requestDisallowInterceptTouchEvent(true)
                     val s = speedForX(event.x)
                     if (abs(s - currentSpeed) >= 0.001f) {
-                        currentSpeed = s
-                        invalidate()
+                        setSpeed(s)
                         onSpeedLive?.invoke(currentSpeed)
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    currentSpeed = speedForX(event.x)
-                    invalidate()
+                    setSpeed(speedForX(event.x))
                     performClick()
                     onSpeedCommitted?.invoke(currentSpeed)
                     return true
@@ -2795,8 +2905,7 @@ class AudioSheetController(
                 MotionEvent.ACTION_CANCEL -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
                     if (abs(currentSpeed - speedAtDown) >= 0.001f) {
-                        currentSpeed = speedAtDown
-                        invalidate()
+                        setSpeed(speedAtDown)
                         onSpeedLive?.invoke(currentSpeed)
                     }
                     return true

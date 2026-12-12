@@ -77,6 +77,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         fun onActiveBlockChanged(blockIndex: Int)
         fun onActiveWordChanged(blockIndex: Int, wordStart: Int, wordEnd: Int) {}
         fun onChapterFinished(stopForSleepTimer: Boolean = false)
+        fun onSleepTimerChanged() {}
         fun onError(message: String)
         fun onPreparedBlockNarrationConflict(message: String) = onError(message)
         /** Pause lasted long enough that the current paragraph should be spoken again. */
@@ -125,7 +126,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private var lastAppliedGain = -1f
     private val playingFlag = AtomicBoolean(false)
     private val sleepTracker = SleepDeadlineTracker()
-    private val sleepAtChapterEnd = AtomicBoolean(false)
+    val sleepTimerPreset: Int get() = sleepTracker.selectedPreset
     private val activeBlock = AtomicInteger(-1)
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
@@ -235,37 +236,61 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         sleepFuture = null
     }
 
-    private fun scheduleSleepDeadline(gen: Long, sessionCancel: AtomicBoolean) {
+    private fun scheduleSleepDeadline(gen: Long, sessionCancel: AtomicBoolean?) {
         cancelScheduledSleep()
         if (!sleepTracker.hasActiveDeadline()) return
         val delayMs = sleepTracker.remainingMs()
         sleepFuture = sleepScheduler.schedule({
-            if (sessionGen.get() == gen && !sessionCancel.get()) {
-                handleSleepExpiry(sessionCancel)
+            if (sessionGen.get() == gen) {
+                if (sessionCancel != null && !sessionCancel.get() && playingFlag.get()) {
+                    handleSleepExpiry(sessionCancel)
+                } else {
+                    // A timer armed while idle still expires, without stopping the next session.
+                    consumeSleepDeadline()
+                }
             }
         }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     fun setSleepTimerMinutes(minutes: Int) {
-        sleepAtChapterEnd.set(false)
         sleepTracker.setMinutes(minutes)
-        val cancel = activeCancel
-        if (minutes > 0 && cancel != null && playingFlag.get()) {
-            scheduleSleepDeadline(sessionGen.get(), cancel)
-        } else {
-            cancelScheduledSleep()
-        }
+        scheduleSleepDeadline(sessionGen.get(), activeCancel)
+        listener?.onSleepTimerChanged()
     }
 
     fun setSleepAtChapterEnd(enabled: Boolean) {
-        sleepTracker.clear()
+        sleepTracker.setChapterEnd(enabled)
         cancelScheduledSleep()
-        sleepAtChapterEnd.set(enabled)
+        listener?.onSleepTimerChanged()
+    }
+
+    private fun consumeSleepDeadline(): Boolean {
+        if (!sleepTracker.consumeIfExpired()) return false
+        listener?.onSleepTimerChanged()
+        return true
+    }
+
+    private fun finishChapter(gen: Long, sessionCancel: AtomicBoolean) {
+        if (!isCurrent(gen, sessionCancel)) return
+        val stopForSleep = sleepTracker.consumeChapterEnd()
+        if (stopForSleep) {
+            listener?.onSleepTimerChanged()
+            listener?.onPlaybackStateChanged(
+                false,
+                false,
+                AppStrings.t(appContext, "Зупинено наприкінці розділу", "Stopped at end of chapter"),
+            )
+        }
+        Handler(Looper.getMainLooper()).post {
+            if (isCurrent(gen, sessionCancel)) {
+                explicitLocalSource = null
+                listener?.onChapterFinished(stopForSleepTimer = stopForSleep)
+            }
+        }
     }
 
     private fun handleSleepExpiry(sessionCancel: AtomicBoolean): Boolean {
-        if (!sleepTracker.consumeIfExpired()) return false
-        cancelScheduledSleep()
+        if (sessionCancel !== activeCancel || !consumeSleepDeadline()) return false
         sessionCancel.set(true)
         if (activeCancel === sessionCancel) activeRemote?.disconnect()
         playingFlag.set(false)
@@ -329,7 +354,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         internalPreviewAudio.bookPlaybackRequested()
         if (!replacedExplicitSource) stop()
         if (blocks.isEmpty()) return 0L
-        if (sleepTracker.consumeIfExpired()) {
+        if (consumeSleepDeadline()) {
             listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
             return 0L
         }
@@ -669,9 +694,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val hasSpeakable = (startIdx until blocks.size).any { blocks[it].isSpeakable }
             if (!hasSpeakable) {
                 releaseAllLeases()
-                playingFlag.set(false)
                 if (isCurrent(gen, sessionCancel)) {
-                    listener?.onChapterFinished()
+                    playingFlag.set(false)
+                    finishChapter(gen, sessionCancel)
                 }
                 return@Thread
             }
@@ -1408,7 +1433,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                     .setBufferSizeInBytes(4 * sampleRate * 4)
-                    .build()
+                    .build().apply {
+                        // PlaybackPrefill owns startup. A four-second platform threshold can silence a short final seek.
+                        if (android.os.Build.VERSION.SDK_INT >= 31) setStartThresholdInFrames(1)
+                    }
             } catch (t: Throwable) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
@@ -1820,6 +1848,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
 
                 // Drain hardware AudioTrack buffer so final words of chapter are never clipped
                 if (chapterEndedNaturally && isCurrent(gen, sessionCancel) && totalFramesWritten > 0L) {
+                    if (android.os.Build.VERSION.SDK_INT < 31 && totalFramesWritten < track.bufferSizeInFrames) {
+                        track.setBufferSizeInFrames(totalFramesWritten.toInt())
+                    }
                     var lastPos = -1L
                     var stalledMs = 0
                     val targetEnd = (totalFramesWritten - (sampleRate / 25)).coerceAtLeast(0L)
@@ -1884,20 +1915,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     playingFlag.set(false)
                     pausedFlag.set(false)
                     if (chapterEndedNaturally && !sessionCancel.get()) {
-                        val stopForSleep = sleepAtChapterEnd.getAndSet(false)
-                        if (stopForSleep) {
-                            listener?.onPlaybackStateChanged(
-                                false,
-                                false,
-                                AppStrings.t(appContext, "Зупинено наприкінці розділу", "Stopped at end of chapter"),
-                            )
-                        }
-                        Handler(Looper.getMainLooper()).post {
-                            if (isCurrent(gen, sessionCancel)) {
-                                explicitLocalSource = null
-                                listener?.onChapterFinished(stopForSleepTimer = stopForSleep)
-                            }
-                        }
+                        finishChapter(gen, sessionCancel)
                     } else {
                         listener?.onPlaybackStateChanged(
                             false,
@@ -2000,7 +2018,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         if (!playingFlag.get()) return false
         val nowPaused = !pausedFlag.get()
         if (!nowPaused) internalPreviewAudio.bookPlaybackRequested()
-        if (!nowPaused && sleepTracker.consumeIfExpired()) {
+        if (!nowPaused && consumeSleepDeadline()) {
             activeCancel?.set(true)
             stop()
             listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
@@ -2054,6 +2072,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
 
     override fun close() {
         listener = null
+        sleepTracker.clear()
         stop()
         sleepScheduler.shutdownNow()
     }
@@ -2064,7 +2083,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         sessionGen.incrementAndGet()
         explicitLocalSource = null
         focusGate.cancel(prevGen)
-        cancelScheduledSleep()
+        scheduleSleepDeadline(sessionGen.get(), null)
         activeCancel?.set(true)
         activeCancel = null
         activeRemote?.disconnect()

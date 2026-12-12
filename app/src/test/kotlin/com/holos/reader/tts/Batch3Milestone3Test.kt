@@ -131,6 +131,39 @@ class Batch3Milestone3Test {
         assertFalse(tracker.hasActiveDeadline())
     }
 
+    @Test
+    fun sleepPresetTracksOneShotArmingRatherThanRemainingMinutesOrLastTap() {
+        var now = 0L
+        val timer = SleepDeadlineTracker { now }
+        timer.setMinutes(3)
+        now = 120_000L
+        assertEquals(1, timer.remainingMinutes())
+        assertEquals(3, timer.selectedPreset)
+        assertFalse(timer.consumeChapterEnd())
+        now = 180_000L
+        assertTrue(timer.consumeIfExpired())
+        assertEquals(0, timer.selectedPreset)
+        assertFalse(timer.consumeIfExpired())
+
+        timer.setMinutes(1)
+        timer.setChapterEnd(true)
+        now += 60_000L
+        assertFalse(timer.consumeIfExpired())
+        assertEquals(SleepDeadlineTracker.END_OF_CHAPTER, timer.selectedPreset)
+        assertTrue(timer.consumeChapterEnd())
+        assertEquals(0, timer.selectedPreset)
+        assertFalse(timer.consumeChapterEnd())
+        timer.setChapterEnd(true)
+        timer.setMinutes(1)
+        assertFalse(timer.consumeChapterEnd())
+        now += 60_000L
+        assertTrue(timer.consumeIfExpired())
+        timer.setChapterEnd(true)
+        timer.setMinutes(0)
+        assertFalse(timer.consumeChapterEnd())
+        assertEquals(0, timer.selectedPreset)
+    }
+
     // --- #57: Generation-aware PlaybackFocusGate handshake ---
 
     @Test

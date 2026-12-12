@@ -4,7 +4,7 @@ import com.holos.reader.epub.ReaderBlock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure-Kotlin monotonic reading session state machine (#19, #46).
@@ -229,30 +229,37 @@ object ReadingProgressPolicy {
 class SleepDeadlineTracker(
     private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
-    private val deadlineMs = AtomicLong(0L)
-
-    fun setMinutes(minutes: Int) {
-        if (minutes <= 0) {
-            deadlineMs.set(0L)
-        } else {
-            deadlineMs.set(clockMs() + minutes * 60_000L)
-        }
+    companion object {
+        const val END_OF_CHAPTER = -1
     }
 
+    // Publish the original preset and its deadline together. Re-arming, even with
+    // the same preset, must not let an old consumer clear the new timer.
+    private class Arm(val preset: Int, val deadlineMs: Long)
+    private val armed = AtomicReference<Arm?>(null)
+    val selectedPreset: Int get() = armed.get()?.preset ?: 0
+
+    fun setMinutes(minutes: Int) = setDelayMs(minutes * 60_000L)
+
     fun setDelayMs(delayMs: Long) {
-        if (delayMs <= 0L) {
-            deadlineMs.set(0L)
-        } else {
-            deadlineMs.set(clockMs() + delayMs)
-        }
+        armed.set(if (delayMs > 0L) Arm(((delayMs - 1) / 60_000L + 1).toInt(), clockMs() + delayMs) else null)
+    }
+
+    fun setChapterEnd(enabled: Boolean) {
+        armed.set(if (enabled) Arm(END_OF_CHAPTER, 0L) else null)
+    }
+
+    fun consumeChapterEnd(): Boolean {
+        val timer = armed.get() ?: return false
+        return timer.preset == END_OF_CHAPTER && armed.compareAndSet(timer, null)
     }
 
     fun clear() {
-        deadlineMs.set(0L)
+        armed.set(null)
     }
 
     fun remainingMs(): Long {
-        val d = deadlineMs.get()
+        val d = armed.get()?.deadlineMs ?: return 0L
         if (d <= 0L) return 0L
         return (d - clockMs()).coerceAtLeast(0L)
     }
@@ -265,17 +272,17 @@ class SleepDeadlineTracker(
 
     /** Returns `true` exactly ONCE when the deadline has elapsed, clearing it atomically. */
     fun consumeIfExpired(): Boolean {
-        val d = deadlineMs.get()
-        if (d <= 0L || clockMs() < d) return false
-        return deadlineMs.compareAndSet(d, 0L)
+        val timer = armed.get() ?: return false
+        if (timer.deadlineMs <= 0L || clockMs() < timer.deadlineMs) return false
+        return armed.compareAndSet(timer, null)
     }
 
     fun isExpired(): Boolean {
-        val d = deadlineMs.get()
+        val d = armed.get()?.deadlineMs ?: return false
         return d > 0L && clockMs() >= d
     }
 
-    fun hasActiveDeadline(): Boolean = deadlineMs.get() > 0L
+    fun hasActiveDeadline(): Boolean = (armed.get()?.deadlineMs ?: 0L) > 0L
 }
 
 /**

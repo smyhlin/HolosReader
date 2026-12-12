@@ -185,7 +185,7 @@ object ReaderChapterSwipeInstrumentedTests {
      * `ReaderServerInstrumentedTests` (or any remote server test) without `pm clear`
      * never leaks a stale remote endpoint into offline chapter playback.
      */
-    private fun withIsolatedReaderServerPrefs(context: Context, block: () -> Unit) {
+    internal fun withIsolatedReaderServerPrefs(context: Context, block: () -> Unit) {
         val rawPrefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
         val savedSnapshot = HashMap<String, Any?>(rawPrefs.all)
         check(rawPrefs.edit().clear().commit()) { "Failed to clear reader_server SharedPreferences for isolation" }
@@ -731,7 +731,7 @@ object ReaderChapterSwipeInstrumentedTests {
         0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
     )
 
-    private fun seedOfflineChapterWav(
+    internal fun seedOfflineChapterWav(
         context: Context,
         db: BookDatabase,
         book: BookRecord,
@@ -801,7 +801,7 @@ object ReaderChapterSwipeInstrumentedTests {
         return targetWav
     }
 
-    private fun deleteOfflineCacheFiles(wavFile: File) {
+    internal fun deleteOfflineCacheFiles(wavFile: File) {
         wavFile.delete()
         OfflineAudioCache.indexFileFor(wavFile).delete()
         OfflineAudioCache.readyFileFor(wavFile).delete()
