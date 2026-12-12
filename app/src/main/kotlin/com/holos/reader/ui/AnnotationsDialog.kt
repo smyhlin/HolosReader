@@ -53,29 +53,13 @@ object AnnotationsDialog {
             text = "«${quote.take(220)}»"; textSize = 14f; setTextColor(p.primaryText)
             setTypeface(null, Typeface.ITALIC); setPadding(0, 0, 0, d(10))
         }
-        val colorRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, d(4), 0, d(10))
-        }
-        val swatches = ArrayList<Pair<String, View>>()
-        fun refreshSwatches() {
-            for ((hex, v) in swatches) {
-                val c = AnnotationColor.fromHex(hex)
-                v.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor((0xFF shl 24) or (c.fillArgb and 0x00FFFFFF))
-                    setStroke(d(if (hex.equals(selectedHex, true)) 3 else 1), if (hex.equals(selectedHex, true)) p.accentBlue else p.divider)
-                }
-            }
-        }
-        for (color in AnnotationColor.entries) {
-            val sw = View(activity).apply {
-                contentDescription = tr(color.labelUk, color.labelEn)
-                setOnClickListener { selectedHex = color.hex; refreshSwatches() }
-            }
-            swatches.add(color.hex to sw)
-            colorRow.addView(sw, LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(12) })
-        }
-        refreshSwatches()
+        val colorRow = activity.colorChoices(
+            p,
+            AnnotationColor.entries.map { color ->
+                ColorChoice(color.hex, tr(color.labelUk, color.labelEn), color.fillArgb or 0xFF000000.toInt())
+            },
+            selectedHex,
+        ) { selectedHex = it }
 
         val noteInput = EditText(activity).apply {
             hint = tr("Додати нотатку…", "Add note…"); setText(initialNote)

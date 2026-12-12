@@ -16,12 +16,12 @@ import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -112,9 +112,7 @@ class ReaderSettingsActivity : Activity() {
 
     private fun refreshSpeechDownloadUi() {
         if (activeTabIndex != 4 || renderedDownloadRevision == ModelDownloadService.installedRevision) return
-        val offset = rootScroll.scrollY
         rebuildFullUi()
-        rootScroll.post { rootScroll.scrollTo(0, offset) }
     }
 
     private val dp get() = resources.displayMetrics.density
@@ -198,14 +196,14 @@ class ReaderSettingsActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_TAB_INDEX, activeTabIndex)
-        if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
+        if (renderedTabIndex >= 0 && rootScroll.isLaidOut) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         outState.putIntArray(STATE_TAB_SCROLL_POSITIONS, tabScrollPositions.copyOf())
         outState.putBoolean(STATE_SHEET_EXPANDED, sheetExpanded)
     }
 
-    private fun rebuildFullUi() {
+    private fun rebuildFullUi(restoreTabFocus: Boolean = false) {
         addonDownloadRows.clear()
-        if (renderedTabIndex >= 0) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
+        if (renderedTabIndex >= 0 && rootScroll.isLaidOut) tabScrollPositions[renderedTabIndex] = rootScroll.scrollY
         val pal = p
         if (!asBottomSheet) {
             UiTheme.applySystemBars(this, pal)
@@ -263,88 +261,62 @@ class ReaderSettingsActivity : Activity() {
         }
         headerZone.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(12) })
 
-        var dragStartY = 0f
-        headerZone.setOnTouchListener { _, ev ->
-            val dragTarget: View = if (asBottomSheet && rootFrame.childCount > 0) rootFrame.getChildAt(0) else rootFrame
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragStartY = ev.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = ev.rawY - dragStartY
-                    if (dy > 0f) {
-                        dragTarget.translationY = dy
-                    } else if (asBottomSheet && !sheetExpanded) {
-                        dragTarget.translationY = (dy * 0.25f).coerceAtLeast(-d(36).toFloat())
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val dy = ev.rawY - dragStartY
-                    when {
-                        asBottomSheet && !sheetExpanded && dy < -d(55) -> {
-                            sheetExpanded = true
-                            dragTarget.translationY = 0f
-                            rebuildFullUi()
-                        }
-                        asBottomSheet && sheetExpanded && dy > d(85) -> {
-                            sheetExpanded = false
-                            dragTarget.translationY = 0f
-                            rebuildFullUi()
-                        }
-                        dy > d(90) -> {
-                            dragTarget.animate().translationY(resources.displayMetrics.heightPixels.toFloat())
-                                .setDuration(180L).withEndAction { finish() }.start()
-                        }
-                        else -> {
-                            dragTarget.animate().translationY(0f).setDuration(150L).start()
-                        }
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
         rootCol.addView(headerZone, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // 5-icon Horizontal Tab Strip WITH readable labels
+        // Weighted children shrink before HorizontalScrollView can measure the full label row.
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
         for (tab in tabs) {
-            val isSelected = tab.id == activeTabIndex
+            val selected = tab.id == activeTabIndex
+            val title = tr(tab.titleUk, tab.titleEn)
             val tabBtn = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(d(4), d(7), d(4), d(7))
-                background = if (isSelected) UiTheme.rounded(pal.cardBg, d(12).toFloat(), pal.accentBlue, d(1)) else null
+                minimumWidth = d(48)
+                isSelected = selected
+                isFocusable = true
+                contentDescription = title
+                background = if (selected) UiTheme.rounded(pal.cardBg, d(12).toFloat(), pal.accentBlue, d(1)) else null
                 addView(ImageView(context).apply {
                     setImageResource(tab.iconRes)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    setColorFilter(if (isSelected) pal.accentBlue else pal.secondaryText)
+                    setColorFilter(if (selected) pal.accentBlue else pal.secondaryText)
                 }, LinearLayout.LayoutParams(d(20), d(20)).apply { bottomMargin = d(3) })
                 addView(TextView(context).apply {
-                    text = tr(tab.titleUk, tab.titleEn)
+                    text = title
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     textSize = 10f
-                    maxLines = 1
+                    setSingleLine()
                     gravity = Gravity.CENTER
-                    setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
-                    setTextColor(if (isSelected) pal.primaryText else pal.secondaryText)
-                })
+                    setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(if (selected) pal.primaryText else pal.secondaryText)
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                 setOnClickListener {
                     if (activeTabIndex != tab.id) {
                         activeTabIndex = tab.id
-                        rebuildFullUi()
+                        rebuildFullUi(restoreTabFocus = it.isFocused)
                     }
                 }
             }
-            tabBar.addView(tabBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+            tabBar.addView(tabBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                 leftMargin = d(2); rightMargin = d(2)
             })
         }
-        rootCol.addView(tabBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(16) })
+        val selectedTab = tabBar.getChildAt(activeTabIndex)
+        val tabStrip = object : HorizontalScrollView(this) {
+            override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                super.onLayout(changed, l, t, r, b)
+                if (changed) scrollTo((selectedTab.left + selectedTab.right - width) / 2, 0)
+            }
+        }.apply {
+            tag = "settings_tabs"
+            isFillViewport = true
+            addView(tabBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        rootCol.addView(tabStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(16) })
 
         downloadStrip = TextView(this).apply {
             textSize = 13f
@@ -402,7 +374,17 @@ class ReaderSettingsActivity : Activity() {
         } else {
             rootFrame.addView(rootScroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
+        fun resizeSheet(expand: Boolean) {
+            sheetExpanded = expand
+            rebuildFullUi()
+        }
+        bindSheetHandle(
+            headerZone, if (asBottomSheet) rootFrame.getChildAt(0) else rootFrame, prefs, dismissDp = 90,
+            onExpand = if (asBottomSheet && !sheetExpanded) ({ resizeSheet(true) }) else null,
+            onCollapse = if (asBottomSheet && sheetExpanded) ({ resizeSheet(false) }) else null,
+        )
         setContentView(rootFrame)
+        if (restoreTabFocus) selectedTab.requestFocus()
         renderedTabIndex = activeTabIndex
         val restoredScroll = tabScrollPositions[renderedTabIndex]
         val renderedScroll = rootScroll
@@ -734,15 +716,8 @@ class ReaderSettingsActivity : Activity() {
             rulerRows.add(
                 colorSwatchRow(
                     label = tr("Колір лінійки", "Ruler Color"),
-                    swatches = intArrayOf(
-                        0xFF4F8BFF.toInt(),
-                        0xFFFACC15.toInt(),
-                        0xFF06B6D4.toInt(),
-                        0xFFF472B6.toInt(),
-                        0xFF4ADE80.toInt(),
-                        0xFF94A3B8.toInt(),
-                    ),
-                    selectedColor = { prefs.readingRulerColor },
+                    swatches = highlightColors() + swatch(0xFF94A3B8.toInt(), "Сірий", "Gray"),
+                    selectedColor = prefs.readingRulerColor,
                     onPicked = { prefs.readingRulerColor = it },
                 ).apply { tag = "settings_reading_ruler_color" },
             )
@@ -794,34 +769,25 @@ class ReaderSettingsActivity : Activity() {
                 dialogueRows.add(
                     colorSwatchRow(
                         label = tr("Колір фону реплік", "Background Color"),
-                        swatches = intArrayOf(
-                            0,
-                            0xFF4F8BFF.toInt(),
-                            0xFFFACC15.toInt(),
-                            0xFF06B6D4.toInt(),
-                            0xFFF472B6.toInt(),
-                            0xFF4ADE80.toInt(),
-                        ),
-                        selectedColor = { prefs.dialogueBackgroundColor },
+                        swatches = listOf(themeSwatch(p.accentBlue)) + highlightColors(),
+                        selectedColor = prefs.dialogueBackgroundColor,
                         onPicked = { prefs.dialogueBackgroundColor = it },
-                        defaultSwatchPreview = p.accentBlue,
                     ).apply { tag = "settings_dialogue_bg_color" },
                 )
             }
             dialogueRows.add(
                 colorSwatchRow(
                     label = tr("Колір тексту реплік", "Text Color"),
-                    swatches = intArrayOf(
-                        0,
-                        0xFF60A5FA.toInt(),
-                        0xFF2DD4BF.toInt(),
-                        0xFFF59E0B.toInt(),
-                        0xFFF472B6.toInt(),
-                        0xFF4ADE80.toInt(),
+                    swatches = listOf(
+                        themeSwatch(p.primaryText),
+                        swatch(0xFF60A5FA.toInt(), "Блакитний", "Light blue"),
+                        swatch(0xFF2DD4BF.toInt(), "Бірюзовий", "Turquoise"),
+                        swatch(0xFFF59E0B.toInt(), "Бурштиновий", "Amber"),
+                        swatch(0xFFF472B6.toInt(), "Рожевий", "Pink"),
+                        swatch(0xFF4ADE80.toInt(), "Зелений", "Green"),
                     ),
-                    selectedColor = { prefs.dialogueTextColor },
+                    selectedColor = prefs.dialogueTextColor,
                     onPicked = { prefs.dialogueTextColor = it },
-                    defaultSwatchPreview = p.primaryText,
                 ).apply { tag = "settings_dialogue_text_color" },
             )
             val weightLabels = mapOf(
@@ -1711,13 +1677,14 @@ class ReaderSettingsActivity : Activity() {
     }
 
     private fun refreshNarrationRows(host: LinearLayout) {
-        val offset = rootScroll.scrollY
+        val scroll = rootScroll
+        val offset = scroll.scrollY
         renderDownloadStatus(ModelDownloadService.status)
         queueObserver(ModelDownloadService.queuedDownloads)
         if (ReaderServerSettings(this).forNarration() != null) downloadPopup?.dismiss()
         host.removeAllViews()
         renderTtsTab(host)
-        rootScroll.post { rootScroll.scrollTo(0, offset) }
+        scroll.post { if (scroll === rootScroll) scroll.scrollTo(0, offset) }
     }
 
     private fun remoteOptionStatus(title: String, detail: String, status: String): View = LinearLayout(this).apply {
@@ -2352,7 +2319,12 @@ class ReaderSettingsActivity : Activity() {
                 ),
                 onPicked = { prefs.ttsHighlightStyle = it },
             ),
-            quickColorRow(),
+            colorSwatchRow(
+                label = tr("Колір маркера", "Highlight Color"),
+                swatches = highlightColors(),
+                selectedColor = prefs.ttsHighlightColor,
+                onPicked = { prefs.ttsHighlightColor = it },
+            ).apply { tag = "settings_tts_highlight_color" },
         )))
 
         if (remote == null) {
@@ -3193,107 +3165,32 @@ class ReaderSettingsActivity : Activity() {
         return row
     }
 
+    private fun swatch(color: Int, uk: String, en: String) = ColorChoice(color, tr(uk, en), color)
+
+    private fun themeSwatch(preview: Int) = ColorChoice(0, tr("За темою", "Theme default"), preview)
+
+    private fun highlightColors() = listOf(
+        swatch(0xFF4F8BFF.toInt(), "Синій", "Blue"),
+        swatch(0xFFFACC15.toInt(), "Жовтий", "Yellow"),
+        swatch(0xFF06B6D4.toInt(), "Блакитний", "Cyan"),
+        swatch(0xFFF472B6.toInt(), "Рожевий", "Pink"),
+        swatch(0xFF4ADE80.toInt(), "Зелений", "Green"),
+    )
+
     private fun colorSwatchRow(
         label: String,
-        swatches: IntArray,
-        selectedColor: () -> Int,
+        swatches: List<ColorChoice<Int>>,
+        selectedColor: Int,
         onPicked: (Int) -> Unit,
-        defaultSwatchPreview: Int = p.accentBlue,
-    ): LinearLayout {
-        val swatchViews = ArrayList<Pair<Int, View>>()
-        fun refreshRings() {
-            val cur = selectedColor()
-            for ((col, v) in swatchViews) {
-                val sel = col == cur
-                val fill = if (col == 0) defaultSwatchPreview else col
-                v.background = UiTheme.rounded(
-                    fill,
-                    d(16).toFloat(),
-                    strokeColor = if (sel) p.primaryText else p.divider,
-                    strokeWidthPx = if (sel) d(2) else 1,
-                )
-            }
-        }
-        val dotsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        for (col in swatches) {
-            val dot = View(this).apply {
-                isClickable = true
-                isFocusable = true
-                contentDescription = if (col == 0) tr("За темою", "Theme default") else String.format("#%06X", col and 0xFFFFFF)
-                setOnClickListener {
-                    onPicked(col)
-                    refreshRings()
-                }
-            }
-            swatchViews.add(col to dot)
-            dotsRow.addView(dot, LinearLayout.LayoutParams(d(26), d(26)).apply { leftMargin = d(7) })
-        }
-        refreshRings()
-
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(d(16), d(12), d(14), d(12))
-            addView(TextView(context).apply {
-                text = label
-                textSize = 15f
-                setTextColor(p.primaryText)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(dotsRow)
-        }
-    }
-
-    private fun quickColorRow(): LinearLayout {
-        val swatches = intArrayOf(
-            0xFF4F8BFF.toInt(), // Blue
-            0xFFFACC15.toInt(), // Yellow
-            0xFF06B6D4.toInt(), // Cyan
-            0xFFF472B6.toInt(), // Pink
-            0xFF4ADE80.toInt(), // Green
-        )
-        val swatchViews = ArrayList<Pair<Int, View>>()
-        fun refreshRings() {
-            val cur = prefs.ttsHighlightColor
-            for ((col, v) in swatchViews) {
-                val sel = col == cur
-                v.background = UiTheme.rounded(
-                    col,
-                    d(16).toFloat(),
-                    strokeColor = if (sel) p.primaryText else 0,
-                    strokeWidthPx = if (sel) d(2) else 0,
-                )
-            }
-        }
-        val dotsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        for (col in swatches) {
-            val dot = View(this).apply {
-                setOnClickListener {
-                    prefs.ttsHighlightColor = col
-                    refreshRings()
-                }
-            }
-            swatchViews.add(col to dot)
-            dotsRow.addView(dot, LinearLayout.LayoutParams(d(28), d(28)).apply { leftMargin = d(8) })
-        }
-        refreshRings()
-
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(d(16), d(12), d(14), d(12))
-            addView(TextView(context).apply {
-                text = tr("Колір маркера", "Highlight Color")
-                textSize = 15f
-                setTextColor(p.primaryText)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(dotsRow)
-        }
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(d(16), d(12), d(14), d(4))
+        addView(TextView(context).apply {
+            text = label
+            textSize = 15f
+            setTextColor(p.primaryText)
+        })
+        addView(context.colorChoices(p, swatches, selectedColor, onPicked))
     }
 
     companion object {
