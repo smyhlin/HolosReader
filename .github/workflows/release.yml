@@ -37,29 +37,49 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify the source and remote release state
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -nE 's/^[[:space:]]*versionName = "([0-9.]+)"$/\1/p' app/build.gradle.kts)
-          code=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)$/\1/p' app/build.gradle.kts)
-          ./scripts/verify_release_provenance.sh "$version" "$GITHUB_REF" "$GITHUB_SHA" --github
-          printf 'name=%s\ncode=%s\n' "$version" "$code" >> "$GITHUB_OUTPUT"
-
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
+      - name: Derive the trusted signing certificate fingerprint
+        id: signer
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/holos-cert.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "${KEYSTORE_BASE64:?}" | base64 --decode > "$keystore"
+          unset KEYSTORE_BASE64
+          : "${KEYSTORE_PASSWORD:?}"
+          fingerprint=$(keytool -exportcert -keystore "$keystore" -alias "${KEY_ALIAS:?}" \
+            -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          printf 'sha256=%s\n' "$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Verify source and check any existing draft in place
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CERT_SHA256: ${{ steps.signer.outputs.sha256 }}
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*versionName = "([0-9.]+)"$/\1/p' app/build.gradle.kts)
+          ./scripts/verify_release_provenance.sh "$version" "$GITHUB_REF" "$GITHUB_SHA" --github
+          printf 'name=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Set up Gradle
+        if: steps.version.outputs.needs_build == 'true'
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run diagnostic unit tests
+        if: steps.version.outputs.needs_build == 'true'
         run: ./gradlew :app:testDiagnosticUnitTest
 
       - name: Build signed release APKs (R8 and ABI splits)
+        if: steps.version.outputs.needs_build == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -80,26 +100,16 @@ jobs:
           [[ -s "$keystore" ]]
           KEYSTORE_FILE="$keystore" ./gradlew --no-daemon :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
 
-      - name: Check APK signatures and source-pinned package versions
-        env:
-          VERSION_NAME: ${{ steps.version.outputs.name }}
-          VERSION_CODE: ${{ steps.version.outputs.code }}
-        run: |
-          mapfile -t signers < <(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V)
-          apksigner=${signers[-1]}
-          aapt="${apksigner%/*}/aapt"
-          mkdir "$RUNNER_TEMP/reader-assets"
-          for abi in arm64-v8a universal; do
-            apk="app/build/outputs/apk/release/app-${abi}-release.apk"
-            "$apksigner" verify "$apk"
-            badging=$("$aapt" dump badging "$apk")
-            [[ "$badging" == "package: name='com.holos.reader' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]]
-            cp "$apk" "$RUNNER_TEMP/reader-assets/HolosReader-v${VERSION_NAME}-${abi}.apk"
-          done
-
-      - name: Create or verify a GitHub release draft (never publish)
+      - name: Verify signed APKs and stage a GitHub release draft (never publish)
+        if: steps.version.outputs.needs_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_CERT_SHA256: ${{ steps.signer.outputs.sha256 }}
           VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
+          mkdir "$RUNNER_TEMP/reader-assets"
+          for abi in arm64-v8a universal; do
+            cp "app/build/outputs/apk/release/app-${abi}-release.apk" \
+              "$RUNNER_TEMP/reader-assets/HolosReader-v${VERSION_NAME}-${abi}.apk"
+          done
           ./scripts/verify_release_provenance.sh "$VERSION_NAME" "$GITHUB_REF" "$GITHUB_SHA" --github "$RUNNER_TEMP/reader-assets"

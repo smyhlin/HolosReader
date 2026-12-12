@@ -79,14 +79,18 @@ fi
 
 api_path="repos/${GITHUB_REPOSITORY:?GitHub repository is required}/releases"
 require_draft() {
-  jq -e --arg tag "$TAG" --arg sha "$HEAD_SHA" '
-    .tag_name == $tag and .draft == true and .published_at == null and .target_commitish == $sha
+  jq -es --arg tag "$TAG" --arg sha "$HEAD_SHA" --argjson expected_id "${2:-null}" '
+    length == 1 and (.[0] |
+      .tag_name == $tag and .draft == true and has("published_at") and .published_at == null and
+      .target_commitish == $sha and (.id | type == "number" and . > 0 and . == floor) and
+      ($expected_id == null or .id == $expected_id))
   ' >/dev/null <<< "$1" || die "$TAG already exists and is published or targets a different commit"
 }
 
 # The authenticated release list includes drafts, even before the Git tag exists.
 existing=$(gh api --paginate "${api_path}?per_page=100" |
   jq -cer -s --arg tag "$TAG" --arg version "^v${VERSION_PATTERN}$" '
+    if length == 0 or any(.[]; type != "array") then error("invalid release list") else . end |
     [ .[][] ] as $releases |
     if any($releases[]; .draft and .tag_name != $tag and (.tag_name | test($version))) then
       error("another versioned draft is still open; resolve it before staging a new version")
@@ -95,22 +99,48 @@ existing=$(gh api --paginate "${api_path}?per_page=100" |
       if length > 1 then error("multiple releases for the requested tag") else .[0] // "" end
     end
   ')
-if [[ -n "$existing" ]]; then
-  require_draft "$existing"
-fi
-echo "PROVENANCE_OK: $TAG ($VERSION_CODE) at $HEAD_SHA"
-[[ -n "$ASSETS_DIR" ]] || exit 0
-
 arm64="HolosReader-${TAG}-arm64-v8a.apk"
 universal="HolosReader-${TAG}-universal.apk"
 assets=("$arm64" "$universal" SHA256SUMS SOURCE.json)
-notes=$(awk -v heading="## $TAG" '
-  $0 == heading { found = 1; next }
-  /^## / && found { exit }
-  found { print }
-  END { if (!found) exit 1 }
-' CHANGELOG.md) || die "missing changelog section for $TAG"
-[[ -n "${notes//[[:space:]]/}" ]] || die "empty changelog section for $TAG"
+
+draft_assets() {
+  gh api --paginate "${api_path}/${id}/assets?per_page=100" |
+    jq -ces --arg arm "$arm64" --arg universal "$universal" '
+      if length == 0 or any(.[]; type != "array") then error("invalid asset list") else . end |
+      add | map({id, name, state, digest}) | sort_by(.name) |
+      if map(.name) != ([$arm, $universal, "SHA256SUMS", "SOURCE.json"] | sort) then
+        error("incomplete or unexpected draft asset set")
+      elif any(.[]; .state != "uploaded" or (.id | type != "number" or . <= 0 or . != floor) or
+                    ((.digest // "") | test("^sha256:[0-9a-f]{64}$") | not)) or
+           (map(.id) | unique | length) != length then
+        error("invalid draft asset ID, state or digest")
+      else . end
+    '
+}
+
+if [[ -n "$existing" ]]; then
+  require_draft "$existing"
+  id=$(jq -er .id <<< "$existing")
+  uploaded=$(draft_assets)
+  # Never use a rebuild as evidence for or against a draft, even if it appeared during assembly.
+  ASSETS_DIR=$(mktemp -d)
+  trap 'rm -rf -- "$ASSETS_DIR"' EXIT
+  mkdir "$ASSETS_DIR/staged"
+  for name in "${assets[@]}"; do
+    asset_id=$(jq -er --arg name "$name" '.[] | select(.name == $name) | .id' <<< "$uploaded")
+    case "$name" in
+      *.apk) target="$ASSETS_DIR/$name" ;;
+      *) target="$ASSETS_DIR/staged/$name" ;;
+    esac
+    gh api -H 'Accept: application/octet-stream' "${api_path}/assets/${asset_id}" > "$target"
+  done
+elif [[ -z "$ASSETS_DIR" ]]; then
+  echo "PROVENANCE_OK: $TAG ($VERSION_CODE) at $HEAD_SHA; no draft exists."
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "needs_build=true" >> "$GITHUB_OUTPUT"; fi
+  exit 0
+fi
+
+# Reconstruct both manifests exclusively from the selected APKs and the pinned source.
 (
   cd "$ASSETS_DIR"
   [[ -s "$arm64" && -s "$universal" ]] || die "missing release APKs"
@@ -128,24 +158,56 @@ notes=$(awk -v heading="## $TAG" '
   ' > SOURCE.json
 )
 
-hashes=$(jq -c --arg source "$(digest "${ASSETS_DIR}/SOURCE.json")" '.sha256 + {"SOURCE.json": $source}' \
-  "${ASSETS_DIR}/SOURCE.json")
+source_file="$ASSETS_DIR/SOURCE.json"
+if [[ -n "$existing" ]]; then
+  cmp -s "$ASSETS_DIR/SHA256SUMS" "$ASSETS_DIR/staged/SHA256SUMS" ||
+    die "$TAG staged SHA256SUMS does not match the APKs"
+  source_file="$ASSETS_DIR/staged/SOURCE.json"
+  jq -es 'length == 2 and .[0] == .[1]' "$ASSETS_DIR/SOURCE.json" "$source_file" >/dev/null ||
+    die "$TAG staged SOURCE.json does not match the source and asset hashes"
+fi
+source_hash=$(digest "$source_file")
+hashes=$(jq -c --arg source "$source_hash" '.sha256 + {"SOURCE.json": $source}' "$ASSETS_DIR/SOURCE.json")
 asset_digest() { jq -er --arg name "$1" '"sha256:" + .[$name]' <<< "$hashes"; }
 
 if [[ -n "$existing" ]]; then
-  id=$(jq -er .id <<< "$existing")
-  uploaded=$(gh api --paginate "${api_path}/${id}/assets?per_page=100" | jq -ces add)
-  [[ "$(jq length <<< "$uploaded")" == "${#assets[@]}" ]] ||
-    die "$TAG has an incomplete or unexpected draft asset set; review it manually"
-  for name in "${assets[@]}"; do
-    jq -e --arg name "$name" --arg digest "$(asset_digest "$name")" '
-      any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)
-    ' >/dev/null <<< "$uploaded" || die "$TAG draft asset differs or has no digest: $name"
-  done
-  echo "Verified existing draft; no remote changes."
+  jq -e --argjson hashes "$hashes" 'all(.[]; .digest == ("sha256:" + $hashes[.name]))' \
+    >/dev/null <<< "$uploaded" || die "$TAG staged bytes differ from GitHub asset digests"
+fi
+
+# A self-consistent manifest is not proof of an official Reader signature or package.
+[[ "${RELEASE_CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "missing or invalid release certificate fingerprint"
+mapfile -t signers < <(printf '%s\n' "${ANDROID_HOME:?}"/build-tools/*/apksigner | sort -V)
+apksigner=${signers[-1]}
+aapt="${apksigner%/*}/aapt"
+for name in "$arm64" "$universal"; do
+  apk="$ASSETS_DIR/$name"
+  certs=$("$apksigner" verify --print-certs "$apk") || die "invalid APK signature: $name"
+  signer=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<< "$certs")
+  [[ "${signer,,}" == "$RELEASE_CERT_SHA256" ]] || die "unexpected APK signer: $name"
+  badging=$("$aapt" dump badging "$apk") || die "cannot read APK package: $name"
+  [[ "$badging" == "package: name='com.holos.reader' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]] ||
+    die "unexpected APK package or version: $name"
+done
+
+if [[ -n "$existing" ]]; then
+  # Refuse to report success if the draft changed during the download.
+  current_assets=$(draft_assets)
+  [[ "$current_assets" == "$uploaded" ]] || die "$TAG draft assets changed during verification"
+  current_draft=$(gh api "${api_path}/${id}")
+  require_draft "$current_draft" "$id"
+  echo "Verified existing draft $TAG at $HEAD_SHA; no remote changes."
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "needs_build=false" >> "$GITHUB_OUTPUT"; fi
   exit 0
 fi
 
+notes=$(awk -v heading="## $TAG" '
+  $0 == heading { found = 1; next }
+  /^## / && found { exit }
+  found { print }
+  END { if (!found) exit 1 }
+' CHANGELOG.md) || die "missing changelog section for $TAG"
+[[ -n "${notes//[[:space:]]/}" ]] || die "empty changelog section for $TAG"
 body=$(printf '%s\n\n%s\n\n%s\n' "$notes" \
   "**Which APK?** Use \`$arm64\` on most modern Android phones, or \`$universal\` if unsure. Android 10 or newer is required. Existing installs can check for a published update in **Menu → About → Check for updates**." \
   "Verify downloads with \`SHA256SUMS\`. The build source and asset hashes are recorded in \`SOURCE.json\`.")
@@ -158,7 +220,8 @@ upload_url=$(jq -er .upload_url <<< "$draft")
 [[ "$upload_url" == "https://uploads.github.com/${api_path}/${id}/assets{?name,label}" ]] ||
   die "unexpected upload endpoint for $TAG"
 for name in "${assets[@]}"; do
-  require_draft "$(gh api "${api_path}/${id}")"
+  current_draft=$(gh api "${api_path}/${id}")
+  require_draft "$current_draft" "$id"
   # POST only to the new release ID. The API refuses duplicate asset names.
   curl --silent --show-error --fail-with-body --config - \
     -H 'Content-Type: application/octet-stream' --data-binary "@${ASSETS_DIR}/${name}" \

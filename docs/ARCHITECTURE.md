@@ -29,4 +29,6 @@ See [Contributing](../CONTRIBUTING.md) for local build prerequisites and command
 
 [Build APK CI](../.github/workflows/build-apk.yml) is for development checks and smoke artifacts; its debug-signed release smoke is not an official update. The [release workflow](../.github/workflows/release.yml) takes `versionName` and `versionCode` from source on `main` and uses the persistent release key for the official build. It stages a draft with the signed `arm64-v8a` and `universal` APKs, `SHA256SUMS` and `SOURCE.json`. Publication is a separate maintainer decision; the updater sees published releases, not development artifacts or drafts.
 
+A retry at the same `main` commit verifies the draft in place instead of comparing it to a rebuild. It checks all four downloaded assets against GitHub's digests, reconstructs the checksums and source manifest, and verifies both APKs against the release certificate, application ID and source versions. An incomplete, inconsistent, published or wrong-commit release stops the workflow without changes.
+
 Related contracts: [portable backup and annotations](PORTABLE_BACKUP_AND_ANNOTATIONS.md), [Reading Sync design](sync-design.md), [Reader API](https://github.com/smyhlin/HolosReaderServer/blob/main/docs/reader-api-v1.md), [web and feed import](WEB_IMPORT.md) and [model/add-on inventory](ONNX_MODELS_AND_ADDONS.md).
