@@ -554,6 +554,44 @@ class ServerDictionaryIntegrationTest {
     }
 
     @Test
+    fun turkishDottedITranslationsHaveIndependentCacheEntriesInEitherOrder() {
+        val engine = loadBundledEngine()
+        val translations = mapOf("KIR" to "зламай", "KİR" to "бруд")
+        val caps = """{"dictionary":{"sourceId":"tr-uk","sourceVersion":"v1","modes":["translate"],
+            "languagePairs":[{"source":"tr","target":"uk","modes":["translate"]}]}}"""
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to caps },
+            lookupHandler = { request ->
+                val query = BoundedJson(request.body).read()["text"] as String
+                val translation = translations.getValue(query)
+                200 to """{"status":"found","translation":"$translation",
+                    "entries":[{"headword":"$query","translation":"$translation"}]}"""
+            },
+        ).use { srv ->
+            val config = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val words = translations.keys.toList()
+            for (order in listOf(words, words.reversed())) {
+                val cache = ServerDictionaryCache()
+                val before = srv.requests.size
+                for (repeat in listOf(false, true)) {
+                    for (query in order) {
+                        val outcome = OptionalServerDictionaryClient.lookupWithFallback(
+                            config, DictionaryLookupRequest(query, "tr", "uk"), engine, true,
+                            mode = DictionaryLookupMode.TRANSLATE, cache = cache,
+                        ) as ServerLookupOutcome.Success
+                        assertEquals(repeat, outcome.fromCache)
+                        assertEquals(translations.getValue(query), outcome.translationText)
+                        assertEquals(translations.getValue(query), outcome.result.entries.single().translation)
+                        assertTrue(DictionaryLookupGuard.isSnapshotCoherent(outcome.result, query, "uk"))
+                    }
+                }
+                val posts = srv.requests.drop(before).filter { it.method == "POST" }
+                assertEquals(order, posts.map { BoundedJson(it.body).read()["text"] })
+            }
+        }
+    }
+
+    @Test
     fun serverCacheMatchesCanonicallyEquivalentUnicodeWhilePreservingRawQueryAndStress() {
         val engine = loadBundledEngine()
         val postCount = AtomicInteger(0)

@@ -78,6 +78,10 @@ class UkrainianStressifier(
     internal fun withoutContextualResolver(preparedOverrides: UserStressOverrides.Snapshot? = overrides?.snapshot): UkrainianStressifier =
         UkrainianStressifier(dict, preparedOverrides?.let { UserStressOverrides().frozenCopy(it) }, neuralAccentor)
 
+    /** Share the dictionary and accentor, but give this preview its own rules and resolver slot. */
+    internal fun withDraftOverrides(rawText: String): UkrainianStressifier =
+        UkrainianStressifier(dict, UserStressOverrides().apply { loadFromText(rawText) }, neuralAccentor)
+
     fun stressify(rawText: String): String = stressify(rawText, trace = null)
 
     internal fun stressifyWithProvenance(rawText: String): Pair<String, List<StressTraceSpan>> {

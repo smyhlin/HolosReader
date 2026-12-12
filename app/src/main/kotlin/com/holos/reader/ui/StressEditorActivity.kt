@@ -1,7 +1,6 @@
 package com.holos.reader.ui
 
 import android.app.Activity
-import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -23,6 +22,7 @@ import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.PreviewAudioRequests
 import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.HolosSafeSynthesizer
+import com.holos.reader.tts.HolosTtsEngine
 import com.holos.reader.tts.ReaderPreferences
 import java.util.concurrent.Executors
 
@@ -86,6 +86,7 @@ class StressEditorActivity : Activity() {
         }
 
         dictEditor = EditText(this).apply {
+            tag = "stress_rules"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             typeface = Typeface.MONOSPACE
             textSize = 14f
@@ -99,11 +100,12 @@ class StressEditorActivity : Activity() {
         }
 
         val saveBtn = TextView(this).apply {
+            tag = "stress_save"
             text = tr("Зберегти словник", "Save Dictionary")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(onAccentColor(p.accentBlue))
             background = UiTheme.rounded(p.accentBlue, d(12).toFloat())
             setPadding(d(14), d(12), d(14), d(12))
             setOnClickListener {
@@ -124,6 +126,7 @@ class StressEditorActivity : Activity() {
             setTextColor(p.primaryText)
         }
         testInput = EditText(this).apply {
+            tag = "stress_sample"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             textSize = 14f
             setTextColor(p.primaryText)
@@ -133,6 +136,7 @@ class StressEditorActivity : Activity() {
             setText("Навичка II «Бенкет»: Перезаряджання 40 с. Замок стояв на пагорбі.")
         }
         val testBtn = TextView(this).apply {
+            tag = "stress_test"
             text = tr("Перевірити та озвучити", "Test & Speak")
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
@@ -143,6 +147,7 @@ class StressEditorActivity : Activity() {
             setOnClickListener { runTest() }
         }
         previewOut = TextView(this).apply {
+            tag = "stress_preview"
             textSize = 13f
             setTextColor(p.secondaryText)
             setLineSpacing(0f, 1.3f)
@@ -199,9 +204,13 @@ class StressEditorActivity : Activity() {
     }
 
     private fun runTest() {
-        HolosEngineHolder.saveUserOverrides(this, dictEditor.text.toString())
         val raw = testInput.text.toString().trim()
-        if (raw.isEmpty()) return
+        if (raw.isEmpty()) {
+            stopTestPreview()
+            previewOut.text = ""
+            return
+        }
+        val draft = dictEditor.text.toString()
         val request = internalPreviewAudio.begin()
         testPreview = request
         val cancelled = request.cancelled
@@ -209,7 +218,8 @@ class StressEditorActivity : Activity() {
         worker.execute {
             try {
                 if (cancelled.get()) return@execute
-                val stressifier = HolosEngineHolder.getStressifier(this)
+                val stressifier = HolosEngineHolder.getPreviewStressifier(this, draft)
+                if (cancelled.get()) return@execute
                 val norm = UkrainianTextNormalizer.normalize(raw)
                 val stressed = stressifier.stressify(norm)
                 val ipa = UkrainianIpa.transcribe(stressed)
@@ -218,14 +228,24 @@ class StressEditorActivity : Activity() {
                     previewOut.text = tr("Нормалізація: $norm\n\nНаголоси: $stressed\n\nIPA: $ipa", "Normalized: $norm\n\nStress: $stressed\n\nIPA: $ipa")
                 }
 
+                if (cancelled.get()) return@execute
                 val lease = try { HolosEngineHolder.acquireEngineLease(this) } catch (_: Exception) { null } ?: return@execute
                 lease.use { activeLease ->
+                if (cancelled.get()) return@execute
                 val engine = activeLease.engine
                 val prefs = ReaderPreferences(this)
+                val pronounceEnglish = prefs.supertonicEnglishPronunciation
+                // Holos applies the supplied stressifier during synthesis. Supertonic takes
+                // text directly; retain Latin spans for its optional English routing.
+                val previewText = when {
+                    engine is HolosTtsEngine.Holos -> raw
+                    pronounceEnglish && raw != norm -> stressifier.stressify(raw)
+                    else -> stressed
+                }
                 val voice = prefs.selectedVoice?.takeIf {
                     it.startsWith(com.holos.reader.tts.CustomVoiceLoader.CUSTOM_PREFIX) || it in engine.voices
                 } ?: engine.voices.firstOrNull()
-                val flashSrLease = if (engine is com.holos.reader.tts.HolosTtsEngine.Holos) HolosEngineHolder.acquireFlashSrLease(this) else null
+                val flashSrLease = if (engine is HolosTtsEngine.Holos) HolosEngineHolder.acquireFlashSrLease(this) else null
                 try {
                 val flashSr = flashSrLease?.engine
                 val outputRate = if (flashSr != null) com.holos.tts.FlashSrOnnx.OUTPUT_RATE else engine.sampleRate
@@ -276,12 +296,12 @@ class StressEditorActivity : Activity() {
                     HolosSafeSynthesizer.synthesizeParagraphStreaming(
                         engine = engine,
                         stressifier = stressifier,
-                        rawParagraph = raw,
+                        rawParagraph = previewText,
                         voice = voice,
                         speed = prefs.speechSpeed,
                         cancelled = cancelled,
                         customVoicesDir = HolosEngineHolder.getCustomVoicesDir(this),
-                        supertonicEnglishPronunciation = prefs.supertonicEnglishPronunciation,
+                        supertonicEnglishPronunciation = pronounceEnglish,
                         supertonicSteps = prefs.supertonicSteps,
                         flashSr = flashSr,
                     ) { chunk ->

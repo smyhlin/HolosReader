@@ -298,7 +298,7 @@ object HolosEngineHolder {
     }
 
     fun getStressStatusSummary(context: Context): String {
-        getStressifier(context)
+        getBaseStressifier(context)
         val en = AppStrings.isEnglish(context)
         val dictState = if (stressDict != null) {
             val sizeMb = File(context.applicationContext.filesDir, STRESS_UNPACKED).length() / (1024.0 * 1024.0)
@@ -323,6 +323,9 @@ object HolosEngineHolder {
 
     fun getStressifier(context: Context): UkrainianStressifier =
         getBaseStressifier(context).also { syncContextualStress(context, it) }
+
+    internal fun getPreviewStressifier(context: Context, draft: String): UkrainianStressifier =
+        getBaseStressifier(context).withDraftOverrides(draft).also { syncContextualStress(context, it) }
 
     internal fun getRemotePronunciations(context: Context) = getUserOverrides(context).snapshot
 

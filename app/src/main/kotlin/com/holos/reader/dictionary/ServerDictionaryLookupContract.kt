@@ -7,6 +7,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -515,13 +516,7 @@ object OptionalServerDictionaryClient {
         capability: ServerDictionaryCapability,
         disclosure: ServerLookupDisclosure,
     ): ServerDictionaryCacheKey {
-        // Preserve combining acute stress marks in cache key so stressed vs unstressed queries stay distinct,
-        // while matching canonically equivalent Unicode forms (NFC/NFD).
-        val queryKey = if (UkrainianMorphology.COMBINING_ACUTE in disclosure.selectedTextToSend) {
-            UkrainianMorphology.normalizeForStressedComparison(disclosure.selectedTextToSend)
-        } else {
-            UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend)
-        }
+        val text = disclosure.selectedTextToSend
         val contextScope = if (disclosure.approvedContextToSend.isNullOrBlank()) {
             "none"
         } else {
@@ -532,12 +527,29 @@ object OptionalServerDictionaryClient {
             sourceId = capability.sourceId,
             sourceVersion = capability.sourceVersion,
             mode = disclosure.mode,
-            queryKey = queryKey,
+            queryKey = if (disclosure.externalThirdPartyTransfer) text else serverPackQueryKey(text),
             sourceLang = disclosure.sourceLang,
             targetLang = disclosure.targetLang,
             allowExternalTransfer = disclosure.externalThirdPartyTransfer,
             contextPrivacyScope = contextScope,
         )
+    }
+
+    private fun serverPackQueryKey(text: String): String {
+        // The native pack uses whole-string root casing (İ → i + U+0307), not the
+        // offline dictionary's per-character fold. Keep marks and supplementary letters.
+        val spelling = Normalizer.normalize(UkrainianMorphology.normalizeApostrophes(text), Normalizer.Form.NFC)
+            .lowercase(Locale.ROOT)
+            .trim {
+                when (it.category) {
+                    CharCategory.INITIAL_QUOTE_PUNCTUATION, CharCategory.FINAL_QUOTE_PUNCTUATION,
+                    CharCategory.START_PUNCTUATION, CharCategory.END_PUNCTUATION,
+                    CharCategory.OTHER_PUNCTUATION -> it != '\''
+                    else -> false
+                }
+            }
+        // The server checks for an explicit acute on the wire, before NFC composition.
+        return if (UkrainianMorphology.COMBINING_ACUTE in text) "stress:$spelling" else "plain:$spelling"
     }
 
     private fun sha256Hex(input: String): String {
