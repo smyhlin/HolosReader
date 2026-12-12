@@ -97,6 +97,12 @@ object PlayerControlsInstrumentedTests {
         inst.await("paused Play action") {
             reader.captureGestureDiagnosticSnapshot().isPaused && play.contentDescription == labels[2]
         }
+        inst.main {
+            reader.onPlaybackStateChanged(true, false, "Playing…")
+            check(play.createAccessibilityNodeInfo().contentDescription == labels[2]) {
+                "A late block update replaced the paused Play action"
+            }
+        }
         val media = MediaController(inst.targetContext, checkNotNull(ReaderAudioService.activeSessionToken))
         media.transportControls.play()
         inst.await("media session resumes and exposes Pause") {

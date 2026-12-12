@@ -2628,14 +2628,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String) {
-        val isPreparing = statusText.contains("Підготовка") || statusText.contains("Preparing")
-        if (!isPlaying || isPaused) {
-            sessionTracker.setAudioBuffering(false)
-        }
-        sessionTracker.setAudioPlaying(isPlaying && !isPaused && !isPreparing)
         val callbackGeneration = controller.currentSessionGeneration
         runOnUiThread {
             if (isFinishing || isDestroyed || controller.currentSessionGeneration != callbackGeneration) return@runOnUiThread
+            // An audio-thread block update can arrive after a keyboard pause within the same session.
+            if (isPlaying != controller.isPlaying || isPaused != controller.isPaused) return@runOnUiThread
+            val isPreparing = statusText.contains("Підготовка") || statusText.contains("Preparing")
+            if (!isPlaying || isPaused) sessionTracker.setAudioBuffering(false)
+            sessionTracker.setAudioPlaying(isPlaying && !isPaused && !isPreparing)
             if (!isPlaying) followAudio = true
             updateFollowAudioChip()
             miniPlayBtn.setImageResource(if (isPlaying && !isPaused) R.drawable.ic_pause else R.drawable.ic_play)
