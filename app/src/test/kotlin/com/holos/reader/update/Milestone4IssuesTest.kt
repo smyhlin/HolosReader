@@ -4,6 +4,7 @@ import com.holos.reader.tts.VerifiedHttpDownloader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -12,6 +13,7 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class Milestone4IssuesTest {
 
@@ -118,6 +120,73 @@ class Milestone4IssuesTest {
             } finally {
                 dir.deleteRecursively()
             }
+        }
+    }
+
+    @Test
+    fun verifiedApkIsReusedOnlyForMatchingBytesAndCurrentManifest() {
+        val requests = AtomicInteger()
+        val original = "apk-one".toByteArray()
+        val replacement = "apk-two".toByteArray()
+        TinyHttpServer { _, _ ->
+            val bytes = if (requests.incrementAndGet() == 1) original else replacement
+            "HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n" to bytes
+        }.use { server ->
+            val dir = java.nio.file.Files.createTempDirectory("update-handoff").toFile()
+            try {
+                val staged = File(dir, "update.apk")
+                val release = GitHubUpdater.ReleaseInfo(
+                    "v7", "7", "", "", "http://127.0.0.1:${server.port}/reader.apk",
+                    original.size.toLong(), "reader.apk", "https://example.test/SHA256SUMS",
+                )
+                fun prepare(bytes: ByteArray) = GitHubUpdater.prepareApk(release, staged, {
+                    "${VerifiedHttpDownloader.sha256Hex(bytes.inputStream(), null)}  reader.apk\n"
+                }) { tmp ->
+                    VerifiedHttpDownloader.download(release.apkUrl, tmp, expectedBytes = release.apkSizeBytes, concurrency = 1)
+                }
+
+                val pending = prepare(original)
+                assertTrue(pending.validFor(release))
+                assertFalse(pending.validFor(release.copy(tagName = "v8", version = "8")))
+                assertFalse(pending.validFor(release.copy(apkFileName = "other.apk")))
+                assertTrue(prepare(original).validFor(release))
+                assertEquals(1, requests.get())
+
+                // Even unchanged release metadata cannot override a changed checksum.
+                val refreshed = prepare(replacement)
+                assertEquals(2, requests.get())
+                assertFalse(pending.validFor(release))
+                assertTrue(refreshed.validFor(release))
+                staged.writeBytes(original)
+                assertFalse(refreshed.validFor(release))
+                assertTrue(prepare(replacement).validFor(release))
+                assertTrue(staged.delete())
+                assertFalse(refreshed.validFor(release))
+                assertTrue(prepare(replacement).validFor(release))
+                assertEquals(4, requests.get())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun failedUpdateNeverPublishesPartialBytesAndRetryCanStage() {
+        val dir = java.nio.file.Files.createTempDirectory("update-retry").toFile()
+        try {
+            val target = File(dir, "update.apk").apply { writeText("old") }
+            val release = GitHubUpdater.ReleaseInfo("v7", "7", "", "", "apk", 3L, "app.apk", "checksums")
+            val digest = VerifiedHttpDownloader.sha256Hex("new".byteInputStream(), null)
+            fun stage(payload: String) = GitHubUpdater.prepareApk(release, target, { "$digest *app.apk" }) {
+                it.writeText(payload)
+            }
+            assertThrows(IllegalStateException::class.java) { stage("bad") }
+            assertEquals("old", target.readText())
+            assertFalse(File(target.path + ".part").exists())
+            assertTrue(stage("new").validFor(release))
+            assertEquals("new", target.readText())
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
