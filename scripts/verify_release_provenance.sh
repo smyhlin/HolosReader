@@ -177,15 +177,15 @@ fi
 
 # A self-consistent manifest is not proof of an official Reader signature or package.
 [[ "${RELEASE_CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "missing or invalid release certificate fingerprint"
-mapfile -t signers < <(printf '%s\n' "${ANDROID_HOME:?}"/build-tools/*/apksigner | sort -V)
-apksigner=${signers[-1]}
-aapt="${apksigner%/*}/aapt"
+source "$(dirname "${BASH_SOURCE[0]}")/../tools/release_provenance.sh"
+tools=$(release_build_tools)
+[[ -n "$tools" ]] || die "no complete stable Android Build Tools found"
 for name in "$arm64" "$universal"; do
   apk="$ASSETS_DIR/$name"
-  certs=$("$apksigner" verify --print-certs "$apk") || die "invalid APK signature: $name"
-  signer=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<< "$certs")
-  [[ "${signer,,}" == "$RELEASE_CERT_SHA256" ]] || die "unexpected APK signer: $name"
-  badging=$("$aapt" dump badging "$apk") || die "cannot read APK package: $name"
+  certs=$("$tools/apksigner" verify --print-certs "$apk") || die "invalid APK signature: $name"
+  signer=$(release_signer_digest <<< "$certs") || die "missing, malformed or ambiguous APK signer: $name"
+  [[ "$signer" == "$RELEASE_CERT_SHA256" ]] || die "unexpected APK signer: $name"
+  badging=$("$tools/aapt" dump badging "$apk") || die "cannot read APK package: $name"
   [[ "$badging" == "package: name='com.holos.reader' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]] ||
     die "unexpected APK package or version: $name"
 done

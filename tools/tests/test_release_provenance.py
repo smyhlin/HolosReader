@@ -10,6 +10,7 @@ import unittest
 
 
 GUARD = Path(__file__).resolve().parents[2] / "scripts" / "verify_release_provenance.sh"
+HELPERS = Path(__file__).resolve().parents[1] / "release_provenance.sh"
 REPOSITORY = "fixture/reader"
 TAG = "v6.1.0"
 RELEASE_ID = 42
@@ -78,8 +79,12 @@ class ReleaseProvenanceTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.fixtures = Path(tmp.name)
         sdk = Path(os.environ["ANDROID_HOME"])
-        cls.tools = max((sdk / "build-tools").glob("*/apksigner"),
-                        key=lambda p: tuple(map(int, p.parent.name.split("-")[0].split(".")))).parent
+        tools = subprocess.check_output(
+            ["bash", "-euc", 'source "$1"; release_build_tools', "bash", HELPERS], text=True
+        ).strip()
+        if not tools:
+            raise RuntimeError("no complete stable Android Build Tools found")
+        cls.tools = Path(tools)
         cls.android_jar = sdk / "platforms/android-35/android.jar"
         cls.keystore = cls.fixtures / "test.p12"
         key = ["-keystore", cls.keystore, "-alias", "reader", "-storepass", "test-only"]
@@ -302,8 +307,29 @@ class ReleaseProvenanceTest(unittest.TestCase):
                 self.state_file.write_text(json.dumps(state))
                 self.reject_read_only("draft asset")
 
+    def test_requires_one_recognized_signer_certificate_digest(self):
+        digest = f"certificate SHA-256 digest: {self.fingerprint}"
+        legacy = f"Signer #1 {digest}"
+        current = f"V3.0 Signer: {digest}"
+        command = ["bash", "-euc", 'source "$1"; release_signer_digest', "bash", HELPERS]
+        for line in (legacy, current, f"V2 Signer: {digest}"):
+            with self.subTest(valid=line):
+                self.assertEqual(subprocess.check_output(command, input=line + "\n", text=True).strip(),
+                                 self.fingerprint)
+        for output in ("", "Signer #1 certificate SHA-1 digest: abc", current[:-1],
+                       f"Source Stamp {digest}", f"{legacy}\nSigner #2 {digest}",
+                       f"{current}\n{current}", f"{current}\nV2 Signer #2: {digest}"):
+            with self.subTest(invalid=output):
+                result = subprocess.run(command, input=output + "\n", text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
     def test_signature_and_package_checks_apply_before_creation_and_on_retry(self):
         self.stage_apks()
+        self.env["RELEASE_CERT_SHA256"] = "0" * 64
+        self.run_guard(stage=True, error="unexpected APK signer")
+        self.assertEqual(self.state()["mutations"], [])
+        self.env["RELEASE_CERT_SHA256"] = self.fingerprint
         candidates = [
             (self.apk("unsigned", signed=False), "invalid APK signature"),
             (self.apk("wrong-package", package="com.holos.other"), "unexpected APK package"),
