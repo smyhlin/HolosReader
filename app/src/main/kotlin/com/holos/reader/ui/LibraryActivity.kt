@@ -796,7 +796,7 @@ class LibraryActivity : Activity() {
         frameRoot.setBackgroundColor(p.canvasBg)
         mainCol.setBackgroundColor(p.canvasBg)
         searchInput.setTextColor(p.primaryText)
-        searchInput.setHintTextColor(p.mutedText)
+        searchInput.setHintTextColor(p.secondaryText)
         downloadModelBtn.background = UiTheme.rounded(p.cardBg, d(12).toFloat(), p.accentBlue, d(1))
         downloadModelBtn.setTextColor(p.primaryText)
         emptyAction.backgroundTintList = null
@@ -1194,7 +1194,7 @@ class LibraryActivity : Activity() {
             if (book.description.isNotBlank()) {
                 descTv.visibility = View.VISIBLE
                 descTv.text = book.description
-                descTv.setTextColor(p.mutedText)
+                descTv.setTextColor(p.secondaryText)
             } else {
                 descTv.visibility = View.GONE
             }

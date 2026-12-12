@@ -29,6 +29,9 @@ import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
 import com.holos.reader.update.GitHubUpdater
 
+internal fun onAccentColor(fill: Int): Int =
+    if (ReaderCustomPalettePolicy.relativeLuminance(fill) > 0.179) Color.BLACK else Color.WHITE
+
 data class UiPalette(
     val isDark: Boolean,
     val canvasBg: Int,
