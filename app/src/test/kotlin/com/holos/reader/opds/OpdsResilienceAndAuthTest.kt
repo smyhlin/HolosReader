@@ -517,6 +517,180 @@ class OpdsResilienceAndAuthTest {
         assertTrue(nativeAuth?.unsupportedFlows.orEmpty().isEmpty())
     }
 
+    @Test
+    fun s171_mountedSubpathOpdsRecognizesPinnedEditionAndPreservesOriginAndDigestChecks() {
+        val catalogOrigin = URI("https://reader.example.net/shelf/v1/opds/catalog.xml")
+        val page2Url = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&rev=rev1")
+        val bookId = "0123456789abcdef".repeat(2)
+        val epubA = "PK-mounted-edition-A".toByteArray()
+        val epubB = "PK-mounted-edition-B".toByteArray()
+        val shaA = sha256Hex(epubA)
+        val downloadUrl = URI("https://reader.example.net/shelf/v1/opds/books/$bookId/download?sha256=$shaA")
+        val coverUrl = URI("https://reader.example.net/shelf/v1/opds/books/$bookId/cover?edition=ed1")
+        val crossOriginCover = URI("https://cdn.other.example/shelf/v1/opds/books/$bookId/cover")
+
+        val page1Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Mounted Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=1&amp;rev=rev1"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="next" href="/shelf/v1/opds/catalog.xml?page=2&amp;rev=rev1"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookId</id>
+                <title>Subpath Book</title>
+                <link rel="http://opds-spec.org/image" type="image/png" href="/shelf/v1/opds/books/$bookId/cover?edition=ed1"/>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookId/download?sha256=$shaA"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        // 1. Subpath links resolve under /shelf/, auth header stays same-origin, digest pin recognized.
+        val seenAuth = mutableMapOf<URI, String?>()
+        val client = OpdsClient(catalogOrigin, "reader", "secret") { uri ->
+            val resp = when (uri) {
+                catalogOrigin -> Response(uri, body = page1Xml)
+                coverUrl -> Response(uri, contentType = "image/png", body = byteArrayOf(1, 2, 3, 4))
+                crossOriginCover -> Response(uri, contentType = "image/png", body = byteArrayOf(5, 6))
+                downloadUrl -> Response(uri, contentType = "application/epub+zip", body = epubA, sha256Header = null)
+                else -> error("Unexpected request: $uri")
+            }
+            resp.recordRequest = { auth -> seenAuth[uri] = auth }
+            resp
+        }
+        val feed = client.feed(catalogOrigin)
+        assertEquals(page2Url, feed.next)
+        assertEquals(catalogOrigin, feed.start)
+        val entry = feed.entries.single()
+        assertEquals(coverUrl, entry.cover)
+        assertEquals(downloadUrl, entry.epub)
+        assertEquals("/shelf", holosOpdsMountPrefix(catalogOrigin))
+        assertEquals(shaA, entry.selectedHolosEditionDigest(catalogOrigin, feed.sourceUrl))
+
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), client.fetchImageBytes(coverUrl))
+        assertArrayEquals(byteArrayOf(5, 6), client.fetchImageBytes(crossOriginCover))
+        assertNotNull(seenAuth[coverUrl])
+        assertNull(seenAuth[crossOriginCover])
+
+        // Acquire succeeds when bytes match selected edition even without X-Holos-Content-SHA256 header.
+        assertArrayEquals(epubA, client.acquireEntry(entry, feed.sourceUrl) { it.readBytes() })
+
+        // 2. Mismatched bytes with missing response SHA header MUST still fail as OpdsEditionMismatchException.
+        val mismatchedClient = OpdsClient(catalogOrigin, "reader", "secret") { uri ->
+            when (uri) {
+                downloadUrl -> Response(uri, contentType = "application/epub+zip", body = epubB, sha256Header = null)
+                else -> error("Unexpected request: $uri")
+            }
+        }
+        val mismatch = assertThrows(OpdsEditionMismatchException::class.java) {
+            mismatchedClient.acquireEntry(entry, feed.sourceUrl) { it.readBytes() }
+        }
+        assertEquals(shaA, mismatch.expectedSha256)
+
+        // 3. Cross-mount, root-mounted-when-prefixed, and cross-origin acquisitions must NOT be recognized.
+        val wrongMount = entry.copy(epub = URI("https://reader.example.net/other/v1/opds/books/$bookId/download?sha256=$shaA"))
+        val rootWhenPrefixed = entry.copy(epub = URI("https://reader.example.net/v1/opds/books/$bookId/download?sha256=$shaA"))
+        val crossOrigin = entry.copy(epub = URI("https://evil.example/shelf/v1/opds/books/$bookId/download?sha256=$shaA"))
+        assertNull(wrongMount.selectedHolosEditionDigest(catalogOrigin, feed.sourceUrl))
+        assertNull(rootWhenPrefixed.selectedHolosEditionDigest(catalogOrigin, feed.sourceUrl))
+        assertNull(crossOrigin.selectedHolosEditionDigest(catalogOrigin, feed.sourceUrl))
+        // And a root-configured catalog must reject a prefixed acquisition path.
+        val rootCatalog = URI("https://reader.example.net/v1/opds/catalog.xml")
+        assertNull(entry.selectedHolosEditionDigest(rootCatalog, rootCatalog))
+    }
+
+    @Test
+    fun r607_explicitRefreshDropsRevOnHolosCatalogWhilePreservingPaginationMountPathAndThirdPartyUrls() {
+        val origin = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=1&page_size=1")
+        val pinnedPage2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1&rev=rev1")
+        val unpinnedPage2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1")
+        val pinnedPage3Rev2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=3&page_size=1&rev=rev2")
+        val bookBravo = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val bookCharlie = "cccccccccccccccccccccccccccccccc"
+
+        val page2Rev1Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev1"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=1&amp;page_size=1&amp;rev=rev1"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookBravo</id>
+                <title>Bravo</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookBravo/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val page2Rev2Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=1&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="next" href="/shelf/v1/opds/catalog.xml?page=3&amp;page_size=1&amp;rev=rev2"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookBravo</id>
+                <title>Bravo</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookBravo/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val page3Rev2Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=3&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev2"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookCharlie</id>
+                <title>Charlie</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookCharlie/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val client = OpdsClient(origin, "reader", "secret") { uri ->
+            when (uri) {
+                pinnedPage2 -> Response(uri, body = page2Rev1Xml)
+                unpinnedPage2 -> Response(uri, body = page2Rev2Xml)
+                pinnedPage3Rev2 -> Response(uri, body = page3Rev2Xml)
+                else -> error("Unexpected request: $uri")
+            }
+        }
+
+        // 1. Pinned last page (rev1) still returns HTTP 200 with Bravo and no Next link.
+        val oldPage2 = client.feed(pinnedPage2)
+        assertEquals("Bravo", oldPage2.entries.single().title)
+        assertNull(oldPage2.next)
+
+        // 2. Explicit Refresh drops rev while preserving page, page_size, and /shelf mount path.
+        val refreshUrl = resolveHolosRefreshUrl(client.origin, oldPage2.self!!, oldPage2)
+        assertEquals(unpinnedPage2, refreshUrl)
+
+        val freshPage2 = client.feed(refreshUrl)
+        assertEquals("Bravo", freshPage2.entries.single().title)
+        assertEquals(pinnedPage3Rev2, freshPage2.next)
+
+        // 3. Ordinary pagination from the refreshed page stays pinned to rev2 and reaches Charlie.
+        val page3 = client.feed(freshPage2.next!!)
+        assertEquals("Charlie", page3.entries.single().title)
+        assertEquals(URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1&rev=rev2"), page3.previous)
+
+        // 4. Third-party feeds and opaque search URLs keep their exact original URLs untouched.
+        val thirdPartyOrigin = URI("https://thirdparty.example/catalog")
+        val thirdPartyPinned = URI("https://thirdparty.example/catalog?page=2&rev=opaque")
+        val thirdPartyFeed = OpdsFeed(
+            title = "Third Party",
+            entries = emptyList(),
+            next = null,
+            search = null,
+            start = thirdPartyOrigin,
+            self = thirdPartyPinned,
+        )
+        assertEquals(thirdPartyPinned, resolveHolosRefreshUrl(thirdPartyOrigin, thirdPartyPinned, thirdPartyFeed))
+    }
+
     private class Response(
         uri: URI,
         private val code: Int = 200,

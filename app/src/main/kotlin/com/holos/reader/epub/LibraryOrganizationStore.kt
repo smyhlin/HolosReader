@@ -434,11 +434,9 @@ object LibraryOrganizationStore {
         nowMs: Long = System.currentTimeMillis(),
     ) {
         val existing = getUserMetadata(db, bookId) ?: return
-        if (existing.importedSeriesName == null && existing.importedSeriesIndex == null) {
-            db.delete("book_user_metadata", "book_id=?", arrayOf(bookId))
-        } else {
-            upsertUserMetadata(db, existing.clearUserOverrides(nowMs))
-        }
+        // Always retain a dated reset-to-imported tombstone even when the book has no
+        // imported series, so merging an older backup cannot resurrect cleared edits (#629).
+        upsertUserMetadata(db, existing.clearUserOverrides(nowMs))
     }
 
     private fun readMetaRow(c: android.database.Cursor): BookUserMetadata =

@@ -7,10 +7,22 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Pure-Kotlin monotonic reading session state machine (#19, #46).
+ * Split session time delta accumulated by [ReadingSessionTracker] across visual reading
+ * and active audio narration without double counting.
+ */
+data class SessionTimeDelta(
+    val readingSeconds: Long = 0L,
+    val listeningSeconds: Long = 0L,
+) {
+    val totalSeconds: Long get() = readingSeconds + listeningSeconds
+    val isEmpty: Boolean get() = readingSeconds <= 0L && listeningSeconds <= 0L
+}
+
+/**
+ * Pure-Kotlin monotonic reading session state machine (#19, #46, #617).
  * Counts time ONLY while the reader is in the foreground OR audio is actively playing (unpaused).
- * Accumulates elapsed time internally across repeated identical callbacks and state transitions
- * so no seconds are ever discarded before persistence drains them via [flushSeconds].
+ * Accumulates visual reading and audio listening elapsed time separately at every state transition
+ * so no seconds are ever discarded or misclassified before persistence drains them via [flushDelta] / [flushSeconds].
  */
 class ReadingSessionTracker(
     private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
@@ -23,19 +35,23 @@ class ReadingSessionTracker(
     private var audioBuffering: Boolean = false
     private var activeSinceMs: Long = -1L
     private var lastActivityMs: Long = -1L
-    private var accruedMs: Long = 0L
+    private var accruedReadingMs: Long = 0L
+    private var accruedListeningMs: Long = 0L
 
     val isAccountingActive: Boolean
         get() = trackingEnabled && (foreground || (audioPlaying && !audioBuffering))
 
     @Synchronized
-    fun setTrackingEnabled(enabled: Boolean): Long {
-        if (trackingEnabled == enabled) return 0L
+    fun setTrackingEnabled(enabled: Boolean): Long = setTrackingEnabledDelta(enabled).totalSeconds
+
+    @Synchronized
+    fun setTrackingEnabledDelta(enabled: Boolean): SessionTimeDelta {
+        if (trackingEnabled == enabled) return SessionTimeDelta()
         val now = clockMs()
         accrueLocked(now)
         trackingEnabled = enabled
         updateAnchorLocked(now)
-        return if (!enabled) drainAccruedLocked() else 0L
+        return if (!enabled) drainAccruedDeltaLocked() else SessionTimeDelta()
     }
 
     @Synchronized
@@ -107,10 +123,13 @@ class ReadingSessionTracker(
     }
 
     @Synchronized
-    fun flushSeconds(): Long {
+    fun flushSeconds(): Long = flushDelta().totalSeconds
+
+    @Synchronized
+    fun flushDelta(): SessionTimeDelta {
         val now = clockMs()
         accrueLocked(now)
-        return drainAccruedLocked()
+        return drainAccruedDeltaLocked()
     }
 
     private fun accrueLocked(nowMs: Long) {
@@ -120,25 +139,53 @@ class ReadingSessionTracker(
             if (lastActivityMs < 0L) lastActivityMs = nowMs
             return
         }
-        val effectiveEnd = if (!(audioPlaying && !audioBuffering) && inactivityTimeoutMs > 0L && lastActivityMs >= 0L) {
+        val isListeningNow = audioPlaying && !audioBuffering
+        val effectiveEnd = if (!isListeningNow && inactivityTimeoutMs > 0L && lastActivityMs >= 0L) {
             minOf(nowMs, lastActivityMs + inactivityTimeoutMs)
         } else {
             nowMs
         }
         val deltaMs = (effectiveEnd - activeSinceMs).coerceAtLeast(0L)
         activeSinceMs = nowMs
-        accruedMs += deltaMs
+        if (isListeningNow) {
+            accruedListeningMs += deltaMs
+        } else {
+            accruedReadingMs += deltaMs
+        }
     }
 
-    private fun drainAccruedLocked(): Long {
-        val rawSec = accruedMs / 1000L
-        if (rawSec <= 0L) return 0L
-        return if (rawSec > maxSingleFlushSec) {
-            accruedMs = 0L
-            maxSingleFlushSec
+    private fun drainAccruedLocked(): Long = drainAccruedDeltaLocked().totalSeconds
+
+    private fun drainAccruedDeltaLocked(): SessionTimeDelta {
+        var rawReadSec = accruedReadingMs / 1000L
+        var rawListenSec = accruedListeningMs / 1000L
+        var readRem = accruedReadingMs % 1000L
+        var listenRem = accruedListeningMs % 1000L
+        val combinedRem = readRem + listenRem
+        if (combinedRem >= 1000L) {
+            val carry = combinedRem - 1000L
+            if (listenRem >= readRem) {
+                rawListenSec += 1L
+                listenRem = carry
+                readRem = 0L
+            } else {
+                rawReadSec += 1L
+                readRem = carry
+                listenRem = 0L
+            }
+        }
+        val totalRawSec = rawReadSec + rawListenSec
+        if (totalRawSec <= 0L) return SessionTimeDelta()
+        return if (totalRawSec > maxSingleFlushSec) {
+            accruedReadingMs = 0L
+            accruedListeningMs = 0L
+            val cappedListen = rawListenSec.coerceAtMost(maxSingleFlushSec)
+            val cappedRead = rawReadSec.coerceAtMost((maxSingleFlushSec - cappedListen).coerceAtLeast(0L))
+            SessionTimeDelta(readingSeconds = cappedRead, listeningSeconds = cappedListen)
         } else {
-            accruedMs %= 1000L
-            rawSec
+            accruedReadingMs = readRem
+            accruedListeningMs = listenRem
+            SessionTimeDelta(readingSeconds = rawReadSec, listeningSeconds = rawListenSec)
         }
     }
 

@@ -310,4 +310,143 @@ class LaneIDictionaryTest {
             assertEquals(1, postCalls.get())
         }
     }
+
+    @Test
+    fun r564_explicitStressMissInMonolingualPackFallsBackToCompatibleBilingualSense() {
+        val assetsDir = File("src/main/assets/dictionaries")
+        val bundledUkEn = File(assetsDir, "holos_uk_en_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        val monoUkLock = listOf(
+            "# id: uk-lock",
+            "# source_lang: uk",
+            "# target_lang: uk",
+            "замок\tзамо\u0301к\tіменник\tПристрій для замикання дверей.",
+        ).joinToString("\n").byteInputStream(StandardCharsets.UTF_8).use { HdictPack.parse(it, "uk-lock") }
+        val engine = LocalDictionaryEngine(listOf(monoUkLock, bundledUkEn))
+
+        // 1. Explicit castle stress (plain and quoted) in UK->UK selects bundled UK->EN castle first
+        for (castleQuery in listOf("за\u0301мок", "«за\u0301мок»")) {
+            val res = engine.lookup(DictionaryLookupRequest(castleQuery, sourceLang = "uk", targetLang = "uk"))
+            assertTrue("Expected castle hit for $castleQuery", res.entries.isNotEmpty())
+            val first = res.entries.first()
+            assertEquals("за\u0301мок", first.stressedHeadword)
+            assertTrue(first.translation.contains("castle", ignoreCase = true))
+            assertEquals("uk", first.sourceLang)
+            assertEquals("en", first.targetLang)
+            // Does not pull duplicate UK->EN lock sense when monolingual lock already exists
+            assertEquals(2, res.entries.size)
+            assertEquals("uk", res.entries[1].targetLang)
+        }
+
+        // 2. Exact monolingual stressed lock keeps precedence with UK->UK only
+        val lockRes = engine.lookup(DictionaryLookupRequest("замо\u0301к", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, lockRes.status)
+        assertEquals("uk", lockRes.entries.single().targetLang)
+        assertEquals("замо\u0301к", lockRes.entries.single().stressedHeadword)
+
+        // 3. Unstressed query keeps monolingual lock first
+        val unstressed = engine.lookup(DictionaryLookupRequest("замок", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, unstressed.status)
+        assertEquals("uk", unstressed.entries.single().targetLang)
+
+        // 4. Ordinary missing-lemma fallback in UK->UK still works
+        val missingLemma = engine.lookup(DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, missingLemma.status)
+        assertEquals("en", missingLemma.entries.single().targetLang)
+        assertTrue(missingLemma.entries.single().translation.contains("book", ignoreCase = true))
+
+        // 5. Explicit UK->EN still works
+        val explicitEn = engine.lookup(DictionaryLookupRequest("за\u0301мок", sourceLang = "uk", targetLang = "en"))
+        assertTrue(explicitEn.entries.first().translation.contains("castle", ignoreCase = true))
+    }
+
+    @Test
+    fun r565_preservesDistinctExamplesInLocalDedupAndSenseChipLabels() {
+        fun buildEngine(rows: List<String>): LocalDictionaryEngine {
+            val hdict = buildString {
+                appendLine("# id: quay-examples")
+                appendLine("# source_lang: en")
+                appendLine("# target_lang: uk")
+                rows.forEach { appendLine(it) }
+            }
+            return LocalDictionaryEngine(listOf(HdictPack.parse(hdict.byteInputStream(StandardCharsets.UTF_8), "quay-examples")))
+        }
+
+        val row1 = "quay\tquay\tnoun\tA landing place.\tпричал\tThe ferry is at the quay."
+        val row2 = "quay\tquay\tnoun\tA landing place.\tпричал\tWe walked along the quay."
+        val dup1 = "quay\tquay\tnoun\tA landing place.\tпричал\tThe ferry is at the quay."
+
+        // Forward order: 2 unique examples survive, exact duplicate collapses
+        val fwd = buildEngine(listOf(row1, row2, dup1)).lookup(DictionaryLookupRequest("quay", "en", "uk"))
+        assertEquals(DictionaryLookupStatus.AMBIGUOUS, fwd.status)
+        assertEquals(listOf("The ferry is at the quay.", "We walked along the quay."), fwd.entries.map { it.example })
+
+        // Reversed order: both unique examples still survive
+        val rev = buildEngine(listOf(row2, dup1, row1)).lookup(DictionaryLookupRequest("quay", "en", "uk"))
+        assertEquals(listOf("We walked along the quay.", "The ferry is at the quay."), rev.entries.map { it.example })
+
+        // Chip labels distinguish identical headword/POS/definition/translation by example
+        val fwdLabels = DictionaryLookupGuard.formatSenseChipLabels(fwd.entries)
+        assertEquals(2, fwdLabels.distinct().size)
+        assertTrue(fwdLabels[0].contains("The ferry is at the quay."))
+        assertTrue(fwdLabels[1].contains("We walked along the quay."))
+
+        // Blank definition and blank translation: distinct examples still survive and get distinct labels
+        val exOnly1 = "quay\tquay\tnoun\t\t\tThe ferry is at the quay."
+        val exOnly2 = "quay\tquay\tnoun\t\t\tWe walked along the quay."
+        val exOnlyRes = buildEngine(listOf(exOnly1, exOnly2, exOnly1)).lookup(DictionaryLookupRequest("quay", "en", "uk"))
+        assertEquals(2, exOnlyRes.entries.size)
+        val exOnlyLabels = DictionaryLookupGuard.formatSenseChipLabels(exOnlyRes.entries)
+        assertEquals(2, exOnlyLabels.distinct().size)
+        assertTrue(exOnlyLabels[0].contains("The ferry is at the quay."))
+        assertTrue(exOnlyLabels[1].contains("We walked along the quay."))
+
+        // Long shared prefix examples fall back to ordinal disambiguation (#1 / #2)
+        val prefix1 = "quay\tquay\tnoun\t\t\tThe old wooden ferry is moored at the northern quay."
+        val prefix2 = "quay\tquay\tnoun\t\t\tThe old wooden ferry is moored at the southern quay."
+        val prefixRes = buildEngine(listOf(prefix1, prefix2)).lookup(DictionaryLookupRequest("quay", "en", "uk"))
+        val prefixLabels = DictionaryLookupGuard.formatSenseChipLabels(prefixRes.entries)
+        assertEquals(2, prefixLabels.distinct().size)
+        assertTrue(prefixLabels[0].endsWith("#1"))
+        assertTrue(prefixLabels[1].endsWith("#2"))
+    }
+
+    @Test
+    fun r608_sourceBadgePersistsAcrossSenseSwitchesAndResetsOnNewLookup() {
+        val engine = loadBundledEngine()
+        val zamokOffline = engine.lookup(DictionaryLookupRequest("замок", "uk", "en"))
+        assertEquals(2, zamokOffline.entries.size)
+
+        // 1. Cached Server Translate badge persists across repeated sense switches
+        val zamokServer = zamokOffline.copy(isOfflineLocal = false)
+        val cachedTranslateBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokServer,
+            explicitBadge = "Server · Translate (cached)",
+        )
+        var state = DictionaryLookupGuard.DisplayedSenseState(zamokServer, 0, cachedTranslateBadge)
+        state = state.switchSense(1)
+        assertEquals(1, state.selectedIndex)
+        assertEquals("Server · Translate (cached)", state.sourceBadge)
+        assertEquals(zamokServer.entries[1], state.result.entries[state.selectedIndex])
+        state = state.switchSense(0)
+        assertEquals(0, state.selectedIndex)
+        assertEquals("Server · Translate (cached)", state.sourceBadge)
+
+        // 2. Preserved local fallback badge persists across sense switches
+        val fallbackBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokOffline,
+            explicitBadge = "Offline · no server match",
+        )
+        var fallbackState = DictionaryLookupGuard.DisplayedSenseState(zamokOffline, 0, fallbackBadge)
+        fallbackState = fallbackState.switchSense(1)
+        assertEquals("Offline · no server match", fallbackState.sourceBadge)
+        fallbackState = fallbackState.switchSense(0)
+        assertEquals("Offline · no server match", fallbackState.sourceBadge)
+
+        // 3. New ordinary offline lookup clears the previous qualifier
+        val resetBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokOffline,
+            explicitBadge = null,
+        )
+        assertEquals("Offline", resetBadge)
+    }
 }

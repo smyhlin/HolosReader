@@ -740,4 +740,195 @@ class LaneELivePlayTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun singleVoiceLiveSendsRecipePreconditionAndMaps412ToRecipeChanged() {
+        val origin = ReaderOrigin.parse("https://reader.example")
+        val seenBodies = mutableListOf<String>()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = "tok",
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        seenBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            412,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"error":"recipe_changed"}""".toByteArray(),
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val voice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "holos-fp32-speaker84-r4",
+            backend = "ort-cpu",
+            sampleRate = 24000,
+            acceptsPreparedText = true,
+            recipePrecondition = true,
+        )
+        val caps = ReaderCapabilities(maxTextCodePoints = 2000, live = voice, offline = null)
+        val ex = runCatching {
+            api.streamBlock(
+                capabilities = caps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.problem)
+        assertEquals(412, ex?.httpStatus)
+        assertEquals(1, seenBodies.size)
+        assertTrue(seenBodies.single().contains(""""recipe":"holos-fp32-speaker84-r4""""))
+    }
+
+    @Test
+    fun r545_singleVoiceSaveRejectsDriftedOfflineProfileBeforeSubmittingText() {
+        val jobSubmissions = AtomicInteger(0)
+        val capsJson = """
+            {
+              "apiVersion": 1,
+              "maxTextCodePoints": 2000,
+              "live": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r4",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"]
+              },
+              "offline": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r5",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"],
+                "cacheVersion": 2,
+                "pauseMs": 260,
+                "maxRequestBytes": 2097152,
+                "maxChapters": 16,
+                "maxBlocksPerChapter": 64,
+                "maxSegmentsPerBlock": 8
+              }
+            }
+        """.trimIndent()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, _, _ ->
+                    when {
+                        method == "GET" && path == "/v1/capabilities" ->
+                            FakeResponse(200, mapOf("Content-Type" to "application/json"), capsJson.toByteArray())
+                        path.startsWith("/v1/jobs/") -> {
+                            jobSubmissions.incrementAndGet()
+                            FakeResponse(500)
+                        }
+                        else -> FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val tmpDir = Files.createTempDirectory("r545-single-voice-drift").toFile()
+        try {
+            val testedProfile = ReaderSingleVoiceProfile("holos-uk", "holos-fp32-speaker84-r4", 24000)
+            val cache = ReaderChapterCache(
+                directory = tmpDir,
+                bookId = "book1",
+                chapterIndex = 0,
+                origin = origin,
+                speed = 1.0f,
+                blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе.")),
+                singleVoiceProfile = testedProfile,
+            )
+            val ex = runCatching {
+                ReaderChapterRender(api) { it }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            }.exceptionOrNull() as? ReaderSaveException
+            assertNotNull(ex)
+            assertEquals(ReaderSaveStage.DISCOVER, ex?.stage)
+            assertEquals(ReaderSaveProblem.API, ex?.problem)
+            assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.api?.problem)
+            assertEquals(0, jobSubmissions.get())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun r622_meteredDataSaverUpgrades44kSupertonicToOpusCapable48kMixedProfile() {
+        val nativeSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-44k-r1",
+            backend = "ort-cpu",
+            sampleRate = 44100,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = false,
+        )
+        val mixedSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-48k-r1",
+            backend = "ort-cpu",
+            sampleRate = 48000,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 48000),
+        )
+        val adaptiveCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to nativeSupertonic),
+            offline = mapOf("supertonic-uk" to nativeSupertonic),
+            offlineRecipe = "adaptive-44k",
+        )
+        val mixedCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to mixedSupertonic),
+            offline = mapOf("supertonic-uk" to mixedSupertonic),
+            offlineRecipe = "mixed-48k",
+        )
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = nativeSupertonic,
+            offline = null,
+            adaptive = adaptiveCat,
+            mixedVoices = mixedCat,
+        )
+        val nativePlan = adaptiveCat.choices()!!.plan(listOf("supertonic-uk", "supertonic-uk", "supertonic-uk"))!!
+        assertEquals(44100, nativePlan.liveRate)
+
+        val upgraded = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertNotNull(upgraded)
+        assertEquals(48000, upgraded!!.liveRate)
+        assertEquals("supertonic-48k-r1", upgraded.liveRecipes.first())
+
+        // Unmetered Wi-Fi keeps native 44.1 kHz plan unchanged.
+        val wifiPlan = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.UNMETERED_WIFI,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertEquals(nativePlan, wifiPlan)
+    }
 }

@@ -89,9 +89,15 @@ class AnnotationsAndPortableBackupTest {
                         annotations[annotations.indexOfFirst { it.id == ann.id }] = ann
                     }
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
-                        val cur = activity[dayKey]
-                        activity[dayKey] = if (cur == null || replace) BackupActivityEntry(dayKey, seconds, pages)
-                        else BackupActivityEntry(dayKey, maxOf(cur.seconds, seconds), maxOf(cur.pages, pages))
+                        upsertReadingActivity(BackupActivityEntry(dayKey, seconds, pages), replace)
+                    }
+
+                    override fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+                        activity[entry.dayKey] = PortableLibraryBackup.mergeDailyActivity(
+                            existing = if (replace) null else activity[entry.dayKey],
+                            incoming = entry,
+                            replace = replace,
+                        )
                     }
                 })
             } catch (t: Throwable) {
@@ -666,6 +672,299 @@ class AnnotationsAndPortableBackupTest {
         val parsed = AnnotationExporter.fromVersionedJson(json, targetBookId = "book-target")
         assertEquals("book-target", parsed.annotations[0].bookId)
         assertEquals("book-target", parsed.annotations[0].locator()?.publicationId)
+    }
+
+    @Test
+    fun metadataOnlyBackupPreservesCanonicalTxtSourceCharsetForRelinkIdentity() {
+        val rawBytes = "Привіт, світе! Це тестовий текст українською мовою для перевірки кодування.\n\nДругий абзац."
+            .toByteArray(java.nio.charset.Charset.forName("KOI8-U"))
+        val rawFile = tmp.newFile("story.txt").apply { writeBytes(rawBytes) }
+        val rawSha = PortableLibraryBackup.sha256Hex(rawBytes)
+
+        val pkgKoi8 = tmp.newFile("pkg-koi8.epub")
+        val prepKoi8 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = pkgKoi8,
+            mimeType = "text/plain",
+            charsetOverride = "KOI8-U",
+        )
+        val pkgWin1251 = tmp.newFile("pkg-win1251.epub")
+        val prepWin1251 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = pkgWin1251,
+            mimeType = "text/plain",
+            charsetOverride = "windows-1251",
+        )
+        assertEquals("KOI8-U", prepKoi8.sourceCharset)
+        assertEquals("windows-1251", prepWin1251.sourceCharset)
+        assertEquals(rawSha, prepKoi8.sourceSha256)
+        assertEquals(rawSha, prepWin1251.sourceSha256)
+        org.junit.Assert.assertNotEquals(prepKoi8.contentSha256, prepWin1251.contentSha256)
+
+        // Export metadata-only backup with non-canonical alias casings to verify canonicalization
+        val src = InMemoryBackupStore()
+        src.books["b-koi8"] = BackupBookEntry(
+            id = "b-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "b-koi8.epub",
+            sourceSha256 = prepKoi8.sourceSha256,
+            sourceCharset = "koi8-u",
+        )
+        src.books["b-1251"] = BackupBookEntry(
+            id = "b-1251",
+            contentSha256 = prepWin1251.contentSha256,
+            title = "Story (1251)",
+            author = "Author",
+            fileName = "b-1251.epub",
+            sourceSha256 = prepWin1251.sourceSha256,
+            sourceCharset = "cp1251",
+        )
+        val archive = tmp.newFile("r621-metadata-only.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+
+        // 1. REPLACE restore keeps both books distinct and restores canonical sourceCharset + sourceSha256
+        val dstReplace = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.REPLACE)
+        assertEquals(2, dstReplace.books.size)
+        val restoredKoi8 = dstReplace.books.getValue("b-koi8")
+        val restored1251 = dstReplace.books.getValue("b-1251")
+        assertEquals("KOI8-U", restoredKoi8.sourceCharset)
+        assertEquals("windows-1251", restored1251.sourceCharset)
+        assertEquals(rawSha, restoredKoi8.sourceSha256)
+        assertEquals(rawSha, restored1251.sourceSha256)
+
+        // Locate / relink using restored sourceCharset reproduces each book's exact derived contentSha256
+        val relinkKoi8 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = tmp.newFile("relink-koi8.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restoredKoi8.sourceCharset,
+        )
+        assertEquals(restoredKoi8.contentSha256, relinkKoi8.contentSha256)
+        val relink1251 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = tmp.newFile("relink-1251.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restored1251.sourceCharset,
+        )
+        assertEquals(restored1251.contentSha256, relink1251.contentSha256)
+
+        // Modified TXT file still fails identity check even with restored sourceCharset
+        val modifiedBytes = rawBytes + "\nExtra line".toByteArray(Charsets.UTF_8)
+        val modifiedFile = tmp.newFile("story-modified.txt").apply { writeBytes(modifiedBytes) }
+        val relinkModified = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = modifiedFile,
+            rawSha256 = PortableLibraryBackup.sha256Hex(modifiedBytes),
+            displayName = "story-modified.txt",
+            packagedEpubTarget = tmp.newFile("relink-mod.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restoredKoi8.sourceCharset,
+        )
+        org.junit.Assert.assertNotEquals(restoredKoi8.contentSha256, relinkModified.contentSha256)
+
+        // 2. MERGE backfills missing sourceCharset/sourceSha256 on an existing detached book
+        val dstMerge = InMemoryBackupStore()
+        dstMerge.books["local-koi8"] = BackupBookEntry(
+            id = "local-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "local-koi8.epub",
+            sourceSha256 = null,
+            sourceCharset = null,
+        )
+        PortableLibraryBackup.restoreArchive(dstMerge, archive, RestoreMode.MERGE)
+        assertEquals("KOI8-U", dstMerge.books.getValue("local-koi8").sourceCharset)
+        assertEquals(rawSha, dstMerge.books.getValue("local-koi8").sourceSha256)
+
+        // 3. Older archive omitting sourceCharset does not erase existing local sourceCharset on MERGE
+        val legacySrc = InMemoryBackupStore()
+        legacySrc.books["b-koi8"] = BackupBookEntry(
+            id = "b-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "b-koi8.epub",
+            sourceSha256 = null,
+            sourceCharset = null,
+        )
+        val legacyArchive = tmp.newFile("r621-legacy.zip")
+        legacyArchive.outputStream().use { PortableLibraryBackup.exportArchive(legacySrc, it, includePublications = false) }
+        PortableLibraryBackup.restoreArchive(dstMerge, legacyArchive, RestoreMode.MERGE)
+        assertEquals("KOI8-U", dstMerge.books.getValue("local-koi8").sourceCharset)
+    }
+
+    @Test
+    fun portableBackupRoundTripsDailyReadingAndListeningBreakdownIdempotently() {
+        val day = "2026-12-13"
+        val src = InMemoryBackupStore()
+        src.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 600L,
+            pages = 7L,
+            readingSeconds = 120L,
+            listeningSeconds = 480L,
+        )
+        val archive = tmp.newFile("r618-modality.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+
+        // 1. REPLACE into empty store preserves exact readingSeconds/listeningSeconds/seconds/pages
+        val dstReplace = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.REPLACE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstReplace.activity[day],
+        )
+
+        // 2. MERGE into empty store preserves exact breakdown, and repeating MERGE is strictly idempotent
+        val dstEmptyMerge = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstEmptyMerge, archive, RestoreMode.MERGE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstEmptyMerge.activity[day],
+        )
+        PortableLibraryBackup.restoreArchive(dstEmptyMerge, archive, RestoreMode.MERGE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstEmptyMerge.activity[day],
+        )
+
+        // 3. MERGE into existing activity on same date keeps max per modality and keeps sum == total
+        val dstExisting = InMemoryBackupStore()
+        dstExisting.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 350L,
+            pages = 10L,
+            readingSeconds = 250L,
+            listeningSeconds = 100L,
+        )
+        PortableLibraryBackup.restoreArchive(dstExisting, archive, RestoreMode.MERGE)
+        val merged = dstExisting.activity.getValue(day)
+        assertEquals(250L, merged.readingSeconds)
+        assertEquals(480L, merged.listeningSeconds)
+        assertEquals(730L, merged.seconds)
+        assertEquals(10L, merged.pages)
+        // Repeating the merge produces identical result
+        PortableLibraryBackup.restoreArchive(dstExisting, archive, RestoreMode.MERGE)
+        assertEquals(merged, dstExisting.activity[day])
+
+        // 4. Legacy archive without readingSeconds/listeningSeconds preserves existing local listeningSeconds on MERGE
+        val legacySrc = InMemoryBackupStore()
+        legacySrc.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 900L,
+            pages = 12L,
+            readingSeconds = null,
+            listeningSeconds = null,
+        )
+        val legacyArchive = tmp.newFile("r618-legacy.zip")
+        legacyArchive.outputStream().use { PortableLibraryBackup.exportArchive(legacySrc, it, includePublications = false) }
+        PortableLibraryBackup.restoreArchive(dstExisting, legacyArchive, RestoreMode.MERGE)
+        val afterLegacy = dstExisting.activity.getValue(day)
+        assertEquals(900L, afterLegacy.seconds)
+        assertEquals(480L, afterLegacy.listeningSeconds)
+        assertEquals(420L, afterLegacy.readingSeconds)
+        assertEquals(12L, afterLegacy.pages)
+        // Repeating legacy merge is also idempotent
+        PortableLibraryBackup.restoreArchive(dstExisting, legacyArchive, RestoreMode.MERGE)
+        assertEquals(afterLegacy, dstExisting.activity[day])
+    }
+
+    @Test
+    fun r613_largeVersionedAnnotationExportsRoundTripAndRespectBounds() {
+        fun buildAnnotations(count: Int): List<BookAnnotation> = (0 until count).map { i ->
+            val loc = PublicationLocator(
+                publicationId = "book-large",
+                contentSha256 = "a".repeat(64),
+                spineHref = "Text/ch${i % 10}.xhtml",
+                spineIndex = i % 10,
+                blockIndex = i,
+                startOffset = 0,
+                endOffset = 18,
+                quote = "Annotated quote #$i",
+                prefixContext = "Prefix context $i ",
+                suffixContext = " suffix context $i",
+                anchorId = "p-$i",
+            )
+            BookAnnotation(
+                id = i.toLong() + 1L,
+                bookId = "book-large",
+                kind = AnnotationKind.NOTE,
+                colorHex = AnnotationColor.YELLOW.hex,
+                noteText = "Detailed note body #$i",
+                quote = "Annotated quote #$i",
+                spineIndex = i % 10,
+                blockIndex = i,
+                startOffset = 0,
+                endOffset = 18,
+                locatorJson = loc.toJson(),
+                createdAtMs = 1_767_225_600_000L + i * 1000L,
+                updatedAtMs = 1_767_225_600_000L + i * 1000L,
+            )
+        }
+
+        // Verify 644, 645 (old failure cliff), and 1,000 annotations with full locators round-trip cleanly.
+        for (count in listOf(644, 645, 1_000)) {
+            val source = buildAnnotations(count)
+            val json = AnnotationExporter.toVersionedJson("Long Novel", "Author", "a".repeat(64), source)
+            val restored = AnnotationExporter.fromVersionedJson(json, targetBookId = "book-restored")
+            assertEquals(count, restored.annotations.size)
+            assertEquals("Detailed note body #${count - 1}", restored.annotations.last().noteText)
+            assertEquals("p-${count - 1}", PublicationLocator.fromJson(restored.annotations.last().locatorJson)!!.anchorId)
+        }
+
+        // Verify over-boundary export fails cleanly (never silently truncates).
+        val overLimit = List(AnnotationExporter.MAX_EXPORT_ANNOTATIONS + 1) { i ->
+            BookAnnotation(
+                id = i.toLong() + 1L, bookId = "b", kind = AnnotationKind.HIGHLIGHT,
+                colorHex = AnnotationColor.YELLOW.hex, noteText = "", quote = "q",
+                spineIndex = 0, blockIndex = i, startOffset = 0, endOffset = 1,
+            )
+        }
+        var exportFailed = false
+        try {
+            AnnotationExporter.toVersionedJson("Too Many", "Author", null, overLimit)
+        } catch (_: IllegalArgumentException) {
+            exportFailed = true
+        }
+        assertTrue("Expected over-limit annotation export to fail cleanly", exportFailed)
+
+        // Verify over-boundary JSON import fails cleanly.
+        val overJson = buildString {
+            append("{\"schemaVersion\":1,\"book\":{\"title\":\"T\",\"author\":\"A\"},\"annotations\":[")
+            repeat(AnnotationExporter.MAX_EXPORT_ANNOTATIONS + 1) { i ->
+                if (i > 0) append(',')
+                append("{\"quote\":\"q\"}")
+            }
+            append("]}")
+        }
+        var importFailed = false
+        try {
+            AnnotationExporter.fromVersionedJson(overJson, targetBookId = "b")
+        } catch (_: IllegalArgumentException) {
+            importFailed = true
+        }
+        assertTrue("Expected over-limit annotation import to fail cleanly", importFailed)
+
+        // Verify default BoundedJson limit (20,000 values) remains intact for unrelated callers.
+        val manyScalars = "{\"a\":[" + (1..20_001).joinToString(",") + "]}"
+        var defaultBoundedFailed = false
+        try {
+            com.holos.reader.util.BoundedJson(manyScalars).read()
+        } catch (_: IllegalArgumentException) {
+            defaultBoundedFailed = true
+        }
+        assertTrue("Expected default BoundedJson 20,000 limit to stay intact", defaultBoundedFailed)
     }
 
     private fun assertValidationFails(block: () -> Unit) {

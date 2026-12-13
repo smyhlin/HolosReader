@@ -53,8 +53,16 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 booksDir = booksDir,
                 prefs = com.holos.reader.tts.ReaderPreferences(appCtx),
             )
+            SerialEpubReplacer.recoverPendingReplaces(booksDir) { bookId ->
+                readBookFileName(db, bookId)
+            }
         }
     }
+
+    private fun readBookFileName(db: SQLiteDatabase, bookId: String): String? =
+        db.rawQuery("SELECT file_name FROM books WHERE id=?", arrayOf(bookId)).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -252,6 +260,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // and outbox columns through createTables' in-place column migration.
             SyncLocalStore.createTables(db)
         }
+        if (oldVersion < 19) {
+            // Purely additive vocabulary_entries.example column (#642), preserving existing cards and review history.
+            com.holos.reader.dictionary.VocabularyStore.createTables(db)
+        }
     }
 
     internal fun booksDirectory(): File = booksDir
@@ -273,6 +285,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             src.inputStream().use { input -> input.copyTo(out, 1 shl 16) }
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
+
+    class TxtRelinkEncodingMismatchException(
+        val bookId: String,
+        message: String,
+    ) : IllegalArgumentException(message)
 
     fun relinkBookFile(
         bookId: String,
@@ -308,8 +325,20 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     val matchesLegacyRawTxt = existing.sourceCharset.isNullOrBlank() &&
                         prepared.format == BookImportRegistry.Format.TXT &&
                         originalHash.equals(prepared.sourceSha256, ignoreCase = true)
-                    require(matchesDerived || matchesLegacyRawTxt) {
-                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    if (!matchesDerived && !matchesLegacyRawTxt) {
+                        if (prepared.format == BookImportRegistry.Format.TXT &&
+                            existing.sourceCharset.isNullOrBlank() &&
+                            charsetOverride == null
+                        ) {
+                            throw TxtRelinkEncodingMismatchException(
+                                bookId = bookId,
+                                message = "Обраний TXT-файл не збігається з оригінальною книгою (SHA-256 mismatch). " +
+                                    "Якщо файл було імпортовано в іншому кодуванні, оберіть кодування вручну.",
+                            )
+                        }
+                        throw IllegalArgumentException(
+                            "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)",
+                        )
                     }
                 }
                 val meta = EpubStreamingParser.parsePackage(staged)
@@ -720,7 +749,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    internal fun importReviewedArticle(article: WebArticle, title: String, selected: List<WebArticle.Block>): Pair<BookRecord, Boolean> {
+    internal fun importReviewedArticle(
+        article: WebArticle,
+        title: String,
+        selected: List<WebArticle.Block>,
+        deduplicate: Boolean = true,
+    ): Pair<BookRecord, Boolean> {
         require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
         val markup = buildString {
             var listTag: String? = null
@@ -749,7 +783,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         try {
             writeSingleChapterEpub(staged, title, markup, article.source.host, article.language,
                 article.source.toASCIIString())
-            val imported = indexLocalEpubFile(id, name, staged, title, computeFileSha256(staged), content)
+            val imported = indexLocalEpubFile(
+                id,
+                name,
+                staged,
+                title,
+                computeFileSha256(staged),
+                content,
+                deduplicate = deduplicate,
+            )
             return imported.book to (imported.status == ImportStatus.DUPLICATE)
         } finally {
             staged.delete()
@@ -798,41 +840,44 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             return synchronized(importIndexLock) {
                 val existing = getBook(bookId)
                     ?: return@synchronized importReviewedArticle(article, title, selected).first
-                val dest = getBookFile(existing)
-                val backup = File(booksDir, "${existing.fileName}.bak")
-                if (dest.isFile) dest.copyTo(backup, overwrite = true)
                 val db = writableDatabase
-                db.beginTransaction()
-                var replaced = false
-                try {
-                    checkImportCancelled()
-                    check(staged.renameTo(dest)) { "Unable to replace chapter EPUB file" }
-                    replaced = true
-                    db.update(
-                        "books",
-                        ContentValues().apply {
-                            put("title", title)
-                            put("content_sha256", fileSha256)
-                            put("web_content_sha256", contentDigest)
-                        },
-                        "id=?",
-                        arrayOf(bookId),
-                    )
-                    db.update(
-                        "toc",
-                        ContentValues().apply { put("title", title) },
-                        "book_id=? AND ord=0",
-                        arrayOf(bookId),
-                    )
-                    db.setTransactionSuccessful()
-                } finally {
-                    try {
-                        db.endTransaction()
-                    } finally {
-                        if (replaced && backup.isFile) backup.delete()
-                        if (!replaced && backup.isFile) backup.renameTo(dest)
-                    }
-                }
+                SerialEpubReplacer.replaceAtomically(
+                    booksDir = booksDir,
+                    bookId = bookId,
+                    oldFileName = existing.fileName,
+                    oldSha256 = existing.contentSha256.orEmpty(),
+                    stagedFile = staged,
+                    newSha256 = fileSha256,
+                    checkCancelled = { checkImportCancelled() },
+                    commitDbUpdate = { newFileName ->
+                        db.beginTransaction()
+                        try {
+                            checkImportCancelled()
+                            val booksUpdated = db.update(
+                                "books",
+                                ContentValues().apply {
+                                    put("file_name", newFileName)
+                                    put("title", title)
+                                    put("content_sha256", fileSha256)
+                                    put("web_content_sha256", contentDigest)
+                                },
+                                "id=?",
+                                arrayOf(bookId),
+                            )
+                            check(booksUpdated == 1) { "Unable to update chapter row in books table" }
+                            db.update(
+                                "toc",
+                                ContentValues().apply { put("title", title) },
+                                "book_id=? AND ord=0",
+                                arrayOf(bookId),
+                            )
+                            db.setTransactionSuccessful()
+                        } finally {
+                            db.endTransaction()
+                        }
+                    },
+                    readCurrentDbFileName = { id -> readBookFileName(db, id) },
+                )
                 getBook(bookId) ?: existing
             }
         } finally {
@@ -940,10 +985,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String? = null,
         sourceSha256: String? = null,
         sourceCharset: String? = null,
+        deduplicate: Boolean = true,
     ): ImportedBook = synchronized(importIndexLock) {
         val imported = try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
+            indexStagedEpub(
+                id,
+                safeName,
+                stagedFile,
+                displayName,
+                sha256,
+                webContent,
+                sourceSha256,
+                sourceCharset,
+                deduplicate = deduplicate,
+            )
         } finally {
             stagedFile.delete()
         }
@@ -966,31 +1022,34 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String?,
         sourceSha256: String?,
         sourceCharset: String?,
+        deduplicate: Boolean = true,
     ): ImportedBook {
-        if (webContent != null) {
-            val ids = readableDatabase.rawQuery(
-                "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
-            ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
-            ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
-                return ImportedBook(it, ImportStatus.DUPLICATE)
+        if (deduplicate) {
+            if (webContent != null) {
+                val ids = readableDatabase.rawQuery(
+                    "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
+                ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+                ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
+                    return ImportedBook(it, ImportStatus.DUPLICATE)
+                }
             }
-        }
-        val matches = findAllBySha256(sha256)
-        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
-        attached?.let { healthy ->
-            stagedFile.delete()
-            val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
-            return ImportedBook(book, ImportStatus.DUPLICATE)
-        }
-        matches.firstOrNull { isDetached(it) }?.let { detached ->
-            checkImportCancelled()
-            val dest = getBookFile(detached)
-            dest.parentFile?.mkdirs()
-            if (!stagedFile.renameTo(dest)) {
+            val matches = findAllBySha256(sha256)
+            val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+            attached?.let { healthy ->
                 stagedFile.delete()
-                error("Не вдалося відновити файл книги")
+                val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
+                return ImportedBook(book, ImportStatus.DUPLICATE)
             }
-            return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            matches.firstOrNull { isDetached(it) }?.let { detached ->
+                checkImportCancelled()
+                val dest = getBookFile(detached)
+                dest.parentFile?.mkdirs()
+                if (!stagedFile.renameTo(dest)) {
+                    stagedFile.delete()
+                    error("Не вдалося відновити файл книги")
+                }
+                return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            }
         }
 
         val meta = try {
@@ -1369,6 +1428,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         event: com.holos.reader.tts.ProgressEvent = com.holos.reader.tts.ProgressEvent.CONSUMED_READING,
         recordedAtMs: Long = System.currentTimeMillis(),
         modality: com.holos.reader.tts.ActivityModality? = null,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -1395,7 +1456,24 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 reachedEnd -> ReadingStatus.FINISHED
                 else -> ReadingStatus.READING
             }
-            val safeAddSec = addSeconds.coerceAtLeast(0L)
+            val hasExplicitSplit = addReadingSeconds != null || addListeningSeconds != null
+            val safeReadSec: Long
+            val safeListenSec: Long
+            val safeAddSec: Long
+            if (hasExplicitSplit) {
+                safeReadSec = (addReadingSeconds ?: 0L).coerceAtLeast(0L)
+                safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+                safeAddSec = safeReadSec + safeListenSec
+            } else {
+                safeAddSec = addSeconds.coerceAtLeast(0L)
+                val resolvedModality = modality ?: if (event == com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE) {
+                    com.holos.reader.tts.ActivityModality.LISTENING
+                } else {
+                    com.holos.reader.tts.ActivityModality.READING
+                }
+                safeReadSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.READING) safeAddSec else 0L
+                safeListenSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.LISTENING) safeAddSec else 0L
+            }
             val now = recordedAtMs
             db.execSQL(
                 "UPDATE books SET last_chapter=?, last_block=?, status=?, reading_time_sec = reading_time_sec + ?, last_read_at=? WHERE id=?",
@@ -1411,23 +1489,107 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             if (safeAddSec > 0L || pagesDelta > 0L) {
                 val dayKey = com.holos.reader.tts.LocalDayKeyResolver.dayKeyForInstant(now)
                 upsertReadingActivity(db, dayKey, safeAddSec, pagesDelta)
-                if (safeAddSec > 0L) {
-                    val resolvedModality = modality ?: if (event == com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE) {
-                        com.holos.reader.tts.ActivityModality.LISTENING
-                    } else {
-                        com.holos.reader.tts.ActivityModality.READING
-                    }
+                if (safeReadSec > 0L || safeListenSec > 0L) {
                     LibraryOrganizationStore.upsertModalityActivity(
                         db = db,
                         dayKey = dayKey,
-                        addReadingSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.READING) safeAddSec else 0L,
-                        addListeningSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.LISTENING) safeAddSec else 0L,
+                        addReadingSec = safeReadSec,
+                        addListeningSec = safeListenSec,
                     )
                 }
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+    }
+
+    /**
+     * Records reading time and status without modifying `last_chapter`, `last_block`, or
+     * [pendingPositions] (#600), so idle lifecycle checkpoints cannot overwrite a newer
+     * foreground-synced reading position.
+     */
+    fun recordReadingTime(
+        bookId: String,
+        addSeconds: Long = 0L,
+        reachedEnd: Boolean = false,
+        markOpened: Boolean = false,
+        recordedAtMs: Long = System.currentTimeMillis(),
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
+    ) {
+        val safeReadSec = (addReadingSeconds ?: addSeconds).coerceAtLeast(0L)
+        val safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+        val safeAddSec = if (addReadingSeconds != null || addListeningSeconds != null) {
+            safeReadSec + safeListenSec
+        } else {
+            addSeconds.coerceAtLeast(0L)
+        }
+        if (safeAddSec == 0L && !reachedEnd && !markOpened) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var prevStatus = ReadingStatus.UNREAD
+            var found = false
+            db.rawQuery("SELECT status FROM books WHERE id=? LIMIT 1", arrayOf(bookId)).use { c ->
+                if (c.moveToFirst()) {
+                    found = true
+                    prevStatus = ReadingStatus.fromCode(c.getString(0))
+                }
+            }
+            if (!found) return
+            val newStatus = when {
+                prevStatus == ReadingStatus.FINISHED -> ReadingStatus.FINISHED
+                reachedEnd -> ReadingStatus.FINISHED
+                markOpened || safeAddSec > 0L -> ReadingStatus.READING
+                else -> prevStatus
+            }
+            db.execSQL(
+                "UPDATE books SET status=?, reading_time_sec = reading_time_sec + ?, last_read_at = MAX(last_read_at, ?) WHERE id=?",
+                arrayOf<Any>(newStatus.code, safeAddSec, recordedAtMs, bookId),
+            )
+            if (safeAddSec > 0L) {
+                val dayKey = com.holos.reader.tts.LocalDayKeyResolver.dayKeyForInstant(recordedAtMs)
+                upsertReadingActivity(db, dayKey, safeReadSec, safeListenSec)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Queues reading-time accounting without touching stored coordinates or [pendingPositions] (#600). */
+    fun enqueueReadingTime(
+        bookId: String,
+        addSeconds: Long = 0L,
+        reachedEnd: Boolean = false,
+        markOpened: Boolean = false,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
+    ) {
+        val safeReadSec = (addReadingSeconds ?: addSeconds).coerceAtLeast(0L)
+        val safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+        val safeAddSec = if (addReadingSeconds != null || addListeningSeconds != null) {
+            safeReadSec + safeListenSec
+        } else {
+            addSeconds.coerceAtLeast(0L)
+        }
+        if (safeAddSec == 0L && !reachedEnd && !markOpened) return
+        val now = System.currentTimeMillis()
+        progressExecutor.execute {
+            try {
+                recordReadingTime(
+                    bookId = bookId,
+                    addSeconds = safeAddSec,
+                    reachedEnd = reachedEnd,
+                    markOpened = markOpened,
+                    recordedAtMs = now,
+                    addReadingSeconds = addReadingSeconds,
+                    addListeningSeconds = addListeningSeconds,
+                )
+            } catch (error: android.database.sqlite.SQLiteException) {
+                android.util.Log.w("BookDatabase", "Reading time write failed", error)
+            }
         }
     }
 
@@ -1439,13 +1601,25 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         addSeconds: Long = 0L,
         reachedEnd: Boolean = false,
         event: com.holos.reader.tts.ProgressEvent = com.holos.reader.tts.ProgressEvent.CONSUMED_READING,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
     ) {
         synchronized(progressLock) {
             val position = PendingPosition(chapterIndex, blockIndex, System.currentTimeMillis())
             pendingPositions[bookId] = position
             progressExecutor.execute {
                 try {
-                    updateProgress(bookId, chapterIndex, blockIndex, addSeconds, reachedEnd, event, position.recordedAtMs)
+                    updateProgress(
+                        bookId = bookId,
+                        chapterIndex = chapterIndex,
+                        blockIndex = blockIndex,
+                        addSeconds = addSeconds,
+                        reachedEnd = reachedEnd,
+                        event = event,
+                        recordedAtMs = position.recordedAtMs,
+                        addReadingSeconds = addReadingSeconds,
+                        addListeningSeconds = addListeningSeconds,
+                    )
                 } catch (error: android.database.sqlite.SQLiteException) {
                     android.util.Log.w("BookDatabase", "Progress write failed", error)
                 } finally {
@@ -1493,6 +1667,34 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+    }
+
+    /**
+     * Transactionally unions normalized comma-separated [tagsToAdd] into each selected book's
+     * existing tags without overwriting or clearing prior tags (#628). Empty, whitespace-only,
+     * or comma-only inputs perform no writes and return 0.
+     */
+    fun addTags(bookIds: Collection<String>, tagsToAdd: String): Int {
+        if (bookIds.isEmpty() || LibraryTagUtils.parseTags(tagsToAdd).isEmpty()) return 0
+        val db = writableDatabase
+        var updatedCount = 0
+        db.beginTransaction()
+        try {
+            for (id in bookIds.distinct()) {
+                val existing = db.rawQuery("SELECT tags FROM books WHERE id=? LIMIT 1", arrayOf(id)).use { c ->
+                    if (c.moveToFirst()) c.getString(0).orEmpty() else null
+                } ?: continue
+                val merged = LibraryTagUtils.mergeAddedTags(existing, tagsToAdd) ?: continue
+                if (merged != existing) {
+                    db.update("books", ContentValues().apply { put("tags", merged) }, "id=?", arrayOf(id))
+                    updatedCount++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return updatedCount
     }
 
     fun getReadingStats(): ReadingStats {
@@ -1565,9 +1767,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun findBookmarkId(bookId: String, chapterIndex: Int, blockIndex: Int): Long? {
+        if (chapterIndex < 0 || blockIndex < 0) return null
+        val blk = blockIndex.toString()
         readableDatabase.rawQuery(
-            "SELECT id FROM bookmarks WHERE book_id=? AND chapter_idx=? AND ABS(block_idx - ?) <= 3 ORDER BY created_at DESC LIMIT 1",
-            arrayOf(bookId, chapterIndex.toString(), blockIndex.toString())
+            BOOKMARK_LOOKUP_SQL,
+            arrayOf(bookId, chapterIndex.toString(), blk, blk)
         ).use { c ->
             if (c.moveToFirst()) return c.getLong(0)
         }
@@ -1639,6 +1843,29 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             getCoverFile(rec)?.delete()
             offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
         }
+        if (bookIds.isNotEmpty() && appCtx.getDatabasePath("reader_feeds.db").exists()) {
+            runCatching {
+                com.holos.reader.web.FeedStore(appCtx).use { store ->
+                    store.clearSavedBindingsForBooks(bookIds)
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns IDs of books that currently exist in the library database and have a live EPUB file
+     * on disk, used to reconcile orphaned serial feed bindings (#644).
+     */
+    fun getInstalledBookIds(): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery("SELECT id, file_name FROM books", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val fileName = c.getString(1)
+                if (File(booksDir, fileName).isFile) out.add(id)
+            }
+        }
+        return out
     }
 
     private fun escapeLike(raw: String): String =
@@ -1647,6 +1874,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private data class PendingPosition(val chapter: Int, val block: Int, val recordedAtMs: Long)
 
     fun addAnnotation(ann: BookAnnotation): Long = AnnotationStore.insert(writableDatabase, ann)
+    fun getAnnotation(id: Long): BookAnnotation? = AnnotationStore.getById(readableDatabase, id)
     fun updateAnnotation(id: Long, colorHex: String, noteText: String) = AnnotationStore.update(writableDatabase, id, colorHex, noteText)
     fun deleteAnnotation(id: Long) = AnnotationStore.delete(writableDatabase, id)
     fun listAnnotations(bookId: String): List<BookAnnotation> = AnnotationStore.listForBook(readableDatabase, bookId)
@@ -1829,10 +2057,36 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 18
+        private const val DB_VERSION = 19
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
+        internal const val BOOKMARK_NEARBY_BLOCK_DISTANCE = 3
+        internal const val BOOKMARK_LOOKUP_SQL =
+            "SELECT id FROM bookmarks WHERE book_id=? AND chapter_idx=? AND block_idx >= 0 AND ABS(block_idx - ?) <= 3 ORDER BY ABS(block_idx - ?) ASC, created_at DESC, id DESC LIMIT 1"
+
+        internal fun selectBookmarkIdForBlock(
+            bookmarks: List<BookmarkRecord>,
+            bookId: String,
+            chapterIndex: Int,
+            blockIndex: Int,
+        ): Long? {
+            if (chapterIndex < 0 || blockIndex < 0) return null
+            return bookmarks.asSequence()
+                .filter {
+                    it.bookId == bookId &&
+                        it.chapterIndex == chapterIndex &&
+                        it.blockIndex >= 0 &&
+                        kotlin.math.abs(it.blockIndex - blockIndex) <= BOOKMARK_NEARBY_BLOCK_DISTANCE
+                }
+                .sortedWith(
+                    compareBy<BookmarkRecord> { kotlin.math.abs(it.blockIndex - blockIndex) }
+                        .thenByDescending { it.createdAtMs }
+                        .thenByDescending { it.id }
+                )
+                .firstOrNull()
+                ?.id
+        }
 
         private fun xmlText(value: String): String = buildString {
             value.codePoints().forEachOrdered { code ->

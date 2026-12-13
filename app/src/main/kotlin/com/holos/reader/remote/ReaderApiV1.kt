@@ -22,6 +22,8 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.math.BigDecimal
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -103,6 +105,7 @@ internal data class ReaderVoice(
     val opusProfile: ReaderOpusProfile? = null,
     val timing: TimingCapability = TimingCapability.BLOCK_LEGACY,
     val narrationControls: ReaderNarrationControlsCapability? = null,
+    val recipePrecondition: Boolean = false,
 )
 
 internal data class ReaderOfflineVoice(
@@ -134,7 +137,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, JOB_SPOOL_UNAVAILABLE, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, AUDIO_ADDON_UNAVAILABLE, NO_SPEECH, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     SYNC_STORAGE_FULL,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
@@ -163,6 +166,7 @@ internal class ReaderApiV1(
     private val createOpusDecoder: () -> MediaCodec = OggOpusLiveDecoder::createDecoder,
     private val createOpusPacketDecoder: (() -> OpusPacketDecoder)? = null,
     private val sleepMillis: (Long) -> Unit = { Thread.sleep(it) },
+    private val lanSocketFactory: ((InetAddress) -> Socket)? = null,
     private val connect: (URI) -> HttpsURLConnection = { it.toURL().openConnection() as HttpsURLConnection },
 ) {
     companion object {
@@ -200,7 +204,9 @@ internal class ReaderApiV1(
         cancel.check()
     }
     init {
-        require(!origin.isPrivateLanHttp || allowPrivateLanHttp && context != null) { "Explicit LAN HTTP approval is required" }
+        require(!origin.isPrivateLanHttp || allowPrivateLanHttp && (context != null || lanSocketFactory != null)) {
+            "Explicit LAN HTTP approval is required"
+        }
         require(validReaderToken(token)) {
             "Invalid bearer token"
         }
@@ -701,8 +707,14 @@ internal class ReaderApiV1(
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             is LiveFormatDecision.Selected -> decision
         }
+        fun isRetryableBusy(error: ReaderApiException): Boolean =
+            error.problem == ReaderApiProblem.BUSY && (
+                error.errorCode == "synthesis_busy" ||
+                    (error.errorCode == null && error.retryAfterSeconds != null)
+            )
+
         fun retrySynthesisBusy(error: ReaderApiException, retries: Int): Boolean {
-            if (error.problem != ReaderApiProblem.BUSY || error.errorCode != "synthesis_busy" ||
+            if (!isRetryableBusy(error) ||
                 retries >= MAX_PRE_START_BUSY_RETRIES || !maySendText()) return false
             val waitSeconds = (error.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
             sleepCancellable(waitSeconds * 1000L, cancel)
@@ -791,9 +803,12 @@ internal class ReaderApiV1(
                         // and skipping already-emitted frames so speech is neither duplicated nor skipped.
                         if (e.problem == ReaderApiProblem.BUSY) {
                             if (postStartBusyRetries < MAX_OPUS_POST_START_BUSY_RETRIES && maySendText()) {
-                                postStartBusyRetries++
                                 val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
                                 sleepCancellable(waitSeconds * 1000L, cancel)
+                                if (!awaitPlayback()) throw InterruptedIOException()
+                                cancel.check()
+                                if (!maySendText()) throw InterruptedIOException()
+                                postStartBusyRetries++
                                 continue
                             }
                             throw e
@@ -801,10 +816,27 @@ internal class ReaderApiV1(
                         val retryable = e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED ||
                             e.problem == ReaderApiProblem.NETWORK
                         if (retryable && postStartRetries < MAX_OPUS_POST_START_RETRIES && maySendText()) {
+                            if (!awaitPlayback()) throw InterruptedIOException()
+                            cancel.check()
+                            if (!maySendText()) throw InterruptedIOException()
                             postStartRetries++
                             continue
                         }
-                        throw if (e.problem == ReaderApiProblem.NETWORK) e
+                        val preserveProblem = e.problem == ReaderApiProblem.NETWORK ||
+                            e.problem == ReaderApiProblem.AUTHENTICATION ||
+                            e.problem == ReaderApiProblem.RECIPE_CHANGED ||
+                            e.problem == ReaderApiProblem.ADAPTIVE_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.NO_SPEECH ||
+                            e.problem == ReaderApiProblem.EMOTION_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ||
+                            e.problem == ReaderApiProblem.TLS ||
+                            e.problem == ReaderApiProblem.REDIRECT ||
+                            e.problem == ReaderApiProblem.INCOMPATIBLE ||
+                            e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED
+                        throw if (preserveProblem) e
                         else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
                     }
                     // Fail-before-audio (emittedFrames == 0L):
@@ -901,9 +933,12 @@ internal class ReaderApiV1(
                 if (emittedFrames > 0L) {
                     if (e.problem == ReaderApiProblem.BUSY) {
                         if (pcmPostStartBusyRetries < MAX_PCM_POST_START_BUSY_RETRIES && maySendText()) {
-                            pcmPostStartBusyRetries++
                             val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
                             sleepCancellable(waitSeconds * 1000L, cancel)
+                            if (!awaitPlayback()) throw InterruptedIOException()
+                            cancel.check()
+                            if (!maySendText()) throw InterruptedIOException()
+                            pcmPostStartBusyRetries++
                             continue
                         }
                         throw e
@@ -911,6 +946,9 @@ internal class ReaderApiV1(
                     if (e.problem == ReaderApiProblem.NETWORK &&
                         pcmPostStartRetries < MAX_PCM_POST_START_RETRIES && maySendText()
                     ) {
+                        if (!awaitPlayback()) throw InterruptedIOException()
+                        cancel.check()
+                        if (!maySendText()) throw InterruptedIOException()
                         pcmPostStartRetries++
                         continue
                     }
@@ -949,7 +987,7 @@ internal class ReaderApiV1(
         val extension = buildString {
             if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
             if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
-            if (adaptive || flash) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
+            if (adaptive || flash || voice.recipePrecondition) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
             if (useOpus) append(""","audioFormat":"ogg_opus"""")
             if (activeControl != null) {
                 append(""","narrationControlsVersion":$READER_NARRATION_CONTROLS_VERSION,"narrationControl":${activeControl.toJsonObject()}""")
@@ -1485,8 +1523,11 @@ internal class ReaderApiV1(
             require(path.startsWith('/') && !path.startsWith("//") &&
                 requestUrl.scheme == origin.uri.scheme && requestUrl.rawAuthority == origin.uri.rawAuthority)
             val connection = if (origin.isPrivateLanHttp) {
-                requireNotNull(context) { "LAN transport requires an Android context" }
-                LanReaderHttpConnection(requestUrl) { address -> androidDirectLanSocket(context, address) }
+                val openSocket: (InetAddress) -> Socket = lanSocketFactory ?: { address ->
+                    val ctx = requireNotNull(context) { "LAN transport requires an Android context" }
+                    androidDirectLanSocket(ctx, address)
+                }
+                LanReaderHttpConnection(requestUrl, openSocket)
             } else {
                 connect(requestUrl)
             }
@@ -1536,59 +1577,34 @@ internal class ReaderApiV1(
                     in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT, status)
                     401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
                     400 -> {
-                        val problem = if (connection.hasMime("application/json")) {
-                            val code = try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                            when (code) {
-                                "unsupported_narration_controls_version",
-                                "unsupported_narration_control",
-                                -> ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE
-                                "invalid_narration_control" -> ReaderApiProblem.NARRATION_CONTROLS_INVALID
-                                else -> ReaderApiProblem.SERVER
-                            }
-                        } else ReaderApiProblem.SERVER
+                        val problem = when (connection.readJsonErrorCode(cancel)) {
+                            "unsupported_narration_controls_version",
+                            "unsupported_narration_control",
+                            -> ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE
+                            "invalid_narration_control" -> ReaderApiProblem.NARRATION_CONTROLS_INVALID
+                            else -> ReaderApiProblem.SERVER
+                        }
                         throw ReaderApiException(problem, status)
                     }
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
                     422 -> {
-                        val problem = if (connection.hasMime("application/json")) {
-                            val code = try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                            when (code) {
-                                "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
-                                "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
-                                "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
-                                "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
-                                else -> ReaderApiProblem.SERVER
-                            }
-                        } else ReaderApiProblem.SERVER
-                        throw ReaderApiException(problem, status)
+                        val code = connection.readJsonErrorCode(cancel)
+                        val problem = when (code) {
+                            "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
+                            "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                            "adaptive_voice_unavailable" -> ReaderApiProblem.ADAPTIVE_UNAVAILABLE
+                            "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
+                            "audio_addon_unavailable" -> ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE
+                            "no_speech" -> ReaderApiProblem.NO_SPEECH
+                            "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
+                            else -> ReaderApiProblem.SERVER
+                        }
+                        throw ReaderApiException(problem, status, errorCode = code)
                     }
                     503 -> {
                         val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
-                        val code = if (connection.hasMime("application/json")) {
-                            try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] as? String }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                        } else null
+                        val code = connection.readJsonErrorCode(cancel)
                         val problem = if (code == "job_spool_unavailable") {
                             ReaderApiProblem.JOB_SPOOL_UNAVAILABLE
                         } else {
@@ -1598,7 +1614,7 @@ internal class ReaderApiV1(
                     }
                     507 -> {
                         if (token != null && method == "POST" && path == "/v1/sync/events" &&
-                            connection.isSyncStorageFull(cancel)
+                            connection.readJsonErrorCode(cancel) == "sync_storage_full"
                         ) {
                             throw ReaderApiException(ReaderApiProblem.SYNC_STORAGE_FULL, status, errorCode = "sync_storage_full")
                         }
@@ -1632,24 +1648,22 @@ internal class ReaderApiV1(
     private fun HttpURLConnection.hasMime(type: String): Boolean =
         getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
 
-    private fun HttpURLConnection.isSyncStorageFull(cancel: ReaderRequestCancellation): Boolean {
+    private fun HttpURLConnection.readJsonErrorCode(cancel: ReaderRequestCancellation): String? {
         val maxBytes = 1024
-        if (!hasMime("application/json")) return false
+        if (!hasMime("application/json")) return null
         val length = contentLengthLong
-        if (length > maxBytes) return false
+        if (length > maxBytes) return null
         return try {
-            // The direct LAN connection exposes even non-success bodies on inputStream.
-            val stream = if (this is LanReaderHttpConnection) inputStream else errorStream
-            stream?.use {
+            errorStream?.use {
                 val bytes = it.readLimited(maxBytes)
-                (length < 0 || length == bytes.size.toLong()) &&
-                    BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()["error"] == "sync_storage_full"
-            } == true
+                if (length >= 0 && length != bytes.size.toLong()) return null
+                BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()["error"] as? String
+            }
         } catch (_: IOException) {
             cancel.check()
-            false
+            null
         } catch (_: IllegalArgumentException) {
-            false
+            null
         }
     }
 
@@ -1701,12 +1715,20 @@ internal class ReaderApiV1(
                 live.acceptsPreparedText && offline.voice.acceptsPreparedText &&
                 live.sampleRate == EMOTION_LAB_RATE && offline.voice.sampleRate == EMOTION_LAB_RATE &&
                 live.voice == offline.voice.voice && live.backend == "ort-cpu" && offline.voice.backend == "ort-cpu"
-            ) runCatching {
-                ReaderEmotionProfile.research.takeIf {
-                    it.confirm(data.obj("emotionPreparedBlock"), ordinary = true)
-                    it.voices[live.voice] == live.recipe && it.voices[offline.voice.voice] == offline.voice.recipe
-                }
-            }.getOrNull() else null
+            ) {
+                val descriptor = runCatching { data.obj("emotionPreparedBlock") }.getOrNull()
+                if (descriptor != null) {
+                    listOf(ReaderEmotionProfile.operatorLocalV2, ReaderEmotionProfile.research).firstNotNullOfOrNull { candidate ->
+                        runCatching {
+                            candidate.confirm(descriptor, ordinary = true)
+                            candidate.takeIf {
+                                it.voices[live.voice] == live.recipe &&
+                                    it.offlineVoices[offline.voice.voice] == offline.voice.recipe
+                            }
+                        }.getOrNull()
+                    }
+                } else null
+            } else null
             val stress = if (!origin.isPrivateLanHttp &&
                 token != null && offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText
             ) runCatching {
@@ -1783,9 +1805,11 @@ internal class ReaderApiV1(
             this["narrationControls"] as? Map<*, *>,
             expectedOperation = expectedOperation,
         )
+        val recipePrecondition = this["recipePrecondition"] == true
         return ReaderVoice(
             text("voice"), text("recipe"), text("backend"), sampleRate, mode,
             this["model"]?.let { text("model") }, hasOpus, opusProfile, timing, narrationControls,
+            recipePrecondition,
         )
     }
 

@@ -94,6 +94,62 @@ internal inline fun drainAudioTrack(
     return AudioDrainResult.STOPPED
 }
 
+/**
+ * Generation-fenced ownership of the active output track and its sync worker (#538).
+ * Prevents a cancelled consumer whose track finished constructing after a superseding seek
+ * from overwriting or tearing down the newer session's track or sync worker.
+ */
+internal class TrackOwnershipCoordinator<T : Any>(
+    val lock: Any = Any(),
+) {
+    @Volatile var currentTrack: T? = null
+        private set
+    @Volatile var syncWorker: Thread? = null
+        private set
+
+    inline fun publishTrack(
+        isCurrent: () -> Boolean,
+        track: T,
+        onPublished: () -> Unit = {},
+    ): Boolean = synchronized(lock) {
+        if (!isCurrent()) return@synchronized false
+        currentTrack = track
+        onPublished()
+        true
+    }
+
+    fun publishSyncWorker(
+        isCurrent: () -> Boolean,
+        track: T,
+        worker: Thread,
+    ): Boolean = synchronized(lock) {
+        if (currentTrack !== track || !isCurrent()) return@synchronized false
+        syncWorker = worker
+        true
+    }
+
+    fun isOwner(track: T): Boolean = synchronized(lock) { currentTrack === track }
+
+    fun interruptAndDetachSync(): Thread? = synchronized(lock) {
+        val prev = syncWorker
+        syncWorker = null
+        prev?.interrupt()
+        prev
+    }
+
+    fun releaseOwnership(track: T, worker: Thread? = null): Boolean = synchronized(lock) {
+        if (worker != null && syncWorker === worker) {
+            syncWorker = null
+        }
+        if (currentTrack === track) {
+            currentTrack = null
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /** Minimal AudioTrack seam allowing deterministic JVM consumer tests without Robolectric/hardware. */
 internal interface PcmAudioSink {
     val playState: Int
@@ -591,8 +647,12 @@ internal class PcmConsumerEngine(
     private val waitForDrainPoll: (Long) -> Unit = { Thread.sleep(it) },
     private val onBufferingChanged: (Long, Boolean) -> Unit = { _, _ -> },
     private val onQueueEmptySample: (softwareQueuedFrames: Long, audioTrackRemainingFrames: Long, playbackStarted: Boolean, triggeredRefill: Boolean) -> Unit = { _, _, _, _ -> },
+    private val trackOwner: TrackOwnershipCoordinator<PcmAudioSink>? = null,
+    private val beforeTrackPublish: (() -> Unit)? = null,
+    private val syncWorkerFactory: ((() -> Boolean) -> Thread)? = null,
+    private val onOutputFailure: (() -> Unit)? = null,
 ) {
-    private val trackLock = Any()
+    private val trackLock: Any = trackOwner?.lock ?: Any()
     private val framePosition = AudioTrackFramePosition()
     private val prebuffer = PlaybackPrefill<PlaybackPacket>(sampleRate, prebufferMs)
 
@@ -603,6 +663,8 @@ internal class PcmConsumerEngine(
     @Volatile var transientEmptyQueueCount: Int = 0
         private set
     @Volatile var drainResult = AudioDrainResult.STOPPED
+        private set
+    @Volatile var outputWriteFailed: Boolean = false
         private set
     @Volatile var trackWaitingForPcm: Boolean = false
         private set
@@ -642,13 +704,15 @@ internal class PcmConsumerEngine(
         return isCurrent()
     }
 
+    private fun ownsTrackLocked(): Boolean = trackOwner == null || trackOwner.currentTrack === sink
+
     private fun ensureTrackStarted(): Boolean = synchronized(trackLock) {
-        if (!isCurrent() || pausedFlag.get() || trackWaitingForPcm) return@synchronized false
+        if (!ownsTrackLocked() || !isCurrent() || pausedFlag.get() || trackWaitingForPcm) return@synchronized false
         if (sink.playState != AudioTrack.PLAYSTATE_PLAYING) {
             trackHasPlayed = true
             sink.play()
         }
-        isCurrent() && sink.playState == AudioTrack.PLAYSTATE_PLAYING
+        ownsTrackLocked() && isCurrent() && sink.playState == AudioTrack.PLAYSTATE_PLAYING
     }
 
     private fun holdTrackForRefill(): Boolean = synchronized(trackLock) {
@@ -662,6 +726,16 @@ internal class PcmConsumerEngine(
         true
     }
 
+    private fun recordOutputWriteFailure() {
+        if (isCurrent()) {
+            drainResult = AudioDrainResult.OUTPUT_ERROR
+            outputWriteFailed = true
+            sessionCancel.set(true)
+            queue.clear()
+            onOutputFailure?.invoke()
+        }
+    }
+
     private fun writeAudioPacket(ap: PlaybackPacket.Audio): Boolean {
         if (!isCurrent()) return false
         if (ap.blockIndex != lastEnqueuedBlock) {
@@ -673,8 +747,18 @@ internal class PcmConsumerEngine(
             if (!awaitUnpaused()) return false
             if (!isCurrent()) return false
             if (!ensureTrackStarted()) continue
-            val w = sink.write(ap.samples, offset, total - offset)
-            if (w < 0) return false
+            val w = try {
+                sink.write(ap.samples, offset, total - offset)
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (_: Exception) {
+                recordOutputWriteFailure()
+                return false
+            }
+            if (w < 0) {
+                recordOutputWriteFailure()
+                return false
+            }
             if (w == 0) {
                 Thread.sleep(5)
             } else {
@@ -709,6 +793,27 @@ internal class PcmConsumerEngine(
     }
 
     fun runLoop() {
+        beforeTrackPublish?.invoke()
+        val owner = trackOwner
+        if (owner != null) {
+            val published = owner.publishTrack(isCurrent = { isCurrent() }, track = sink) {
+                trackHasPlayed = false
+                trackWaitingForPcm = false
+            }
+            if (!published) {
+                try { sink.release() } catch (_: Exception) {}
+                return
+            }
+        }
+        val syncRunning = AtomicBoolean(true)
+        var startedSync: Thread? = null
+        if (owner != null && syncWorkerFactory != null) {
+            val worker = syncWorkerFactory.invoke { syncRunning.get() && isCurrent() }
+            if (owner.publishSyncWorker(isCurrent = { isCurrent() }, track = sink, worker = worker)) {
+                startedSync = worker
+                worker.start()
+            }
+        }
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         try {
             while (isCurrent()) {
@@ -769,6 +874,16 @@ internal class PcmConsumerEngine(
         } catch (_: InterruptedException) {
             // Cancelled cleanly.
         } finally {
+            if (drainResult == AudioDrainResult.OUTPUT_ERROR) {
+                sessionCancel.set(true)
+                queue.clear()
+                onOutputFailure?.invoke()
+            }
+            syncRunning.set(false)
+            startedSync?.let { worker ->
+                worker.interrupt()
+                try { worker.join(120) } catch (_: Exception) {}
+            }
             synchronized(trackLock) {
                 if (trackHasPlayed && (!isCurrent() || drainResult != AudioDrainResult.DRAINED)) {
                     try {
@@ -776,6 +891,13 @@ internal class PcmConsumerEngine(
                         sink.flush()
                     } catch (_: Exception) {}
                 }
+            }
+            if (owner != null) {
+                owner.releaseOwnership(sink, startedSync)
+                try {
+                    sink.stop()
+                    sink.release()
+                } catch (_: Exception) {}
             }
         }
     }

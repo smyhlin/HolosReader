@@ -74,4 +74,49 @@ class ReaderRemoteFeaturesTest {
         assertTrue(en.contains("Unavailable"))
         assertFalse(en.contains("Server Capabilities"))
     }
+
+    @Test fun r553FormatsHolosInt8AndUnknownRecipeWithoutFalseFp32Label() {
+        val int8Live = ReaderVoice("holos-uk", "holos-int8-speaker84-r4", "ort-cpu", 24000, true, model = null)
+        val int8Offline = ReaderVoice("holos-uk", "holos-int8-speaker84-r4", "ort-cpu", 24000, true, model = "holos-tts")
+        val supertonic = ReaderVoice("supertonic-3-m1", "supertonic-3-m1-uk-5step-prepared-r2", "supertonic-3-ort-cpu", 44100, true, "supertonic-3")
+        val singleCaps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = int8Live,
+            offline = ReaderOfflineVoice(int8Offline, 2, 260, 2 * 1024 * 1024, 256, 1024, 16),
+        )
+        for (isEn in listOf(true, false)) {
+            val out = formatServerModelInventory(singleCaps, isEnglish = isEn)
+            assertTrue(out.contains("Holos INT8 · 24000 Hz"))
+            assertFalse(out.contains("Holos FP32"))
+            assertEquals(2, Regex("Holos INT8 · 24000 Hz").findAll(out).count())
+        }
+
+        // Adaptive INT8 + Supertonic + FP16 emotion control (Dynamic Emotions precision stays independent).
+        val adaptiveCatalog = ReaderAdaptiveCatalog(
+            live = mapOf(int8Live.voice to int8Live, supertonic.voice to supertonic),
+            offline = mapOf(int8Offline.voice to int8Offline, supertonic.voice to supertonic),
+            offlineRecipe = "adaptive-v1-int8",
+        )
+        val adaptiveCaps = singleCaps.copy(
+            adaptive = adaptiveCatalog,
+            emotion = ReaderEmotionProfile("emotion-fp16-v2", mapOf(int8Live.voice to int8Live.recipe)),
+        )
+        val adaptiveEn = formatServerModelInventory(adaptiveCaps, isEnglish = true)
+        assertTrue(adaptiveEn.contains("Holos INT8 · 24000 Hz"))
+        assertTrue(adaptiveEn.contains("Supertonic 3 · 44100 Hz"))
+        assertTrue(adaptiveEn.contains("Dynamic Emotions: FP16 (block)"))
+        assertFalse(adaptiveEn.contains("Holos FP32"))
+
+        // Unknown Holos recipe falls back to neutral "Holos" without claiming FP32 or INT8.
+        val unknown = ReaderVoice("holos-uk", "holos-custom-speaker84-r9", "ort-cpu", 24000, true, "holos-tts")
+        val unknownCaps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = unknown,
+            offline = ReaderOfflineVoice(unknown, 2, 260, 2 * 1024 * 1024, 256, 1024, 16),
+        )
+        val unknownUk = formatServerModelInventory(unknownCaps, isEnglish = false)
+        assertTrue(unknownUk.contains("Holos · 24000 Hz"))
+        assertFalse(unknownUk.contains("Holos FP32"))
+        assertFalse(unknownUk.contains("Holos INT8"))
+    }
 }

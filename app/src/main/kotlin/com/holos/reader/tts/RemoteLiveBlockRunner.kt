@@ -29,7 +29,8 @@ internal object RemoteLiveBlockRunner {
         onChapterEnd: () -> Unit,
     ) {
         val allowedSpokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet().apply {
-            if (blocks.getOrNull(startIdx)?.type == com.holos.reader.epub.BlockType.FOOTNOTE) {
+            val startBlock = blocks.getOrNull(startIdx)
+            if (startBlock != null && startBlock.type == com.holos.reader.epub.BlockType.FOOTNOTE && startBlock.isSpeakable) {
                 add(startIdx)
             }
         }
@@ -56,7 +57,7 @@ internal object RemoteLiveBlockRunner {
             }
             val (loopStart, loopEnd) = abLoopBounds()
             i = if (loopStart in blocks.indices && loopEnd >= loopStart && i >= loopEnd &&
-                (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { NarrationPlan.isSpoken(blocks[it]) }
+                (loopStart..loopEnd.coerceAtMost(blocks.lastIndex)).any { it in allowedSpokenIds }
             ) loopStart else i + 1
         }
         if (isCurrent(generation)) onChapterEnd()

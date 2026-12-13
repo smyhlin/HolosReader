@@ -102,6 +102,7 @@ data class AudiobookPlaybackState(
     val trackIndex: Int,
     val playbackSpeed: Float = 1.0f,
     val updatedAtMs: Long = 0L,
+    val trackLocalMs: Long = -1L,
 )
 
 data class AudiobookBookmarkLocator(
@@ -109,6 +110,7 @@ data class AudiobookBookmarkLocator(
     val chapterIndex: Int,
     val positionMs: Long,
     val chapterTitle: String,
+    val trackLocalMs: Long = -1L,
 )
 
 data class ResolvedPlaybackTarget(
@@ -158,6 +160,95 @@ object AudiobookTimeline {
     }
 
     /**
+     * Resolves the active chapter index using explicit `(trackIndex, trackLocalMs)` first so
+     * multi-track books with unknown/zero durations never collapse all chapters onto the last index.
+     */
+    fun chapterIndexAtPosition(
+        chapters: List<AudiobookChapter>,
+        trackIndex: Int,
+        trackLocalMs: Long,
+        globalMs: Long,
+    ): Int {
+        if (chapters.isEmpty()) return 0
+        val clampedLocal = trackLocalMs.coerceAtLeast(0L)
+        var firstOnTrack = -1
+        var matchedOnTrack = -1
+        for (i in chapters.indices) {
+            val ch = chapters[i]
+            if (ch.trackIndex == trackIndex) {
+                if (firstOnTrack < 0) firstOnTrack = i
+                if (clampedLocal >= ch.startMs) {
+                    matchedOnTrack = i
+                }
+            }
+        }
+        if (matchedOnTrack >= 0) return matchedOnTrack
+        if (firstOnTrack >= 0) return firstOnTrack
+        return chapterIndexAtGlobalMs(chapters, globalMs)
+    }
+
+    /**
+     * Resolves an explicit `(trackIndex, trackLocalMs)` into a playable target without collapsing
+     * through ambiguous zero-duration global prefix sums. Missing tracks still follow the gap policy.
+     */
+    fun resolveTrackTarget(
+        manifest: AudiobookManifest,
+        trackIndex: Int,
+        trackLocalMs: Long = 0L,
+        chapterIndexHint: Int? = null,
+    ): ResolvedPlaybackTarget? {
+        val tracks = manifest.tracks
+        if (tracks.isEmpty()) return null
+        val starts = trackGlobalStarts(tracks)
+        val idx = trackIndex.coerceIn(0, tracks.lastIndex)
+        if (!tracks[idx].missing) {
+            val localMs = trackLocalMs.coerceAtLeast(0L)
+            val clampedLocal = if (tracks[idx].durationMs > 0L) {
+                localMs.coerceAtMost(tracks[idx].durationMs)
+            } else {
+                localMs
+            }
+            val globalPos = starts[idx] + clampedLocal
+            val chIdx = chapterIndexHint
+                ?.takeIf { it in manifest.chapters.indices && manifest.chapters[it].trackIndex == idx }
+                ?: chapterIndexAtPosition(manifest.chapters, idx, clampedLocal, globalPos)
+            return ResolvedPlaybackTarget(
+                trackIndex = idx,
+                trackLocalMs = clampedLocal,
+                globalPositionMs = globalPos,
+                chapterIndex = chIdx,
+                skippedMissingTrack = false,
+            )
+        }
+        val nextPlayable = ((idx + 1) until tracks.size).firstOrNull { !tracks[it].missing }
+        val fallbackIdx = nextPlayable
+            ?: ((idx - 1) downTo 0).firstOrNull { !tracks[it].missing }
+            ?: return null
+        val fallbackGlobal = starts[fallbackIdx]
+        val chIdx = chapterIndexAtPosition(manifest.chapters, fallbackIdx, 0L, fallbackGlobal)
+        return ResolvedPlaybackTarget(
+            trackIndex = fallbackIdx,
+            trackLocalMs = 0L,
+            globalPositionMs = fallbackGlobal,
+            chapterIndex = chIdx,
+            skippedMissingTrack = true,
+        )
+    }
+
+    /**
+     * Resolves a chapter selection directly by its unambiguous `trackIndex` and local `startMs`.
+     */
+    fun resolveChapterTarget(manifest: AudiobookManifest, chapterIndex: Int): ResolvedPlaybackTarget? {
+        val ch = manifest.chapters.getOrNull(chapterIndex) ?: return null
+        return resolveTrackTarget(
+            manifest = manifest,
+            trackIndex = ch.trackIndex,
+            trackLocalMs = ch.startMs,
+            chapterIndexHint = chapterIndex,
+        )
+    }
+
+    /**
      * Resolves a desired global millisecond position into a playable `(trackIndex, trackLocalMs)`.
      * If the target falls inside a missing track (manifest gap), advances to the next playable
      * track (or falls back to the nearest earlier playable track) and marks `skippedMissingTrack = true`.
@@ -173,8 +264,9 @@ object AudiobookTimeline {
 
         var chosenIdx = tracks.lastIndex
         for (i in tracks.indices) {
-            val end = starts[i] + tracks[i].durationMs.coerceAtLeast(0L)
-            if (targetMs < end || i == tracks.lastIndex) {
+            val dur = tracks[i].durationMs.coerceAtLeast(0L)
+            val end = starts[i] + dur
+            if (targetMs < end || (dur == 0L && targetMs == starts[i]) || i == tracks.lastIndex) {
                 chosenIdx = i
                 break
             }
@@ -187,11 +279,12 @@ object AudiobookTimeline {
             } else {
                 localMs
             }
-            val chIdx = chapterIndexAtGlobalMs(manifest.chapters, targetMs)
+            val globalPos = starts[chosenIdx] + clampedLocal
+            val chIdx = chapterIndexAtPosition(manifest.chapters, chosenIdx, clampedLocal, globalPos)
             return ResolvedPlaybackTarget(
                 trackIndex = chosenIdx,
                 trackLocalMs = clampedLocal,
-                globalPositionMs = starts[chosenIdx] + clampedLocal,
+                globalPositionMs = globalPos,
                 chapterIndex = chIdx,
                 skippedMissingTrack = false,
             )
@@ -203,7 +296,7 @@ object AudiobookTimeline {
             ?: ((chosenIdx - 1) downTo 0).firstOrNull { !tracks[it].missing }
             ?: return null
         val fallbackGlobal = starts[fallbackIdx]
-        val chIdx = chapterIndexAtGlobalMs(manifest.chapters, fallbackGlobal)
+        val chIdx = chapterIndexAtPosition(manifest.chapters, fallbackIdx, 0L, fallbackGlobal)
         return ResolvedPlaybackTarget(
             trackIndex = fallbackIdx,
             trackLocalMs = 0L,
@@ -370,6 +463,7 @@ object AudiobookManifestJson {
     fun serializeBookmarkLocator(locator: AudiobookBookmarkLocator): String =
         "{\"kind\":\"authored_audiobook\",\"trackIndex\":${locator.trackIndex}," +
             "\"chapterIndex\":${locator.chapterIndex},\"positionMs\":${locator.positionMs}," +
+            "\"trackLocalMs\":${locator.trackLocalMs}," +
             "\"chapterTitle\":${jsonStr(locator.chapterTitle)}}"
 
     fun parseBookmarkLocator(jsonText: String?): AudiobookBookmarkLocator? {
@@ -382,6 +476,7 @@ object AudiobookManifestJson {
                 chapterIndex = asLong(root["chapterIndex"])?.toInt() ?: 0,
                 positionMs = asLong(root["positionMs"]) ?: 0L,
                 chapterTitle = root["chapterTitle"] as? String ?: "",
+                trackLocalMs = asLong(root["trackLocalMs"]) ?: -1L,
             )
         } catch (_: Exception) {
             null

@@ -2,6 +2,7 @@ package com.holos.reader.remote
 
 import com.holos.reader.util.BoundedJson
 import java.io.IOException
+import java.text.Normalizer
 import java.util.Locale
 
 internal data class ReaderSyncCapability(
@@ -170,6 +171,37 @@ data class SyncAnnotationConflictView(
 )
 
 object SyncConflictPresentation {
+    /**
+     * Filters unresolved sync conflicts for UI review (#582).
+     * - When [bookId] is non-null (book-scoped annotation dialog), returns only note conflicts for that book.
+     * - When [bookId] is null (global sync review), includes actionable reading-position conflicts
+     *   alongside annotations and push-blocking conflicts, deduplicated to the latest unresolved
+     *   entry per `(entityType, syncId, destinationScope)` so superseded cards are never shown.
+     */
+    fun filterReviewableConflicts(
+        conflicts: List<SyncConflictRecord>,
+        bookId: String? = null,
+    ): List<SyncConflictRecord> {
+        val eligible = conflicts.filter { conflict ->
+            if (bookId == null) {
+                conflict.entityType == SyncEntityType.ANNOTATION ||
+                    conflict.entityType == SyncEntityType.POSITION ||
+                    conflict.blocksPush
+            } else {
+                conflict.entityType == SyncEntityType.ANNOTATION && conflict.bookId == bookId
+            }
+        }
+        val latestIdByKey = HashMap<Triple<SyncEntityType, String, String>, Long>()
+        for (c in eligible) {
+            val key = Triple(c.entityType, c.syncId, c.destinationScope)
+            val prev = latestIdByKey[key]
+            if (prev == null || c.id >= prev) latestIdByKey[key] = c.id
+        }
+        return eligible.filter { c ->
+            latestIdByKey[Triple(c.entityType, c.syncId, c.destinationScope)] == c.id
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     fun describeAnnotationConflict(conflict: SyncConflictRecord): SyncAnnotationConflictView {
         val localMap = SyncWireCodec.parseJsonObject(conflict.localJson) ?: emptyMap()
@@ -269,8 +301,29 @@ object SyncWireCodec {
      * boundaries never collide, and oversized strings truncate on a safe boundary with a SHA-256 suffix.
      */
     fun editionGroupId(title: String, author: String): String {
+        val normTitle = Normalizer.normalize(title, Normalizer.Form.NFC)
+            .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val normAuthor = Normalizer.normalize(author, Normalizer.Form.NFC)
+            .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return formatBoundedEditionGroupId(normTitle, normAuthor)
+    }
+
+    internal fun legacyUnnormalizedEditionGroupId(title: String, author: String): String {
         val normTitle = title.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         val normAuthor = author.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return formatBoundedEditionGroupId(normTitle, normAuthor)
+    }
+
+    internal fun editionGroupIdMatches(title: String, author: String, incomingEditionGroupId: String): Boolean {
+        if (incomingEditionGroupId.isBlank()) return false
+        val canonical = editionGroupId(title, author)
+        if (incomingEditionGroupId == canonical) return true
+        if (incomingEditionGroupId == legacyUnnormalizedEditionGroupId(title, author)) return true
+        val normalizedIncoming = Normalizer.normalize(incomingEditionGroupId, Normalizer.Form.NFC)
+        return normalizedIncoming == canonical
+    }
+
+    private fun formatBoundedEditionGroupId(normTitle: String, normAuthor: String): String {
         val full = if ('|' in normTitle || '|' in normAuthor) {
             "work2:${normTitle.length}:$normTitle|${normAuthor.length}:$normAuthor"
         } else {
@@ -398,6 +451,7 @@ object SyncWireCodec {
         startOffset: Int,
         endOffset: Int,
         locatorJson: String?,
+        createdAtMs: Long? = null,
     ): String = buildString(384) {
         append("{\"kind\":").append(jsonStr(kind))
         append(",\"colorHex\":").append(jsonStr(colorHex))
@@ -408,6 +462,7 @@ object SyncWireCodec {
         append(",\"startOffset\":").append(startOffset)
         append(",\"endOffset\":").append(endOffset)
         if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
+        if (createdAtMs != null && createdAtMs > 0L) append(",\"createdAtMs\":").append(createdAtMs)
         append('}')
     }
 
@@ -507,4 +562,38 @@ object SyncWireCodec {
             tombstones = (counts["tombstones"] as? Number)?.toInt() ?: 0,
         )
     }
+}
+
+data class AnnotationEditBaseline(
+    val annotation: com.holos.reader.epub.BookAnnotation,
+    val syncId: String?,
+    val baseRevision: Long,
+    val destinationScope: String?,
+)
+
+enum class AnnotationEditConflictReason {
+    CONCURRENT_TEXT_EDIT,
+    CONCURRENT_COLOR_EDIT,
+    REMOTE_DELETED,
+    STALE_DELETE,
+}
+
+sealed class AnnotationEditResult {
+    data class Saved(
+        val annotation: com.holos.reader.epub.BookAnnotation,
+        val mergedRemoteChanges: Boolean = false,
+        val outboxEvent: SyncOutboxEvent? = null,
+        val payloadTooLargeBytes: Int? = null,
+    ) : AnnotationEditResult()
+
+    data class Deleted(val outboxEvent: SyncOutboxEvent? = null) : AnnotationEditResult()
+
+    data class Conflict(
+        val reason: AnnotationEditConflictReason,
+        val currentAnnotation: com.holos.reader.epub.BookAnnotation?,
+        val currentRevision: Long,
+        val conflictId: Long? = null,
+        val draftColorHex: String? = null,
+        val draftNoteText: String? = null,
+    ) : AnnotationEditResult()
 }

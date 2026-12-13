@@ -60,10 +60,15 @@ internal class ReaderEmotionCache(
         add(baseSpeedMilli.toString())
         add(pronunciationRevision.orEmpty())
         add(profile.recipe)
+        if (profile.version != 1) add("v${profile.version}")
         add(profile.voices.size.toString())
         for ((voice, recipe) in profile.voices.toSortedMap()) {
             add(voice)
             add(recipe)
+            if (profile.version != 1) {
+                add(profile.offlineVoices[voice].orEmpty())
+                add(profile.adaptiveOfflineVoices[voice].orEmpty())
+            }
         }
         add(primary)
         add(adaptivePlan?.encode().orEmpty())
@@ -162,7 +167,8 @@ internal class ReaderEmotionSave(
         var terminalJob = false
         var scratch: File? = null
         var scratchLease: OfflineStorageManager.Lease? = null
-        fun stop(problem: ReaderSaveProblem, limit: Int = 0): Nothing = throw ReaderSaveException(stage, problem, limit)
+        fun stop(problem: ReaderSaveProblem, limit: Int = 0, jobFailure: ReaderJobFailure? = null): Nothing =
+            throw ReaderSaveException(stage, problem, limit, jobFailure = jobFailure)
         fun checkActive() {
             cancel.check()
             if (!mayContinue()) stop(ReaderSaveProblem.CONSENT)
@@ -175,7 +181,7 @@ internal class ReaderEmotionSave(
             cache.adaptivePlan?.verify(caps, offline = false)
             cache.adaptivePlan?.verify(caps, offline = true)
             if (cache.adaptivePlan == null && (caps.live.voice != cache.primary || offline.voice.voice != cache.primary ||
-                caps.live.recipe != cache.profile.voices[cache.primary] || offline.voice.recipe != cache.profile.voices[cache.primary])) {
+                caps.live.recipe != cache.profile.voices[cache.primary] || offline.voice.recipe != cache.profile.offlineVoices[cache.primary])) {
                 throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
             }
             // R381: Enforce Data Saver before preparing or submitting PCM-only emotion Save Audio jobs.
@@ -193,7 +199,7 @@ internal class ReaderEmotionSave(
                     }
                 }
                 ReaderEmotionBlock.prepareReaderBlock(cache.chapterIndex, block.index, cache.baseSpeedMilli, cache.profile,
-                    block.text, cache.adaptivePlan, cache.primary, accents, caps.maxTextCodePoints, resolve)
+                    block.text, cache.adaptivePlan, cache.primary, accents, caps.maxTextCodePoints, forOffline = true, resolveStress = resolve)
             })
             stage = ReaderSaveStage.SUBMIT
             submitted = job
@@ -236,7 +242,7 @@ internal class ReaderEmotionSave(
                         }
                         is ReaderEmotionClient.Status.Stopped -> {
                             terminalJob = true
-                            stop(ReaderSaveProblem.JOB_STOPPED)
+                            stop(ReaderSaveProblem.JOB_STOPPED, jobFailure = current.failure)
                         }
                         is ReaderEmotionClient.Status.Processing -> {
                             if (completed > current.completedBlocks) stop(ReaderSaveProblem.INVALID_ARTIFACT)

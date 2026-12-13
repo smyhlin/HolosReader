@@ -3,6 +3,7 @@ package com.holos.reader.web
 import com.holos.reader.opds.OpdsRequest
 import java.io.InterruptedIOException
 import java.net.URI
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -68,6 +69,33 @@ internal data class ReconcileResult(
     val summary: SerialRefreshSummary,
 )
 
+internal data class SerialBookBinding(
+    val sourceId: Long,
+    val entryKey: String,
+    val savedBookId: String?,
+    val savedBookOwned: Boolean,
+)
+
+/**
+ * Separates byte-level deduplication at import time from permission to mutate a book in place (#638).
+ * In-place replacement is permitted only when the requesting feed entry itself owns the target book
+ * and no other feed entry across any source references that book ID.
+ */
+internal object SerialChapterOwnership {
+    fun canReplaceInPlace(
+        sourceId: Long,
+        entryKey: String,
+        targetBookId: String?,
+        allBindingsForBook: List<SerialBookBinding>,
+    ): Boolean {
+        if (targetBookId.isNullOrBlank()) return false
+        val matching = allBindingsForBook.filter { it.savedBookId == targetBookId }
+        val self = matching.firstOrNull { it.sourceId == sourceId && it.entryKey == entryKey } ?: return false
+        if (!self.savedBookOwned) return false
+        return matching.none { it.sourceId != sourceId || it.entryKey != entryKey }
+    }
+}
+
 internal object SerialReconciler {
     private val chapterNumberRegex = Regex(
         """(?i)(?:chapter|ch\.?|part|episode|ep\.?|глава|розділ|частина|#)\s*0*(\d{1,6})""",
@@ -99,7 +127,7 @@ internal object SerialReconciler {
         val existingByKey = existing.associateBy { it.entryKey }
         val existingByUrl = existing.mapNotNull { rec ->
             rec.canonicalUrl?.normalize()?.toASCIIString()?.let { it to rec }
-        }.toMap()
+        }.groupBy({ it.first }, { it.second })
         val existingIdCounts = existing.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }
             .groupingBy { it }.eachCount()
         val incomingIdCounts = uniqueIncoming.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }
@@ -112,7 +140,36 @@ internal object SerialReconciler {
         // 3. Determine canonical chapter ordering (handles out-of-order feeds deterministically).
         val orderedIncoming = canonicalOrder(uniqueIncoming)
 
+        // Pass 1: Reserve unambiguous GUID matches across the entire response before URL/key matching (#645).
+        val matchedByIndex = arrayOfNulls<SerialChapterRecord>(orderedIncoming.size)
         val matchedExistingKeys = HashSet<String>()
+        for ((idx, entry) in orderedIncoming.withIndex()) {
+            val id = entry.externalId?.takeIf(String::isNotBlank) ?: continue
+            val candidate = existingByUniqueId[id] ?: continue
+            if (matchedExistingKeys.add(candidate.entryKey)) {
+                matchedByIndex[idx] = candidate
+            }
+        }
+
+        // Pass 2: Match remaining incoming entries by key or canonical URL, consuming each prior row at most once.
+        for ((idx, entry) in orderedIncoming.withIndex()) {
+            if (matchedByIndex[idx] != null) continue
+            val urlKey = entry.url?.normalize()?.toASCIIString()
+            val byKey = existingByKey[entry.key]?.takeIf { it.entryKey !in matchedExistingKeys }
+            val byUrl = urlKey?.let { existingByUrl[it]?.firstOrNull { rec -> rec.entryKey !in matchedExistingKeys } }
+            val candidate = byKey ?: byUrl
+            if (candidate != null) {
+                val prevId = candidate.externalId?.takeIf(String::isNotBlank)
+                val newId = entry.externalId?.takeIf(String::isNotBlank)
+                val distinctGuids = prevId != null && newId != null && prevId != newId &&
+                    existingIdCounts[prevId] == 1 && incomingIdCounts[newId] == 1
+                if (!distinctGuids && matchedExistingKeys.add(candidate.entryKey)) {
+                    matchedByIndex[idx] = candidate
+                }
+            }
+        }
+
+        val reservedKeys = existing.mapTo(HashSet(existing.size + orderedIncoming.size)) { it.entryKey }
         val result = ArrayList<SerialChapterRecord>(existing.size + orderedIncoming.size)
         var newCount = 0
         var renamedCount = 0
@@ -120,15 +177,13 @@ internal object SerialReconciler {
         var preservedDownloads = 0
 
         for ((orderIndex, entry) in orderedIncoming.withIndex()) {
-            val urlKey = entry.url?.normalize()?.toASCIIString()
-            val prev = existingByKey[entry.key]
-                ?: urlKey?.let { existingByUrl[it] }
-                ?: entry.externalId?.let { existingByUniqueId[it] }
+            val prev = matchedByIndex[orderIndex]
 
             if (prev == null) {
                 newCount++
+                val allocatedKey = allocateDistinctKey(entry, reservedKeys)
                 result += SerialChapterRecord(
-                    entryKey = entry.key,
+                    entryKey = allocatedKey,
                     externalId = entry.externalId,
                     canonicalUrl = entry.url,
                     chapterOrder = orderIndex,
@@ -154,7 +209,6 @@ internal object SerialReconciler {
                     lastSeenAt = nowMs,
                 )
             } else {
-                matchedExistingKeys.add(prev.entryKey)
                 val baselineTitle = prev.savedTitle ?: prev.title
                 val titleChanged = entry.title != baselineTitle
                 val digestChanged = if (prev.saved) {
@@ -197,6 +251,16 @@ internal object SerialReconciler {
                     prevTitleToRecord = if (titleChanged) baselineTitle else prev.previousTitle
                 }
 
+                // Invalidate stale inline body when a linked entry drops its inline payload (#639).
+                // The saved EPUB and savedTextSnapshot stay intact until replacement is confirmed.
+                val resolvedBody = if (entry.body != null) {
+                    entry.body
+                } else if (entry.url != null) {
+                    null
+                } else {
+                    prev.body
+                }
+
                 // Preserve stable primary key (prev.entryKey) so bookmarks/queue references never orphan,
                 // and NEVER overwrite savedBookId / savedEditionDigest / savedTitle / savedTextSnapshot!
                 result += prev.copy(
@@ -206,7 +270,7 @@ internal object SerialReconciler {
                     title = entry.title,
                     previousTitle = prevTitleToRecord,
                     summary = entry.summary,
-                    body = entry.body ?: prev.body,
+                    body = resolvedBody,
                     html = entry.html,
                     language = entry.language.ifBlank { prev.language },
                     publishedAt = entry.publishedAt ?: prev.publishedAt,
@@ -248,6 +312,46 @@ internal object SerialReconciler {
         )
     }
 
+    internal fun recomputeUnsavedStatus(
+        removedFromFeed: Boolean,
+        failed: Boolean,
+        seen: Boolean,
+    ): SerialChapterStatus = when {
+        removedFromFeed -> SerialChapterStatus.REMOVED
+        failed -> SerialChapterStatus.FAILED
+        seen -> SerialChapterStatus.SEEN
+        else -> SerialChapterStatus.NEW
+    }
+
+    /**
+     * Clears orphaned Saved bindings whose target [SerialChapterRecord.savedBookId] is no longer
+     * present in [installedBookIds], preserving `seen` and source metadata without triggering
+     * any automatic download (#644).
+     */
+    fun clearOrphanedBookBindings(
+        chapters: List<SerialChapterRecord>,
+        installedBookIds: Set<String>,
+    ): List<SerialChapterRecord> = chapters.map { chapter ->
+        val boundId = chapter.savedBookId
+        if (boundId != null && boundId !in installedBookIds) {
+            chapter.copy(
+                saved = false,
+                savedBookId = null,
+                savedEditionDigest = null,
+                savedTitle = null,
+                savedTextSnapshot = null,
+                previousTitle = null,
+                status = recomputeUnsavedStatus(
+                    removedFromFeed = chapter.removedFromFeed,
+                    failed = chapter.failed,
+                    seen = chapter.seen,
+                ),
+            )
+        } else {
+            chapter
+        }
+    }
+
     private fun canonicalOrder(entries: List<FeedEntry>): List<FeedEntry> {
         if (entries.size <= 1) return entries
         val indexed = entries.withIndex().toList()
@@ -275,6 +379,27 @@ internal object SerialReconciler {
             else -> entries
         }
     }
+
+    private fun allocateDistinctKey(entry: FeedEntry, reservedKeys: MutableSet<String>): String {
+        if (reservedKeys.add(entry.key)) return entry.key
+        val extId = entry.externalId?.takeIf(String::isNotBlank)
+        if (extId != null) {
+            val idKey = sha256Hex("id:$extId")
+            if (reservedKeys.add(idKey)) return idKey
+        }
+        val base = "alt:${entry.key}|id:${extId.orEmpty()}|url:${entry.url?.normalize()?.toASCIIString().orEmpty()}"
+        var suffix = 1
+        while (true) {
+            val candidate = sha256Hex("$base#$suffix")
+            if (reservedKeys.add(candidate)) return candidate
+            suffix++
+        }
+    }
+
+    private fun sha256Hex(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
 
 internal data class ChapterRevisionDiff(
@@ -370,6 +495,7 @@ internal data class AcquisitionPlan(
     val boundedDeferredCount: Int,
     val estimatedHttpRequests: Int,
     val pacingIntervalMs: Long,
+    val alreadyActiveSkipped: List<SerialChapterRecord> = emptyList(),
 )
 
 internal object SerialAcquisitionPlanner {
@@ -382,6 +508,8 @@ internal object SerialAcquisitionPlanner {
         existingActiveQueueSize: Int = 0,
         maxQueueSize: Int = DEFAULT_MAX_QUEUE_SIZE,
         pacingIntervalMs: Long = DEFAULT_PACING_MS,
+        activeSourceKeys: Set<String> = emptySet(),
+        pausedOfflineSourceKeys: Set<String> = emptySet(),
     ): AcquisitionPlan {
         val candidates = if (selectedKeys == null) {
             chapters.sortedBy { it.chapterOrder }
@@ -390,6 +518,7 @@ internal object SerialAcquisitionPlanner {
         }
         val eligible = ArrayList<SerialChapterRecord>()
         val alreadySaved = ArrayList<SerialChapterRecord>()
+        val alreadyActive = ArrayList<SerialChapterRecord>()
         val revisions = ArrayList<SerialChapterRecord>()
         val removed = ArrayList<SerialChapterRecord>()
 
@@ -399,12 +528,25 @@ internal object SerialAcquisitionPlanner {
                 chapter.saved && (chapter.status == SerialChapterStatus.REVISED || chapter.status == SerialChapterStatus.RENAMED) ->
                     revisions += chapter
                 chapter.saved -> alreadySaved += chapter
+                chapter.entryKey in activeSourceKeys -> alreadyActive += chapter
                 else -> eligible += chapter
             }
         }
         val availableSlots = (maxQueueSize - existingActiveQueueSize).coerceAtLeast(0)
-        val toQueue = eligible.take(availableSlots)
-        val deferred = (eligible.size - toQueue.size).coerceAtLeast(0)
+        val toQueue = ArrayList<SerialChapterRecord>(eligible.size)
+        var newSlotsUsed = 0
+        var deferred = 0
+        for (chapter in eligible) {
+            if (chapter.entryKey in pausedOfflineSourceKeys) {
+                // Already counted in existingActiveQueueSize; resuming PAUSED_OFFLINE consumes 0 extra slots (#648).
+                toQueue += chapter
+            } else if (newSlotsUsed < availableSlots) {
+                toQueue += chapter
+                newSlotsUsed++
+            } else {
+                deferred++
+            }
+        }
         val httpRequests = toQueue.count { it.body.isNullOrBlank() && it.canonicalUrl != null }
         return AcquisitionPlan(
             toQueue = toQueue,
@@ -414,6 +556,7 @@ internal object SerialAcquisitionPlanner {
             boundedDeferredCount = deferred,
             estimatedHttpRequests = httpRequests,
             pacingIntervalMs = pacingIntervalMs,
+            alreadyActiveSkipped = alreadyActive,
         )
     }
 }
@@ -468,7 +611,118 @@ internal data class QueueRunReport(
     val pausedOffline: Int,
     val failed: Int,
     val cancelled: Boolean,
+    val retryEvents: Int = 0,
 )
+
+internal object SerialQueueSummaryFormatter {
+    fun format(report: QueueRunReport, isUkrainian: Boolean): String = if (isUkrainian) {
+        "Черга: збережено ${report.completed}, очікують повтору ${report.waitingRetry}, офлайн ${report.pausedOffline}, помилок ${report.failed}."
+    } else {
+        "Queue: saved ${report.completed}, waiting retry ${report.waitingRetry}, offline ${report.pausedOffline}, failed ${report.failed}."
+    }
+}
+
+internal enum class SerialChapterFilter {
+    ALL,
+    REVISED,
+}
+
+internal data class SerialChapterPage<T>(
+    val items: List<T>,
+    val pageIndex: Int,
+    val totalPages: Int,
+    val totalMatching: Int,
+    val startOffset: Int,
+    val endOffsetExclusive: Int,
+    val hasPrev: Boolean,
+    val hasNext: Boolean,
+    val revisedTotal: Int,
+    val filter: SerialChapterFilter,
+)
+
+/**
+ * Paginates and filters long serial chapter lists independently of the bounded download queue (#640),
+ * so chapters beyond the first 200 (up to 2,500+) remain reachable for reading and revision review.
+ */
+internal object SerialChapterBrowser {
+    const val DEFAULT_PAGE_SIZE = 200
+
+    fun <T> page(
+        all: List<T>,
+        pageIndex: Int = 0,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        filter: SerialChapterFilter = SerialChapterFilter.ALL,
+        isRevised: (T) -> Boolean,
+    ): SerialChapterPage<T> {
+        require(pageSize > 0) { "pageSize must be > 0" }
+        val revisedTotal = all.count(isRevised)
+        val effectiveFilter = if (filter == SerialChapterFilter.REVISED && revisedTotal == 0) {
+            SerialChapterFilter.ALL
+        } else {
+            filter
+        }
+        val filtered = if (effectiveFilter == SerialChapterFilter.REVISED) {
+            all.filter(isRevised)
+        } else {
+            all
+        }
+        val totalMatching = filtered.size
+        val totalPages = if (totalMatching == 0) 1 else (totalMatching + pageSize - 1) / pageSize
+        val clampedPage = pageIndex.coerceIn(0, totalPages - 1)
+        val start = clampedPage * pageSize
+        val end = (start + pageSize).coerceAtMost(totalMatching)
+        return SerialChapterPage(
+            items = if (start < end) filtered.subList(start, end) else emptyList(),
+            pageIndex = clampedPage,
+            totalPages = totalPages,
+            totalMatching = totalMatching,
+            startOffset = start,
+            endOffsetExclusive = end,
+            hasPrev = clampedPage > 0,
+            hasNext = clampedPage + 1 < totalPages,
+            revisedTotal = revisedTotal,
+            filter = effectiveFilter,
+        )
+    }
+}
+
+/**
+ * Pure status-label formatter for feed chapter rows (#649).
+ * Reserves "saved" / "збережено" labels strictly for chapters with [saved] == true.
+ */
+internal object SerialChapterLabels {
+    fun statusLabel(
+        status: SerialChapterStatus,
+        saved: Boolean,
+        seen: Boolean,
+        failed: Boolean,
+        queueStatus: SerialQueueStatus? = null,
+        retryAfterMs: Long? = null,
+        isUkrainian: Boolean,
+    ): String {
+        fun tr(uk: String, en: String): String = if (isUkrainian) uk else en
+        return when {
+            queueStatus == SerialQueueStatus.RUNNING -> tr("Завантажується…", "Downloading…")
+            queueStatus == SerialQueueStatus.WAITING_RETRY -> {
+                val sec = ((retryAfterMs ?: 0L) / 1000L).coerceAtLeast(1L)
+                tr("Очікує повтору (${sec}с)", "Retry in ${sec}s")
+            }
+            queueStatus == SerialQueueStatus.PAUSED_OFFLINE -> tr("Пауза (офлайн)", "Paused (offline)")
+            queueStatus == SerialQueueStatus.QUEUED -> tr("У черзі", "Queued")
+            status == SerialChapterStatus.REVISED && saved -> tr("Оновлено · переглянути зміни", "Revised · review diff")
+            status == SerialChapterStatus.REVISED -> tr("Оновлено", "Updated")
+            status == SerialChapterStatus.RENAMED && saved -> tr("Перейменовано · збережено", "Renamed · saved")
+            status == SerialChapterStatus.RENAMED && seen -> tr("Перейменовано · переглянуто", "Renamed · seen")
+            status == SerialChapterStatus.RENAMED -> tr("Перейменовано", "Renamed")
+            status == SerialChapterStatus.REMOVED && saved -> tr("Видалено зі стрічки · збережено", "Removed from feed · saved offline")
+            status == SerialChapterStatus.REMOVED -> tr("Видалено зі стрічки", "Removed from feed")
+            failed -> tr("Помилка імпорту", "Import failed")
+            saved -> tr("Збережено", "Saved")
+            seen -> tr("Переглянуто", "Seen")
+            else -> tr("Нове", "New")
+        }
+    }
+}
 
 /**
  * Resumable, bounded offline download queue engine with per-source pacing,
@@ -523,9 +777,19 @@ internal class SerialQueueEngine(
         stopped.set(false)
         backend.recoverInterrupted(clockMs())
         var completed = 0
-        var waitingRetry = 0
-        var pausedOffline = 0
         var failed = 0
+        var retryEvents = 0
+        val waitingRetryIds = LinkedHashSet<Long>()
+        val pausedOfflineIds = LinkedHashSet<Long>()
+
+        fun buildReport(cancelled: Boolean) = QueueRunReport(
+            completed = completed,
+            waitingRetry = waitingRetryIds.size,
+            pausedOffline = pausedOfflineIds.size,
+            failed = failed,
+            cancelled = cancelled,
+            retryEvents = retryEvents,
+        )
 
         while (!stopped.get() && !Thread.currentThread().isInterrupted) {
             val now = clockMs()
@@ -539,7 +803,7 @@ internal class SerialQueueEngine(
                             if (delay > 0L) sleeper(delay)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
-                            return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                            return buildReport(cancelled = true)
                         }
                         continue
                     }
@@ -556,10 +820,10 @@ internal class SerialQueueEngine(
                         sleeper(waitMs)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                     if (stopped.get()) {
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                 } else {
                     break
@@ -568,6 +832,8 @@ internal class SerialQueueEngine(
 
             val runStart = clockMs()
             if (!backend.markRunning(item.id, runStart)) continue
+            waitingRetryIds.remove(item.id)
+            pausedOfflineIds.remove(item.id)
             onProgress?.invoke(item.copy(status = SerialQueueStatus.RUNNING))
             val req = OpdsRequest()
             activeRequest.set(req)
@@ -576,37 +842,40 @@ internal class SerialQueueEngine(
                 val doneAt = clockMs()
                 backend.markCompleted(item.id, doneAt)
                 if (minSourcePacingMs > 0L) {
-                    backend.updateSourceNextAllowedAt(item.sourceId, doneAt + minSourcePacingMs)
+                    val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                    backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, doneAt + minSourcePacingMs))
                 }
                 completed++
                 onProgress?.invoke(item.copy(status = SerialQueueStatus.COMPLETED))
             } catch (_: InterruptedIOException) {
                 if (stopped.get() || req.isCancelled()) {
                     backend.cancelItem(item.id, clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 } else {
                     backend.recoverInterrupted(clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 }
             } catch (error: WebImportException) {
                 val errAt = clockMs()
                 when {
                     error.problem == WebProblem.HTTP && (error.httpStatus == 429 || error.httpStatus == 503) -> {
                         val nextAttempts = item.attemptCount + 1
+                        val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
+                        val wakeAt = errAt + delayMs
+                        val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                        backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, wakeAt))
                         if (nextAttempts >= maxRetryAttempts) {
                             backend.markFailed(item.id, "HTTP_${error.httpStatus}_EXHAUSTED", errAt)
                             failed++
                         } else {
-                            val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
-                            val wakeAt = errAt + delayMs
-                            backend.updateSourceNextAllowedAt(item.sourceId, wakeAt)
                             backend.markWaitingRetry(item.id, wakeAt, delayMs, "HTTP_${error.httpStatus}", errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     error.problem == WebProblem.OFFLINE -> {
                         backend.markPausedOffline(item.id, "OFFLINE", errAt)
-                        pausedOffline++
+                        pausedOfflineIds.add(item.id)
                     }
                     error.problem == WebProblem.TIMEOUT || error.problem == WebProblem.NETWORK -> {
                         val nextAttempts = item.attemptCount + 1
@@ -616,7 +885,8 @@ internal class SerialQueueEngine(
                         } else {
                             val delayMs = (minSourcePacingMs * nextAttempts).coerceAtLeast(500L)
                             backend.markWaitingRetry(item.id, errAt + delayMs, delayMs, error.problem.name, errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     else -> {
@@ -632,12 +902,6 @@ internal class SerialQueueEngine(
             }
         }
 
-        return QueueRunReport(
-            completed = completed,
-            waitingRetry = waitingRetry,
-            pausedOffline = pausedOffline,
-            failed = failed,
-            cancelled = stopped.get(),
-        )
+        return buildReport(cancelled = stopped.get())
     }
 }

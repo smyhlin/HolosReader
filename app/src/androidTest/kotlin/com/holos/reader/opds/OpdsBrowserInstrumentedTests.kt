@@ -58,7 +58,7 @@ internal object OpdsBrowserInstrumentedTests {
                     4 -> atom("New page one", next = newPage)
                     else -> atom("Old page one", next = oldPage)
                 }
-                oldPage -> when (phase.get()) {
+                oldPage, "$CATALOG_PATH?page=2" -> when (phase.get()) {
                     0 -> atom("Old page two", previous = CATALOG_PATH)
                     1 -> atom("Page two refreshed in place", previous = CATALOG_PATH)
                     2 -> Reply(503, "application/json", "{}".toByteArray())
@@ -100,8 +100,9 @@ internal object OpdsBrowserInstrumentedTests {
                 browser.awaitText("New page two")
             }
         }
-        val expected = listOf(CATALOG_PATH to false) + List(5) { oldPage to false } +
-            listOf(oldPage to true, CATALOG_PATH to true, newPage to true)
+        val refreshedPage = "$CATALOG_PATH?page=2"
+        val expected = listOf(CATALOG_PATH to false, oldPage to false) + List(4) { refreshedPage to false } +
+            listOf(refreshedPage to true, CATALOG_PATH to true, newPage to true)
         check(requests == expected) { "Unexpected toolbar request sequence: $requests" }
     }
 

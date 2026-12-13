@@ -64,6 +64,7 @@ object NarrationExporter {
         val title: String,
         val wavFile: File,
         val expectedSpeakableBlockIds: List<Int>? = null,
+        val expectedContentDigest: String? = null,
     )
 
     data class ExportProfile(
@@ -257,7 +258,11 @@ object NarrationExporter {
                 }
                 leases.add(lease)
 
-                val validated = OfflineAudioCache.validate(spec.wavFile, spec.expectedSpeakableBlockIds)
+                val validated = OfflineAudioCache.validate(
+                    spec.wavFile,
+                    spec.expectedSpeakableBlockIds,
+                    spec.expectedContentDigest,
+                )
                 if (validated == null) {
                     val cleaned = destination.cleanupIncomplete()
                     return ExportResult.Failed(
