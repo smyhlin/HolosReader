@@ -298,6 +298,96 @@ class LocalAudiobookUnitTests {
         assertEquals("audio/part one.mp3", LocalAudiobookImporter.resolveRelativeZipPath("audio/sub", "../part%20one.mp3#t=10"))
     }
 
+    @Test
+    fun zipAndW3cAudiobooksPreserve1000TracksAndReject1001TracksWithoutPartialOutput() {
+        val tinyMp3 = byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00, 0x00, 0x00)
+        fun createArchive(file: File, trackCount: Int, includeW3cManifest: Boolean) {
+            ZipOutputStream(file.outputStream()).use { zos ->
+                if (includeW3cManifest) {
+                    val items = (1..trackCount).joinToString(",") { idx ->
+                        val name = String.format(java.util.Locale.US, "%04d.mp3", idx)
+                        """{"url":"$name","encodingFormat":"audio/mpeg","duration":"PT3S"}"""
+                    }
+                    zos.putNextEntry(ZipEntry("manifest.json"))
+                    zos.write("""{"name":"Bulk $trackCount","readingOrder":[$items]}""".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                for (idx in 1..trackCount) {
+                    val name = String.format(java.util.Locale.US, "%04d.mp3", idx)
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(tinyMp3)
+                    zos.closeEntry()
+                }
+            }
+        }
+
+        // W3C 1,000 tracks -> succeeds with all 1,000 tracks preserved
+        val w3c1000 = tempDir.newFile("w3c_1000.audiobook")
+        createArchive(w3c1000, 1_000, includeW3cManifest = true)
+        val w3c1000Out = File(tempDir.root, "w3c_1000.epub")
+        val w3cRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+            w3c1000,
+            LocalAudiobookImporter.computeSha256(w3c1000),
+            w3c1000.name,
+            w3c1000Out,
+        )
+        assertEquals(1_000, w3cRes.manifest.tracks.size)
+        assertEquals("1000.mp3", w3cRes.manifest.tracks.last().fileName)
+
+        // W3C 1,001 tracks -> fails cleanly with limit + actual count, no output file created
+        val w3c1001 = tempDir.newFile("w3c_1001.audiobook")
+        createArchive(w3c1001, 1_001, includeW3cManifest = true)
+        val w3c1001Out = File(tempDir.root, "w3c_1001.epub")
+        val w3cError = try {
+            LocalAudiobookImporter.packageZipAudiobookToEpub(
+                w3c1001,
+                LocalAudiobookImporter.computeSha256(w3c1001),
+                w3c1001.name,
+                w3c1001Out,
+            )
+            null
+        } catch (e: AudiobookImportException) {
+            e
+        }
+        assertNotNull("W3C archive with 1001 tracks must be rejected", w3cError)
+        assertTrue(w3cError!!.message!!.contains("1001"))
+        assertTrue(w3cError.message!!.contains("1000"))
+        assertFalse("Rejected import must not publish partial EPUB", w3c1001Out.exists())
+
+        // Plain ZIP 1,000 tracks -> succeeds with all 1,000 tracks preserved
+        val plain1000 = tempDir.newFile("plain_1000.zip")
+        createArchive(plain1000, 1_000, includeW3cManifest = false)
+        val plain1000Out = File(tempDir.root, "plain_1000.epub")
+        val plainRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+            plain1000,
+            LocalAudiobookImporter.computeSha256(plain1000),
+            plain1000.name,
+            plain1000Out,
+        )
+        assertEquals(1_000, plainRes.manifest.tracks.size)
+        assertEquals("1000.mp3", plainRes.manifest.tracks.last().fileName)
+
+        // Plain ZIP 1,001 tracks -> fails cleanly with limit + actual count, no output file created
+        val plain1001 = tempDir.newFile("plain_1001.zip")
+        createArchive(plain1001, 1_001, includeW3cManifest = false)
+        val plain1001Out = File(tempDir.root, "plain_1001.epub")
+        val plainError = try {
+            LocalAudiobookImporter.packageZipAudiobookToEpub(
+                plain1001,
+                LocalAudiobookImporter.computeSha256(plain1001),
+                plain1001.name,
+                plain1001Out,
+            )
+            null
+        } catch (e: AudiobookImportException) {
+            e
+        }
+        assertNotNull("Plain ZIP archive with 1001 tracks must be rejected", plainError)
+        assertTrue(plainError!!.message!!.contains("1001"))
+        assertTrue(plainError.message!!.contains("1000"))
+        assertFalse("Rejected import must not publish partial EPUB", plain1001Out.exists())
+    }
+
     private fun buildMinimalWav(durationMs: Long, sampleRate: Int = 8_000): ByteArray {
         val channels = 1
         val bitsPerSample = 16

@@ -439,12 +439,17 @@ object LocalAudiobookImporter {
                 if (parsedW3c.readingOrder.isEmpty()) {
                     throw AudiobookImportException("W3C audiobook manifest has empty readingOrder.")
                 }
+                if (parsedW3c.readingOrder.size > MAX_TRACKS) {
+                    throw AudiobookImportException(
+                        "Audiobook archive contains ${parsedW3c.readingOrder.size} tracks, which exceeds the maximum supported limit of $MAX_TRACKS tracks. Split the archive into smaller parts and try again.",
+                    )
+                }
 
                 val hrefToTrackIndex = LinkedHashMap<String, Int>()
                 var totalAudioBytes = 0L
                 var playableCount = 0
 
-                parsedW3c.readingOrder.take(MAX_TRACKS).forEachIndexed { idx, ref ->
+                parsedW3c.readingOrder.forEachIndexed { idx, ref ->
                     val resolved = resolveRelativeZipPath(manifestDir, ref.url)
                     val zipEntry = if (resolved.isNotEmpty()) allEntries[resolved] else null
                     val ext = resolved.ifEmpty { ref.url }.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
@@ -546,9 +551,13 @@ object LocalAudiobookImporter {
                 val audioNames = allEntries.keys
                     .filter(::isSupportedAudioEntryName)
                     .sortedWith(NaturalOrderComparator::compare)
-                    .take(MAX_TRACKS)
                 if (audioNames.isEmpty()) {
                     throw AudiobookImportException("ZIP archive contains no supported audio tracks.")
+                }
+                if (audioNames.size > MAX_TRACKS) {
+                    throw AudiobookImportException(
+                        "Audiobook archive contains ${audioNames.size} tracks, which exceeds the maximum supported limit of $MAX_TRACKS tracks. Split the archive into smaller parts and try again.",
+                    )
                 }
 
                 detectTrackNumberGaps(audioNames).forEach { warnings.add("multi_file_sequence_gap:$it") }
