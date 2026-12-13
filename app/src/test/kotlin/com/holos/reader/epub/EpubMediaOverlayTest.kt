@@ -172,6 +172,61 @@ class EpubMediaOverlayTest {
         assertEquals("p5", doc.clips[4].textFragment)
     }
 
+    @Test
+    fun playableTimelineAndSeeksAreMonotonicWithSkippedFootnotes() {
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/ch1.mp3", "audio/ch1.mp3", 1_000L, 11_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/ch1.mp3", "audio/ch1.mp3", 11_000L, 21_000L, epubTypes = setOf("footnote"), isSkippable = true),
+            MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "audio/ch1.mp3", "audio/ch1.mp3", 21_000L, 31_000L),
+        )
+        val doc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = clips,
+            declaredDurationMs = 30_000L,
+        )
+
+        // 20s playable duration when skipping middle footnote; 30s when including it.
+        assertEquals(20_000L, EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotes = true))
+        assertEquals(30_000L, EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotes = false))
+
+        // Forward seeks across 0%, 50%, 95%, 100%, and out-of-range never move backwards.
+        val targetsSkip = listOf(0L, 10_000L, 19_000L, 20_000L, 25_000L, 30_000L)
+        var prevResolved = -1L
+        for (t in targetsSkip) {
+            val (clip, within) = EpubMediaOverlayParser.findClipAtChapterPositionMs(clips, t, skipNotes = true)!!
+            assertFalse("Skipped footnote must not be selected", clip.isSkippable)
+            val resolvedChapterPos = EpubMediaOverlayParser.computeChapterPositionMs(
+                clips,
+                clip.index,
+                clip.clipBeginMs + within,
+                skipNotes = true,
+            )
+            assertTrue("Seek to $t moved backwards ($resolvedChapterPos < $prevResolved)", resolvedChapterPos >= prevResolved)
+            prevResolved = resolvedChapterPos
+        }
+        assertEquals(20_000L, prevResolved)
+
+        // Without skipping, exact 30s maps to end of clip 2 (30_000ms), not start of clip 2 (20_000ms).
+        val (endClip, endWithin) = EpubMediaOverlayParser.findClipAtChapterPositionMs(clips, 30_000L, skipNotes = false)!!
+        assertEquals(2, endClip.index)
+        assertEquals(10_000L, endWithin)
+        assertEquals(
+            30_000L,
+            EpubMediaOverlayParser.computeChapterPositionMs(clips, endClip.index, endClip.clipBeginMs + endWithin, skipNotes = false),
+        )
+
+        // Trailing skipped footnote: 100% clamps to end of last non-skipped clip (clip 0).
+        val trailingNoteClips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/ch1.mp3", "audio/ch1.mp3", 0L, 10_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/ch1.mp3", "audio/ch1.mp3", 10_000L, 20_000L, epubTypes = setOf("footnote"), isSkippable = true),
+        )
+        val (lastClip, lastWithin) = EpubMediaOverlayParser.findClipAtChapterPositionMs(trailingNoteClips, 15_000L, skipNotes = true)!!
+        assertEquals(0, lastClip.index)
+        assertEquals(10_000L, lastWithin)
+    }
+
     companion object {
         fun synthPcmWav(durationMs: Int, freqHz: Double = 440.0, sampleRate: Int = 16000): ByteArray {
             val numSamples = (sampleRate * durationMs) / 1000

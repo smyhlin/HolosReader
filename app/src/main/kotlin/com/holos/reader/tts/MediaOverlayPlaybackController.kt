@@ -274,7 +274,7 @@ class MediaOverlayPlaybackController internal constructor(
 
     fun currentChapterTimingMs(): Pair<Long, Long> {
         val doc = overlayDoc ?: return 0L to 0L
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val idx = activeClipIdx.get().coerceAtLeast(0)
         val pos = EpubMediaOverlayParser.computeChapterPositionMs(
             clips = doc.clips,
@@ -449,7 +449,7 @@ class MediaOverlayPlaybackController internal constructor(
      */
     fun seekToFraction(fraction: Float): Boolean {
         val doc = overlayDoc ?: return false
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val targetChapterMs = (total * fraction.coerceIn(0f, 1f)).toLong()
         return seekToChapterPositionMs(targetChapterMs)
     }
@@ -858,7 +858,7 @@ class MediaOverlayPlaybackController internal constructor(
                 currentSpineHref = doc.spineHref,
             )
         }
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val chapterPos = EpubMediaOverlayParser.computeChapterPositionMs(
             clips = doc.clips,
             clipIndex = clip.index,
