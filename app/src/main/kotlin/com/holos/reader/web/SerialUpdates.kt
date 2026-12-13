@@ -622,6 +622,70 @@ internal object SerialQueueSummaryFormatter {
     }
 }
 
+internal enum class SerialChapterFilter {
+    ALL,
+    REVISED,
+}
+
+internal data class SerialChapterPage<T>(
+    val items: List<T>,
+    val pageIndex: Int,
+    val totalPages: Int,
+    val totalMatching: Int,
+    val startOffset: Int,
+    val endOffsetExclusive: Int,
+    val hasPrev: Boolean,
+    val hasNext: Boolean,
+    val revisedTotal: Int,
+    val filter: SerialChapterFilter,
+)
+
+/**
+ * Paginates and filters long serial chapter lists independently of the bounded download queue (#640),
+ * so chapters beyond the first 200 (up to 2,500+) remain reachable for reading and revision review.
+ */
+internal object SerialChapterBrowser {
+    const val DEFAULT_PAGE_SIZE = 200
+
+    fun <T> page(
+        all: List<T>,
+        pageIndex: Int = 0,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        filter: SerialChapterFilter = SerialChapterFilter.ALL,
+        isRevised: (T) -> Boolean,
+    ): SerialChapterPage<T> {
+        require(pageSize > 0) { "pageSize must be > 0" }
+        val revisedTotal = all.count(isRevised)
+        val effectiveFilter = if (filter == SerialChapterFilter.REVISED && revisedTotal == 0) {
+            SerialChapterFilter.ALL
+        } else {
+            filter
+        }
+        val filtered = if (effectiveFilter == SerialChapterFilter.REVISED) {
+            all.filter(isRevised)
+        } else {
+            all
+        }
+        val totalMatching = filtered.size
+        val totalPages = if (totalMatching == 0) 1 else (totalMatching + pageSize - 1) / pageSize
+        val clampedPage = pageIndex.coerceIn(0, totalPages - 1)
+        val start = clampedPage * pageSize
+        val end = (start + pageSize).coerceAtMost(totalMatching)
+        return SerialChapterPage(
+            items = if (start < end) filtered.subList(start, end) else emptyList(),
+            pageIndex = clampedPage,
+            totalPages = totalPages,
+            totalMatching = totalMatching,
+            startOffset = start,
+            endOffsetExclusive = end,
+            hasPrev = clampedPage > 0,
+            hasNext = clampedPage + 1 < totalPages,
+            revisedTotal = revisedTotal,
+            filter = effectiveFilter,
+        )
+    }
+}
+
 /**
  * Pure status-label formatter for feed chapter rows (#649).
  * Reserves "saved" / "збережено" labels strictly for chapters with [saved] == true.

@@ -1266,4 +1266,161 @@ class SerialUpdatesTest {
             SerialAcquisitionPlanner.buildPlan(listOf(renamedSaved)).revisionsNeedingReview.map { it.entryKey },
         )
     }
+
+    @Test
+    fun r640ChapterBrowserPagesBeyond200UpTo2500AndFiltersRevisedLastChapter() {
+        val isSavedRevision: (SerialChapterRecord) -> Boolean = {
+            it.saved && (it.status == SerialChapterStatus.REVISED || it.status == SerialChapterStatus.RENAMED)
+        }
+
+        // 1. Short feed (12 entries): single page, no prev/next.
+        val shortFeed = SerialReconciler.reconcile(
+            existing = emptyList(),
+            incoming = (1..12).map { i ->
+                FeedEntry(
+                    key = "short-$i",
+                    url = URI.create("https://example.com/short/$i"),
+                    title = "Chapter $i",
+                    summary = "",
+                    body = "<p>Short body $i</p>",
+                    html = true,
+                    language = "en",
+                    externalId = "short-guid-$i",
+                    publishedAt = i * 1_000L,
+                )
+            },
+            nowMs = 1_000L,
+        ).chapters
+        val shortPage = SerialChapterBrowser.page(shortFeed, pageIndex = 0, isRevised = isSavedRevision)
+        assertEquals(1, shortPage.totalPages)
+        assertEquals(12, shortPage.items.size)
+        assertFalse(shortPage.hasPrev)
+        assertFalse(shortPage.hasNext)
+
+        // 2. 1,000-entry feed delivered in reverse order -> sorted 1..1000, all reachable across 5 pages.
+        val entries1000 = (1000 downTo 1).map { i ->
+            FeedEntry(
+                key = "ch-$i",
+                url = URI.create("https://example.com/serial/$i"),
+                title = "Chapter $i",
+                summary = "",
+                body = "<p>Original body for chapter $i.</p>",
+                html = true,
+                language = "en",
+                externalId = "serial-guid-$i",
+                publishedAt = i * 1_000L,
+                updatedAt = i * 1_000L,
+            )
+        }
+        val reconciled1000 = SerialReconciler.reconcile(emptyList(), entries1000, nowMs = 10_000L).chapters
+        assertEquals(1_000, reconciled1000.size)
+
+        val collectedKeys = ArrayList<String>(1_000)
+        for (p in 0 until 5) {
+            val page = SerialChapterBrowser.page(reconciled1000, pageIndex = p, isRevised = isSavedRevision)
+            assertEquals(5, page.totalPages)
+            assertEquals(200, page.items.size)
+            assertEquals(p > 0, page.hasPrev)
+            assertEquals(p < 4, page.hasNext)
+            collectedKeys.addAll(page.items.map { it.entryKey })
+        }
+        assertEquals((1..1000).map { "ch-$it" }, collectedKeys)
+        // Verify entries 200, 201, and 1,000 specifically.
+        assertEquals("ch-200", SerialChapterBrowser.page(reconciled1000, pageIndex = 0, isRevised = isSavedRevision).items.last().entryKey)
+        assertEquals("ch-201", SerialChapterBrowser.page(reconciled1000, pageIndex = 1, isRevised = isSavedRevision).items.first().entryKey)
+        assertEquals("ch-1000", SerialChapterBrowser.page(reconciled1000, pageIndex = 4, isRevised = isSavedRevision).items.last().entryKey)
+
+        // 3. Save all 1,000 chapters, revise only Chapter 1,000, and verify diff + filter + keep/replace.
+        val saved1000 = reconciled1000.map { rec ->
+            rec.copy(
+                saved = true,
+                seen = true,
+                savedBookId = "book-${rec.entryKey}",
+                savedEditionDigest = rec.remoteEditionDigest,
+                savedTitle = rec.title,
+                savedTextSnapshot = "Original body for ${rec.title.lowercase()}.",
+                status = SerialChapterStatus.SAVED,
+            )
+        }
+        val updatedEntries1000 = entries1000.map { e ->
+            if (e.key == "ch-1000") {
+                val newBody = "<p>Revised finale body for chapter 1000.</p>"
+                e.copy(
+                    body = newBody,
+                    updatedAt = 20_000L,
+                    editionDigest = computeEditionDigest(e.title, e.summary, newBody, 20_000L),
+                )
+            } else e
+        }
+        val afterRevision = SerialReconciler.reconcile(saved1000, updatedEntries1000, nowMs = 20_000L).chapters
+        val planAfterRevision = SerialAcquisitionPlanner.buildPlan(afterRevision)
+        assertTrue(planAfterRevision.toQueue.isEmpty())
+        assertEquals(listOf("ch-1000"), planAfterRevision.revisionsNeedingReview.map { it.entryKey })
+
+        // Reachable via direct REVISED filter AND on page 4.
+        val revisedOnlyPage = SerialChapterBrowser.page(
+            afterRevision,
+            pageIndex = 0,
+            filter = SerialChapterFilter.REVISED,
+            isRevised = isSavedRevision,
+        )
+        assertEquals(1, revisedOnlyPage.revisedTotal)
+        assertEquals(listOf("ch-1000"), revisedOnlyPage.items.map { it.entryKey })
+        val ch1000 = revisedOnlyPage.items.single()
+        val diff = ChapterRevisionDiffer.diff(
+            oldTitle = ch1000.savedTitle!!,
+            newTitle = ch1000.title,
+            oldText = ch1000.savedTextSnapshot!!,
+            newText = "Revised finale body for chapter 1000.",
+            oldDigest = ch1000.savedEditionDigest,
+            newDigest = ch1000.remoteEditionDigest,
+        )
+        assertTrue(diff.hasChanges)
+        assertTrue(diff.addedLines.any { it.contains("Revised finale") })
+
+        // Keep existing leaves ch-1000 pending; confirming replacement clears it and falls back cleanly.
+        val afterConfirm = afterRevision.map { rec ->
+            if (rec.entryKey == "ch-1000") {
+                rec.copy(
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTextSnapshot = "Revised finale body for chapter 1000.",
+                    status = SerialChapterStatus.SAVED,
+                )
+            } else rec
+        }
+        val afterClearPage = SerialChapterBrowser.page(
+            afterConfirm,
+            pageIndex = 0,
+            filter = SerialChapterFilter.REVISED,
+            isRevised = isSavedRevision,
+        )
+        assertEquals(0, afterClearPage.revisedTotal)
+        assertEquals(SerialChapterFilter.ALL, afterClearPage.filter)
+
+        // 4. 2,500-entry boundary: all 2,500 entries reachable across 13 pages, queue cap stays 200.
+        val entries2500 = (1..2500).map { i ->
+            FeedEntry(
+                key = "b-$i",
+                url = URI.create("https://example.com/big/$i"),
+                title = "Chapter $i",
+                summary = "",
+                body = "<p>Big $i</p>",
+                html = true,
+                language = "en",
+                externalId = "big-guid-$i",
+                publishedAt = i * 1_000L,
+            )
+        }
+        val reconciled2500 = SerialReconciler.reconcile(emptyList(), entries2500, nowMs = 30_000L).chapters
+        val all2500 = ArrayList<String>(2500)
+        for (p in 0 until 13) {
+            val pg = SerialChapterBrowser.page(reconciled2500, pageIndex = p, isRevised = isSavedRevision)
+            assertEquals(13, pg.totalPages)
+            all2500.addAll(pg.items.map { it.entryKey })
+        }
+        assertEquals((1..2500).map { "b-$it" }, all2500)
+        val bigPlan = SerialAcquisitionPlanner.buildPlan(reconciled2500)
+        assertEquals(200, bigPlan.toQueue.size)
+        assertEquals(2300, bigPlan.boundedDeferredCount)
+    }
 }
