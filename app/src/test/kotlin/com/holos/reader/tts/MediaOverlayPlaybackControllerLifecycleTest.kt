@@ -11,6 +11,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.Executor
 
 class MediaOverlayPlaybackControllerLifecycleTest {
 
@@ -745,5 +746,156 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         h.poster.drainPosted()
         assertTrue(h.controller.isPlaying)
         assertTrue(secondPlayer.isPlaying)
+    }
+
+    private class QueuedExecutor : Executor {
+        val queue = ArrayDeque<Runnable>()
+        override fun execute(command: Runnable) {
+            queue.addLast(command)
+        }
+        fun drainAll() {
+            while (queue.isNotEmpty()) {
+                queue.removeFirst().run()
+            }
+        }
+    }
+
+    @Test
+    fun asyncExtractionAllowsPauseAndStopBeforeLoadCompletesWithoutStaleStart() {
+        val poster = FakeMainPoster()
+        val io = QueuedExecutor()
+        val persistence = FakeResumePersistence()
+        val listener = RecordingListener()
+        val createdPlayers = mutableListOf<FakeOverlayAudioPlayer>()
+
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { _, _ -> FakeOverlayAudioPlayer(durationMs = 20_000L).also(createdPlayers::add) },
+            audioExtractor = { _, audioPath -> File("/virtual/async/$audioPath") },
+            ioExecutor = io,
+        )
+        controller.setListener(listener)
+
+        val (doc, chapter) = sampleDocument()
+
+        // 1. Stop while extraction is queued -> no player created/started, no highlight emitted.
+        val gen1 = controller.startOverlay(
+            bookId = "book-async",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 0L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertTrue(gen1 > 0L)
+        assertEquals(1, io.queue.size)
+        assertTrue(createdPlayers.isEmpty())
+
+        controller.stop()
+        io.drainAll()
+        poster.drainPosted()
+        assertFalse(controller.isPlaying)
+        assertTrue(createdPlayers.isEmpty())
+        assertTrue(listener.clipEvents.isEmpty())
+
+        // 2. Pause while extraction is in-flight -> prepared player stays paused until resume().
+        val gen2 = controller.startOverlay(
+            bookId = "book-async",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 1_200L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertTrue(gen2 > gen1)
+        assertEquals(1, io.queue.size)
+
+        controller.pauseIfPlaying(immediate = true)
+        io.drainAll()
+        poster.drainPosted()
+
+        assertEquals(1, createdPlayers.size)
+        val player = createdPlayers.single()
+        assertEquals(0, player.startCount)
+        assertFalse(player.isPlaying)
+        assertTrue(controller.isPaused)
+        assertEquals(1_200L, player.currentPositionMs)
+
+        controller.resumeIfPaused()
+        assertEquals(1, player.startCount)
+        assertTrue(player.isPlaying)
+        assertFalse(controller.isPaused)
+    }
+
+    @Test
+    fun asyncExtractionSupersededBySeekReleasesUnusedPlayerWithoutCorruptingHighlight() {
+        val poster = FakeMainPoster()
+        val io = QueuedExecutor()
+        val persistence = FakeResumePersistence()
+        val listener = RecordingListener()
+        val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { _, audioPath ->
+                FakeOverlayAudioPlayer(durationMs = 20_000L).also { createdByPath[audioPath] = it }
+            },
+            audioExtractor = { _, audioPath -> File("/virtual/async/$audioPath") },
+            ioExecutor = io,
+        )
+        controller.setListener(listener)
+
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/a.mp3", "OEBPS/audio/a.mp3", 0L, 5_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/b.mp3", "OEBPS/audio/b.mp3", 0L, 5_000L),
+        )
+        val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "First paragraph.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Second paragraph.", anchorId = "p1"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1),
+        )
+
+        controller.startOverlay(
+            bookId = "book-async-seek",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 0L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertEquals(1, io.queue.size)
+        // Run clip 0's IO work (creates player A and posts publication to mainPoster),
+        // then before mainPoster drains, seek to clip 1 (audio B).
+        io.queue.removeFirst().run()
+        val playerA = createdByPath["OEBPS/audio/a.mp3"]!!
+        assertEquals(0, playerA.startCount)
+
+        assertTrue(controller.seekToClip(1, audioPositionMs = 500L))
+        io.drainAll()
+        poster.drainPosted()
+
+        val playerB = createdByPath["OEBPS/audio/b.mp3"]!!
+        assertEquals(1, playerA.releaseCount)
+        assertEquals(0, playerA.startCount)
+        assertEquals(1, playerB.startCount)
+        assertTrue(playerB.isPlaying)
+        assertEquals(1, controller.currentClipIndex)
+        assertEquals(listOf(1), listener.clipEvents.map { it.first })
     }
 }
