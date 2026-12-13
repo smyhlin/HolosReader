@@ -536,4 +536,46 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertEquals(2, h.controller.currentClipIndex)
         assertEquals(20_000L, player.currentPositionMs)
     }
+
+    @Test
+    fun extractAudioAllowsConsecutiveDotsInFilenameAndRejectsParentTraversal() {
+        val tempDir = java.nio.file.Files.createTempDirectory("holos_r555_").toFile()
+        try {
+            val epub = File(tempDir, "dots.epub")
+            val cacheDir = File(tempDir, "cache")
+            val payloadA = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+            val payloadB = byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2)
+
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(epub)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("Audio/Part..01.mp3"))
+                zos.write(payloadA)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("Audio/Part.01.mp3"))
+                zos.write(payloadB)
+                zos.closeEntry()
+            }
+
+            assertTrue(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/Part..01.mp3"))
+            assertTrue(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/Part.01.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath(""))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("../secret.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/../secret.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/./Part.01.mp3"))
+
+            val twoDotFile = MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Part..01.mp3", cacheDir)
+            val oneDotFile = MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Part.01.mp3", cacheDir)
+            assertTrue(twoDotFile != null && twoDotFile.exists())
+            assertTrue(oneDotFile != null && oneDotFile.exists())
+            assertTrue(twoDotFile!!.readBytes().contentEquals(payloadA))
+            assertTrue(oneDotFile!!.readBytes().contentEquals(payloadB))
+            assertTrue(twoDotFile.absolutePath != oneDotFile.absolutePath)
+
+            // Traversal and missing entries remain rejected.
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "../Audio/Part.01.mp3", cacheDir))
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/../Part.01.mp3", cacheDir))
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Missing.mp3", cacheDir))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

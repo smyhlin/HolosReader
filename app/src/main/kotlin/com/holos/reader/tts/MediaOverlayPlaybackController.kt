@@ -842,49 +842,8 @@ class MediaOverlayPlaybackController internal constructor(
     private fun extractAudioFromEpub(audioEntryPath: String): File? {
         val file = epubFile ?: return null
         audioExtractor?.let { return it(file, audioEntryPath) }
-        if (!file.exists()) return null
-        val norm = audioEntryPath.replace('\\', '/').trimStart('/')
-        if (norm.isEmpty() || norm.contains("..")) return null
         val cacheDir = File(requireNotNull(appContext).cacheDir, "media_overlay_audio/${sanitizePathSegment(bookId)}")
-        cacheDir.mkdirs()
-        val ext = norm.substringAfterLast('.', "").lowercase().filter { it.isLetterOrDigit() }.take(8)
-        val digest = sha256Hex("$norm:${file.lastModified()}:${file.length()}").take(20)
-        val outFile = File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
-        if (outFile.exists() && outFile.length() > 0L) return outFile
-
-        return try {
-            ZipFile(file).use { zip ->
-                val entry = zip.getEntry(norm)
-                    ?: zip.entries().asSequence().firstOrNull { it.name.equals(norm, ignoreCase = true) }
-                    ?: return null
-                if (entry.isDirectory) return null
-                val tmp = File(cacheDir, "${outFile.name}.tmp")
-                var totalBytes = 0L
-                zip.getInputStream(entry).use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            totalBytes += n
-                        }
-                    }
-                }
-                if (totalBytes <= 0L) {
-                    tmp.delete()
-                    return null
-                }
-                if (!tmp.renameTo(outFile)) {
-                    tmp.copyTo(outFile, overwrite = true)
-                    tmp.delete()
-                }
-                outFile
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to extract Media Overlay audio $norm", e)
-            null
-        }
+        return extractAudioEntryFromZip(file, audioEntryPath, cacheDir)
     }
 
     private fun emitActiveClip(clip: MediaOverlayClip, audioPosMs: Long) {
@@ -945,5 +904,72 @@ class MediaOverlayPlaybackController internal constructor(
         private const val POLL_INTERVAL_MS = 30L
         private const val CLIP_END_TOLERANCE_MS = 25L
         private const val CONTIGUOUS_TOLERANCE_MS = 60L
+
+        internal fun isSafeEpubAudioEntryPath(rawPath: String): Boolean {
+            val norm = rawPath.replace('\\', '/').trimStart('/')
+            if (norm.isEmpty()) return false
+            val segments = norm.split('/')
+            return segments.none { it.isEmpty() || it == "." || it == ".." }
+        }
+
+        internal fun extractAudioEntryFromZip(
+            epubFile: File,
+            audioEntryPath: String,
+            cacheDir: File,
+        ): File? {
+            if (!epubFile.exists()) return null
+            val norm = audioEntryPath.replace('\\', '/').trimStart('/')
+            if (!isSafeEpubAudioEntryPath(norm)) return null
+            cacheDir.mkdirs()
+            val ext = norm.substringAfterLast('.', "").lowercase().filter { it.isLetterOrDigit() }.take(8)
+            val digest = sha256HexStatic("$norm:${epubFile.lastModified()}:${epubFile.length()}").take(20)
+            val outFile = File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
+            if (outFile.exists() && outFile.length() > 0L) return outFile
+
+            return try {
+                ZipFile(epubFile).use { zip ->
+                    val entry = zip.getEntry(norm) ?: run {
+                        val caseMatches = zip.entries().asSequence()
+                            .filter { !it.isDirectory && it.name.equals(norm, ignoreCase = true) }
+                            .take(2)
+                            .toList()
+                        if (caseMatches.size == 1) caseMatches.first() else null
+                    } ?: return null
+                    if (entry.isDirectory) return null
+                    val tmp = File(cacheDir, "${outFile.name}.${Thread.currentThread().id}.tmp")
+                    var totalBytes = 0L
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                totalBytes += n
+                            }
+                        }
+                    }
+                    if (totalBytes <= 0L) {
+                        tmp.delete()
+                        return null
+                    }
+                    if (!tmp.renameTo(outFile)) {
+                        tmp.copyTo(outFile, overwrite = true)
+                        tmp.delete()
+                    }
+                    outFile
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to extract Media Overlay audio $norm", e)
+                null
+            }
+        }
+
+        private fun sha256HexStatic(input: String): String {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(bytes.size * 2)
+            for (b in bytes) sb.append(String.format("%02x", b))
+            return sb.toString()
+        }
     }
 }
