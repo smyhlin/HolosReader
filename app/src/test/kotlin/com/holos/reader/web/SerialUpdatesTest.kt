@@ -1182,4 +1182,88 @@ class SerialUpdatesTest {
         assertEquals((1..10).map { "ch-$it" }, planPaused.toQueue.map { it.entryKey })
         assertEquals(0, planPaused.boundedDeferredCount)
     }
+
+    @Test
+    fun r649RenamedChapterLabelReservesSavedClaimForActuallySavedEntries() {
+        val initialEntry = FeedEntry(
+            key = "k-link",
+            url = URI.create("https://example.com/ch1"),
+            title = "Chapter 1: Original",
+            summary = "",
+            body = null,
+            html = false,
+            language = "en",
+            externalId = "guid-ch1",
+            publishedAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        val initialRec = SerialReconciler.reconcile(emptyList(), listOf(initialEntry), nowMs = 1_000L).chapters.single()
+
+        // 1. Preview-only (seen=true, saved=false), then title-only rename on refresh.
+        val previewed = initialRec.copy(seen = true, saved = false, status = SerialChapterStatus.SEEN)
+        val renamedEntry = initialEntry.copy(title = "Chapter 1: Revised Title")
+        val renamedUnsaved = SerialReconciler.reconcile(listOf(previewed), listOf(renamedEntry), nowMs = 2_000L).chapters.single()
+        assertEquals(SerialChapterStatus.RENAMED, renamedUnsaved.status)
+        assertTrue(renamedUnsaved.seen)
+        assertFalse(renamedUnsaved.saved)
+
+        val enUnsaved = SerialChapterLabels.statusLabel(
+            status = renamedUnsaved.status,
+            saved = renamedUnsaved.saved,
+            seen = renamedUnsaved.seen,
+            failed = renamedUnsaved.failed,
+            isUkrainian = false,
+        )
+        val ukUnsaved = SerialChapterLabels.statusLabel(
+            status = renamedUnsaved.status,
+            saved = renamedUnsaved.saved,
+            seen = renamedUnsaved.seen,
+            failed = renamedUnsaved.failed,
+            isUkrainian = true,
+        )
+        assertEquals("Renamed · seen", enUnsaved)
+        assertEquals("Перейменовано · переглянуто", ukUnsaved)
+        assertFalse(enUnsaved.contains("saved", ignoreCase = true))
+        assertFalse(ukUnsaved.contains("збережено", ignoreCase = true))
+        // Still eligible for offline download.
+        assertEquals(listOf("k-link"), SerialAcquisitionPlanner.buildPlan(listOf(renamedUnsaved)).toQueue.map { it.entryKey })
+
+        // 2. Genuinely saved chapter with title-only rename retains saved label & goes to revision review.
+        val savedRec = initialRec.copy(
+            seen = true,
+            saved = true,
+            savedBookId = "book-1",
+            savedTitle = initialEntry.title,
+            savedEditionDigest = initialRec.remoteEditionDigest,
+            status = SerialChapterStatus.SAVED,
+        )
+        val renamedSaved = SerialReconciler.reconcile(listOf(savedRec), listOf(renamedEntry), nowMs = 2_000L).chapters.single()
+        assertEquals(SerialChapterStatus.RENAMED, renamedSaved.status)
+        assertTrue(renamedSaved.saved)
+
+        assertEquals(
+            "Renamed · saved",
+            SerialChapterLabels.statusLabel(
+                status = renamedSaved.status,
+                saved = renamedSaved.saved,
+                seen = renamedSaved.seen,
+                failed = renamedSaved.failed,
+                isUkrainian = false,
+            ),
+        )
+        assertEquals(
+            "Перейменовано · збережено",
+            SerialChapterLabels.statusLabel(
+                status = renamedSaved.status,
+                saved = renamedSaved.saved,
+                seen = renamedSaved.seen,
+                failed = renamedSaved.failed,
+                isUkrainian = true,
+            ),
+        )
+        assertEquals(
+            listOf("k-link"),
+            SerialAcquisitionPlanner.buildPlan(listOf(renamedSaved)).revisionsNeedingReview.map { it.entryKey },
+        )
+    }
 }

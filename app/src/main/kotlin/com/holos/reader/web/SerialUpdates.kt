@@ -623,6 +623,44 @@ internal object SerialQueueSummaryFormatter {
 }
 
 /**
+ * Pure status-label formatter for feed chapter rows (#649).
+ * Reserves "saved" / "збережено" labels strictly for chapters with [saved] == true.
+ */
+internal object SerialChapterLabels {
+    fun statusLabel(
+        status: SerialChapterStatus,
+        saved: Boolean,
+        seen: Boolean,
+        failed: Boolean,
+        queueStatus: SerialQueueStatus? = null,
+        retryAfterMs: Long? = null,
+        isUkrainian: Boolean,
+    ): String {
+        fun tr(uk: String, en: String): String = if (isUkrainian) uk else en
+        return when {
+            queueStatus == SerialQueueStatus.RUNNING -> tr("Завантажується…", "Downloading…")
+            queueStatus == SerialQueueStatus.WAITING_RETRY -> {
+                val sec = ((retryAfterMs ?: 0L) / 1000L).coerceAtLeast(1L)
+                tr("Очікує повтору (${sec}с)", "Retry in ${sec}s")
+            }
+            queueStatus == SerialQueueStatus.PAUSED_OFFLINE -> tr("Пауза (офлайн)", "Paused (offline)")
+            queueStatus == SerialQueueStatus.QUEUED -> tr("У черзі", "Queued")
+            status == SerialChapterStatus.REVISED && saved -> tr("Оновлено · переглянути зміни", "Revised · review diff")
+            status == SerialChapterStatus.REVISED -> tr("Оновлено", "Updated")
+            status == SerialChapterStatus.RENAMED && saved -> tr("Перейменовано · збережено", "Renamed · saved")
+            status == SerialChapterStatus.RENAMED && seen -> tr("Перейменовано · переглянуто", "Renamed · seen")
+            status == SerialChapterStatus.RENAMED -> tr("Перейменовано", "Renamed")
+            status == SerialChapterStatus.REMOVED && saved -> tr("Видалено зі стрічки · збережено", "Removed from feed · saved offline")
+            status == SerialChapterStatus.REMOVED -> tr("Видалено зі стрічки", "Removed from feed")
+            failed -> tr("Помилка імпорту", "Import failed")
+            saved -> tr("Збережено", "Saved")
+            seen -> tr("Переглянуто", "Seen")
+            else -> tr("Нове", "New")
+        }
+    }
+}
+
+/**
  * Resumable, bounded offline download queue engine with per-source pacing,
  * server-requested Retry-After delays, immediate cancellation, and restart recovery.
  */

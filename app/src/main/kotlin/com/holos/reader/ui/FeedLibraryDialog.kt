@@ -25,6 +25,7 @@ import com.holos.reader.web.QueueRunReport
 import com.holos.reader.web.SerialQueueSummaryFormatter
 import com.holos.reader.web.SerialAcquisitionPlanner
 import com.holos.reader.web.SerialChapterStatus
+import com.holos.reader.web.SerialChapterLabels
 import com.holos.reader.web.SerialQueueEngine
 import com.holos.reader.web.SerialQueueItem
 import com.holos.reader.web.SerialQueueStatus
@@ -198,23 +199,26 @@ internal class FeedLibraryDialog(
         val queueByKey = queueItems.associateBy { it.entryKey }
         for (entry in entries.take(200)) {
             val q = queueByKey[entry.ref.key]
-            val state = when {
-                q?.status == SerialQueueStatus.RUNNING -> tr("Завантажується…", "Downloading…")
-                q?.status == SerialQueueStatus.WAITING_RETRY -> {
-                    val sec = ((q.retryAfterMs ?: 0L) / 1000L).coerceAtLeast(1L)
-                    tr("Очікує повтору (${sec}с)", "Retry in ${sec}s")
-                }
-                q?.status == SerialQueueStatus.PAUSED_OFFLINE -> tr("Пауза (офлайн)", "Paused (offline)")
-                q?.status == SerialQueueStatus.QUEUED -> tr("У черзі", "Queued")
-                entry.status == SerialChapterStatus.REVISED -> tr("Оновлено · переглянути зміни", "Revised · review diff")
-                entry.status == SerialChapterStatus.RENAMED -> tr("Перейменовано · збережено", "Renamed · saved")
-                entry.status == SerialChapterStatus.REMOVED && entry.saved -> tr("Видалено зі стрічки · збережено", "Removed from feed · saved offline")
-                entry.status == SerialChapterStatus.REMOVED -> tr("Видалено зі стрічки", "Removed from feed")
-                entry.failed -> tr("Помилка імпорту", "Import failed")
-                entry.saved -> tr("Збережено", "Saved")
-                entry.seen -> tr("Переглянуто", "Seen")
-                else -> tr("Нове", "New")
-            }
+            val state = tr(
+                SerialChapterLabels.statusLabel(
+                    status = entry.status,
+                    saved = entry.saved,
+                    seen = entry.seen,
+                    failed = entry.failed,
+                    queueStatus = q?.status,
+                    retryAfterMs = q?.retryAfterMs,
+                    isUkrainian = true,
+                ),
+                SerialChapterLabels.statusLabel(
+                    status = entry.status,
+                    saved = entry.saved,
+                    seen = entry.seen,
+                    failed = entry.failed,
+                    queueStatus = q?.status,
+                    retryAfterMs = q?.retryAfterMs,
+                    isUkrainian = false,
+                ),
+            )
             val detail = listOf("#${entry.chapterOrder + 1}", state, entry.summary).filter(String::isNotBlank).joinToString(" · ")
             items += IconMenuItem(R.drawable.ic_book, entry.title, detail) {
                 if (entry.saved && (entry.status == SerialChapterStatus.REVISED || entry.status == SerialChapterStatus.RENAMED)) {
