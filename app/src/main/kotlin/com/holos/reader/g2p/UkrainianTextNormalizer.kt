@@ -374,6 +374,38 @@ object UkrainianTextNormalizer {
         return text
     }
 
+    private fun normalizeUnicodeDecimalDigits(text: String): String {
+        var i = 0
+        var hasNonAsciiDecimal = false
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp !in '0'.code..'9'.code && Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER.toInt()) {
+                hasNonAsciiDecimal = true
+                break
+            }
+            i += Character.charCount(cp)
+        }
+        if (!hasNonAsciiDecimal) return text
+        val sb = StringBuilder(text.length)
+        var j = 0
+        while (j < text.length) {
+            val cp = text.codePointAt(j)
+            val charCount = Character.charCount(cp)
+            if (cp !in '0'.code..'9'.code && Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER.toInt()) {
+                val d = Character.digit(cp, 10)
+                if (d in 0..9) {
+                    sb.append(('0'.code + d).toChar())
+                } else {
+                    sb.appendCodePoint(cp)
+                }
+            } else {
+                sb.appendCodePoint(cp)
+            }
+            j += charCount
+        }
+        return sb.toString()
+    }
+
     private fun capRepeatedLetters(s: String): String {
         if (s.length <= 2) return s
         val out = StringBuilder(s.length)
@@ -410,20 +442,10 @@ object UkrainianTextNormalizer {
 
         // 2. NFKC normalization (matches spaces/patriotyk/HolosTTS/app.py), preserving combining acute
         text = Normalizer.normalize(text, Normalizer.Form.NFKC)
-        // R358: Convert Unicode decimal digits (e.g. Arabic-Indic ١٢, Eastern Arabic-Indic ۱۲) to ASCII digits
-        // so all numeric, decimal, date, and unit rules apply identically before prepared-text validation.
-        if (text.any { ch -> ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt() }) {
-            val sb = StringBuilder(text.length)
-            for (ch in text) {
-                if (ch !in '0'..'9' && Character.getType(ch) == Character.DECIMAL_DIGIT_NUMBER.toInt()) {
-                    val d = Character.digit(ch, 10)
-                    sb.append(if (d in 0..9) ('0'.code + d).toChar() else ch)
-                } else {
-                    sb.append(ch)
-                }
-            }
-            text = sb.toString()
-        }
+        // R358 / R615: Convert all Unicode decimal digits (BMP and supplementary, e.g. Arabic-Indic ١٢,
+        // Adlam 𞥑𞥒, Osmanya 𐒡𐒢) by code point to ASCII digits so all numeric, decimal, date, and unit
+        // rules apply identically while preserving adjacent supplementary non-digit characters.
+        text = normalizeUnicodeDecimalDigits(text)
         text = text.replace("...", "…")
 
         // Resolve separators before amounts, units, and plain numbers take different paths.

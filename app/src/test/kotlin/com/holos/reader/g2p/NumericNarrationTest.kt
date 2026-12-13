@@ -2,6 +2,7 @@ package com.holos.reader.g2p
 
 import com.holos.reader.tts.SupertonicLanguageSplitter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NumericNarrationTest {
@@ -138,6 +139,30 @@ class NumericNarrationTest {
         )
         val english = "Shadow Step launched on 2077-06-09."
         assertEquals(english, SupertonicLanguageSplitter.prepareParagraph(english))
+    }
+
+    @Test
+    fun normalizesSupplementaryUnicodeDecimalDigitsIdenticallyToAsciiAndPreservesAdjacentAstralChars() {
+        val expected = "Відстань до станції дванадцять кілометрів."
+        val ascii = "Відстань до станції 12 км."
+        val arabicIndic = "Відстань до станції \u0661\u0662 км."
+        val adlam = "Відстань до станції \uD83A\uDD51\uD83A\uDD52 км."
+        val osmanya = "Відстань до станції \uD801\uDCA1\uD801\uDCA2 км."
+        val mathBold = "Відстань до станції \uD835\uDFCF\uD835\uDFD0 км."
+
+        check(ascii, expected)
+        check(arabicIndic, expected)
+        check(adlam, expected)
+        check(osmanya, expected)
+        check(mathBold, expected)
+
+        // Adjacent supplementary non-digit characters (e.g. Adlam letter U+1E900, astral symbol U+1F30A) are preserved
+        val adlamLetter = "\uD83A\uDD00"
+        val wave = "\uD83C\uDF0A"
+        val withAdjacentAstral = UkrainianTextNormalizer.normalize("$adlamLetter \uD83A\uDD51\uD83A\uDD52 $wave")
+        assertTrue(withAdjacentAstral.contains(adlamLetter))
+        assertTrue(withAdjacentAstral.contains("дванадцять"))
+        assertTrue(withAdjacentAstral.contains(wave))
     }
 
     private fun check(input: String, expected: String) {

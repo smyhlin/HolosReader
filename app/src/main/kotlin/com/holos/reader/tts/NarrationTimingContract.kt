@@ -414,7 +414,7 @@ object UkrainianTextSpanMapper {
             }
 
             // Preserve context-sensitive numeric/date declensions (e.g. "На 3 поверсі", "15 жовтня", "У 2077 році", "до 12.2027")
-            if (slice.any { it.isDigit() } && cyrillicContext) {
+            if (slice.codePoints().anyMatch(Character::isDigit) && cyrillicContext) {
                 var contextualWords: List<String>? = null
                 if (i > 0 && i + 1 < matches.size &&
                     isSpaceGap(original, matches[i - 1].range.last + 1, start) &&
