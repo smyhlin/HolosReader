@@ -96,18 +96,40 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
         buildUi(rec, loadedManifest)
 
-        val ctrl = LocalAudiobookPlaybackController(
-            context = this,
-            bookId = rec.id,
-            bookFile = bookFile,
-            initialManifest = loadedManifest,
-            db = db,
-        )
+        val (ctrl, reattached) = LocalAudiobookPlaybackController.acquireOrCreate(rec.id) {
+            LocalAudiobookPlaybackController(
+                context = this,
+                bookId = rec.id,
+                bookFile = bookFile,
+                initialManifest = loadedManifest,
+                db = db,
+            )
+        }
         ctrl.listener = this
         controller = ctrl
-        ctrl.restoreSavedState()
-        ctrl.bindToMediaService()
+        if (!reattached) {
+            ctrl.restoreSavedState()
+            ctrl.bindToMediaService()
+        }
         renderSnapshot(ctrl.snapshot())
+
+        if (ctrl.manifest.tracks.any { !it.missing && it.durationMs <= 0L }) {
+            val fileForProbe = bookFile
+            val manifestForProbe = ctrl.manifest
+            Thread({
+                val probed = LocalAudiobookImporter.probeMissingTrackDurations(fileForProbe, manifestForProbe)
+                if (probed != manifestForProbe) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && controller === ctrl) {
+                            ctrl.applyProbedManifest(probed)
+                        }
+                    }
+                }
+            }, "holos-audiobook-duration-probe").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
     override fun onStop() {
@@ -121,7 +143,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
     override fun onDestroy() {
         val ctrl = controller
-        ctrl?.listener = null
+        ctrl?.detachListener(this)
         if (isFinishing) {
             ctrl?.release(stopService = true)
         }
@@ -156,6 +178,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             chapterIndex = snap.chapterIndex,
             positionMs = snap.globalPositionMs,
             chapterTitle = snap.chapterTitle,
+            trackLocalMs = snap.trackLocalMs,
         )
         val excerpt = "${snap.chapterTitle} @ ${AudiobookTimeline.formatDurationMs(snap.globalPositionMs)}"
         val posSec = (snap.globalPositionMs / 1000L).toInt().coerceAtLeast(0)
@@ -451,8 +474,11 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             .setItems(labels) { _, which ->
                 val bm = bookmarks[which]
                 val parsed = AudiobookManifestJson.parseBookmarkLocator(bm.locatorJson)
-                val targetMs = parsed?.positionMs ?: (bm.blockIndex.toLong() * 1000L)
-                controller?.seekToGlobalMs(targetMs, autoPlay = false)
+                if (parsed != null) {
+                    controller?.seekToBookmark(parsed, autoPlay = false)
+                } else {
+                    controller?.seekToGlobalMs(bm.blockIndex.toLong() * 1000L, autoPlay = false)
+                }
             }
             .show()
     }
