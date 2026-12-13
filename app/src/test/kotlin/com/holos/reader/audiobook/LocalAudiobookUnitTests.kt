@@ -1,7 +1,9 @@
 package com.holos.reader.audiobook
 
 import com.holos.reader.epub.BookImportRegistry
+import com.holos.reader.tts.ActivityModality
 import com.holos.reader.tts.Mp4M4bMetadata
+import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.ui.localAudiobookSpeedLabel
 import com.holos.reader.ui.localAudiobookSpeeds
 import org.junit.Assert.assertArrayEquals
@@ -568,6 +570,337 @@ class LocalAudiobookUnitTests {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    private class FakePlayerBackend(
+        val trackIndex: Int,
+        override val durationMs: Long,
+    ) : AudiobookPlayerBackend {
+        override var isPlaying: Boolean = false
+        override var currentPositionMs: Long = 0L
+        var startCount: Int = 0
+        var pauseCount: Int = 0
+        var stopCount: Int = 0
+        var released: Boolean = false
+        var speedAppliedCount: Int = 0
+        var lastSpeed: Float = 1.0f
+        var lastSeekMs: Long = 0L
+        var startOrder: MutableList<String>? = null
+        var completionListener: (() -> Unit)? = null
+        var errorListener: ((Int, Int) -> Boolean)? = null
+
+        override fun seekTo(ms: Long) {
+            lastSeekMs = ms
+            currentPositionMs = ms
+        }
+
+        override fun setSpeed(speed: Float) {
+            speedAppliedCount++
+            lastSpeed = speed
+            startOrder?.add("speed:$speed")
+        }
+
+        override fun start() {
+            startCount++
+            isPlaying = true
+            startOrder?.add("start:$trackIndex")
+        }
+
+        override fun pause() {
+            pauseCount++
+            isPlaying = false
+        }
+
+        override fun stop() {
+            stopCount++
+            isPlaying = false
+        }
+
+        override fun release() {
+            released = true
+            isPlaying = false
+        }
+
+        override fun setOnCompletionListener(listener: () -> Unit) {
+            completionListener = listener
+        }
+
+        override fun setOnErrorListener(listener: (what: Int, extra: Int) -> Boolean) {
+            errorListener = listener
+        }
+
+        fun fireCompletion() {
+            completionListener?.invoke()
+        }
+
+        fun fireError(what: Int = 1, extra: Int = -1004) {
+            errorListener?.invoke(what, extra)
+        }
+    }
+
+    private class FakeScheduler : AudiobookScheduler {
+        val posted = ArrayDeque<Runnable>()
+        val delayed = mutableListOf<Runnable>()
+
+        override fun post(action: Runnable) {
+            posted.addLast(action)
+        }
+
+        override fun postDelayed(action: Runnable, delayMs: Long) {
+            delayed.add(action)
+        }
+
+        override fun removeCallbacks(action: Runnable) {
+            delayed.removeAll { it === action }
+        }
+
+        fun drainPosted() {
+            while (posted.isNotEmpty()) {
+                posted.removeFirst().run()
+            }
+        }
+
+        fun fireOneTick() {
+            val pending = delayed.toList()
+            delayed.clear()
+            pending.forEach { it.run() }
+        }
+    }
+
+    private class FakeServiceBridge : AudiobookServiceBridge {
+        var boundController: LocalAudiobookPlaybackController? = null
+        var bindCount: Int = 0
+        val startedSessions = mutableListOf<Long>()
+        var refreshCount: Int = 0
+        var resumeRequests: Int = 0
+        var stopServiceCount: Int = 0
+        var autoGrantFocus: Boolean = false
+        var autoGrantResume: Boolean = true
+        var eventLog: MutableList<String>? = null
+
+        override fun bind(
+            controller: LocalAudiobookPlaybackController,
+            onSkipNext: () -> Unit,
+            onSkipPrev: () -> Unit,
+            onSeekFraction: (Float) -> Unit,
+        ) {
+            bindCount++
+            boundController = controller
+        }
+
+        override fun start(
+            title: String,
+            subtitle: String,
+            bookId: String,
+            album: String,
+            positionMs: Long,
+            durationMs: Long,
+            speed: Float,
+            sessionGen: Long,
+        ) {
+            startedSessions.add(sessionGen)
+            eventLog?.add("service.start:$sessionGen")
+            if (autoGrantFocus) {
+                boundController?.onAudioFocusGranted(sessionGen)
+            }
+        }
+
+        override fun refresh(
+            title: String,
+            subtitle: String,
+            album: String,
+            positionMs: Long,
+            durationMs: Long,
+            speed: Float,
+        ) {
+            refreshCount++
+        }
+
+        override fun requestResume() {
+            resumeRequests++
+            eventLog?.add("service.requestResume")
+            if (autoGrantResume) {
+                boundController?.resumeIfPaused()
+            }
+        }
+
+        override fun releaseIfOwner(controller: LocalAudiobookPlaybackController, stopService: Boolean) {
+            if (stopService && boundController === controller) {
+                boundController = null
+                stopServiceCount++
+            }
+        }
+    }
+
+    private class FakeStatePersistence : AudiobookStatePersistence {
+        val states = mutableMapOf<String, AudiobookPlaybackState>()
+        val saves = mutableListOf<AudiobookPlaybackState>()
+
+        override fun load(bookId: String): AudiobookPlaybackState? = states[bookId]
+        override fun save(state: AudiobookPlaybackState, syncCommit: Boolean) {
+            states[state.bookId] = state
+            saves.add(state)
+        }
+    }
+
+    private data class ProgressRecord(
+        val bookId: String,
+        val chapterIndex: Int,
+        val seconds: Int,
+        val addSeconds: Long,
+        val reachedEnd: Boolean,
+        val event: ProgressEvent,
+        val modality: ActivityModality,
+    )
+
+    private class FakeProgressRecorder : AudiobookProgressRecorder {
+        val records = mutableListOf<ProgressRecord>()
+        override fun record(
+            bookId: String,
+            chapterIndex: Int,
+            seconds: Int,
+            addSeconds: Long,
+            reachedEnd: Boolean,
+            event: ProgressEvent,
+            modality: ActivityModality,
+        ) {
+            records.add(ProgressRecord(bookId, chapterIndex, seconds, addSeconds, reachedEnd, event, modality))
+        }
+    }
+
+    private fun buildThreeTrackManifest(trackDurMs: Long = 10_000L): AudiobookManifest {
+        val tracks = (0..2).map { i ->
+            AudiobookTrack(
+                index = i,
+                zipEntryPath = "OEBPS/media/track_00$i.mp3",
+                fileName = "t$i.mp3",
+                mediaType = "audio/mpeg",
+                durationMs = trackDurMs,
+                missing = false,
+                title = "Chapter ${i + 1}",
+            )
+        }
+        val chapters = (0..2).map { i ->
+            AudiobookChapter(
+                index = i,
+                title = "Chapter ${i + 1}",
+                trackIndex = i,
+                startMs = 0L,
+                endMs = trackDurMs,
+                globalStartMs = i * trackDurMs,
+                globalEndMs = (i + 1) * trackDurMs,
+                source = AudiobookChapterSource.W3C_READING_ORDER,
+            )
+        }
+        return AudiobookManifest(
+            originAudioKind = AudiobookOriginKind.AUTHORED_AUDIOBOOK,
+            sourceFormat = AudiobookSourceFormat.W3C_AUDIOBOOK_ZIP,
+            title = "Test Book",
+            author = "Author",
+            totalDurationMs = trackDurMs * 3,
+            hasEmbeddedChapters = true,
+            tracks = tracks,
+            chapters = chapters,
+        )
+    }
+
+    @Test
+    fun staleCompletionAndErrorCallbacksAreIgnoredAfterStopReleasePauseOrSeek() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val createdPlayers = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                createdPlayers.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge()
+        val persistence = FakeStatePersistence()
+        val progress = FakeProgressRecorder()
+        val errors = mutableListOf<String>()
+
+        fun makeController(): LocalAudiobookPlaybackController = LocalAudiobookPlaybackController(
+            bookId = "book-r571",
+            bookFile = File("/tmp/dummy.epub"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = progress,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        // 1. Queued completion before Stop must NOT start track 1 or re-bind service
+        val c1 = makeController()
+        c1.startOrResume()
+        assertEquals(1, createdPlayers.size)
+        val p1 = createdPlayers[0]
+        p1.fireCompletion() // queues onTrackCompleted on scheduler
+        val bindsBeforeStop = service.bindCount
+        c1.stop()
+        scheduler.drainPosted()
+        assertEquals("No new player may be created after Stop", 1, createdPlayers.size)
+        assertFalse(c1.isPlaying)
+        assertEquals(bindsBeforeStop, service.bindCount)
+
+        // 2. Queued completion before Pause must NOT advance
+        c1.startOrResume()
+        val p2 = createdPlayers[1]
+        p2.fireCompletion()
+        c1.pauseIfPlaying(immediate = true)
+        scheduler.drainPosted()
+        assertEquals("Paused playback must ignore queued completion", 2, createdPlayers.size)
+        assertTrue(c1.isPaused)
+
+        // 3. Queued completion + error before same-track Seek must NOT advance or alert
+        c1.resumeIfPaused()
+        p2.fireCompletion()
+        p2.fireError(1, -38)
+        c1.seekToGlobalMs(4_000L, autoPlay = true)
+        scheduler.drainPosted()
+        assertEquals("Same-track seek must stay at destination after stale completion", 0, c1.snapshot().trackIndex)
+        assertEquals(4_000L, c1.snapshot().globalPositionMs)
+        assertTrue("Stale error after seek must not alert listener", errors.isEmpty())
+
+        // 4. Current completion after seek advances exactly once (duplicate firing ignored)
+        p2.fireCompletion()
+        p2.fireCompletion() // duplicate
+        scheduler.drainPosted()
+        assertEquals("Current completion must advance once to track 1", 3, createdPlayers.size)
+        assertEquals(1, c1.snapshot().trackIndex)
+
+        // 5. Stale error from old player p2 after advancing to p3 must NOT pause p3 or alert
+        val p3 = createdPlayers[2]
+        p2.fireError(1, -1004)
+        scheduler.drainPosted()
+        assertTrue("Active player p3 must keep playing after old player's error", p3.isPlaying)
+        assertTrue("Old player error must not alert listener", errors.isEmpty())
+
+        // 6. Current error on active player p3 pauses and alerts listener once
+        p3.fireError(1, -1004)
+        scheduler.drainPosted()
+        assertTrue(c1.isPaused)
+        assertEquals(1, errors.size)
+        assertTrue(errors[0].contains("-1004"))
+
+        // 7. Queued completion before release() must NOT resurrect playback
+        c1.resumeIfPaused()
+        p3.fireCompletion()
+        c1.release(stopService = true)
+        scheduler.drainPosted()
+        assertEquals(3, createdPlayers.size)
+        assertFalse(c1.isPlaying)
+        assertEquals(1, service.stopServiceCount)
     }
 
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
