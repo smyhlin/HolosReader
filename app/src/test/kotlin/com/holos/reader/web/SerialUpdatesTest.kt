@@ -632,4 +632,124 @@ class SerialUpdatesTest {
         assertEquals(SerialChapterStatus.NEW, newRow.status)
         assertTrue(newRow.entryKey != oldRow.entryKey)
     }
+
+    @Test
+    fun r639InlineToLinkOnlyTransitionDropsStaleBodyFetchesLinkedPageAndPreservesSavedOnCancel() {
+        val pageFetches = AtomicInteger(0)
+        val online = AtomicBoolean(true)
+        LocalHttpServer { path, _ ->
+            when {
+                path == "/ch1" && !online.get() -> LocalHttpServer.HttpReply(
+                    503, "Service Unavailable", "text/plain", ByteArray(0),
+                )
+                path == "/ch1" -> {
+                    pageFetches.incrementAndGet()
+                    val html = "<html><head><title>Chapter 1</title></head><body><article><p>Paragraph B from linked page. The lantern flared over the harbor wall as the updated chapter continued past the old inline summary.</p></article></body></html>"
+                    LocalHttpServer.HttpReply(200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+                else -> LocalHttpServer.HttpReply(404, "Not Found", "text/plain", ByteArray(0))
+            }
+        }.use { server ->
+            val linkUri = URI("http://127.0.0.1:${server.port}/ch1")
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${linkUri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+            // 1. Initial inline entry A saved offline.
+            val inlineA = FeedEntry(
+                key = key,
+                url = linkUri,
+                title = "Chapter 1",
+                summary = "Summary A",
+                body = "<p>Paragraph A inline.</p>",
+                html = true,
+                language = "en",
+                externalId = "guid-ch1",
+                updatedAt = 1_000L,
+            )
+            val initRec = SerialReconciler.reconcile(emptyList(), listOf(inlineA), nowMs = 1_000L).chapters.single()
+            val savedA = initRec.copy(
+                saved = true,
+                seen = true,
+                savedBookId = "book-A",
+                savedEditionDigest = inlineA.editionDigest,
+                savedTitle = "Chapter 1",
+                savedTextSnapshot = "Paragraph A inline.",
+                status = SerialChapterStatus.SAVED,
+            )
+
+            // 2. Publisher drops inline body and updates summary/updatedAt (link-only update B).
+            val linkOnlyB = FeedEntry(
+                key = key,
+                url = linkUri,
+                title = "Chapter 1",
+                summary = "Updated summary B",
+                body = null,
+                html = true,
+                language = "en",
+                externalId = "guid-ch1",
+                updatedAt = 2_000L,
+            )
+            val rev1 = SerialReconciler.reconcile(listOf(savedA), listOf(linkOnlyB), nowMs = 2_000L).chapters.single()
+            assertNull("Stale inline body must be cleared when linked update drops body", rev1.body)
+            assertEquals(SerialChapterStatus.REVISED, rev1.status)
+            assertEquals("Paragraph A inline.", rev1.savedTextSnapshot)
+            assertEquals(inlineA.editionDigest, rev1.savedEditionDigest)
+            assertEquals(linkOnlyB.editionDigest, rev1.remoteEditionDigest)
+            assertTrue(rev1.remoteEditionDigest != rev1.savedEditionDigest)
+
+            // 3. Offline failure / Cancel preserves A and keeps REVISED pending on next refresh.
+            online.set(false)
+            assertThrows(WebImportException::class.java) {
+                WebArticles.fetch(rev1.canonicalUrl!!, OpdsRequest(), allowLoopbackHttp = true)
+            }
+            val revAfterOffline = SerialReconciler.reconcile(listOf(rev1), listOf(linkOnlyB), nowMs = 3_000L).chapters.single()
+            assertEquals(SerialChapterStatus.REVISED, revAfterOffline.status)
+            assertEquals("Paragraph A inline.", revAfterOffline.savedTextSnapshot)
+            assertEquals(inlineA.editionDigest, revAfterOffline.savedEditionDigest)
+
+            // 4. Online retry fetches actual linked page B and diff shows Paragraph B.
+            online.set(true)
+            val fetchedB = WebArticles.fetch(revAfterOffline.canonicalUrl!!, OpdsRequest(), allowLoopbackHttp = true)
+            assertEquals(1, pageFetches.get())
+            val snapshotB = ChapterRevisionDiffer.snapshotFromArticle(fetchedB)
+            assertTrue(snapshotB.contains("Paragraph B from linked page."))
+            val diff = ChapterRevisionDiffer.diff(
+                oldTitle = revAfterOffline.savedTitle!!,
+                newTitle = fetchedB.title,
+                oldText = revAfterOffline.savedTextSnapshot!!,
+                newText = snapshotB,
+                oldDigest = revAfterOffline.savedEditionDigest,
+                newDigest = revAfterOffline.remoteEditionDigest,
+            )
+            assertTrue(diff.hasChanges)
+            assertTrue(diff.addedLines.any { it.contains("Paragraph B") })
+            assertTrue(diff.removedLines.any { it.contains("Paragraph A") })
+
+            // Confirming replacement stores B and the new digest; subsequent identical refresh stays SAVED.
+            val confirmedB = revAfterOffline.copy(
+                savedEditionDigest = revAfterOffline.remoteEditionDigest,
+                savedTextSnapshot = snapshotB,
+                status = SerialChapterStatus.SAVED,
+            )
+            val afterConfirm = SerialReconciler.reconcile(listOf(confirmedB), listOf(linkOnlyB), nowMs = 4_000L).chapters.single()
+            assertEquals(SerialChapterStatus.SAVED, afterConfirm.status)
+
+            // 5. Unsaved entry in the same transition estimates 1 HTTP fetch; inline->inline estimates 0.
+            val unsavedAfterLinkOnly = SerialReconciler.reconcile(listOf(initRec), listOf(linkOnlyB), nowMs = 2_000L).chapters.single()
+            assertNull(unsavedAfterLinkOnly.body)
+            val planLinkOnly = SerialAcquisitionPlanner.buildPlan(listOf(unsavedAfterLinkOnly))
+            assertEquals(1, planLinkOnly.estimatedHttpRequests)
+
+            val inlineB = inlineA.copy(
+                body = "<p>Paragraph B inline.</p>",
+                updatedAt = 2_500L,
+                editionDigest = computeEditionDigest("Chapter 1", "Summary A", "<p>Paragraph B inline.</p>", 2_500L),
+            )
+            val unsavedInlineUpdate = SerialReconciler.reconcile(listOf(initRec), listOf(inlineB), nowMs = 2_500L).chapters.single()
+            assertEquals("<p>Paragraph B inline.</p>", unsavedInlineUpdate.body)
+            val planInline = SerialAcquisitionPlanner.buildPlan(listOf(unsavedInlineUpdate))
+            assertEquals(0, planInline.estimatedHttpRequests)
+        }
+    }
 }

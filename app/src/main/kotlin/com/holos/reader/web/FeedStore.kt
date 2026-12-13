@@ -763,7 +763,7 @@ internal class FeedStore(
                 put("title", chapter.title)
                 put("previous_title", chapter.previousTitle)
                 put("summary", chapter.summary)
-                put("body", chapter.body)
+                if (chapter.body != null) put("body", chapter.body) else putNull("body")
                 put("html", if (chapter.html) 1 else 0)
                 put("language", chapter.language)
                 put("refreshed", now)

@@ -224,6 +224,16 @@ internal object SerialReconciler {
                     prevTitleToRecord = if (titleChanged) baselineTitle else prev.previousTitle
                 }
 
+                // Invalidate stale inline body when a linked entry drops its inline payload (#639).
+                // The saved EPUB and savedTextSnapshot stay intact until replacement is confirmed.
+                val resolvedBody = if (entry.body != null) {
+                    entry.body
+                } else if (entry.url != null) {
+                    null
+                } else {
+                    prev.body
+                }
+
                 // Preserve stable primary key (prev.entryKey) so bookmarks/queue references never orphan,
                 // and NEVER overwrite savedBookId / savedEditionDigest / savedTitle / savedTextSnapshot!
                 result += prev.copy(
@@ -233,7 +243,7 @@ internal object SerialReconciler {
                     title = entry.title,
                     previousTitle = prevTitleToRecord,
                     summary = entry.summary,
-                    body = entry.body ?: prev.body,
+                    body = resolvedBody,
                     html = entry.html,
                     language = entry.language.ifBlank { prev.language },
                     publishedAt = entry.publishedAt ?: prev.publishedAt,
