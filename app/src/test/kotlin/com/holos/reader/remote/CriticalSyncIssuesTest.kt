@@ -1605,6 +1605,106 @@ class CriticalSyncIssuesTest {
         assertEquals(3, storeSameSha.annotations[annEv2.syncId]!!.blockIndex)
     }
 
+    @Test
+    fun r619_crossEditionMissingOrUnreadableLocatorRemainsUnplacedAndPreservesNote() {
+        val group = SyncWireCodec.editionGroupId("The Crossing", "Author X")
+        val bookA = SyncBookRef("b-a", "a".repeat(64), "The Crossing", "Author X", 0, 0)
+        val bookB = SyncBookRef("b-b", "b".repeat(64), "The Crossing", "Author X", 0, 0)
+
+        val server = RecordingServerTransport()
+        val annMissing = SyncWireCodec.encodeAnnotationPayload(
+            kind = "NOTE", colorHex = "#FDE047", noteText = "Keep my note", quote = "Selected phrase",
+            spineIndex = 2, blockIndex = 7, startOffset = 1, endOffset = 9, locatorJson = null,
+        )
+        server.pushEvents(
+            SyncWireCodec.encodePushBatch(
+                "dev-a", "A",
+                listOf(
+                    SyncOutboxEvent(
+                        eventId = "ev-619-ann1", entityType = SyncEntityType.ANNOTATION, syncId = "ann-619-missing",
+                        bookId = bookA.bookId, bookSha256 = bookA.contentSha256, editionGroupId = group, baseRevision = 0L,
+                        op = SyncOp.UPSERT, payloadJson = annMissing, clientUpdatedAtMs = 100L, destinationScope = "s1",
+                    ),
+                    SyncOutboxEvent(
+                        eventId = "ev-619-bm1", entityType = SyncEntityType.BOOKMARK, syncId = "bm-619-missing",
+                        bookId = bookA.bookId, bookSha256 = bookA.contentSha256, editionGroupId = group, baseRevision = 0L,
+                        op = SyncOp.UPSERT,
+                        payloadJson = SyncWireCodec.encodeBookmarkPayload(2, 7, "Saved spot", null),
+                        clientUpdatedAtMs = 101L, destinationScope = "s1",
+                    ),
+                    SyncOutboxEvent(
+                        eventId = "ev-619-ann2", entityType = SyncEntityType.ANNOTATION, syncId = "ann-619-corrupt",
+                        bookId = bookA.bookId, bookSha256 = bookA.contentSha256, editionGroupId = group, baseRevision = 0L,
+                        op = SyncOp.UPSERT,
+                        payloadJson = SyncWireCodec.encodeAnnotationPayload(
+                            "NOTE", "#FDE047", "Corrupt loc note", "Quote 2", 3, 9, 2, 6, "{not-valid-json",
+                        ),
+                        clientUpdatedAtMs = 102L, destinationScope = "s1",
+                    ),
+                    SyncOutboxEvent(
+                        eventId = "ev-619-ann3", entityType = SyncEntityType.ANNOTATION, syncId = "ann-619-nosha",
+                        bookId = bookA.bookId, bookSha256 = "", editionGroupId = group, baseRevision = 0L,
+                        op = SyncOp.UPSERT, payloadJson = annMissing, clientUpdatedAtMs = 103L, destinationScope = "s1",
+                    ),
+                ),
+            ),
+        )
+
+        // Device B has a different EPUB edition
+        val storeB = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+        coordB.syncNow()
+
+        val ann1 = storeB.annotations["ann-619-missing"]!!
+        assertEquals(-1, ann1.spineIndex)
+        assertEquals(-1, ann1.blockIndex)
+        assertEquals(0, ann1.startOffset)
+        assertEquals(0, ann1.endOffset)
+        assertEquals("Keep my note", ann1.noteText)
+        assertEquals("Selected phrase", ann1.quote)
+
+        val bm1 = storeB.bookmarks["bm-619-missing"]!!
+        assertEquals(-1, bm1.chapterIndex)
+        assertEquals(-1, bm1.blockIndex)
+        assertEquals("Saved spot", bm1.excerpt)
+
+        val ann2 = storeB.annotations["ann-619-corrupt"]!!
+        assertEquals(-1, ann2.spineIndex)
+        assertEquals(-1, ann2.blockIndex)
+        assertEquals("{not-valid-json", ann2.locatorJson)
+        assertEquals("Corrupt loc note", ann2.noteText)
+
+        val ann3 = storeB.annotations["ann-619-nosha"]!!
+        assertEquals(-1, ann3.spineIndex)
+        assertEquals(-1, ann3.blockIndex)
+
+        // Subsequent delete still removes the unplaced note cleanly
+        server.pushEvents(
+            SyncWireCodec.encodePushBatch(
+                "dev-a", "A",
+                listOf(
+                    SyncOutboxEvent(
+                        eventId = "ev-619-del", entityType = SyncEntityType.ANNOTATION, syncId = "ann-619-missing",
+                        bookId = bookA.bookId, bookSha256 = bookA.contentSha256, editionGroupId = group, baseRevision = 1L,
+                        op = SyncOp.DELETE, payloadJson = "{}", clientUpdatedAtMs = 200L, destinationScope = "s1",
+                    ),
+                ),
+            ),
+        )
+        coordB.syncNow()
+        assertNull(storeB.annotations["ann-619-missing"])
+
+        // Control: identical SHA-256 edition still uses numeric fallback coordinates
+        val storeSame = MemoryStore().apply { books[bookA.bookId] = bookA }
+        val coordSame = ReaderSyncCoordinator("dev-c", "C", storeSame, { "s1" }) { server }
+        coordSame.syncNow()
+        val sameCorrupt = storeSame.annotations["ann-619-corrupt"]!!
+        assertEquals(3, sameCorrupt.spineIndex)
+        assertEquals(9, sameCorrupt.blockIndex)
+        assertEquals(2, sameCorrupt.startOffset)
+        assertEquals(6, sameCorrupt.endOffset)
+    }
+
     private fun note(text: String) = BookAnnotation(
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,

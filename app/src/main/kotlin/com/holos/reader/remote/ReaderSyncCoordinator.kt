@@ -1764,9 +1764,9 @@ class ReaderSyncCoordinator(
             fun matches(version: ConflictVersion): Boolean = if (version.op == SyncOp.DELETE) {
                 current == null
             } else {
-                current?.matchesNote(saved.bookId, bookSha, version.payload) == true
+                current?.matchesNote(saved.bookId, bookSha, version.payload, version.bookSha) == true
             }
-            if (!matches(ConflictVersion(localOp, localPayload)) && (remote == null || !matches(remote))) return null
+            if (!matches(ConflictVersion(localOp, localPayload, bookSha)) && (remote == null || !matches(remote))) return null
         }
         val isPosition = saved.entityType == SyncEntityType.POSITION
         val positionBook = if (isPosition) {
@@ -1833,7 +1833,7 @@ class ReaderSyncCoordinator(
             (payload["blockIndex"] as? Number)?.toInt()?.let { it == blockIndex } != false &&
             (payload["startOffset"] as? Number)?.toInt()?.let { it == startOffset } != false &&
             (payload["endOffset"] as? Number)?.toInt()?.let { it == endOffset } != false
-        if (sameCoords || payload["locatorJson"] !is String) return sameCoords
+        if (sameCoords) return true
         val coords = resolveLocatorFromPayload(bookId, bookSha, sourceBookSha, payload)
         return coords.spineIndex == spineIndex && coords.blockIndex == blockIndex &&
             coords.startOffset == startOffset && coords.endOffset == endOffset
@@ -1966,7 +1966,7 @@ class ReaderSyncCoordinator(
                 val targetSha = targetBook?.contentSha256 ?: blockerSha
                 val previous = remoteVersion(blocker)
                 val wasShowingRemote = previous != null && when (previous.op) {
-                    SyncOp.UPSERT -> current != null && current.matchesNote(targetBookId, targetSha, previous.payload) &&
+                    SyncOp.UPSERT -> current != null && current.matchesNote(targetBookId, targetSha, previous.payload, previous.bookSha) &&
                         SyncWireCodec.isPayloadWithinServerLimit(encodeAnnotation(current))
                     SyncOp.DELETE -> current == null && SyncWireCodec.parseJsonObject(blocker.localJson)?.get("op") != SyncOp.DELETE.wire
                 }
@@ -2244,10 +2244,19 @@ class ReaderSyncCoordinator(
             !localBookSha256.isNullOrBlank() &&
             sourceBookSha256.equals(localBookSha256, ignoreCase = true)
         val loc = PublicationLocator.fromJson(rawLocJson)
-            ?: return ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, rawLocJson)
+            ?: return if (sameEdition) {
+                ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, rawLocJson)
+            } else {
+                // R619: Without a matching EPUB SHA-256 and a valid portable locator, never
+                // place a note/bookmark at raw foreign spine/block/offset coordinates.
+                ResolvedCoords(-1, -1, 0, 0, rawLocJson)
+            }
 
         val spine = store.loadSpine(localBookId)
         if (spine.isEmpty()) {
+            if (!sameEdition) {
+                return ResolvedCoords(-1, -1, 0, 0, rawLocJson)
+            }
             val rebound = loc.copy(publicationId = localBookId, contentSha256 = localBookSha256 ?: loc.contentSha256)
             return ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, rebound.toJson())
         }
