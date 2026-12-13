@@ -134,4 +134,79 @@ class Batch3Milestone4Test {
         assertTrue(OfflineAudioCache.validate(publishing) != null)
     }
 
+    @Test
+    fun r652_pruneStalePreservesServerSavedChapterThatCommitsBetweenScanAndDelete() {
+        val dir = tmp.newFolder()
+        val serverRecipe = "a".repeat(80)
+        val localCurrentRecipe = "abcdef"
+        val staleLocal = File(dir, "book_ch0_000000.wav").apply { writeText("old local") }
+        val committingServer = File(dir, "book_ch1_${serverRecipe}.wav").apply { writeText("incomplete") }
+        val abandonedServer = File(dir, "book_ch2_${serverRecipe}.wav").apply { writeText("abandoned") }
+        assertTrue(staleLocal.setLastModified(1_000L))
+        assertTrue(committingServer.setLastModified(2_000L))
+        assertTrue(abandonedServer.setLastModified(3_000L))
+
+        val result = OfflineStorageManager.pruneStale(
+            directories = listOf(dir),
+            currentRecipeHex = localCurrentRecipe,
+            deleter = { file ->
+                if (file == staleLocal) {
+                    OfflineStorageManager.acquireWrite(committingServer)!!.use {
+                        createValidChapter(dir, "book", 1, serverRecipe)
+                    }
+                }
+                file.delete()
+            },
+        )
+        assertEquals(2, result.deletedFiles)
+        assertFalse(staleLocal.exists())
+        assertFalse(abandonedServer.exists())
+        assertTrue(OfflineAudioCache.validate(committingServer) != null)
+
+        // deleteBook (preserveNewlyValid = false) still removes the valid server-saved chapter
+        val delBook = OfflineStorageManager.deleteBook(listOf(dir), "book")
+        assertTrue(delBook.deletedFiles >= 3)
+        assertFalse(committingServer.exists())
+    }
+
+    @Test
+    fun r653_timingSidecarGroupedWithValidChapterSurvivesPruneAndDeletedWithBook() {
+        val dir = tmp.newFolder()
+        val curRecipe = "abcdef"
+        val validWav = createValidChapter(dir, "book1", 0, curRecipe)
+        val timingSidecar = File(dir, "${validWav.name}.timing.v1.json").apply {
+            writeText("""{"version":1,"spans":[]}""")
+        }
+        val legacyWav = createValidChapter(dir, "book1", 1, curRecipe)
+        val detachedTiming = File(dir, "book1_ch9_${curRecipe}.wav.timing.v1.json").apply {
+            writeText("""{"version":1,"spans":[]}""")
+        }
+
+        val scan = OfflineStorageManager.scan(listOf(dir), currentRecipeHex = curRecipe)
+        val book = scan.single { it.bookId == "book1" }
+        assertEquals(2, book.validChapterCount)
+        assertEquals(detachedTiming.length(), book.staleBytes)
+        assertTrue(book.totalBytes >= validWav.length() + timingSidecar.length() + legacyWav.length() + detachedTiming.length())
+
+        // Idle pruneStale removes only detachedTiming, preserving valid timingSidecar and legacyWav
+        val pruned = OfflineStorageManager.pruneStale(listOf(dir), currentRecipeHex = curRecipe)
+        assertEquals(1, pruned.deletedFiles)
+        assertFalse(detachedTiming.exists())
+        assertTrue(timingSidecar.exists())
+        assertTrue(validWav.exists())
+        assertTrue(legacyWav.exists())
+
+        // deleteBook removes timingSidecar together with its chapter, respecting active read lease
+        OfflineStorageManager.acquireRead(validWav)!!.use {
+            val leasedDel = OfflineStorageManager.deleteBook(listOf(dir), "book1")
+            assertEquals(4, leasedDel.skippedActiveFiles)
+            assertTrue(timingSidecar.exists())
+            assertFalse(legacyWav.exists())
+        }
+        val finalDel = OfflineStorageManager.deleteBook(listOf(dir), "book1")
+        assertEquals(4, finalDel.deletedFiles)
+        assertFalse(timingSidecar.exists())
+        assertFalse(validWav.exists())
+    }
+
 }

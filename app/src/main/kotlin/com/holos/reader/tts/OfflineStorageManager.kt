@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object OfflineStorageManager {
 
-    private val CACHE_FILE_RE = Regex("""^(.+)_ch(\d+)_([0-9a-fA-F]+)\.wav(?:\.(?:idx|ready|part|idx\.part|ready\.part))?$""")
+    private val CACHE_FILE_RE = Regex("""^(.+)_ch(\d+)_([0-9a-fA-F]+)\.wav(?:\.(?:idx|ready|part|idx\.part|ready\.part|timing\.v1\.json|timing\.v1\.json\.part))?$""")
     private val REMOTE_STAGING_DIR_PREFIXES = listOf(".reader-audio-", ".reader-emotion-")
 
     private val lock = Any()
@@ -310,7 +310,7 @@ object OfflineStorageManager {
                     skipped += g.files.size
                     return@synchronized
                 }
-                if (preserveNewlyValid && g.isCurrentRecipe && OfflineAudioCache.validate(g.wavFile) != null) {
+                if (preserveNewlyValid && (g.isCurrentRecipe || isServerSavedGeneration(g.recipeHex)) && OfflineAudioCache.validate(g.wavFile) != null) {
                     return@synchronized
                 }
                 for (f in g.files) {
