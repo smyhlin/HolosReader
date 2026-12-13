@@ -686,10 +686,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun syncReadingTimePolicy() {
         sessionTracker.setInactivityTimeoutMs(prefs.readingInactivityTimeoutSec * 1000L)
-        val drained = sessionTracker.setTrackingEnabled(prefs.readingTimeTrackingEnabled)
+        val drained = sessionTracker.setTrackingEnabledDelta(prefs.readingTimeTrackingEnabled)
         val b = book
-        if (drained > 0L && b != null) {
-            db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        if (!drained.isEmpty && b != null) {
+            db.updateProgress(
+                b.id,
+                chapterIndex,
+                viewportBlockIndex,
+                addSeconds = drained.totalSeconds,
+                reachedEnd = false,
+                event = com.holos.reader.tts.ProgressEvent.CHECKPOINT,
+                addReadingSeconds = drained.readingSeconds,
+                addListeningSeconds = drained.listeningSeconds,
+            )
             syncMovedPosition(b, viewportBlockIndex)
         }
     }
@@ -2721,7 +2730,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ) {
         val b = book ?: return
         if (!contentCommitted) return
-        val deltaSec = sessionTracker.flushSeconds()
+        val delta = sessionTracker.flushDelta()
         val isFinalLinear = currentChapterIsLinear && nextLinearChapterIndex == null
         val reachedEnd = com.holos.reader.tts.ReadingProgressPolicy.shouldMarkFinished(
             event = event,
@@ -2731,7 +2740,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             lastBlockIndex = currentBlocks.lastIndex,
             isFinalLinearChapter = isFinalLinear,
         )
-        db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
+        db.enqueueProgress(
+            b.id,
+            chapterIndex,
+            blockIdx,
+            addSeconds = delta.totalSeconds,
+            reachedEnd = reachedEnd,
+            event = event,
+            addReadingSeconds = delta.readingSeconds,
+            addListeningSeconds = delta.listeningSeconds,
+        )
         syncMovedPosition(b, blockIdx)
     }
 

@@ -1424,6 +1424,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         event: com.holos.reader.tts.ProgressEvent = com.holos.reader.tts.ProgressEvent.CONSUMED_READING,
         recordedAtMs: Long = System.currentTimeMillis(),
         modality: com.holos.reader.tts.ActivityModality? = null,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -1450,7 +1452,24 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 reachedEnd -> ReadingStatus.FINISHED
                 else -> ReadingStatus.READING
             }
-            val safeAddSec = addSeconds.coerceAtLeast(0L)
+            val hasExplicitSplit = addReadingSeconds != null || addListeningSeconds != null
+            val safeReadSec: Long
+            val safeListenSec: Long
+            val safeAddSec: Long
+            if (hasExplicitSplit) {
+                safeReadSec = (addReadingSeconds ?: 0L).coerceAtLeast(0L)
+                safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+                safeAddSec = safeReadSec + safeListenSec
+            } else {
+                safeAddSec = addSeconds.coerceAtLeast(0L)
+                val resolvedModality = modality ?: if (event == com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE) {
+                    com.holos.reader.tts.ActivityModality.LISTENING
+                } else {
+                    com.holos.reader.tts.ActivityModality.READING
+                }
+                safeReadSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.READING) safeAddSec else 0L
+                safeListenSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.LISTENING) safeAddSec else 0L
+            }
             val now = recordedAtMs
             db.execSQL(
                 "UPDATE books SET last_chapter=?, last_block=?, status=?, reading_time_sec = reading_time_sec + ?, last_read_at=? WHERE id=?",
@@ -1466,17 +1485,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             if (safeAddSec > 0L || pagesDelta > 0L) {
                 val dayKey = com.holos.reader.tts.LocalDayKeyResolver.dayKeyForInstant(now)
                 upsertReadingActivity(db, dayKey, safeAddSec, pagesDelta)
-                if (safeAddSec > 0L) {
-                    val resolvedModality = modality ?: if (event == com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE) {
-                        com.holos.reader.tts.ActivityModality.LISTENING
-                    } else {
-                        com.holos.reader.tts.ActivityModality.READING
-                    }
+                if (safeReadSec > 0L || safeListenSec > 0L) {
                     LibraryOrganizationStore.upsertModalityActivity(
                         db = db,
                         dayKey = dayKey,
-                        addReadingSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.READING) safeAddSec else 0L,
-                        addListeningSec = if (resolvedModality == com.holos.reader.tts.ActivityModality.LISTENING) safeAddSec else 0L,
+                        addReadingSec = safeReadSec,
+                        addListeningSec = safeListenSec,
                     )
                 }
             }
@@ -1494,13 +1508,25 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         addSeconds: Long = 0L,
         reachedEnd: Boolean = false,
         event: com.holos.reader.tts.ProgressEvent = com.holos.reader.tts.ProgressEvent.CONSUMED_READING,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
     ) {
         synchronized(progressLock) {
             val position = PendingPosition(chapterIndex, blockIndex, System.currentTimeMillis())
             pendingPositions[bookId] = position
             progressExecutor.execute {
                 try {
-                    updateProgress(bookId, chapterIndex, blockIndex, addSeconds, reachedEnd, event, position.recordedAtMs)
+                    updateProgress(
+                        bookId = bookId,
+                        chapterIndex = chapterIndex,
+                        blockIndex = blockIndex,
+                        addSeconds = addSeconds,
+                        reachedEnd = reachedEnd,
+                        event = event,
+                        recordedAtMs = position.recordedAtMs,
+                        addReadingSeconds = addReadingSeconds,
+                        addListeningSeconds = addListeningSeconds,
+                    )
                 } catch (error: android.database.sqlite.SQLiteException) {
                     android.util.Log.w("BookDatabase", "Progress write failed", error)
                 } finally {
