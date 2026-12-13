@@ -2417,6 +2417,9 @@ class AudioSheetController(
             val emotion = server.emotionFor(remote)
             val contextualStress = server.contextualStressFor(remote)
             val narrationControl = server.narrationControlFor(remote)
+            val singleVoiceProfile = if (adaptivePlan == null && flashSr == null) {
+                server.verifiedSingleVoiceProfile(remote)
+            } else null
             val primary = server.overview()?.voice?.name
             if (server.isAllowed(remote)) {
                 val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
@@ -2438,6 +2441,7 @@ class AudioSheetController(
                         primary = primary,
                         contextualStress = contextualStress,
                         narrationControl = narrationControl,
+                        singleVoiceProfile = singleVoiceProfile,
                     ),
                     permissionHost = activity,
                 )

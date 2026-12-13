@@ -765,6 +765,12 @@ internal class ReaderChapterRender(
             checkActive()
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
+            if (cache.adaptivePlan == null && cache.flashSr == null && cache.singleVoiceProfile != null) {
+                val discovered = ReaderSingleVoiceProfile(offline.voice.voice, offline.voice.recipe, offline.voice.sampleRate)
+                if (discovered != cache.singleVoiceProfile) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
+            }
             enter(ReaderSaveStage.PREPARE)
             contextualStress?.verify(capabilities)
             // Resolve the whole chapter before creating a job. A failed block submits no partial chapter.

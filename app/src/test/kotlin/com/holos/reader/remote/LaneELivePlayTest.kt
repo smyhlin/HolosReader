@@ -789,4 +789,79 @@ class LaneELivePlayTest {
         assertEquals(1, seenBodies.size)
         assertTrue(seenBodies.single().contains(""""recipe":"holos-fp32-speaker84-r4""""))
     }
+
+    @Test
+    fun r545_singleVoiceSaveRejectsDriftedOfflineProfileBeforeSubmittingText() {
+        val jobSubmissions = AtomicInteger(0)
+        val capsJson = """
+            {
+              "apiVersion": 1,
+              "maxTextCodePoints": 2000,
+              "live": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r4",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"]
+              },
+              "offline": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r5",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"],
+                "cacheVersion": 2,
+                "pauseMs": 260,
+                "maxRequestBytes": 2097152,
+                "maxChapters": 16,
+                "maxBlocksPerChapter": 64,
+                "maxSegmentsPerBlock": 8
+              }
+            }
+        """.trimIndent()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, _, _ ->
+                    when {
+                        method == "GET" && path == "/v1/capabilities" ->
+                            FakeResponse(200, mapOf("Content-Type" to "application/json"), capsJson.toByteArray())
+                        path.startsWith("/v1/jobs/") -> {
+                            jobSubmissions.incrementAndGet()
+                            FakeResponse(500)
+                        }
+                        else -> FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val tmpDir = Files.createTempDirectory("r545-single-voice-drift").toFile()
+        try {
+            val testedProfile = ReaderSingleVoiceProfile("holos-uk", "holos-fp32-speaker84-r4", 24000)
+            val cache = ReaderChapterCache(
+                directory = tmpDir,
+                bookId = "book1",
+                chapterIndex = 0,
+                origin = origin,
+                speed = 1.0f,
+                blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе.")),
+                singleVoiceProfile = testedProfile,
+            )
+            val ex = runCatching {
+                ReaderChapterRender(api) { it }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            }.exceptionOrNull() as? ReaderSaveException
+            assertNotNull(ex)
+            assertEquals(ReaderSaveStage.DISCOVER, ex?.stage)
+            assertEquals(ReaderSaveProblem.API, ex?.problem)
+            assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.api?.problem)
+            assertEquals(0, jobSubmissions.get())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }
