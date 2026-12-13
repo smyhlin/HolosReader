@@ -792,4 +792,105 @@ class SerialUpdatesTest {
         assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "", postIsolation))
         assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kOther", "book-X", postIsolation))
     }
+
+    @Test
+    fun r644DeletingBookClearsOrphanedSavedBindingsPreservesSeenAndRequeuesWithoutAutoDownload() {
+        val e1 = FeedEntry(
+            key = "k1",
+            url = URI.create("https://example.com/ch1"),
+            title = "Chapter 1",
+            summary = "Summary 1",
+            body = "<p>Body 1</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-1",
+            publishedAt = 1_000L,
+        )
+        val e2 = FeedEntry(
+            key = "k2",
+            url = URI.create("https://example.com/ch2"),
+            title = "Chapter 2",
+            summary = "Summary 2",
+            body = "<p>Body 2</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-2",
+            publishedAt = 2_000L,
+        )
+        val e1Mirror = FeedEntry(
+            key = "k1-mirror",
+            url = URI.create("https://mirror.example.com/ch1"),
+            title = "Chapter 1 (Mirror)",
+            summary = "Summary 1",
+            body = "<p>Body 1</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-1-mirror",
+            publishedAt = 1_000L,
+        )
+
+        val initial = SerialReconciler.reconcile(emptyList(), listOf(e1, e2, e1Mirror), nowMs = 3_000L).chapters
+        val savedChapters = initial.map { rec ->
+            when (rec.entryKey) {
+                "k1", "k1-mirror" -> rec.copy(
+                    saved = true,
+                    seen = true,
+                    savedBookId = "book-1",
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTitle = rec.title,
+                    savedTextSnapshot = "Body 1",
+                    status = SerialChapterStatus.SAVED,
+                )
+                else -> rec.copy(
+                    saved = true,
+                    seen = true,
+                    savedBookId = "book-2",
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTitle = rec.title,
+                    savedTextSnapshot = "Body 2",
+                    status = SerialChapterStatus.SAVED,
+                )
+            }
+        }
+
+        // 1. Delete book-1 while book-2 remains installed.
+        val afterDelete = SerialReconciler.clearOrphanedBookBindings(savedChapters, installedBookIds = setOf("book-2"))
+        val ch1 = afterDelete.first { it.entryKey == "k1" }
+        val ch1Mirror = afterDelete.first { it.entryKey == "k1-mirror" }
+        val ch2 = afterDelete.first { it.entryKey == "k2" }
+
+        // Both feed entries referencing book-1 are cleared, preserving seen=true and source metadata.
+        for (cleared in listOf(ch1, ch1Mirror)) {
+            assertFalse(cleared.saved)
+            assertNull(cleared.savedBookId)
+            assertNull(cleared.savedEditionDigest)
+            assertNull(cleared.savedTitle)
+            assertNull(cleared.savedTextSnapshot)
+            assertTrue(cleared.seen)
+            assertEquals(SerialChapterStatus.SEEN, cleared.status)
+        }
+        // book-2 remains intact and SAVED.
+        assertTrue(ch2.saved)
+        assertEquals("book-2", ch2.savedBookId)
+        assertEquals(SerialChapterStatus.SAVED, ch2.status)
+
+        // 2. Unchanged feed refresh keeps deleted entries unsaved (no stale SAVED revival).
+        val afterRefresh = SerialReconciler.reconcile(afterDelete, listOf(e1, e2, e1Mirror), nowMs = 4_000L).chapters
+        assertFalse(afterRefresh.first { it.entryKey == "k1" }.saved)
+        assertEquals(SerialChapterStatus.SEEN, afterRefresh.first { it.entryKey == "k1" }.status)
+        assertTrue(afterRefresh.first { it.entryKey == "k2" }.saved)
+        assertEquals(SerialChapterStatus.SAVED, afterRefresh.first { it.entryKey == "k2" }.status)
+
+        // 3. Planner offers deleted chapters for explicit re-download while skipping book-2.
+        val plan = SerialAcquisitionPlanner.buildPlan(afterRefresh)
+        assertEquals(setOf("k1", "k1-mirror"), plan.toQueue.map { it.entryKey }.toSet())
+        assertEquals(listOf("k2"), plan.alreadySavedSkipped.map { it.entryKey })
+
+        // 4. Failed/cancelled delete (book-1 still installed) leaves all bindings untouched.
+        val afterCancelledDelete = SerialReconciler.clearOrphanedBookBindings(
+            savedChapters,
+            installedBookIds = setOf("book-1", "book-2"),
+        )
+        assertTrue(afterCancelledDelete.all { it.saved && it.status == SerialChapterStatus.SAVED })
+    }
 }

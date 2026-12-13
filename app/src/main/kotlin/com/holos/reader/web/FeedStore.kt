@@ -422,6 +422,101 @@ internal class FeedStore(
         return SerialChapterOwnership.canReplaceInPlace(ref.sourceId, ref.key, bookId, bindings)
     }
 
+    /**
+     * Clears Saved bindings for feed entries pointing to deleted book IDs (#644).
+     * Preserves `seen`, source metadata, and other saved entries; does not enqueue any download.
+     */
+    fun clearSavedBindingsForBooks(bookIds: Collection<String>): Int {
+        val targetIds = bookIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (targetIds.isEmpty()) return 0
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var cleared = 0
+            for (bookId in targetIds) {
+                cleared += clearBindingsMatching(db, "saved_book_id=?", arrayOf(bookId))
+            }
+            db.setTransactionSuccessful()
+            return cleared
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Reconciles orphaned Saved bindings whose `saved_book_id` is absent from [installedBookIds]
+     * (e.g., if a book was deleted outside FeedStore or its EPUB was removed) without auto-downloading (#644).
+     */
+    fun reconcileOrphanedBookBindings(installedBookIds: Set<String>): Int {
+        val db = writableDatabase
+        val orphanedBookIds = db.rawQuery(
+            "SELECT DISTINCT saved_book_id FROM entries WHERE saved_book_id IS NOT NULL AND saved_book_id != ''",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    if (!id.isNullOrBlank() && id !in installedBookIds) add(id)
+                }
+            }
+        }
+        if (orphanedBookIds.isEmpty()) return 0
+        return clearSavedBindingsForBooks(orphanedBookIds)
+    }
+
+    private fun clearBindingsMatching(db: SQLiteDatabase, whereClause: String, whereArgs: Array<String>): Int {
+        val rows = db.rawQuery(
+            "SELECT source_id, entry_key, seen, failed, removed_from_feed FROM entries WHERE $whereClause",
+            whereArgs,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        RowBindingState(
+                            sourceId = c.getLong(0),
+                            entryKey = c.getString(1),
+                            seen = c.getInt(2) != 0,
+                            failed = c.getInt(3) != 0,
+                            removedFromFeed = c.getInt(4) != 0,
+                        ),
+                    )
+                }
+            }
+        }
+        var updated = 0
+        for (row in rows) {
+            val status = SerialReconciler.recomputeUnsavedStatus(
+                removedFromFeed = row.removedFromFeed,
+                failed = row.failed,
+                seen = row.seen,
+            )
+            updated += db.update(
+                "entries",
+                ContentValues().apply {
+                    put("saved", 0)
+                    putNull("saved_book_id")
+                    put("saved_book_owned", 0)
+                    putNull("saved_edition_digest")
+                    putNull("saved_title")
+                    putNull("saved_text_snapshot")
+                    putNull("previous_title")
+                    put("chapter_status", status.name)
+                },
+                "source_id=? AND entry_key=?",
+                arrayOf(row.sourceId.toString(), row.entryKey),
+            )
+        }
+        return updated
+    }
+
+    private data class RowBindingState(
+        val sourceId: Long,
+        val entryKey: String,
+        val seen: Boolean,
+        val failed: Boolean,
+        val removedFromFeed: Boolean,
+    )
+
     fun failed(ref: FeedRef) = updateEntry(ref, ContentValues().apply {
         put("failed", 1)
         put("chapter_status", SerialChapterStatus.FAILED.name)

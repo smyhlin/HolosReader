@@ -69,11 +69,19 @@ internal class FeedLibraryDialog(
         dialog = null
     }
 
+    private fun reconcileOrphanedFeedBindings(store: FeedStore) {
+        val installedIds = runCatching {
+            BookDatabase(app).use { it.getInstalledBookIds() }
+        }.getOrNull() ?: return
+        store.reconcileOrphanedBookBindings(installedIds)
+    }
+
     private fun loadSources() = perform(
         tr("Відкриваємо підписки…", "Opening subscriptions…"), ::close,
         {
             FeedStore(app).use { store ->
                 store.recoverInterruptedQueue()
+                reconcileOrphanedFeedBindings(store)
                 store.sources()
             }
         }, ::showSources,
@@ -159,6 +167,7 @@ internal class FeedLibraryDialog(
         tr("Відкриваємо записи…", "Opening entries…"), ::loadSources,
         {
             FeedStore(app).use { store ->
+                reconcileOrphanedFeedBindings(store)
                 val current = store.sources().firstOrNull { it.id == source.id }
                 current?.let { Triple(it, store.entries(it), store.listItems(it.id)) }
             }
@@ -247,7 +256,12 @@ internal class FeedLibraryDialog(
         perform(
             tr("Готуємо план завантаження…", "Planning acquisition…"),
             { loadEntries(source) },
-            { FeedStore(app).use { it.planAcquisition(source) } },
+            {
+                FeedStore(app).use { store ->
+                    reconcileOrphanedFeedBindings(store)
+                    store.planAcquisition(source)
+                }
+            },
             { plan -> renderPlanDialog(source, plan) },
         )
     }

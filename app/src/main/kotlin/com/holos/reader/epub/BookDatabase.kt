@@ -1677,6 +1677,29 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             getCoverFile(rec)?.delete()
             offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
         }
+        if (bookIds.isNotEmpty() && appCtx.getDatabasePath("reader_feeds.db").exists()) {
+            runCatching {
+                com.holos.reader.web.FeedStore(appCtx).use { store ->
+                    store.clearSavedBindingsForBooks(bookIds)
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns IDs of books that currently exist in the library database and have a live EPUB file
+     * on disk, used to reconcile orphaned serial feed bindings (#644).
+     */
+    fun getInstalledBookIds(): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery("SELECT id, file_name FROM books", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val fileName = c.getString(1)
+                if (File(booksDir, fileName).isFile) out.add(id)
+            }
+        }
+        return out
     }
 
     private fun escapeLike(raw: String): String =

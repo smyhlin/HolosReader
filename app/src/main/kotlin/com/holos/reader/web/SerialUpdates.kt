@@ -312,6 +312,46 @@ internal object SerialReconciler {
         )
     }
 
+    internal fun recomputeUnsavedStatus(
+        removedFromFeed: Boolean,
+        failed: Boolean,
+        seen: Boolean,
+    ): SerialChapterStatus = when {
+        removedFromFeed -> SerialChapterStatus.REMOVED
+        failed -> SerialChapterStatus.FAILED
+        seen -> SerialChapterStatus.SEEN
+        else -> SerialChapterStatus.NEW
+    }
+
+    /**
+     * Clears orphaned Saved bindings whose target [SerialChapterRecord.savedBookId] is no longer
+     * present in [installedBookIds], preserving `seen` and source metadata without triggering
+     * any automatic download (#644).
+     */
+    fun clearOrphanedBookBindings(
+        chapters: List<SerialChapterRecord>,
+        installedBookIds: Set<String>,
+    ): List<SerialChapterRecord> = chapters.map { chapter ->
+        val boundId = chapter.savedBookId
+        if (boundId != null && boundId !in installedBookIds) {
+            chapter.copy(
+                saved = false,
+                savedBookId = null,
+                savedEditionDigest = null,
+                savedTitle = null,
+                savedTextSnapshot = null,
+                previousTitle = null,
+                status = recomputeUnsavedStatus(
+                    removedFromFeed = chapter.removedFromFeed,
+                    failed = chapter.failed,
+                    seen = chapter.seen,
+                ),
+            )
+        } else {
+            chapter
+        }
+    }
+
     private fun canonicalOrder(entries: List<FeedEntry>): List<FeedEntry> {
         if (entries.size <= 1) return entries
         val indexed = entries.withIndex().toList()
