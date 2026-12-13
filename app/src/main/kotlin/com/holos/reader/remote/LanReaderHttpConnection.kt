@@ -88,11 +88,16 @@ internal class LanReaderHttpConnection(
             throw ReaderApiException(ReaderApiProblem.LAN_POLICY_DENIED)
         }
         val requestTarget = if (uri.rawQuery != null) "${uri.rawPath}?${uri.rawQuery}" else uri.rawPath
+        val seenHeaders = HashSet<String>()
         val head = buildString {
             append(requestMethod).append(' ').append(requestTarget).append(" HTTP/1.1\r\n")
             append("Host: ").append(uri.rawAuthority).append("\r\nConnection: close\r\n")
             for ((name, values) in headersBeforeConnect) {
-                require(name.lowercase(Locale.ROOT) in REQUEST_HEADERS && values.size == 1 && values[0].all { it in ' '..'~' })
+                val lowerName = name.lowercase(Locale.ROOT)
+                require(lowerName in REQUEST_HEADERS && seenHeaders.add(lowerName) && values.size == 1 && values[0].all { it in ' '..'~' })
+                if (lowerName == TRACE_ID_HEADER) {
+                    require(requestMethod == "POST" && uri.rawPath == SYNTHESIZE_PATH && sanitizeTraceId(values[0]) == values[0])
+                }
                 append(name).append(": ").append(values[0]).append("\r\n")
             }
             if (doOutput) append("Content-Length: ").append(body.size).append("\r\n")
@@ -216,9 +221,14 @@ internal class LanReaderHttpConnection(
 
     private companion object {
         const val SYNC_EVENTS_PATH = "/v1/sync/events"
+        const val SYNTHESIZE_PATH = "/v1/synthesize"
+        val TRACE_ID_HEADER = HEADER_HOLOS_TRACE_ID.lowercase(Locale.ROOT)
         val SYNC_NON_NEGATIVE_INT = Regex("0|[1-9][0-9]{0,18}")
         val SYNC_POSITIVE_INT = Regex("[1-9][0-9]{0,2}")
-        val REQUEST_HEADERS = setOf("accept", "accept-encoding", "authorization", "content-type", "x-holos-voice-catalog")
+        val REQUEST_HEADERS = setOf(
+            "accept", "accept-encoding", "authorization", "content-type",
+            "x-holos-voice-catalog", TRACE_ID_HEADER,
+        )
         val STATUS = Regex("HTTP/1\\.[01] ([0-9]{3})(?: .*)?")
         val HEADER_NAME = Regex("[a-z0-9!#$%&'*+.^_`|~-]+")
         val DECIMAL_LENGTH = Regex("[0-9]{1,12}")

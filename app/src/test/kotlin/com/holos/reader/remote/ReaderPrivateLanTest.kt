@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.tts.TtsDiagnostics
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -270,6 +271,272 @@ class ReaderPrivateLanTest {
         assertThrows(IllegalArgumentException::class.java) { postWithQuery.responseCode }
         postWithQuery.disconnect()
         assertEquals(0, rejectedSockets)
+    }
+
+    @Test fun allowsValidatedTraceHeaderOnceOnLanPcmAndOpusSynthesisAndRejectsUnapprovedHeaders() {
+        val origin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val traceId = TtsDiagnostics.newTraceId()
+        assertNotNull(sanitizeTraceId(traceId))
+
+        val voice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "holos-fp32-speaker84-r4",
+            backend = "ort-cpu",
+            sampleRate = 24_000,
+            acceptsPreparedText = true,
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 24_000),
+        )
+        val caps = ReaderCapabilities(maxTextCodePoints = 2000, live = voice, offline = null)
+
+        // 1. PCM synthesis POST with generated X-Holos-Trace-Id writes header once and streams PCM.
+        val pcmWire = buildHttpResponseBytes(
+            status = 200,
+            body = ByteArray(480 * 2) { if (it % 2 == 0) 0x10 else 0x01 },
+            contentType = "audio/pcm",
+            extraHeaders = mapOf(
+                "X-Holos-Sample-Rate" to "24000",
+                "X-Holos-Channels" to "1",
+                "X-Holos-Audio-Format" to "pcm_s16le",
+                "X-Holos-Voice" to voice.voice,
+                "X-Holos-Recipe" to voice.recipe,
+                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                HEADER_HOLOS_TRACE_ID to traceId,
+            ),
+        )
+        val pcmRequests = mutableListOf<String>()
+        val pcmApi = ReaderApiV1(
+            origin = origin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            lanSocketFactory = { FixedBytes(pcmWire) { pcmRequests += it } },
+        )
+        var pcmFrames = 0L
+        pcmApi.streamBlock(
+            capabilities = caps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+            traceId = traceId,
+            onPcm = { pcmFrames += it.size },
+        )
+        assertEquals(480L, pcmFrames)
+        assertEquals(1, pcmRequests.size)
+        val pcmTraceLines = pcmRequests[0].lines().filter { it.startsWith("$HEADER_HOLOS_TRACE_ID:", ignoreCase = true) }
+        assertEquals(listOf("$HEADER_HOLOS_TRACE_ID: $traceId"), pcmTraceLines)
+
+        // 2. Ogg Opus synthesis POST with generated X-Holos-Trace-Id writes header once and decodes Opus.
+        val opusPayload = buildSyntheticOggOpus(preSkip48k = 312, inputRate = 24_000, totalTargetFrames = 480)
+        val opusWire = buildHttpResponseBytes(
+            status = 200,
+            body = opusPayload,
+            contentType = "audio/ogg; codecs=opus",
+            extraHeaders = mapOf(
+                "X-Holos-Sample-Rate" to "24000",
+                "X-Holos-Channels" to "1",
+                "X-Holos-Audio-Format" to "ogg_opus",
+                "X-Holos-Voice" to voice.voice,
+                "X-Holos-Recipe" to voice.recipe,
+                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                HEADER_HOLOS_TRACE_ID to traceId,
+            ),
+        )
+        val opusRequests = mutableListOf<String>()
+        val opusApi = ReaderApiV1(
+            origin = origin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            createOpusPacketDecoder = { syntheticOpusPacketDecoder() },
+            lanSocketFactory = { FixedBytes(opusWire) { opusRequests += it } },
+        )
+        var opusFrames = 0L
+        opusApi.streamBlock(
+            capabilities = caps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            deviceHasOpusDecoder = { true },
+            traceId = traceId,
+            onPcm = { opusFrames += it.size },
+        )
+        assertEquals(480L, opusFrames)
+        assertEquals(1, opusRequests.size)
+        val opusTraceLines = opusRequests[0].lines().filter { it.startsWith("$HEADER_HOLOS_TRACE_ID:", ignoreCase = true) }
+        assertEquals(listOf("$HEADER_HOLOS_TRACE_ID: $traceId"), opusTraceLines)
+
+        // 3. Discovery and untraced synthesis requests still work without sending X-Holos-Trace-Id.
+        val capsJson = """{"apiVersion":1,"maxTextCodePoints":2000,"live":{"voice":"holos-uk","recipe":"holos-fp32-speaker84-r4","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["prepared-uk-v1"]},"offline":null}"""
+        val discoveryWire = buildHttpResponseBytes(200, capsJson.toByteArray(Charsets.UTF_8))
+        val discoveryRequests = mutableListOf<String>()
+        val discoveryApi = ReaderApiV1(
+            origin = origin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            lanSocketFactory = { FixedBytes(discoveryWire) { discoveryRequests += it } },
+        )
+        val discovered = discoveryApi.discover()
+        assertEquals("holos-uk", discovered.live.voice)
+        assertFalse(discoveryRequests[0].contains(HEADER_HOLOS_TRACE_ID, ignoreCase = true))
+
+        val untracedRequests = mutableListOf<String>()
+        val untracedApi = ReaderApiV1(
+            origin = origin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            lanSocketFactory = { FixedBytes(pcmWire) { untracedRequests += it } },
+        )
+        var untracedFrames = 0L
+        untracedApi.streamBlock(
+            capabilities = caps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+            traceId = null,
+            onPcm = { untracedFrames += it.size },
+        )
+        assertEquals(480L, untracedFrames)
+        assertFalse(untracedRequests[0].contains(HEADER_HOLOS_TRACE_ID, ignoreCase = true))
+
+        // 4. Unrelated unapproved headers, invalid trace values, and trace headers on non-synthesis routes are rejected.
+        fun assertHeaderRejected(path: String, method: String, headerName: String, headerValue: String) {
+            val sink = Fixed(httpResponse(200, "{}"))
+            val conn = LanReaderHttpConnection(origin.uri.resolve(path)) { sink }
+            conn.requestMethod = method
+            if (method == "POST") {
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(2)
+                conn.outputStream.use { it.write("{}".toByteArray()) }
+            }
+            conn.setRequestProperty(headerName, headerValue)
+            assertThrows("$method $path $headerName=$headerValue", IllegalArgumentException::class.java) {
+                conn.responseCode
+            }
+            assertEquals(0, sink.request.size())
+            conn.disconnect()
+        }
+        assertHeaderRejected("/v1/synthesize", "POST", "X-Unapproved-Header", "1")
+        assertHeaderRejected("/v1/synthesize", "POST", HEADER_HOLOS_TRACE_ID, "invalid trace value")
+        assertHeaderRejected("/v1/synthesize", "POST", HEADER_HOLOS_TRACE_ID, "a".repeat(65))
+        assertHeaderRejected("/v1/capabilities", "GET", HEADER_HOLOS_TRACE_ID, traceId)
+    }
+
+    private fun buildHttpResponseBytes(
+        status: Int,
+        body: ByteArray,
+        contentType: String = "application/json",
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): ByteArray {
+        val header = buildString {
+            append("HTTP/1.1 ").append(status).append(" Test\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            for ((k, v) in extraHeaders) append(k).append(": ").append(v).append("\r\n")
+            append("Content-Length: ").append(body.size).append("\r\n\r\n")
+        }.toByteArray(Charsets.US_ASCII)
+        return header + body
+    }
+
+    private fun oggPage(granulePos: Long, seqNo: Int, headerType: Int, packet: ByteArray): ByteArray {
+        val segs = mutableListOf<Int>()
+        var rem = packet.size
+        while (rem >= 255) {
+            segs += 255
+            rem -= 255
+        }
+        segs += rem
+        val hdr = ByteArray(27 + segs.size)
+        "OggS".toByteArray(Charsets.US_ASCII).copyInto(hdr, 0)
+        hdr[4] = 0
+        hdr[5] = headerType.toByte()
+        for (i in 0 until 8) hdr[6 + i] = ((granulePos ushr (i * 8)) and 0xFFL).toByte()
+        hdr[14] = 1
+        for (i in 0 until 4) hdr[18 + i] = ((seqNo ushr (i * 8)) and 0xFF).toByte()
+        hdr[26] = segs.size.toByte()
+        for (i in segs.indices) hdr[27 + i] = segs[i].toByte()
+        val page = hdr + packet
+        var crc = 0
+        for (b in page) {
+            crc = crc xor ((b.toInt() and 0xFF) shl 24)
+            repeat(8) {
+                crc = if ((crc and Int.MIN_VALUE) != 0) (crc shl 1) xor 0x04C11DB7 else (crc shl 1)
+            }
+        }
+        for (i in 0 until 4) page[22 + i] = ((crc ushr (i * 8)) and 0xFF).toByte()
+        return page
+    }
+
+    private fun buildSyntheticOggOpus(preSkip48k: Int, inputRate: Int, totalTargetFrames: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val head = ByteArray(19)
+        "OpusHead".toByteArray(Charsets.US_ASCII).copyInto(head, 0)
+        head[8] = 1
+        head[9] = 1
+        head[10] = (preSkip48k and 0xFF).toByte()
+        head[11] = ((preSkip48k ushr 8) and 0xFF).toByte()
+        head[12] = (inputRate and 0xFF).toByte()
+        head[13] = ((inputRate ushr 8) and 0xFF).toByte()
+        head[14] = ((inputRate ushr 16) and 0xFF).toByte()
+        head[15] = ((inputRate ushr 24) and 0xFF).toByte()
+        out.write(oggPage(0L, 0, 0x02, head))
+        val tags = "OpusTags".toByteArray(Charsets.US_ASCII) + ByteArray(12)
+        out.write(oggPage(0L, 1, 0x00, tags))
+        val scale = 48000 / inputRate
+        val target48k = preSkip48k.toLong() + totalTargetFrames.toLong() * scale
+        val pktFrames48k = 960L
+        val packetCount = ((target48k + pktFrames48k - 1L) / pktFrames48k).toInt().coerceAtLeast(1)
+        for (i in 0 until packetCount) {
+            val isLast = i == packetCount - 1
+            val gpos = if (isLast) target48k else (i + 1) * pktFrames48k
+            val payload = byteArrayOf(0xFC.toByte(), (i and 0xFF).toByte())
+            out.write(oggPage(gpos, 2 + i, if (isLast) 0x04 else 0x00, payload))
+        }
+        return out.toByteArray()
+    }
+
+    private fun syntheticOpusPacketDecoder(): OpusPacketDecoder = object : OpusPacketDecoder {
+        override fun configureAndStart(opusHead: ByteArray) {}
+        override fun decodePacket(
+            packet: ByteArray,
+            cancel: ReaderRequestCancellation,
+            onPcm48kBytes: (ByteArray, Int) -> Unit,
+        ) {
+            cancel.check()
+            val pcm48k = ByteArray(960 * 2) { if (it % 2 == 0) 0x10 else 0x01 }
+            onPcm48kBytes(pcm48k, pcm48k.size)
+        }
+        override fun finish(cancel: ReaderRequestCancellation, onPcm48kBytes: (ByteArray, Int) -> Unit) {}
+        override fun close() {}
+    }
+
+    private class FixedBytes(
+        wire: ByteArray,
+        private val onCloseRequest: ((String) -> Unit)? = null,
+    ) : Socket() {
+        val request = ByteArrayOutputStream()
+        var peer: SocketAddress? = null
+        var closedForTest = false
+        private val response = ByteArrayInputStream(wire)
+        override fun connect(endpoint: SocketAddress?, timeout: Int) { peer = endpoint }
+        override fun setSoTimeout(timeout: Int) {}
+        override fun getInputStream() = response
+        override fun getOutputStream() = request
+        override fun close() {
+            if (!closedForTest) {
+                closedForTest = true
+                onCloseRequest?.invoke(request.toString(Charsets.US_ASCII.name()))
+            }
+        }
     }
 
     private fun httpResponse(
