@@ -79,6 +79,8 @@ data class DictionaryLookupResult(
     val isOfflineLocal: Boolean = true,
     val truncated: Boolean = false,
     val totalMatches: Int? = null,
+    val returnedMatches: Int = entries.size,
+    val nextOffset: Int = returnedMatches,
 )
 
 interface DictionaryPackSource {
