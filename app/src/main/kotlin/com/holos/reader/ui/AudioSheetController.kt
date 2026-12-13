@@ -234,6 +234,8 @@ class AudioSheetController(
     @Volatile private var cachedPriorOffline: PriorOfflineChapter? = null
     private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
     private var lastPlaybackUiState: PlaybackUiState? = null
+    private var committedBookTitle: String = ""
+    private var committedChapterTitle: String = ""
     @Volatile internal var activeEffectiveTransport: EffectiveLiveTransport? = null
     @Volatile internal var previewEffectiveTransport: EffectiveLiveTransport? = null
     @Volatile internal var activePreviewPcmConsentDialog: android.app.AlertDialog? = null
@@ -245,13 +247,26 @@ class AudioSheetController(
         }
     }
 
-    fun onChapterCommitted(timeline: com.holos.reader.tts.ChapterTimeline) {
+    fun onChapterCommitted(
+        timeline: com.holos.reader.tts.ChapterTimeline,
+        bookTitle: String = "",
+        chapterTitle: String = "",
+    ) {
         cachedTimeline = timeline
         lyricBlockIndex = -1
         cachedOfflineKey = ""
         cachedOfflineReady = false
         cachedPriorOffline = null
+        if (bookTitle.isNotBlank()) {
+            committedBookTitle = bookTitle
+            if (::titleTv.isInitialized) titleTv.text = bookTitle
+        }
+        if (chapterTitle.isNotBlank()) {
+            committedChapterTitle = chapterTitle
+            if (::chapterTv.isInitialized) chapterTv.text = chapterTitle
+        }
         if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
+        refreshMediaOverlayCard()
     }
 
     fun clearAbLoopUi() {
@@ -321,6 +336,8 @@ class AudioSheetController(
     fun isVisible(): Boolean = overlayRoot.visibility == View.VISIBLE
 
     fun show(bookTitle: String, chapterTitle: String, coverBmp: Bitmap?, activeIdx: Int, isPlaying: Boolean, isPaused: Boolean) {
+        committedBookTitle = bookTitle
+        committedChapterTitle = chapterTitle
         titleTv.text = bookTitle
         chapterTv.text = chapterTitle
         if (coverBmp != null) coverImg.setImageBitmap(coverBmp)
@@ -338,6 +355,8 @@ class AudioSheetController(
     }
 
     fun showVoiceSettings(bookTitle: String, chapterTitle: String, coverBmp: Bitmap?, activeIdx: Int, isPlaying: Boolean, isPaused: Boolean) {
+        committedBookTitle = bookTitle
+        committedChapterTitle = chapterTitle
         resetSheetTranslation()
         setExpanded(false)
         titleTv.text = bookTitle
@@ -2419,10 +2438,11 @@ class AudioSheetController(
             val narrationControl = server.narrationControlFor(remote)
             val primary = server.overview()?.voice?.name
             if (server.isAllowed(remote)) {
-                val saveTitle = listOf(titleTv.text?.toString().orEmpty(), chapterTv.text?.toString().orEmpty())
-                    .filter { it.isNotBlank() }
-                    .joinToString(" · ")
-                    .ifBlank { tr("Збереження аудіо розділу", "Saving chapter audio") }
+                val saveTitle = com.holos.reader.tts.ReaderNarrationOwnerPolicy.formatSaveChapterTitle(
+                    bookTitle = committedBookTitle.ifBlank { titleTv.text?.toString().orEmpty() },
+                    chapterTitle = committedChapterTitle.ifBlank { chapterTv.text?.toString().orEmpty() },
+                    fallback = tr("Збереження аудіо розділу", "Saving chapter audio"),
+                )
                 RemoteSaveService.start(
                     context = activity,
                     request = RemoteSaveService.Request(

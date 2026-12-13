@@ -255,12 +255,30 @@ class MediaOverlayPlaybackController internal constructor(
         skipNotesEnabled = enabled
     }
 
-    fun setPlaybackSpeed(speed: Float) {
+    fun setPlaybackSpeed(speed: Float): Boolean {
         val clamped = speed.coerceIn(0.5f, 2.5f)
-        currentSpeed = clamped
+        val applied: Boolean
         synchronized(playerLock) {
-            applySpeedLocked(mediaPlayer, clamped)
+            val mp = mediaPlayer
+            if (mp == null) {
+                currentSpeed = clamped
+                applied = false
+            } else {
+                applied = applySpeedLocked(mp, clamped)
+                if (applied) {
+                    currentSpeed = clamped
+                }
+            }
         }
+        if (applied && playingFlag.get()) {
+            val paused = pausedFlag.get()
+            listener?.onPlaybackStateChanged(
+                isPlaying = true,
+                isPaused = paused,
+                statusText = if (paused) "Paused" else "Playing Media Overlay",
+            )
+        }
+        return applied
     }
 
     fun currentAudioPositionMs(): Long = synchronized(playerLock) {
@@ -818,12 +836,17 @@ class MediaOverlayPlaybackController internal constructor(
         }
     }
 
-    private fun applySpeedLocked(mp: OverlayAudioPlayer?, speed: Float) {
-        if (mp == null) return
-        try {
+    private fun applySpeedLocked(mp: OverlayAudioPlayer?, speed: Float): Boolean {
+        if (mp == null) return false
+        return try {
             mp.setSpeed(speed.coerceIn(0.5f, 2.5f), keepPaused = pausedFlag.get())
+            true
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to apply MediaPlayer speed=$speed", e)
+            try {
+                Log.w(TAG, "Failed to apply MediaPlayer speed=$speed", e)
+            } catch (_: RuntimeException) {
+            }
+            false
         }
     }
 
