@@ -2161,7 +2161,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             com.holos.reader.tts.SeekRouteOutcome.TTS_PAUSED_SEEK -> {
                 cancelDelayedChapterPlayback()
                 val pinnedWav = controller.explicitLocalWavForChapter(book?.id, chapterIndex)
-                val offlineFile = pinnedWav ?: book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
+                val offlineFile = pinnedWav ?: book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs, currentBlocks) }
                 val gen = controller.seekWhilePaused(
                     blocks = currentBlocks,
                     startBlockIndex = idx,

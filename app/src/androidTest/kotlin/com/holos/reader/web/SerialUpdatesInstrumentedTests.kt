@@ -260,7 +260,9 @@ object SerialUpdatesInstrumentedTests {
                     )
                     val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 5_000L)
                     check(report.completed == 4) { "Expected 4 chapters completed (ch1..ch4), got $report" }
-                    check(report.waitingRetry == 1) { "Expected 1 Retry-After 429 pause on ch2, got $report" }
+                    check(report.retryEvents == 1 && report.waitingRetry == 0) {
+                        "Expected 1 Retry-After 429 pause on ch2 and 0 remaining waitingRetry, got $report"
+                    }
                     check(ch2Hits.get() == 2) { "Expected ch2 retried once after Retry-After, hits=${ch2Hits.get()}" }
                     check(reopened.listItems(sourceId).first { it.entryKey == ch5Key }.status == SerialQueueStatus.CANCELLED)
 

@@ -750,7 +750,7 @@ object ReaderChapterSwipeInstrumentedTests {
         val speakableIds = NarrationPlan.spokenBlockIds(parsed.blocks)
         check(speakableIds.size >= 3) { "Need >=3 speakable blocks for queued narration verification; got ${speakableIds.size}" }
 
-        val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, chapterIndex, prefs)
+        val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, chapterIndex, prefs, parsed.blocks)
         targetWav.parentFile?.mkdirs()
         val tmpWav = File(targetWav.path + ".part")
         val totalSamples = speakableIds.size.toLong() * samplesPerBlock.toLong()
@@ -794,6 +794,7 @@ object ReaderChapterSwipeInstrumentedTests {
             sampleRate = sampleRate,
             dataBytes = dataBytes,
             targetWav = targetWav,
+            contentDigest = com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(parsed.blocks).takeIf { it.isNotEmpty() },
         )
         check(OfflineAudioCache.validate(targetWav, speakableIds) != null) {
             "Seeded offline WAV failed validation for chapter $chapterIndex"
