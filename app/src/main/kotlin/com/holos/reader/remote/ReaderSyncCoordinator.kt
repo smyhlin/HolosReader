@@ -25,6 +25,21 @@ data class SyncBookRef(
     val lastBlock: Int,
 ) {
     val editionGroupId: String get() = SyncWireCodec.editionGroupId(title, author)
+
+    companion object {
+        /**
+         * Derive the sync work reference from imported EPUB metadata rather than local display
+         * overrides so renaming a book in Library -> Edit Metadata never forks its position ID.
+         */
+        fun fromBookRecord(book: com.holos.reader.epub.BookRecord): SyncBookRef = SyncBookRef(
+            bookId = book.id,
+            contentSha256 = book.contentSha256,
+            title = book.importedTitle.ifBlank { book.title },
+            author = book.importedAuthor.ifBlank { book.author },
+            lastChapter = book.lastChapterIndex,
+            lastBlock = book.lastBlockIndex,
+        )
+    }
 }
 
 interface SyncTransport {
@@ -282,16 +297,25 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
         val books = bookDb.listBooks()
         if (!bookSha256.isNullOrBlank()) {
             books.firstOrNull { it.contentSha256.equals(bookSha256, ignoreCase = true) }?.let { b ->
-                return SyncBookRef(b.id, b.contentSha256, b.title, b.author, b.lastChapterIndex, b.lastBlockIndex)
+                return SyncBookRef.fromBookRecord(b)
             }
         }
+        books.firstOrNull { b ->
+            SyncWireCodec.editionGroupIdMatches(
+                b.importedTitle.ifBlank { b.title },
+                b.importedAuthor.ifBlank { b.author },
+                editionGroupId,
+            )
+        }?.let { b ->
+            return SyncBookRef.fromBookRecord(b)
+        }
         return books.firstOrNull { SyncWireCodec.editionGroupIdMatches(it.title, it.author, editionGroupId) }?.let { b ->
-            SyncBookRef(b.id, b.contentSha256, b.title, b.author, b.lastChapterIndex, b.lastBlockIndex)
+            SyncBookRef.fromBookRecord(b)
         }
     }
 
     override fun findBookById(bookId: String): SyncBookRef? = bookDb.getBook(bookId)?.let { b ->
-        SyncBookRef(b.id, b.contentSha256, b.title, b.author, b.lastChapterIndex, b.lastBlockIndex)
+        SyncBookRef.fromBookRecord(b)
     }
 
     override fun loadSpine(bookId: String): List<SpineItem> =

@@ -1451,6 +1451,50 @@ class CriticalSyncIssuesTest {
         assertEquals(legacyPosId, conflict.syncId)
     }
 
+    @Test
+    fun r567_displayTitleAndAuthorOverridesKeepPositionSyncIdAndRevisionStable() {
+        val server = RecordingServerTransport()
+        val imported = com.holos.reader.epub.BookRecord(
+            id = "b-r567",
+            title = "Їжак і гай",
+            author = "Автор",
+            fileName = "book.epub",
+            contentSha256 = "c".repeat(64),
+            importedTitle = "Їжак і гай",
+            importedAuthor = "Автор",
+        )
+        val titleRenamed = imported.copy(title = "Моя власна назва")
+        val authorRenamed = imported.copy(author = "Інший автор")
+        val bothRenamed = imported.copy(title = "Моя власна назва", author = "Інший автор")
+
+        val refImported = SyncBookRef.fromBookRecord(imported)
+        val refTitle = SyncBookRef.fromBookRecord(titleRenamed)
+        val refAuthor = SyncBookRef.fromBookRecord(authorRenamed)
+        val refBoth = SyncBookRef.fromBookRecord(bothRenamed)
+
+        assertEquals(refImported.editionGroupId, refTitle.editionGroupId)
+        assertEquals(refImported.editionGroupId, refAuthor.editionGroupId)
+        assertEquals(refImported.editionGroupId, refBoth.editionGroupId)
+
+        val storeA = MemoryStore().apply { books[refImported.bookId] = refImported }
+        val storeB = MemoryStore().apply { books[refBoth.bookId] = refBoth }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        // Push checkpoint 1 with imported metadata, then checkpoint 2 after display title/author rename
+        val ev1 = coordA.queuePositionUpdate(refImported, 0, 3, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        val ev2 = coordA.queuePositionUpdate(refTitle, 0, 8, clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        assertEquals(ev1.syncId, ev2.syncId)
+        assertEquals(1L, ev2.baseRevision)
+        coordA.syncNow()
+
+        // Device B with both title and author overridden receives the exact same position entity at rev 2
+        coordB.syncNow()
+        assertEquals(0 to 8, storeB.getBookProgress(refBoth.bookId))
+        assertEquals(2L, storeB.getPositionRevisionForSyncId(refBoth.bookId, ev1.syncId, "s1"))
+    }
+
     private fun note(text: String) = BookAnnotation(
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,

@@ -443,14 +443,7 @@ object ReaderSyncController {
 
     internal fun observeWriteStatus(listener: () -> Unit): () -> Unit = foregroundSync.observeWriteStatus(listener)
 
-    private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(
-        bookId = book.id,
-        contentSha256 = book.contentSha256,
-        title = book.title,
-        author = book.author,
-        lastChapter = book.lastChapterIndex,
-        lastBlock = book.lastBlockIndex,
-    )
+    private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef.fromBookRecord(book)
 
     private fun bridge(appCtx: Context): ReaderSyncMutationBridge = ReaderSyncMutationBridge(
         executor = executor,
