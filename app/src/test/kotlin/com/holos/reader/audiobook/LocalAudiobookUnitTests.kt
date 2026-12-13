@@ -816,7 +816,7 @@ class LocalAudiobookUnitTests {
             }
         }
         val scheduler = FakeScheduler()
-        val service = FakeServiceBridge()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
         val persistence = FakeStatePersistence()
         val progress = FakeProgressRecorder()
         val errors = mutableListOf<String>()
@@ -901,6 +901,137 @@ class LocalAudiobookUnitTests {
         assertEquals(3, createdPlayers.size)
         assertFalse(c1.isPlaying)
         assertEquals(1, service.stopServiceCount)
+    }
+
+    @Test
+    fun playbackStartAndChapterAutoplayRequireForegroundAndAudioFocusGrant() {
+        // Multi-chapter single-track M4B manifest (same-track chapter selection) + multi-track manifest
+        val m4bManifest = AudiobookManifest(
+            originAudioKind = AudiobookOriginKind.AUTHORED_AUDIOBOOK,
+            sourceFormat = AudiobookSourceFormat.M4B,
+            title = "M4B Book",
+            author = "Narrator",
+            totalDurationMs = 30_000L,
+            hasEmbeddedChapters = true,
+            tracks = listOf(
+                AudiobookTrack(0, "OEBPS/media/track_000.m4b", "book.m4b", "audio/mp4", 30_000L, false, "Book"),
+            ),
+            chapters = listOf(
+                AudiobookChapter(0, "Ch 1", 0, 0L, 10_000L, 0L, 10_000L, AudiobookChapterSource.M4B_CHPL),
+                AudiobookChapter(1, "Ch 2", 0, 10_000L, 20_000L, 10_000L, 20_000L, AudiobookChapterSource.M4B_CHPL),
+                AudiobookChapter(2, "Ch 3", 0, 20_000L, 30_000L, 20_000L, 30_000L, AudiobookChapterSource.M4B_CHPL),
+            ),
+        )
+        val created = mutableListOf<FakePlayerBackend>()
+        val eventLog = mutableListOf<String>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs).apply { startOrder = eventLog }
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply {
+            autoGrantFocus = false
+            this.eventLog = eventLog
+        }
+        val persistence = FakeStatePersistence()
+        val progress = FakeProgressRecorder()
+
+        val m4bCtrl = LocalAudiobookPlaybackController(
+            bookId = "m4b-r561",
+            bookFile = File("/tmp/m4b.epub"),
+            initialManifest = m4bManifest,
+            statePersistence = persistence,
+            progressRecorder = progress,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+
+        // 1. Non-default 1.5x speed + delayed focus: 0 starts & 0 setSpeed until focus granted
+        m4bCtrl.setSpeed(1.5f)
+        m4bCtrl.seekToGlobalMs(2_500L, autoPlay = false)
+        assertEquals("Paused scrub must never request service/focus", 0, service.startedSessions.size)
+        assertEquals("Paused scrub must stay silent", 0, created.size)
+
+        m4bCtrl.startOrResume()
+        assertEquals(1, created.size)
+        val p1 = created[0]
+        assertEquals("Player must NOT start before focus grant", 0, p1.startCount)
+        assertEquals("Speed must NOT be applied before focus grant (would auto-start MediaPlayer)", 0, p1.speedAppliedCount)
+        assertEquals(2_500L, p1.lastSeekMs)
+        assertEquals(1, service.startedSessions.size)
+        val gen1 = service.startedSessions.last()
+
+        // Valid grant starts once with 1.5x speed
+        m4bCtrl.onAudioFocusGranted(gen1)
+        assertEquals(1, p1.startCount)
+        assertEquals(1, p1.speedAppliedCount)
+        assertEquals(1.5f, p1.lastSpeed)
+
+        // 2. Simulate permanent AUDIOFOCUS_LOSS -> pauseIfPlaying
+        m4bCtrl.pauseIfPlaying(immediate = true)
+        assertFalse(p1.isPlaying)
+        assertTrue(m4bCtrl.isPaused)
+
+        // Same-track M4B chapter tap with autoPlay=true MUST re-request foreground + focus before starting
+        m4bCtrl.seekToChapter(1, autoPlay = true)
+        assertEquals("Same-track chapter tap after permanent loss must NOT start before focus", 1, p1.startCount)
+        assertEquals(10_000L, p1.lastSeekMs)
+        assertEquals(2, service.startedSessions.size)
+        val gen2 = service.startedSessions.last()
+
+        // Denied focus / failed foreground promotion keeps 0 new starts
+        m4bCtrl.onAudioFocusDenied(gen2)
+        assertEquals(1, p1.startCount)
+        assertTrue(m4bCtrl.isPaused)
+        // Late grant for denied gen2 must do nothing
+        m4bCtrl.onAudioFocusGranted(gen2)
+        assertEquals(1, p1.startCount)
+
+        // 3. Cross-track chapter tap after permanent loss at 1.0x rate
+        val multiCtrl = LocalAudiobookPlaybackController(
+            bookId = "multi-r561",
+            bookFile = File("/tmp/multi.epub"),
+            initialManifest = buildThreeTrackManifest(10_000L),
+            statePersistence = persistence,
+            progressRecorder = progress,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+        multiCtrl.startOrResume()
+        val mp0 = created.last()
+        val gen3 = service.startedSessions.last()
+        assertEquals(0, mp0.startCount)
+        multiCtrl.onAudioFocusGranted(gen3)
+        assertEquals(1, mp0.startCount)
+        assertEquals(1.0f, mp0.lastSpeed)
+
+        // Permanent loss, then tap Chapter 2 (different track) with autoPlay=true
+        multiCtrl.pauseIfPlaying(immediate = true)
+        multiCtrl.seekToChapter(1, autoPlay = true)
+        val mp1 = created.last()
+        assertEquals(1, mp1.trackIndex)
+        assertEquals("Cross-track chapter tap after permanent loss must wait for focus grant", 0, mp1.startCount)
+        val gen4 = service.startedSessions.last()
+        multiCtrl.onAudioFocusGranted(gen4)
+        assertEquals(1, mp1.startCount)
+
+        // Late grant after Stop must do nothing
+        multiCtrl.stop()
+        multiCtrl.startOrResume()
+        val mp2 = created.last()
+        val gen5 = service.startedSessions.last()
+        multiCtrl.stop()
+        multiCtrl.onAudioFocusGranted(gen5)
+        assertEquals("Late grant after Stop must not start player", 0, mp2.startCount)
     }
 
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {

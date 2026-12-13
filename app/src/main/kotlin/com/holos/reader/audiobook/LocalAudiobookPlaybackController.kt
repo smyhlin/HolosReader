@@ -328,6 +328,8 @@ class LocalAudiobookPlaybackController internal constructor(
     private var player: AudiobookPlayerBackend? = null
     private var preparedTrackIndex: Int = -1
     private var isPrepared: Boolean = false
+    private var hasAudioFocus: Boolean = false
+    private var awaitingFocusGeneration: Long = 0L
     private var commandSeq: Long = 0L
     private val playingFlag = AtomicBoolean(false)
     private val pausedFlag = AtomicBoolean(false)
@@ -572,14 +574,20 @@ class LocalAudiobookPlaybackController internal constructor(
                 seekMediaPlayer(mp, resolved.trackLocalMs)
                 bindPlayerCallbacksLocked(mp, commandSeq)
                 if (shouldPlay && !mp.isPlaying) {
-                    applySpeedLocked(mp)
-                    mp.start()
-                    playingFlag.set(true)
-                    pausedFlag.set(false)
-                    scheduleTick()
+                    if (hasAudioFocus) {
+                        applySpeedLocked(mp)
+                        mp.start()
+                        playingFlag.set(true)
+                        pausedFlag.set(false)
+                        scheduleTick()
+                    } else {
+                        playingFlag.set(true)
+                        pausedFlag.set(false)
+                        requestForegroundAndFocusLocked()
+                    }
                 }
             } else if (shouldPlay) {
-                startAtTargetLocked(resolved, requestService = !playingFlag.get())
+                startAtTargetLocked(resolved, requestService = !hasAudioFocus || !playingFlag.get())
             } else {
                 // Prepare lazily or update position cleanly while paused/stopped
                 if (isPrepared && preparedTrackIndex != resolved.trackIndex) {
@@ -596,9 +604,9 @@ class LocalAudiobookPlaybackController internal constructor(
         synchronized(lock) {
             currentSpeed = speed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
             val mp = player
-            // Nonzero playbackParams starts a prepared MediaPlayer. While paused, only
-            // save the request; resumeIfPaused applies it after focus is granted.
-            if (mp != null && isPrepared && playingFlag.get() && !pausedFlag.get()) {
+            // Nonzero playbackParams starts a prepared MediaPlayer. While paused or awaiting focus,
+            // only save the request; onAudioFocusGranted/resumeIfPaused applies it after focus is granted.
+            if (mp != null && isPrepared && hasAudioFocus && playingFlag.get() && !pausedFlag.get() && mp.isPlaying) {
                 applySpeedLocked(mp)
             }
         }
@@ -635,6 +643,9 @@ class LocalAudiobookPlaybackController internal constructor(
     override fun pauseIfPlaying(immediate: Boolean) {
         synchronized(lock) {
             commandSeq++
+            sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             val mp = player
             if (mp != null && isPrepared) {
                 try {
@@ -665,6 +676,8 @@ class LocalAudiobookPlaybackController internal constructor(
     override fun resumeIfPaused(): Boolean {
         val resumed = synchronized(lock) {
             if (!playingFlag.get() || !pausedFlag.get()) return@synchronized false
+            hasAudioFocus = true
+            awaitingFocusGeneration = 0L
             val mp = player
             if (mp != null && isPrepared) {
                 try {
@@ -675,6 +688,7 @@ class LocalAudiobookPlaybackController internal constructor(
                     pausedFlag.set(false)
                     true
                 } catch (e: Exception) {
+                    hasAudioFocus = false
                     logWarn("resumeIfPaused failed", e)
                     false
                 }
@@ -715,6 +729,8 @@ class LocalAudiobookPlaybackController internal constructor(
         synchronized(lock) {
             commandSeq++
             sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             val mp = player
             // An asynchronous seek while paused may not have reached the decoder yet.
             if (mp != null && isPrepared && !pausedFlag.get()) {
@@ -740,24 +756,41 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     override fun onAudioFocusGranted(generation: Long) {
-        if (generation != sessionCounter.get()) return
-        synchronized(lock) {
+        val started = synchronized(lock) {
+            if (generation <= 0L || generation != sessionCounter.get() || generation != awaitingFocusGeneration) {
+                return@synchronized false
+            }
             val mp = player
-            if (mp != null && isPrepared && playingFlag.get() && !pausedFlag.get() && !mp.isPlaying) {
-                try {
+            if (mp == null || !isPrepared || !playingFlag.get() || pausedFlag.get()) {
+                awaitingFocusGeneration = 0L
+                return@synchronized false
+            }
+            awaitingFocusGeneration = 0L
+            hasAudioFocus = true
+            try {
+                if (!mp.isPlaying) {
                     applySpeedLocked(mp)
                     mp.start()
-                } catch (e: Exception) {
-                    logWarn("start on focus grant failed", e)
                 }
+                true
+            } catch (e: Exception) {
+                hasAudioFocus = false
+                logWarn("start on focus grant failed", e)
+                false
             }
         }
-        scheduleTick()
-        notifyListener()
+        if (started) {
+            scheduleTick()
+            refreshMediaService()
+            notifyListener()
+        }
     }
 
     override fun onAudioFocusDenied(generation: Long) {
-        if (generation != sessionCounter.get()) return
+        val matches = synchronized(lock) {
+            generation > 0L && generation == sessionCounter.get() && generation == awaitingFocusGeneration
+        }
+        if (!matches) return
         pauseIfPlaying(immediate = true)
     }
 
@@ -825,29 +858,21 @@ class LocalAudiobookPlaybackController internal constructor(
             currentChapterIndex = target.chapterIndex
 
             if (target.trackLocalMs > 0L) seekMediaPlayer(mp, target.trackLocalMs)
-            applySpeedLocked(mp)
             bindPlayerCallbacksLocked(mp, activeSeq)
 
             playingFlag.set(true)
             pausedFlag.set(false)
-            mp.start()
-            scheduleTick()
 
-            bindToMediaService()
-            val gen = sessionCounter.incrementAndGet()
-            val chTitle = currentChapterTitle()
-            if (requestService) {
-                serviceBridge.start(
-                    title = manifest.title,
-                    subtitle = chTitle,
-                    bookId = bookId,
-                    album = manifest.author,
-                    positionMs = currentGlobalPositionMs,
-                    durationMs = effectiveTotalDurationMs(),
-                    speed = currentSpeed,
-                    sessionGen = gen,
-                )
+            val needFocus = requestService || !hasAudioFocus
+            if (needFocus) {
+                // Defer playbackParams/speed and start() until foreground promotion + audio focus grant.
+                requestForegroundAndFocusLocked()
             } else {
+                awaitingFocusGeneration = 0L
+                applySpeedLocked(mp)
+                mp.start()
+                scheduleTick()
+                bindToMediaService()
                 refreshMediaService()
             }
             persistState(syncCommit = false)
@@ -857,10 +882,29 @@ class LocalAudiobookPlaybackController internal constructor(
             player = null
             isPrepared = false
             preparedTrackIndex = -1
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             playingFlag.set(false)
             pausedFlag.set(false)
             listener?.onError("Unable to play audio track: ${e.message}")
         }
+    }
+
+    private fun requestForegroundAndFocusLocked() {
+        hasAudioFocus = false
+        bindToMediaService()
+        val gen = sessionCounter.incrementAndGet()
+        awaitingFocusGeneration = gen
+        serviceBridge.start(
+            title = manifest.title,
+            subtitle = currentChapterTitle(),
+            bookId = bookId,
+            album = manifest.author,
+            positionMs = currentGlobalPositionMs,
+            durationMs = effectiveTotalDurationMs(),
+            speed = currentSpeed,
+            sessionGen = gen,
+        )
     }
 
     private fun onTrackCompleted(originPlayer: AudiobookPlayerBackend, expectedSeq: Long) {
