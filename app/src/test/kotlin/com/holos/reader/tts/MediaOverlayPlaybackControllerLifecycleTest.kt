@@ -23,6 +23,8 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         var pauseCount: Int = 0
         var releaseCount: Int = 0
         val seekHistory = mutableListOf<Long>()
+        val speedHistory = mutableListOf<Pair<Float, Boolean>>()
+        var rejectSpeed: Boolean = false
         private var completionListener: (() -> Unit)? = null
 
         override fun seekToMs(positionMs: Long) {
@@ -30,7 +32,10 @@ class MediaOverlayPlaybackControllerLifecycleTest {
             seekHistory.add(positionMs)
         }
 
-        override fun setSpeed(speed: Float, keepPaused: Boolean) = Unit
+        override fun setSpeed(speed: Float, keepPaused: Boolean) {
+            if (rejectSpeed) throw IllegalStateException("Unsupported playback speed $speed")
+            speedHistory.add(speed to keepPaused)
+        }
 
         override fun start() {
             isPlaying = true
@@ -535,5 +540,57 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertTrue(player.isPlaying)
         assertEquals(2, h.controller.currentClipIndex)
         assertEquals(20_000L, player.currentPositionMs)
+    }
+
+    @Test
+    fun midClipSpeedChangePublishesStateWithoutRestartingAndIgnoresRejectedRate() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+        )
+        val player = h.players.single()
+        player.currentPositionMs = 4_200L
+        val stateCountBeforeSpeed = h.listener.stateEvents.size
+
+        // 1x -> 2x -> 0.8x mid-clip updates rate and emits state refresh without restarting clip.
+        assertTrue(h.controller.setPlaybackSpeed(2.0f))
+        assertEquals(2.0f, h.controller.playbackSpeed, 0.001f)
+        assertEquals(4_200L to 30_000L, h.controller.currentChapterTimingMs())
+        assertEquals(1, player.startCount)
+        assertEquals(stateCountBeforeSpeed + 1, h.listener.stateEvents.size)
+        assertEquals(Triple(true, false, "Playing Media Overlay"), h.listener.stateEvents.last())
+
+        assertTrue(h.controller.setPlaybackSpeed(0.8f))
+        assertEquals(0.8f, h.controller.playbackSpeed, 0.001f)
+        assertEquals(stateCountBeforeSpeed + 2, h.listener.stateEvents.size)
+
+        // Rejected rate leaves previous effective rate intact and emits no stale refresh.
+        player.rejectSpeed = true
+        assertFalse(h.controller.setPlaybackSpeed(2.4f))
+        assertEquals(0.8f, h.controller.playbackSpeed, 0.001f)
+        assertEquals(stateCountBeforeSpeed + 2, h.listener.stateEvents.size)
+
+        // While paused, speed change keeps playback paused and position fixed; resume keeps selected rate.
+        player.rejectSpeed = false
+        h.controller.pauseIfPlaying(immediate = true)
+        player.currentPositionMs = 6_500L
+        val stateCountWhilePaused = h.listener.stateEvents.size
+        assertTrue(h.controller.setPlaybackSpeed(1.5f))
+        assertEquals(1.5f, h.controller.playbackSpeed, 0.001f)
+        assertEquals(true to true, h.controller.isPlaying to h.controller.isPaused)
+        assertEquals(6_500L, h.controller.currentAudioPositionMs())
+        assertEquals(Triple(true, true, "Paused"), h.listener.stateEvents.last())
+        assertEquals(stateCountWhilePaused + 1, h.listener.stateEvents.size)
+        assertEquals(1.5f to true, player.speedHistory.last())
+
+        assertTrue(h.controller.resumeIfPaused())
+        assertEquals(1.5f to false, player.speedHistory.last())
+        assertEquals(Triple(true, false, "Playing Media Overlay"), h.listener.stateEvents.last())
     }
 }
