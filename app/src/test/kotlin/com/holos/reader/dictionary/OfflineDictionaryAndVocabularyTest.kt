@@ -424,4 +424,118 @@ class OfflineDictionaryAndVocabularyTest {
         val extracted = UkrainianMorphology.extractWords("Я і ми.").map { it.raw }
         assertEquals(listOf("Я", "і", "ми"), extracted)
     }
+
+    @Test
+    fun r641_preservesTrailingDevanagariVowelSignsInHdictStarDictAndOfflineFallback() {
+        val fullHdict = listOf(
+            "# id: r641-hi-en",
+            "# source_lang: hi",
+            "# target_lang: en",
+            "कल\tकल\tadv\tTime word.\ttomorrow",
+            "कला\tकला\tnoun\tCreative work.\tart",
+            "कली\tकली\tnoun\tUnopened flower.\tbud",
+            "कमल\tकमल\tnoun\tWater flower.\tlotus",
+        ).joinToString("\n")
+        val fullEngine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(fullHdict.toByteArray(StandardCharsets.UTF_8)), "r641-hi-en")),
+        )
+
+        // 1. Exact lookups keep unmarked and vowel-signed headwords distinct
+        val art = fullEngine.lookup(DictionaryLookupRequest("कला", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, art.status)
+        assertEquals("कला", art.entries.single().headword)
+        assertEquals("art", art.entries.single().translation)
+
+        val bud = fullEngine.lookup(DictionaryLookupRequest("कली", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, bud.status)
+        assertEquals("कली", bud.entries.single().headword)
+        assertEquals("bud", bud.entries.single().translation)
+
+        val tomorrow = fullEngine.lookup(DictionaryLookupRequest("कल", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, tomorrow.status)
+        assertEquals("कल", tomorrow.entries.single().headword)
+        assertEquals("tomorrow", tomorrow.entries.single().translation)
+
+        val lotus = fullEngine.lookup(DictionaryLookupRequest("कमल", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, lotus.status)
+        assertEquals("lotus", lotus.entries.single().translation)
+
+        // 2. Outer punctuation (including Devanagari danda) is trimmed without stripping vowel signs
+        val punctArt = fullEngine.lookup(DictionaryLookupRequest("«कला»।", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, punctArt.status)
+        assertEquals("art", punctArt.entries.single().translation)
+        assertEquals("कला", punctArt.normalizedQuery)
+
+        // Lone orphan combining/spacing mark normalizes to empty
+        assertEquals("", UkrainianMorphology.normalizeForLookup("\u093E"))
+
+        // 3. Absent marked variants remain NOT_FOUND instead of colliding with unmarked कल
+        val unmarkedOnlyHdict = listOf(
+            "# id: r641-hi-en-unmarked",
+            "# source_lang: hi",
+            "# target_lang: en",
+            "कल\tकल\tadv\tTime word.\ttomorrow",
+            "कमल\tकमल\tnoun\tWater flower.\tlotus",
+        ).joinToString("\n")
+        val unmarkedEngine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(unmarkedOnlyHdict.toByteArray(StandardCharsets.UTF_8)), "r641-hi-en-unmarked")),
+        )
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, unmarkedEngine.lookup(DictionaryLookupRequest("कला", "hi", "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, unmarkedEngine.lookup(DictionaryLookupRequest("कली", "hi", "en")).status)
+        assertEquals("tomorrow", unmarkedEngine.lookup(DictionaryLookupRequest("कल", "hi", "en")).entries.single().translation)
+
+        // 4. StarDict directory reload preserves vowel-signed headwords identically
+        val d1 = "tomorrow".toByteArray(StandardCharsets.UTF_8)
+        val d2 = "art".toByteArray(StandardCharsets.UTF_8)
+        val d3 = "bud".toByteArray(StandardCharsets.UTF_8)
+        val dictBytes = d1 + d2 + d3
+        val idxOut = ByteArrayOutputStream()
+        DataOutputStream(idxOut).use { dos ->
+            dos.write("कल".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(0); dos.writeInt(d1.size)
+            dos.write("कला".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(d1.size); dos.writeInt(d2.size)
+            dos.write("कली".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(d1.size + d2.size); dos.writeInt(d3.size)
+        }
+        val ifo = """
+            StarDict's dict ifo file
+            version=2.4.2
+            bookname=Hindi-English StarDict Test
+            sourcelang=hi
+            targetlang=en
+            wordcount=3
+            idxfilesize=${idxOut.size()}
+            sametypesequence=m
+        """.trimIndent()
+        val tmpDir = java.nio.file.Files.createTempDirectory("r641_stardict").toFile()
+        try {
+            File(tmpDir, "hi_en.ifo").writeText(ifo, StandardCharsets.UTF_8)
+            File(tmpDir, "hi_en.idx").writeBytes(idxOut.toByteArray())
+            File(tmpDir, "hi_en.dict").writeBytes(dictBytes)
+            val sdEngine = LocalDictionaryEngine(StarDictPack.loadFromDirectory(tmpDir))
+            assertEquals("art", sdEngine.lookup(DictionaryLookupRequest("कला", "hi", "en")).entries.single().definition)
+            assertEquals("bud", sdEngine.lookup(DictionaryLookupRequest("कली", "hi", "en")).entries.single().definition)
+            assertEquals("tomorrow", sdEngine.lookup(DictionaryLookupRequest("कल", "hi", "en")).entries.single().definition)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        // 5. Offline fallback path from OptionalServerDictionaryClient reuses the corrected matcher
+        val fallbackOutcome = OptionalServerDictionaryClient.lookupWithFallback(
+            config = OptionalServerLookupConfig(enabled = false),
+            request = DictionaryLookupRequest("कली", sourceLang = "hi", targetLang = "en"),
+            localEngine = fullEngine,
+            userConfirmedDisclosure = false,
+        ) as ServerLookupOutcome.Disabled
+        assertEquals(DictionaryLookupStatus.FOUND, fallbackOutcome.fallback.status)
+        assertEquals("bud", fallbackOutcome.fallback.entries.single().translation)
+
+        // 6. Paragraph word extraction keeps Devanagari vowel signs attached
+        val extracted = UkrainianMorphology.extractWords("यह कला और कली है।").map { it.raw }
+        assertTrue("Expected कला in $extracted", "कला" in extracted)
+        assertTrue("Expected कली in $extracted", "कली" in extracted)
+
+        // 7. Existing Ukrainian stress, apostrophe, and NFC normalization remain intact
+        assertEquals("м'яч", UkrainianMorphology.normalizeForLookup("«м’я\u0301ч»"))
+        assertEquals("поїзд", UkrainianMorphology.normalizeForLookup("по\u0456\u0308зд"))
+        assertEquals("за\u0301мок", UkrainianMorphology.normalizeForStressedComparison("«за\u0301мок»"))
+    }
 }
