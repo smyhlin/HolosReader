@@ -167,6 +167,11 @@ object UkrainianMorphology {
         if (norm.isEmpty()) return emptyList()
 
         val seen = LinkedHashMap<String, LemmaCandidate>()
+        val wasModified = rawSurface.trim().lowercase(Locale.ROOT) != norm
+        // R597: Seed the non-empty exact/normalized query (including one-letter headwords such as
+        // Я, і, I, a) before applying the >=2 char stem floor to generated inflection candidates.
+        seen[norm] = LemmaCandidate(norm, if (wasModified) MatchKind.NORMALIZED else MatchKind.EXACT, 0)
+
         fun add(lemma: String, kind: MatchKind, priority: Int) {
             val clean = lemma.trim()
             if (clean.length < 2) return
@@ -176,18 +181,17 @@ object UkrainianMorphology {
             }
         }
 
-        val wasModified = rawSurface.trim().lowercase(Locale.ROOT) != norm
-        add(norm, if (wasModified) MatchKind.NORMALIZED else MatchKind.EXACT, 0)
-
         // Multi-word phrase: also try normalizing each token if needed, but don't stem phrases aggressively
         if (' ' in norm) {
             return seen.values.sortedBy { it.priority }
         }
 
-        if (hasCyrillic(norm)) {
-            generateUkrainianCandidates(norm, ::add)
-        } else if (hasLatin(norm)) {
-            generateEnglishCandidates(norm, ::add)
+        if (norm.length >= 2) {
+            if (hasCyrillic(norm)) {
+                generateUkrainianCandidates(norm, ::add)
+            } else if (hasLatin(norm)) {
+                generateEnglishCandidates(norm, ::add)
+            }
         }
 
         return seen.values.sortedBy { it.priority }

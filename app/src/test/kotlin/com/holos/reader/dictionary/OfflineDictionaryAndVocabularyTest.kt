@@ -350,4 +350,78 @@ class OfflineDictionaryAndVocabularyTest {
         val extracted = UkrainianMorphology.extractWords("Він бачив $nfdTrain на вокзалі.")
         assertTrue(extracted.any { it.raw == nfdTrain })
     }
+
+    @Test
+    fun r597_singleLetterHeadwordsResolveOfflineWhilePreservingTwoCharStemFloor() {
+        val ukEnText = listOf(
+            "# id: r597-uk-en",
+            "# source_lang: uk",
+            "# target_lang: en",
+            "я\tя\tpron\tfirst person\tI",
+            "і\tі\tconj\tconjunction\tand",
+            "ми\tми\tpron\tfirst plural\twe",
+        ).joinToString("\n")
+        val enUkText = listOf(
+            "# id: r597-en-uk",
+            "# source_lang: en",
+            "# target_lang: uk",
+            "I\tI\tpron\tfirst person\tя",
+            "a\ta\tart\tindefinite article\tодин",
+            "we\twe\tpron\tfirst plural\tми",
+        ).joinToString("\n")
+
+        val engine = LocalDictionaryEngine(
+            listOf(
+                HdictPack.parse(ByteArrayInputStream(ukEnText.toByteArray(StandardCharsets.UTF_8)), "r597-uk-en"),
+                HdictPack.parse(ByteArrayInputStream(enUkText.toByteArray(StandardCharsets.UTF_8)), "r597-en-uk"),
+            ),
+        )
+
+        // UK -> EN: single-letter exact, uppercase, surrounding punctuation, and two-letter control
+        val yaUpper = engine.lookup(DictionaryLookupRequest("Я", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, yaUpper.status)
+        assertEquals("I", yaUpper.entries.single().translation)
+        assertEquals(UkrainianMorphology.MatchKind.EXACT, yaUpper.entries.single().matchKind)
+
+        val yaPunct = engine.lookup(DictionaryLookupRequest("«Я»", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, yaPunct.status)
+        assertEquals("I", yaPunct.entries.single().translation)
+        assertEquals(UkrainianMorphology.MatchKind.NORMALIZED, yaPunct.entries.single().matchKind)
+
+        val conjI = engine.lookup(DictionaryLookupRequest("і,", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, conjI.status)
+        assertEquals("and", conjI.entries.single().translation)
+
+        val myCtrl = engine.lookup(DictionaryLookupRequest("ми.", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, myCtrl.status)
+        assertEquals("we", myCtrl.entries.single().translation)
+
+        // EN -> UK: single-letter I, a, and two-letter control we
+        val enI = engine.lookup(DictionaryLookupRequest("I", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enI.status)
+        assertEquals("я", enI.entries.single().translation)
+
+        val enA = engine.lookup(DictionaryLookupRequest("(A)", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enA.status)
+        assertEquals("один", enA.entries.single().translation)
+
+        val enWe = engine.lookup(DictionaryLookupRequest("we", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enWe.status)
+        assertEquals("ми", enWe.entries.single().translation)
+
+        // Empty and punctuation-only queries yield no matches
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("", sourceLang = "uk", targetLang = "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("...«»!", sourceLang = "uk", targetLang = "en")).status)
+        assertTrue(UkrainianMorphology.candidateLemmas("...").isEmpty())
+
+        // Longer words must NOT acquire spurious one-letter stems
+        val longerUkCandidates = UkrainianMorphology.candidateLemmas("ми")
+        assertTrue(longerUkCandidates.all { it.lemma.length >= 2 })
+        val longerEnCandidates = UkrainianMorphology.candidateLemmas("as")
+        assertTrue(longerEnCandidates.all { it.lemma.length >= 2 })
+
+        // Word extraction on "Я і ми." preserves single-letter chips
+        val extracted = UkrainianMorphology.extractWords("Я і ми.").map { it.raw }
+        assertEquals(listOf("Я", "і", "ми"), extracted)
+    }
 }
