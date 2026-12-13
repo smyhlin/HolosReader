@@ -752,4 +752,44 @@ class SerialUpdatesTest {
             assertEquals(0, planInline.estimatedHttpRequests)
         }
     }
+
+    @Test
+    fun r638OwnershipSeparatesDeduplicationFromInPlaceReplacePermission() {
+        // 1. Entry A imported Book X first (owned=true), Entry B deduplicated onto Book X (owned=false).
+        val bindingA = SerialBookBinding(sourceId = 1L, entryKey = "kA", savedBookId = "book-X", savedBookOwned = true)
+        val bindingB = SerialBookBinding(sourceId = 1L, entryKey = "kB", savedBookId = "book-X", savedBookOwned = false)
+        val sharedSameSource = listOf(bindingA, bindingB)
+
+        // Neither A nor B may mutate Book X in place while shared.
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kB", "book-X", sharedSameSource))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", sharedSameSource))
+
+        // 2. Cross-source sharing (Source 1 Entry A and Source 2 Entry B pointing at Book X).
+        val bindingCrossB = SerialBookBinding(sourceId = 2L, entryKey = "kB", savedBookId = "book-X", savedBookOwned = false)
+        val sharedCrossSource = listOf(bindingA, bindingCrossB)
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(2L, "kB", "book-X", sharedCrossSource))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", sharedCrossSource))
+
+        // 3. Feed entry deduplicated onto an independently imported URL article (only 1 feed row, but savedBookOwned=false).
+        val bindingOverManualImport = SerialBookBinding(sourceId = 1L, entryKey = "kManual", savedBookId = "book-manual", savedBookOwned = false)
+        assertFalse(
+            SerialChapterOwnership.canReplaceInPlace(
+                sourceId = 1L,
+                entryKey = "kManual",
+                targetBookId = "book-manual",
+                allBindingsForBook = listOf(bindingOverManualImport),
+            ),
+        )
+
+        // 4. After B is isolated into a new Book Y (owned=true), A is now sole owner of Book X and B is sole owner of Book Y.
+        val isolatedB = bindingB.copy(savedBookId = "book-Y", savedBookOwned = true)
+        val postIsolation = listOf(bindingA, isolatedB)
+        assertTrue(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", postIsolation))
+        assertTrue(SerialChapterOwnership.canReplaceInPlace(1L, "kB", "book-Y", postIsolation))
+
+        // 5. Missing/blank target book ID or unbound entry cannot replace in place.
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", null, postIsolation))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "", postIsolation))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kOther", "book-X", postIsolation))
+    }
 }

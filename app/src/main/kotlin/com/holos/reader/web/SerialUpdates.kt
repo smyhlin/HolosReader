@@ -69,6 +69,33 @@ internal data class ReconcileResult(
     val summary: SerialRefreshSummary,
 )
 
+internal data class SerialBookBinding(
+    val sourceId: Long,
+    val entryKey: String,
+    val savedBookId: String?,
+    val savedBookOwned: Boolean,
+)
+
+/**
+ * Separates byte-level deduplication at import time from permission to mutate a book in place (#638).
+ * In-place replacement is permitted only when the requesting feed entry itself owns the target book
+ * and no other feed entry across any source references that book ID.
+ */
+internal object SerialChapterOwnership {
+    fun canReplaceInPlace(
+        sourceId: Long,
+        entryKey: String,
+        targetBookId: String?,
+        allBindingsForBook: List<SerialBookBinding>,
+    ): Boolean {
+        if (targetBookId.isNullOrBlank()) return false
+        val matching = allBindingsForBook.filter { it.savedBookId == targetBookId }
+        val self = matching.firstOrNull { it.sourceId == sourceId && it.entryKey == entryKey } ?: return false
+        if (!self.savedBookOwned) return false
+        return matching.none { it.sourceId != sourceId || it.entryKey != entryKey }
+    }
+}
+
 internal object SerialReconciler {
     private val chapterNumberRegex = Regex(
         """(?i)(?:chapter|ch\.?|part|episode|ep\.?|глава|розділ|частина|#)\s*0*(\d{1,6})""",

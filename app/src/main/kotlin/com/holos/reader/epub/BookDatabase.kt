@@ -720,7 +720,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    internal fun importReviewedArticle(article: WebArticle, title: String, selected: List<WebArticle.Block>): Pair<BookRecord, Boolean> {
+    internal fun importReviewedArticle(
+        article: WebArticle,
+        title: String,
+        selected: List<WebArticle.Block>,
+        deduplicate: Boolean = true,
+    ): Pair<BookRecord, Boolean> {
         require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
         val markup = buildString {
             var listTag: String? = null
@@ -749,7 +754,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         try {
             writeSingleChapterEpub(staged, title, markup, article.source.host, article.language,
                 article.source.toASCIIString())
-            val imported = indexLocalEpubFile(id, name, staged, title, computeFileSha256(staged), content)
+            val imported = indexLocalEpubFile(
+                id,
+                name,
+                staged,
+                title,
+                computeFileSha256(staged),
+                content,
+                deduplicate = deduplicate,
+            )
             return imported.book to (imported.status == ImportStatus.DUPLICATE)
         } finally {
             staged.delete()
@@ -940,10 +953,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String? = null,
         sourceSha256: String? = null,
         sourceCharset: String? = null,
+        deduplicate: Boolean = true,
     ): ImportedBook = synchronized(importIndexLock) {
         val imported = try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
+            indexStagedEpub(
+                id,
+                safeName,
+                stagedFile,
+                displayName,
+                sha256,
+                webContent,
+                sourceSha256,
+                sourceCharset,
+                deduplicate = deduplicate,
+            )
         } finally {
             stagedFile.delete()
         }
@@ -966,31 +990,34 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String?,
         sourceSha256: String?,
         sourceCharset: String?,
+        deduplicate: Boolean = true,
     ): ImportedBook {
-        if (webContent != null) {
-            val ids = readableDatabase.rawQuery(
-                "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
-            ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
-            ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
-                return ImportedBook(it, ImportStatus.DUPLICATE)
+        if (deduplicate) {
+            if (webContent != null) {
+                val ids = readableDatabase.rawQuery(
+                    "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
+                ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+                ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
+                    return ImportedBook(it, ImportStatus.DUPLICATE)
+                }
             }
-        }
-        val matches = findAllBySha256(sha256)
-        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
-        attached?.let { healthy ->
-            stagedFile.delete()
-            val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
-            return ImportedBook(book, ImportStatus.DUPLICATE)
-        }
-        matches.firstOrNull { isDetached(it) }?.let { detached ->
-            checkImportCancelled()
-            val dest = getBookFile(detached)
-            dest.parentFile?.mkdirs()
-            if (!stagedFile.renameTo(dest)) {
+            val matches = findAllBySha256(sha256)
+            val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+            attached?.let { healthy ->
                 stagedFile.delete()
-                error("Не вдалося відновити файл книги")
+                val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
+                return ImportedBook(book, ImportStatus.DUPLICATE)
             }
-            return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            matches.firstOrNull { isDetached(it) }?.let { detached ->
+                checkImportCancelled()
+                val dest = getBookFile(detached)
+                dest.parentFile?.mkdirs()
+                if (!stagedFile.renameTo(dest)) {
+                    stagedFile.delete()
+                    error("Не вдалося відновити файл книги")
+                }
+                return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            }
         }
 
         val meta = try {

@@ -44,6 +44,7 @@ internal data class CachedFeedEntry(
     val remoteEditionDigest: String? = null,
     val savedEditionDigest: String? = null,
     val savedBookId: String? = null,
+    val savedBookOwned: Boolean = true,
     val savedTitle: String? = null,
     val savedTextSnapshot: String? = null,
     val publishedAt: Long? = null,
@@ -56,7 +57,7 @@ internal class FeedStore(
 ) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), SerialQueueBackend {
 
     companion object {
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -101,6 +102,7 @@ internal class FeedStore(
                 remote_edition_digest TEXT,
                 saved_edition_digest TEXT,
                 saved_book_id TEXT,
+                saved_book_owned INTEGER NOT NULL DEFAULT 1,
                 saved_title TEXT,
                 saved_text_snapshot TEXT,
                 previous_title TEXT,
@@ -148,6 +150,9 @@ internal class FeedStore(
             """)
             db.execSQL("CREATE INDEX IF NOT EXISTS feed_entry_chapter_order ON entries(source_id, chapter_order ASC, entry_key ASC)")
             createQueueTable(db)
+        }
+        if (oldVersion < 3) {
+            addColumnIfMissing(db, "entries", "saved_book_owned", "INTEGER NOT NULL DEFAULT 1")
         }
     }
 
@@ -218,7 +223,8 @@ internal class FeedStore(
         SELECT entry_key, url, title, summary, seen, saved, failed,
                chapter_order, external_id, previous_title, chapter_status,
                removed_from_feed, remote_edition_digest, saved_edition_digest,
-               saved_book_id, saved_title, saved_text_snapshot, published_at, updated_at
+               saved_book_id, saved_title, saved_text_snapshot, published_at, updated_at,
+               saved_book_owned
         FROM entries WHERE source_id=?
         ORDER BY chapter_order ASC, entry_key ASC LIMIT ?
     """, arrayOf(source.id.toString(), limit.toString())).use { rows ->
@@ -233,7 +239,8 @@ internal class FeedStore(
             SELECT entry_key, url, title, summary, seen, saved, failed,
                    chapter_order, external_id, previous_title, chapter_status,
                    removed_from_feed, remote_edition_digest, saved_edition_digest,
-                   saved_book_id, saved_title, saved_text_snapshot, published_at, updated_at
+                   saved_book_id, saved_title, saved_text_snapshot, published_at, updated_at,
+                   saved_book_owned
             FROM entries WHERE source_id=? AND entry_key=?
         """, ref.args()).use { rows ->
             if (rows.moveToFirst()) readCachedEntry(source.id, source.url, rows) else null
@@ -270,6 +277,7 @@ internal class FeedStore(
             remoteEditionDigest = rows.getString(12),
             savedEditionDigest = rows.getString(13),
             savedBookId = rows.getString(14),
+            savedBookOwned = rows.getInt(19) != 0,
             savedTitle = rows.getString(15),
             savedTextSnapshot = rows.getString(16),
             publishedAt = if (rows.isNull(17)) null else rows.getLong(17),
@@ -359,17 +367,60 @@ internal class FeedStore(
         editionDigest: String,
         title: String,
         textSnapshot: String,
-    ) = updateEntry(ref, ContentValues().apply {
-        put("saved", 1)
-        put("failed", 0)
-        put("seen", 1)
-        put("saved_book_id", bookId)
-        put("saved_edition_digest", editionDigest)
-        put("saved_title", title)
-        put("saved_text_snapshot", textSnapshot.take(32_000))
-        put("previous_title", null as String?)
-        put("chapter_status", SerialChapterStatus.SAVED.name)
-    })
+        exclusiveOwner: Boolean = true,
+    ) {
+        val db = writableDatabase
+        val keepOwned = if (exclusiveOwner) {
+            true
+        } else {
+            db.rawQuery(
+                "SELECT saved_book_id, saved_book_owned FROM entries WHERE source_id=? AND entry_key=?",
+                ref.args(),
+            ).use { c ->
+                c.moveToFirst() && c.getString(0) == bookId && c.getInt(1) != 0
+            }
+        }
+        updateEntry(ref, ContentValues().apply {
+            put("saved", 1)
+            put("failed", 0)
+            put("seen", 1)
+            put("saved_book_id", bookId)
+            put("saved_book_owned", if (keepOwned) 1 else 0)
+            put("saved_edition_digest", editionDigest)
+            put("saved_title", title)
+            put("saved_text_snapshot", textSnapshot.take(32_000))
+            put("previous_title", null as String?)
+            put("chapter_status", SerialChapterStatus.SAVED.name)
+        })
+    }
+
+    /**
+     * Re-verifies across all feed sources whether [ref] is the exclusive owner of [bookId] (#638).
+     * Returns false when the book was deduplicated against an independently imported article or
+     * another feed entry also references [bookId].
+     */
+    fun isExclusiveBookOwner(ref: FeedRef, bookId: String): Boolean {
+        if (bookId.isBlank()) return false
+        val db = readableDatabase
+        val bindings = db.rawQuery(
+            "SELECT source_id, entry_key, saved_book_id, saved_book_owned FROM entries WHERE saved_book_id=?",
+            arrayOf(bookId),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        SerialBookBinding(
+                            sourceId = c.getLong(0),
+                            entryKey = c.getString(1),
+                            savedBookId = c.getString(2),
+                            savedBookOwned = c.getInt(3) != 0,
+                        ),
+                    )
+                }
+            }
+        }
+        return SerialChapterOwnership.canReplaceInPlace(ref.sourceId, ref.key, bookId, bindings)
+    }
 
     fun failed(ref: FeedRef) = updateEntry(ref, ContentValues().apply {
         put("failed", 1)
