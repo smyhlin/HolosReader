@@ -880,6 +880,93 @@ class AnnotationsAndPortableBackupTest {
         assertEquals(afterLegacy, dstExisting.activity[day])
     }
 
+    @Test
+    fun r613_largeVersionedAnnotationExportsRoundTripAndRespectBounds() {
+        fun buildAnnotations(count: Int): List<BookAnnotation> = (0 until count).map { i ->
+            val loc = PublicationLocator(
+                publicationId = "book-large",
+                contentSha256 = "a".repeat(64),
+                spineHref = "Text/ch${i % 10}.xhtml",
+                spineIndex = i % 10,
+                blockIndex = i,
+                startOffset = 0,
+                endOffset = 18,
+                quote = "Annotated quote #$i",
+                prefixContext = "Prefix context $i ",
+                suffixContext = " suffix context $i",
+                anchorId = "p-$i",
+            )
+            BookAnnotation(
+                id = i.toLong() + 1L,
+                bookId = "book-large",
+                kind = AnnotationKind.NOTE,
+                colorHex = AnnotationColor.YELLOW.hex,
+                noteText = "Detailed note body #$i",
+                quote = "Annotated quote #$i",
+                spineIndex = i % 10,
+                blockIndex = i,
+                startOffset = 0,
+                endOffset = 18,
+                locatorJson = loc.toJson(),
+                createdAtMs = 1_767_225_600_000L + i * 1000L,
+                updatedAtMs = 1_767_225_600_000L + i * 1000L,
+            )
+        }
+
+        // Verify 644, 645 (old failure cliff), and 1,000 annotations with full locators round-trip cleanly.
+        for (count in listOf(644, 645, 1_000)) {
+            val source = buildAnnotations(count)
+            val json = AnnotationExporter.toVersionedJson("Long Novel", "Author", "a".repeat(64), source)
+            val restored = AnnotationExporter.fromVersionedJson(json, targetBookId = "book-restored")
+            assertEquals(count, restored.annotations.size)
+            assertEquals("Detailed note body #${count - 1}", restored.annotations.last().noteText)
+            assertEquals("p-${count - 1}", PublicationLocator.fromJson(restored.annotations.last().locatorJson)!!.anchorId)
+        }
+
+        // Verify over-boundary export fails cleanly (never silently truncates).
+        val overLimit = List(AnnotationExporter.MAX_EXPORT_ANNOTATIONS + 1) { i ->
+            BookAnnotation(
+                id = i.toLong() + 1L, bookId = "b", kind = AnnotationKind.HIGHLIGHT,
+                colorHex = AnnotationColor.YELLOW.hex, noteText = "", quote = "q",
+                spineIndex = 0, blockIndex = i, startOffset = 0, endOffset = 1,
+            )
+        }
+        var exportFailed = false
+        try {
+            AnnotationExporter.toVersionedJson("Too Many", "Author", null, overLimit)
+        } catch (_: IllegalArgumentException) {
+            exportFailed = true
+        }
+        assertTrue("Expected over-limit annotation export to fail cleanly", exportFailed)
+
+        // Verify over-boundary JSON import fails cleanly.
+        val overJson = buildString {
+            append("{\"schemaVersion\":1,\"book\":{\"title\":\"T\",\"author\":\"A\"},\"annotations\":[")
+            repeat(AnnotationExporter.MAX_EXPORT_ANNOTATIONS + 1) { i ->
+                if (i > 0) append(',')
+                append("{\"quote\":\"q\"}")
+            }
+            append("]}")
+        }
+        var importFailed = false
+        try {
+            AnnotationExporter.fromVersionedJson(overJson, targetBookId = "b")
+        } catch (_: IllegalArgumentException) {
+            importFailed = true
+        }
+        assertTrue("Expected over-limit annotation import to fail cleanly", importFailed)
+
+        // Verify default BoundedJson limit (20,000 values) remains intact for unrelated callers.
+        val manyScalars = "{\"a\":[" + (1..20_001).joinToString(",") + "]}"
+        var defaultBoundedFailed = false
+        try {
+            com.holos.reader.util.BoundedJson(manyScalars).read()
+        } catch (_: IllegalArgumentException) {
+            defaultBoundedFailed = true
+        }
+        assertTrue("Expected default BoundedJson 20,000 limit to stay intact", defaultBoundedFailed)
+    }
+
     private fun assertValidationFails(block: () -> Unit) {
         try { block(); fail("Expected BackupValidationException") } catch (_: BackupValidationException) {}
     }

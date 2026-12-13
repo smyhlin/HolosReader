@@ -377,6 +377,10 @@ data class ExportedAnnotationsBundle(
 
 object AnnotationExporter {
     const val JSON_SCHEMA_VERSION = 1
+    /** Maximum annotations supported in a single standalone versioned JSON bundle (#613). */
+    const val MAX_EXPORT_ANNOTATIONS = 10_000
+    /** Structural JSON value bound matching [MAX_EXPORT_ANNOTATIONS] with full locators and context. */
+    internal const val MAX_JSON_VALUES = 500_000
 
     private fun isoUtc(ms: Long): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -419,7 +423,11 @@ object AnnotationExporter {
      * Exports portable versioned JSON (`schemaVersion = 1`) with W3C Web Annotation selectors
      * (`TextQuoteSelector` and `TextPositionSelector`) alongside the revision-safe [PublicationLocator].
      */
-    fun toVersionedJson(bookTitle: String, bookAuthor: String, contentSha256: String?, annotations: List<BookAnnotation>): String = buildString {
+    fun toVersionedJson(bookTitle: String, bookAuthor: String, contentSha256: String?, annotations: List<BookAnnotation>): String {
+        require(annotations.size <= MAX_EXPORT_ANNOTATIONS) {
+            "Annotation export exceeds maximum supported count ($MAX_EXPORT_ANNOTATIONS)"
+        }
+        return buildString {
         append("{\n  \"schemaVersion\": ").append(JSON_SCHEMA_VERSION).append(",\n")
         append("  \"book\": {\n    \"title\": ").append(jStr(bookTitle)).append(",\n    \"author\": ").append(jStr(bookAuthor))
         if (!contentSha256.isNullOrBlank()) append(",\n    \"contentSha256\": ").append(jStr(contentSha256))
@@ -456,11 +464,12 @@ object AnnotationExporter {
         }
         if (annotations.isNotEmpty()) append("\n  ")
         append("]\n}\n")
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
     fun fromVersionedJson(rawJson: String, targetBookId: String): ExportedAnnotationsBundle {
-        val root = BoundedJson(rawJson).read()
+        val root = BoundedJson(rawJson, maxValues = MAX_JSON_VALUES).read()
         val version = (root["schemaVersion"] as? Number)?.toInt()
             ?: throw IllegalArgumentException("Missing schemaVersion")
         require(version == JSON_SCHEMA_VERSION) { "Unsupported annotation schemaVersion: $version" }
@@ -469,6 +478,9 @@ object AnnotationExporter {
         val author = (bookObj["author"] as? String).orEmpty()
         val sha = (bookObj["contentSha256"] as? String)?.takeIf { it.isNotBlank() }
         val rawList = root["annotations"] as? List<Any?> ?: emptyList()
+        require(rawList.size <= MAX_EXPORT_ANNOTATIONS) {
+            "Annotation import exceeds maximum supported count ($MAX_EXPORT_ANNOTATIONS)"
+        }
         val out = ArrayList<BookAnnotation>(rawList.size)
         for (item in rawList) {
             val map = item as? Map<String, Any?> ?: continue
