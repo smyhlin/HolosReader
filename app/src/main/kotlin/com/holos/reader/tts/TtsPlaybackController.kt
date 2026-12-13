@@ -129,6 +129,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private val sleepTracker = SleepDeadlineTracker()
     val sleepTimerPreset: Int get() = sleepTracker.selectedPreset
     private val activeBlock = AtomicInteger(-1)
+    private val confirmedAudibleBlock = AtomicInteger(-1)
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     private data class ExplicitLocalSource(val generation: Long, val chapter: Pair<String, Int>, val wav: File)
@@ -964,6 +965,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         allowMeteredPcmFallbackOnce: Boolean = false,
         narrationControl: ReaderNarrationControl? = null,
     ) {
+        confirmedAudibleBlock.set(-1)
         val activeStreamBlockIndex = AtomicInteger(startIdx)
         var effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull()
             ?: settings.overview()?.voice?.name
@@ -995,8 +997,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         false,
                         AppStrings.t(appContext, "Потрібна згода на PCM", "PCM consent required"),
                     )
+                    val resumeBlock = resolveMeteredPcmConsentResumeBlock(
+                        startBlock = startIdx,
+                        confirmedAudibleBlock = confirmedAudibleBlock.get(),
+                    )
                     listener?.onMeteredPcmFallbackConsentRequired(
-                        activeStreamBlockIndex.get(),
+                        resumeBlock,
                         effectiveVoiceLabel,
                         effectiveSampleRate,
                     )
@@ -1080,7 +1086,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@block false
                             // R348: Enforce Data Saver before preparing or streaming PCM-only emotionPreparedBlock Play.
-                            val pcmTransport = resolveEmotionPcmLiveTransport(
+                            var pcmTransport = resolveEmotionPcmLiveTransport(
                                 policy = settings.liveTransportPolicy(),
                                 networkCost = api.networkCost(),
                                 allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
@@ -1095,7 +1101,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
                             )
                             var reportedTransport = false
-                            paced.play(prepared, request, ::consentStillCurrent) { bytes ->
+                            paced.play(
+                                block = prepared,
+                                cancel = request,
+                                mayContinue = ::consentStillCurrent,
+                                mayDispatchRequest = {
+                                    pcmTransport = resolveEmotionPcmLiveTransport(
+                                        policy = settings.liveTransportPolicy(),
+                                        networkCost = api.networkCost(),
+                                        allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+                                    )
+                                    true
+                                },
+                            ) { bytes ->
                                 if (!reportedTransport && isCurrent(gen, sessionCancel)) {
                                     reportedTransport = true
                                     lastEffectiveTransport = pcmTransport
@@ -1551,6 +1569,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 lastWordStart = -1
                                 lastWordEnd = -1
                                 activeBlock.set(head.blockIndex)
+                                confirmedAudibleBlock.set(head.blockIndex)
                                 listener?.onActiveBlockChanged(head.blockIndex)
                                 if (!pausedFlag.get()) listener?.onPlaybackStateChanged(true, false, playingLabel)
                             } else {
@@ -2513,6 +2532,11 @@ internal fun formatRemotePlayErrorDetail(
         else -> tr("Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
     }
 }
+
+internal fun resolveMeteredPcmConsentResumeBlock(
+    startBlock: Int,
+    confirmedAudibleBlock: Int,
+): Int = if (confirmedAudibleBlock >= 0) confirmedAudibleBlock else startBlock
 
 internal fun resolveEmotionPcmLiveTransport(
     policy: LiveTransportPolicy,

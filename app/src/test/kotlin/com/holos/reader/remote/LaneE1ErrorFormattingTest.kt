@@ -1,7 +1,10 @@
 package com.holos.reader.remote
 
 import com.holos.reader.tts.formatRemotePlayErrorDetail
+import com.holos.reader.tts.resolveMeteredPcmConsentResumeBlock
 import com.holos.reader.ui.formatVoicePreviewError
+import com.holos.reader.ui.shouldApplyMeteredPcmConsent
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -138,5 +141,19 @@ class LaneE1ErrorFormattingTest {
         val genericUk = formatVoicePreviewError(IllegalStateException("boom"), uk)
         assertTrue(genericUk.contains("прев’ю", ignoreCase = true))
         assertFalse(genericUk.contains("boom"))
+    }
+
+    @Test
+    fun meteredPcmConsentUsesConfirmedAudibleAnchorAndRejectsStaleChapterOrGeneration() {
+        // Before any frame plays audibly, resume anchor falls back to startBlock
+        assertEquals(4, resolveMeteredPcmConsentResumeBlock(startBlock = 4, confirmedAudibleBlock = -1))
+        // Once block 0 has played audibly (even if producer already advanced to block 2), resume at confirmed block 0
+        assertEquals(0, resolveMeteredPcmConsentResumeBlock(startBlock = 0, confirmedAudibleBlock = 0))
+        assertEquals(5, resolveMeteredPcmConsentResumeBlock(startBlock = 4, confirmedAudibleBlock = 5))
+
+        // Stale dialog invalidation on chapter or playback session generation change
+        assertTrue(shouldApplyMeteredPcmConsent(dialogChapter = 2, currentChapter = 2, dialogGeneration = 7L, currentGeneration = 7L))
+        assertFalse(shouldApplyMeteredPcmConsent(dialogChapter = 2, currentChapter = 3, dialogGeneration = 7L, currentGeneration = 7L))
+        assertFalse(shouldApplyMeteredPcmConsent(dialogChapter = 2, currentChapter = 2, dialogGeneration = 7L, currentGeneration = 8L))
     }
 }
