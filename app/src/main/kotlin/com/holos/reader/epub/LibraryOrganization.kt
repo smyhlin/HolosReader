@@ -147,6 +147,19 @@ object LibraryTagUtils {
 }
 
 object SeriesIndexFormatter {
+    sealed class ParseResult {
+        data object Blank : ParseResult()
+        data class Valid(val value: Double) : ParseResult()
+        data object Invalid : ParseResult()
+    }
+
+    fun parseInput(raw: String?): ParseResult {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ParseResult.Blank
+        val value = parse(trimmed)
+        return if (value != null) ParseResult.Valid(value) else ParseResult.Invalid
+    }
+
     fun parse(raw: String?): Double? {
         val cleaned = raw?.trim()?.replace(',', '.')?.takeIf { it.isNotEmpty() } ?: return null
         val value = cleaned.toDoubleOrNull() ?: return null
