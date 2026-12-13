@@ -197,4 +197,109 @@ class LocalAudioCacheInvalidationTest {
         assertNotNull(validated)
         assertEquals(2400L, validated!!.totalSamples)
     }
+
+    @Test
+    fun r591_failedReplacementPreservesPreviouslyValidLocalChapter() {
+        val dir = tmp.newFolder("holos-r591")
+        try {
+            val targetWav = File(dir, "book1_ch0_recipe.wav")
+            val digestV1 = "digest-v1"
+            val digestV2 = "digest-v2"
+
+            // Seed valid generation 1 (2400 samples).
+            val tmpV1 = File(targetWav.path + ".part")
+            val bytesV1 = writePcm16Wav(tmpV1, samples = 2400)
+            assertTrue(
+                OfflineAudioCache.publishAtomically(
+                    tmpWav = tmpV1,
+                    entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 2400L)),
+                    sampleRate = 24000,
+                    dataBytes = bytesV1,
+                    targetWav = targetWav,
+                    contentDigest = digestV1,
+                ),
+            )
+            assertEquals(2400L, OfflineAudioCache.validate(targetWav, listOf(0), digestV1)!!.totalSamples)
+
+            // 1) Failure during .idx.part write leaves generation 1 intact.
+            val tmpFailIdx = File(targetWav.path + ".part")
+            val bytesV2 = writePcm16Wav(tmpFailIdx, samples = 4800)
+            val errIdx = runCatching {
+                OfflineAudioCache.publishAtomicallyInternal(
+                    tmpWav = tmpFailIdx,
+                    entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 4800L)),
+                    sampleRate = 24000,
+                    dataBytes = bytesV2,
+                    targetWav = targetWav,
+                    contentDigest = digestV2,
+                    writeTextFile = { file, text ->
+                        if (file.name.endsWith(".idx.part")) throw java.io.IOException("disk full on idx")
+                        file.writeText(text, Charsets.UTF_8)
+                    },
+                )
+            }.exceptionOrNull()
+            assertNotNull(errIdx)
+            assertEquals(2400L, OfflineAudioCache.validate(targetWav, listOf(0), digestV1)!!.totalSamples)
+
+            // 2) Failure during .ready.part write leaves generation 1 intact.
+            val tmpFailReadyWrite = File(targetWav.path + ".part")
+            writePcm16Wav(tmpFailReadyWrite, samples = 4800)
+            val errReadyWrite = runCatching {
+                OfflineAudioCache.publishAtomicallyInternal(
+                    tmpWav = tmpFailReadyWrite,
+                    entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 4800L)),
+                    sampleRate = 24000,
+                    dataBytes = bytesV2,
+                    targetWav = targetWav,
+                    contentDigest = digestV2,
+                    writeTextFile = { file, text ->
+                        if (file.name.endsWith(".ready.part")) throw java.io.IOException("disk full on ready")
+                        file.writeText(text, Charsets.UTF_8)
+                    },
+                )
+            }.exceptionOrNull()
+            assertNotNull(errReadyWrite)
+            assertEquals(2400L, OfflineAudioCache.validate(targetWav, listOf(0), digestV1)!!.totalSamples)
+
+            // 3) Failure during .idx.part rename rolls back to generation 1 cleanly.
+            val tmpFailRename = File(targetWav.path + ".part")
+            writePcm16Wav(tmpFailRename, samples = 4800)
+            val errRename = runCatching {
+                OfflineAudioCache.publishAtomicallyInternal(
+                    tmpWav = tmpFailRename,
+                    entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 4800L)),
+                    sampleRate = 24000,
+                    dataBytes = bytesV2,
+                    targetWav = targetWav,
+                    contentDigest = digestV2,
+                    moveFile = { src, dst ->
+                        if (src.name.endsWith(".idx.part")) false else src.renameTo(dst)
+                    },
+                )
+            }.exceptionOrNull()
+            assertNotNull(errRename)
+            assertEquals(2400L, OfflineAudioCache.validate(targetWav, listOf(0), digestV1)!!.totalSamples)
+
+            // 4) Failure during .ready.part rename rolls back to generation 1 cleanly.
+            val tmpFailReadyRename = File(targetWav.path + ".part")
+            writePcm16Wav(tmpFailReadyRename, samples = 4800)
+            val errReadyRename = runCatching {
+                OfflineAudioCache.publishAtomicallyInternal(
+                    tmpWav = tmpFailReadyRename,
+                    entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 4800L)),
+                    sampleRate = 24000,
+                    dataBytes = bytesV2,
+                    targetWav = targetWav,
+                    contentDigest = digestV2,
+                    moveFile = { src, dst ->
+                        if (src.name.endsWith(".ready.part")) false else src.renameTo(dst)
+                    },
+                )
+            }.exceptionOrNull()
+            assertNotNull(errReadyRename)
+            assertEquals(2400L, OfflineAudioCache.validate(targetWav, listOf(0), digestV1)!!.totalSamples)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
