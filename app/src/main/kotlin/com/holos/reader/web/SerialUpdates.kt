@@ -701,7 +701,8 @@ internal class SerialQueueEngine(
                 val doneAt = clockMs()
                 backend.markCompleted(item.id, doneAt)
                 if (minSourcePacingMs > 0L) {
-                    backend.updateSourceNextAllowedAt(item.sourceId, doneAt + minSourcePacingMs)
+                    val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                    backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, doneAt + minSourcePacingMs))
                 }
                 completed++
                 onProgress?.invoke(item.copy(status = SerialQueueStatus.COMPLETED))
@@ -718,13 +719,14 @@ internal class SerialQueueEngine(
                 when {
                     error.problem == WebProblem.HTTP && (error.httpStatus == 429 || error.httpStatus == 503) -> {
                         val nextAttempts = item.attemptCount + 1
+                        val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
+                        val wakeAt = errAt + delayMs
+                        val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                        backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, wakeAt))
                         if (nextAttempts >= maxRetryAttempts) {
                             backend.markFailed(item.id, "HTTP_${error.httpStatus}_EXHAUSTED", errAt)
                             failed++
                         } else {
-                            val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
-                            val wakeAt = errAt + delayMs
-                            backend.updateSourceNextAllowedAt(item.sourceId, wakeAt)
                             backend.markWaitingRetry(item.id, wakeAt, delayMs, "HTTP_${error.httpStatus}", errAt)
                             waitingRetry++
                         }

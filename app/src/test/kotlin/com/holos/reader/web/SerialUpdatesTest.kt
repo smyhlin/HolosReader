@@ -893,4 +893,110 @@ class SerialUpdatesTest {
         )
         assertTrue(afterCancelledDelete.all { it.saved && it.status == SerialChapterStatus.SAVED })
     }
+
+    @Test
+    fun r646TerminalRateLimitHonorsRetryAfterForNextChapterAndPreservesLaterDeadline() {
+        // Verify both delta-seconds and HTTP-date Retry-After header formats.
+        val baseNow = 1_700_000_000_000L // Tue, 14 Nov 2023 22:13:20 GMT
+        assertEquals(60_000L, com.holos.reader.opds.parseRetryAfterMillis("60", baseNow))
+        assertEquals(
+            60_000L,
+            com.holos.reader.opds.parseRetryAfterMillis("Tue, 14 Nov 2023 22:14:20 GMT", baseNow),
+        )
+        assertNull(com.holos.reader.opds.parseRetryAfterMillis(null, baseNow))
+
+        for (status in listOf(429, 503)) {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 10_000L
+            backend.enqueue(sourceId = 1L, entryKeys = listOf("ch-A", "ch-B"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(sourceId = 2L, entryKeys = listOf("other-1"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+
+            val attemptsA = AtomicInteger(0)
+            val ranBAt = AtomicLong(-1L)
+            val ranOtherAt = AtomicLong(-1L)
+
+            val handler: (SerialQueueItem, OpdsRequest) -> Unit = { item, _ ->
+                when (item.entryKey) {
+                    "ch-A" -> {
+                        val n = attemptsA.incrementAndGet()
+                        val retryMs = if (n < 5) 1_000L else 60_000L
+                        throw WebImportException(WebProblem.HTTP, httpStatus = status, retryAfterMillis = retryMs)
+                    }
+                    "ch-B" -> ranBAt.set(fakeNow)
+                    "other-1" -> ranOtherAt.set(fakeNow)
+                }
+            }
+
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report1 = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+
+            // A exhausted 5 attempts and failed; other source ran during source 1's delay; B is still blocked!
+            assertEquals(5, attemptsA.get())
+            assertEquals(1, report1.failed)
+            assertEquals(1, report1.completed) // other-1
+            assertEquals(-1L, ranBAt.get())
+            assertTrue(ranOtherAt.get() >= 10_000L)
+            val fifthAttemptTime = backend.sourceNextAllowedAt(1L) - 60_000L
+            assertEquals(SerialQueueStatus.FAILED, backend.listItems(1L).first { it.entryKey == "ch-A" }.status)
+            assertEquals(SerialQueueStatus.QUEUED, backend.listItems(1L).first { it.entryKey == "ch-B" }.status)
+
+            // Simulated restart at +59,999 ms: B must STILL be blocked, and A must not get a 6th attempt.
+            fakeNow = fifthAttemptTime + 59_999L
+            val restartedBefore = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val reportBefore = restartedBefore.drain(waitForRetryDelays = false)
+            assertEquals(0, reportBefore.completed)
+            assertEquals(-1L, ranBAt.get())
+            assertEquals(5, attemptsA.get())
+
+            // At +60,000 ms: B becomes eligible and completes; A still has only 5 attempts.
+            fakeNow = fifthAttemptTime + 60_000L
+            val restartedAfter = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val reportAfter = restartedAfter.drain(waitForRetryDelays = false)
+            assertEquals(1, reportAfter.completed)
+            assertEquals(fifthAttemptTime + 60_000L, ranBAt.get())
+            assertEquals(5, attemptsA.get())
+        }
+
+        // Preserve any later existing source deadline AND cover missing Retry-After fallback.
+        val backendPreserve = InMemoryQueueBackend()
+        var nowPreserve = 1_000L
+        backendPreserve.updateSourceNextAllowedAt(1L, 200_000L)
+        backendPreserve.enqueue(sourceId = 1L, entryKeys = listOf("ch-later"), replaceExisting = false, maxQueueSize = 200, nowMs = nowPreserve)
+        // Advance clock to 200_000L so item can run, then pre-set an even later deadline 500_000L before error.
+        nowPreserve = 200_000L
+        val enginePreserve = SerialQueueEngine(
+            backend = backendPreserve,
+            fetchAndSave = { _, _ ->
+                backendPreserve.updateSourceNextAllowedAt(1L, 500_000L)
+                throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = null)
+            },
+            minSourcePacingMs = 1_000L,
+            maxRetryAttempts = 1,
+            clockMs = { nowPreserve },
+            sleeper = { ms -> nowPreserve += ms },
+        )
+        enginePreserve.drain(waitForRetryDelays = false)
+        assertEquals(500_000L, backendPreserve.sourceNextAllowedAt(1L))
+    }
 }

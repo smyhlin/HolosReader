@@ -680,11 +680,9 @@ internal class FeedStore(
     ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     override fun updateSourceNextAllowedAt(sourceId: Long, nextAllowedAtMs: Long) {
-        writableDatabase.update(
-            "sources",
-            ContentValues().apply { put("backoff_until", nextAllowedAtMs) },
-            "id=?",
-            arrayOf(sourceId.toString()),
+        writableDatabase.execSQL(
+            "UPDATE sources SET backoff_until = MAX(COALESCE(backoff_until, 0), ?) WHERE id=?",
+            arrayOf(nextAllowedAtMs, sourceId),
         )
     }
 
