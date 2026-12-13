@@ -124,7 +124,8 @@ private fun computeOpdsAcquisitionKey(
     entry: OpdsEntry,
     acquisition: URI,
 ): String {
-    val digest = entry.holosEditionDigest(acquisition)
+    val parsedCatalog = runCatching { URI(catalogUrl) }.getOrNull()
+    val digest = entry.holosEditionDigest(acquisition, parsedCatalog)
     if (digest != null) {
         return hashIdentityFields(
             listOf(
@@ -164,10 +165,36 @@ private fun hashIdentityFields(fields: List<String>): String {
         .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
-internal fun OpdsEntry.holosEditionDigest(acquisition: URI): String? {
+internal fun holosOpdsMountPrefix(url: URI): String? {
+    val rawPath = url.rawPath.orEmpty()
+    val marker = "/v1/opds"
+    val idx = rawPath.indexOf(marker)
+    if (idx < 0) return ""
+    val after = idx + marker.length
+    if (after < rawPath.length && rawPath[after] != '/') return ""
+    if (idx == 0) return ""
+    val prefix = rawPath.substring(0, idx)
+    return prefix.takeIf(::isValidHolosMountPrefix)
+}
+
+private fun isValidHolosMountPrefix(prefix: String): Boolean {
+    if (prefix.isEmpty()) return true
+    if (!prefix.startsWith('/') || prefix.endsWith('/')) return false
+    val segments = prefix.substring(1).split('/')
+    return segments.all { seg ->
+        seg.isNotEmpty() && seg != "." && seg != ".." &&
+            !seg.contains('\\') &&
+            !seg.contains("%2f", ignoreCase = true) &&
+            !seg.contains("%5c", ignoreCase = true) &&
+            seg.none { it.isISOControl() || it.isWhitespace() }
+    }
+}
+
+internal fun OpdsEntry.holosEditionDigest(acquisition: URI, catalogUrl: URI? = null): String? {
     val bookId = id?.removePrefix("urn:holos:opds:book:") ?: return null
     if (id == bookId || bookId.length != 32 || !bookId.all(::isLowerHex)) return null
-    if (acquisition.rawPath != "/v1/opds/books/$bookId/download" || acquisition.rawFragment != null) return null
+    val mountPrefix = if (catalogUrl != null) holosOpdsMountPrefix(catalogUrl) ?: return null else ""
+    if (acquisition.rawPath != "$mountPrefix/v1/opds/books/$bookId/download" || acquisition.rawFragment != null) return null
     val query = acquisition.rawQuery ?: return null
     if (query.length != "sha256=".length + 64 || !query.startsWith("sha256=")) return null
     return query.substringAfter('=').takeIf { it.all(::isLowerHex) }
@@ -176,7 +203,14 @@ internal fun OpdsEntry.holosEditionDigest(acquisition: URI): String? {
 internal fun OpdsEntry.selectedHolosEditionDigest(origin: URI, feedSourceUrl: URI? = origin): String? {
     val acquisition = epub ?: return null
     if (feedSourceUrl == null || !isSameOrigin(origin, feedSourceUrl) || !isSameOrigin(origin, acquisition)) return null
-    return holosEditionDigest(acquisition)
+    val mountPrefix = holosOpdsMountPrefix(origin) ?: return null
+    if (mountPrefix.isNotEmpty()) {
+        val feedMount = holosOpdsMountPrefix(feedSourceUrl) ?: return null
+        if (feedMount != mountPrefix) return null
+        val feedPath = feedSourceUrl.rawPath.orEmpty()
+        if (feedPath != "$mountPrefix/v1/opds" && !feedPath.startsWith("$mountPrefix/v1/opds/")) return null
+    }
+    return holosEditionDigest(acquisition, origin)
 }
 
 private fun isLowerHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f'
@@ -315,10 +349,10 @@ internal class OpdsCatalogStore(
         val acquisition = entry.epub ?: return null
         val catalogKey = catalogUrl.toASCIIString()
         val key = computeOpdsAcquisitionKey(catalogKey, accountName, entry, acquisition)
-        val digest = entry.holosEditionDigest(acquisition)
-        if (digest == null) return downloadedBookId(key)?.let(findAvailableBook)
-        // `rel=self` is feed-supplied. Only trust the URL the client actually fetched.
-        if (feedUrl == null || !isSameOrigin(catalogUrl, feedUrl) || !isSameOrigin(catalogUrl, acquisition)) return null
+        val rawDigest = entry.holosEditionDigest(acquisition, catalogUrl)
+        if (rawDigest == null) return downloadedBookId(key)?.let(findAvailableBook)
+        // `rel=self` is feed-supplied. Only trust the URL the client actually fetched and its mount prefix.
+        val digest = entry.selectedHolosEditionDigest(catalogUrl, feedUrl) ?: return null
 
         return synchronized(downloadHistoryLock) {
             val history = downloadHistory()
