@@ -1504,9 +1504,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         val nextBtn = UiTheme.iconView(this, R.drawable.ic_skip_next, padDp = 6, tagName = "tb_icon", description = tr("Наступний абзац", "Next paragraph")) { jumpBlock(+1) }
         val closeBtn = UiTheme.iconView(this, R.drawable.ic_close, padDp = 6, tagName = "tb_icon", description = tr("Зупинити озвучення", "Stop narration")) {
-            controller.stop()
-            ReaderAudioService.stop(this)
-            miniPlayerPill.visibility = View.GONE
+            stopNarration()
         }
 
         return LinearLayout(this).apply {
@@ -2061,6 +2059,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 sessionGen = gen,
             )
         }
+    }
+
+    private fun stopNarration() {
+        val moCtrl = if (::mediaOverlayController.isInitialized) mediaOverlayController else null
+        com.holos.reader.tts.ReaderNarrationStopCoordinator.stopActiveNarration(
+            ttsController = if (::controller.isInitialized) controller else null,
+            mediaOverlayController = moCtrl,
+            onBeforeStop = { cancelDelayedChapterPlayback() },
+            onStopServiceForOwner = { owner -> ReaderAudioService.stopIfOwner(this, owner) },
+            onAfterStopUi = {
+                miniPlayerPill.visibility = View.GONE
+                miniPlayBtn.setImageResource(R.drawable.ic_play)
+                if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                    audioSheet.updateState(activeBlockIndex.coerceAtLeast(0), isPlaying = false, isPaused = false)
+                }
+            },
+        )
     }
 
     private fun togglePlayPause() {

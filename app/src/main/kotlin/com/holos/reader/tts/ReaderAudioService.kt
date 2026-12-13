@@ -210,7 +210,7 @@ class ReaderAudioService : Service() {
                 // RemoteServiceException("Context.startForegroundService() did not then call Service.startForeground()").
                 ensureForegroundIfPending()
                 if (intent.hasExtra(EXTRA_SESSION_GEN) &&
-                    (activeController as? TtsPlaybackController)?.currentSessionGeneration !=
+                    (activeController as? ReaderPlaybackController)?.currentSessionGeneration !=
                     intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
                 ) return START_NOT_STICKY
                 focusAutoResume.clear()
@@ -705,10 +705,17 @@ class ReaderAudioService : Service() {
             return current == null || current === owner
         }
 
+        internal fun shouldStopForOwner(owner: MediaPlaybackController?, expectedGeneration: Long?): Boolean {
+            if (!shouldStopForOwner(owner)) return false
+            if (expectedGeneration != null) {
+                val actualGen = (owner as? ReaderPlaybackController)?.currentSessionGeneration
+                if (actualGen != expectedGeneration) return false
+            }
+            return true
+        }
+
         fun stopIfOwner(context: Context, owner: MediaPlaybackController?, expectedGeneration: Long? = null) {
-            if (!shouldStopForOwner(owner) ||
-                (expectedGeneration != null && (owner as? TtsPlaybackController)?.currentSessionGeneration != expectedGeneration)
-            ) return
+            if (!shouldStopForOwner(owner, expectedGeneration)) return
             stopServiceForGeneration(context, expectedGeneration)
         }
 
