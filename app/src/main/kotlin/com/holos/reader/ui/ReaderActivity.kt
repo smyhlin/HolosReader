@@ -1393,16 +1393,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/wav", "audio/x-wav", "audio/wave", "application/octet-stream"))
                 }, REQ_PRIVATE_VOICE_SAMPLE)
             }
+            override fun isPinnedOfflinePlayback(): Boolean =
+                ::controller.isInitialized && controller.isPinnedOfflinePlayback
+
             override fun onSpeedCycle() = showSpeedDialog()
             override fun onSpeedChanged(speed: Float) {
-                prefs.speechSpeed = speed
-                if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
-                    mediaOverlayController.setPlaybackSpeed(speed)
-                } else if (controller.isPlaying && !controller.isPaused) {
-                    seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
-                } else if (controller.isPlaying && controller.isPaused) {
-                    controller.stop()
-                }
+                applyReaderSpeedSelection(speed)
             }
             override fun onSleepTimerClick() = showSleepDialog()
             override fun sleepTimerPreset(): Int = controller.sleepTimerPreset
@@ -2111,7 +2107,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         subtitle = chapterTitle,
                         positionMs = posMs,
                         durationMs = durMs,
-                        speed = prefs.speechSpeed,
+                        speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
                     )
                     if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                         audioSheet.updateState(idx, isPlaying = true, isPaused = true)
@@ -2189,7 +2185,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 album = book?.title,
                 positionMs = posMs,
                 durationMs = durMs,
-                speed = prefs.speechSpeed,
+                speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
                 sessionGen = gen,
             )
         }
@@ -2805,7 +2801,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     album = book?.title,
                     positionMs = posMs,
                     durationMs = durMs,
-                    speed = prefs.speechSpeed,
+                    speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
                 )
             } else if (!isPlaying) {
                 ReaderAudioService.stopIfOwner(this, controller)
@@ -3619,15 +3615,65 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             .showThemed()
     }
 
+    private fun applyReaderSpeedSelection(speed: Float) {
+        val pinnedFixedRate = ::controller.isInitialized && controller.isPinnedOfflinePlayback
+        if (!pinnedFixedRate) {
+            prefs.speechSpeed = speed
+        }
+        when (
+            com.holos.reader.tts.resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+                isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+                isTtsPaused = ::controller.isInitialized && controller.isPaused,
+                isPinnedOfflinePlayback = pinnedFixedRate,
+            )
+        ) {
+            com.holos.reader.tts.TtsSpeedChangeAction.APPLY_MEDIA_OVERLAY_SPEED -> {
+                mediaOverlayController.setPlaybackSpeed(speed)
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK -> {
+                val (posMs, durMs) = estimateChapterAudioTiming(activeBlockIndex.coerceAtLeast(0))
+                val snippet = currentBlocks.getOrNull(activeBlockIndex)?.text?.trim()?.take(90)
+                    ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
+                ReaderAudioService.refresh(
+                    context = this,
+                    title = snippet,
+                    subtitle = chapterTitle,
+                    album = book?.title,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
+                )
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK -> {
+                seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS -> {
+                controller.stop()
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.IDLE_NO_PLAYBACK -> Unit
+        }
+        if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+            audioSheet.updateState(
+                activeIdx = activeBlockIndex.coerceAtLeast(0),
+                isPlaying = (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) ||
+                    (::controller.isInitialized && controller.isPlaying),
+                isPaused = if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                    mediaOverlayController.isPaused
+                } else {
+                    ::controller.isInitialized && controller.isPaused
+                },
+            )
+        }
+    }
+
     private fun showSpeedDialog() {
         val speeds = floatArrayOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
         val labels = speeds.map { String.format(Locale.US, "%.2f×", it) }.toTypedArray()
         UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Швидкість озвучення", "Speech Speed"))
             .setItems(labels) { _, which ->
-                prefs.speechSpeed = speeds[which]
-                audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
-                if (controller.isPlaying && !controller.isPaused) seekPlaybackAt(activeBlockIndex.coerceAtLeast(0)) else if (controller.isPlaying && controller.isPaused) controller.stop()
+                applyReaderSpeedSelection(speeds[which])
             }
             .showThemed()
     }

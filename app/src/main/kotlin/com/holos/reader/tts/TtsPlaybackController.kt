@@ -152,6 +152,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }
     }
 
+    val isPinnedOfflinePlayback: Boolean
+        get() {
+            val source = explicitLocalSource ?: return false
+            return playingFlag.get() && source.generation == sessionGen.get()
+        }
+
+    fun effectiveMediaSessionSpeed(preferredSpeed: Float): Float =
+        resolveEffectivePlaybackSpeed(isPinnedOfflinePlayback, preferredSpeed)
+
     @Volatile private var diagnosticSystemSession = 0L
     @Volatile private var activeCounters = GenerationCounters()
     private val producedSamplesAtomic = AtomicLong(0L)
@@ -2568,3 +2577,29 @@ internal fun resolveEmotionPcmLiveTransport(
         userApprovedMeteredFallback = selected.userApprovedMeteredFallback,
     )
 }
+
+internal enum class TtsSpeedChangeAction {
+    APPLY_MEDIA_OVERLAY_SPEED,
+    KEEP_FIXED_RATE_PLAYBACK,
+    RESTART_LIVE_AT_ACTIVE_BLOCK,
+    STOP_PAUSED_LIVE_TTS,
+    IDLE_NO_PLAYBACK,
+}
+
+internal fun resolveTtsSpeedChangeAction(
+    isMediaOverlayPlaying: Boolean,
+    isTtsPlaying: Boolean,
+    isTtsPaused: Boolean,
+    isPinnedOfflinePlayback: Boolean,
+): TtsSpeedChangeAction = when {
+    isMediaOverlayPlaying -> TtsSpeedChangeAction.APPLY_MEDIA_OVERLAY_SPEED
+    isTtsPlaying && isPinnedOfflinePlayback -> TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK
+    isTtsPlaying && !isTtsPaused -> TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK
+    isTtsPlaying && isTtsPaused -> TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS
+    else -> TtsSpeedChangeAction.IDLE_NO_PLAYBACK
+}
+
+internal fun resolveEffectivePlaybackSpeed(
+    isPinnedFixedRate: Boolean,
+    preferredSpeed: Float,
+): Float = if (isPinnedFixedRate) 1.0f else preferredSpeed

@@ -361,4 +361,72 @@ class LocalAudioCacheInvalidationTest {
             ),
         )
     }
+
+    @Test
+    fun r587_pinnedPreviousDownloadKeepsFixedRateAndNeverRestartsOnSpeedChange() {
+        // Playing a pinned previous download must keep fixed-rate playback without restarting.
+        assertEquals(
+            TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = false,
+                isTtsPlaying = true,
+                isTtsPaused = false,
+                isPinnedOfflinePlayback = true,
+            ),
+        )
+        assertEquals(
+            TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = false,
+                isTtsPlaying = true,
+                isTtsPaused = true,
+                isPinnedOfflinePlayback = true,
+            ),
+        )
+        // MediaSession and UI report 1.0x fixed rate for pinned previous downloads, never 2.0x.
+        assertEquals(1.0f, resolveEffectivePlaybackSpeed(isPinnedFixedRate = true, preferredSpeed = 2.0f), 0.0001f)
+        assertEquals(1.0f, resolveEffectivePlaybackSpeed(isPinnedFixedRate = true, preferredSpeed = 0.8f), 0.0001f)
+
+        // Ordinary live TTS still honors speed changes and advertises the selected speed.
+        assertEquals(
+            TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = false,
+                isTtsPlaying = true,
+                isTtsPaused = false,
+                isPinnedOfflinePlayback = false,
+            ),
+        )
+        assertEquals(
+            TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = false,
+                isTtsPlaying = true,
+                isTtsPaused = true,
+                isPinnedOfflinePlayback = false,
+            ),
+        )
+        assertEquals(2.0f, resolveEffectivePlaybackSpeed(isPinnedFixedRate = false, preferredSpeed = 2.0f), 0.0001f)
+
+        // Media overlay still routes speed changes directly to the overlay player.
+        assertEquals(
+            TtsSpeedChangeAction.APPLY_MEDIA_OVERLAY_SPEED,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = true,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isPinnedOfflinePlayback = false,
+            ),
+        )
+        // Idle state does not trigger playback.
+        assertEquals(
+            TtsSpeedChangeAction.IDLE_NO_PLAYBACK,
+            resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = false,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isPinnedOfflinePlayback = false,
+            ),
+        )
+    }
 }

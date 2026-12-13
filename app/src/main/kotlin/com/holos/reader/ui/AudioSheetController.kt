@@ -121,6 +121,7 @@ class AudioSheetController(
         fun hasMediaOverlay(): Boolean = false
         fun onAudioModeToggled(mode: com.holos.reader.tts.AudioPlaybackMode) {}
         fun onPlayPreviousDownload(wavFile: File) {}
+        fun isPinnedOfflinePlayback(): Boolean = false
     }
 
     private val previewWorker = Executors.newSingleThreadExecutor()
@@ -163,6 +164,7 @@ class AudioSheetController(
     private lateinit var speedBackBtn: ImageView
     private lateinit var speedHeaderTv: TextView
     private lateinit var speedBigValTv: TextView
+    private lateinit var speedFixedRateNoteTv: TextView
     private lateinit var speedRuler: SpeedRulerView
     private val speedPresetBtns = ArrayList<Pair<Float, TextView>>()
 
@@ -497,7 +499,14 @@ class AudioSheetController(
         playCircleBtn.setImageResource(if (canPause) R.drawable.ic_pause else R.drawable.ic_play)
         playCircleBtn.contentDescription = if (canPause) tr("Пауза", "Pause") else tr("Відтворити", "Play")
         playCircleBtn.tooltipText = playCircleBtn.contentDescription
-        speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
+        val effectiveDisplaySpeed = com.holos.reader.tts.resolveEffectivePlaybackSpeed(
+            isPinnedFixedRate = callbacks.isPinnedOfflinePlayback(),
+            preferredSpeed = prefs.speechSpeed,
+        )
+        speedValTv.text = String.format(Locale.US, "%.2f×", effectiveDisplaySpeed).replace(".00×", ".0×")
+        if (::speedRuler.isInitialized) {
+            syncSpeedControlsForPlaybackMode()
+        }
         val server = ReaderServerSettings(activity)
         val remote = server.forNarration()
         val adaptivePlan = remote?.let(server::remoteVoicePlan)
@@ -753,6 +762,9 @@ class AudioSheetController(
             if (sleepPage.visibility == View.VISIBLE) renderSleepOptions()
         }
         speedBigValTv.setTextColor(p.primaryText)
+        if (::speedFixedRateNoteTv.isInitialized) {
+            speedFixedRateNoteTv.setTextColor(p.secondaryText)
+        }
         speedRuler.applyPalette(p)
         styleSpeedPresets(p)
         styleAdaptiveCard(p)
@@ -1553,7 +1565,11 @@ class AudioSheetController(
         speedBackBtn = UiTheme.iconView(activity, R.drawable.ic_chevron_left, padDp = 6, tagName = "icon_btn") {
             speedPage.visibility = View.GONE
             playerPageScroll.visibility = View.VISIBLE
-            speedValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed).replace(".00×", ".0×")
+            val displayed = com.holos.reader.tts.resolveEffectivePlaybackSpeed(
+                isPinnedFixedRate = callbacks.isPinnedOfflinePlayback(),
+                preferredSpeed = prefs.speechSpeed,
+            )
+            speedValTv.text = String.format(Locale.US, "%.2f×", displayed).replace(".00×", ".0×")
         }
         speedHeaderTv = TextView(activity).apply {
             text = tr("Швидкість", "Speed")
@@ -1578,19 +1594,37 @@ class AudioSheetController(
         }
         page.addView(speedBigValTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
 
+        speedFixedRateNoteTv = TextView(activity).apply {
+            text = tr(
+                "Попереднє завантаження відтворюється з фіксованою швидкістю (1.0×). Зупиніть відтворення, щоб змінити швидкість.",
+                "Previous download plays at its recorded fixed rate (1.0×). Stop playback to change speed.",
+            )
+            textSize = 12f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(d(12), 0, d(12), d(8))
+        }
+        page.addView(speedFixedRateNoteTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
         speedRuler = SpeedRulerView(activity).apply {
             setSpeed(prefs.speechSpeed)
             onSpeedLive = { spd ->
-                speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
-                speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.readerPalette(prefs), spd)
+                if (!callbacks.isPinnedOfflinePlayback()) {
+                    speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
+                    speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
+                    styleSpeedPresets(UiTheme.readerPalette(prefs), spd)
+                }
             }
             onSpeedCommitted = { spd ->
-                prefs.speechSpeed = spd
-                speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
-                speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
-                styleSpeedPresets(UiTheme.readerPalette(prefs))
-                callbacks.onSpeedChanged(spd)
+                if (callbacks.isPinnedOfflinePlayback()) {
+                    syncSpeedControlsForPlaybackMode()
+                } else {
+                    prefs.speechSpeed = spd
+                    speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
+                    speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
+                    styleSpeedPresets(UiTheme.readerPalette(prefs))
+                    callbacks.onSpeedChanged(spd)
+                }
             }
         }
         page.addView(speedRuler, LinearLayout.LayoutParams(MATCH_PARENT, d(96)).apply { bottomMargin = d(18) })
@@ -1608,6 +1642,10 @@ class AudioSheetController(
                 gravity = Gravity.CENTER
                 setPadding(d(8), d(10), d(8), d(10))
                 setOnClickListener {
+                    if (callbacks.isPinnedOfflinePlayback()) {
+                        syncSpeedControlsForPlaybackMode()
+                        return@setOnClickListener
+                    }
                     prefs.speechSpeed = spd
                     speedRuler.setSpeed(spd)
                     speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
@@ -1639,13 +1677,30 @@ class AudioSheetController(
         }
     }
 
+    private fun syncSpeedControlsForPlaybackMode() {
+        val fixedRate = callbacks.isPinnedOfflinePlayback()
+        val displayed = com.holos.reader.tts.resolveEffectivePlaybackSpeed(fixedRate, prefs.speechSpeed)
+        speedRuler.isEnabled = !fixedRate
+        speedRuler.alpha = if (fixedRate) 0.45f else 1f
+        speedRuler.setSpeed(displayed)
+        speedBigValTv.text = String.format(Locale.US, "%.2f×", displayed)
+        speedValTv.text = String.format(Locale.US, "%.2f×", displayed).replace(".00×", ".0×")
+        if (::speedFixedRateNoteTv.isInitialized) {
+            speedFixedRateNoteTv.visibility = if (fixedRate) View.VISIBLE else View.GONE
+        }
+        styleSpeedPresets(UiTheme.readerPalette(prefs), displayed)
+        speedPresetBtns.forEach { (_, btn) ->
+            btn.isEnabled = !fixedRate
+            btn.alpha = if (fixedRate) 0.45f else 1f
+        }
+    }
+
     private fun openSpeedPage() {
         playerPageScroll.visibility = View.GONE
         voicePage.visibility = View.GONE
         sleepPage.visibility = View.GONE
         speedPage.visibility = View.VISIBLE
-        speedRuler.setSpeed(prefs.speechSpeed)
-        speedBigValTv.text = String.format(Locale.US, "%.2f×", prefs.speechSpeed)
+        syncSpeedControlsForPlaybackMode()
         applyPalette()
     }
 
@@ -2934,10 +2989,13 @@ class AudioSheetController(
             }
         }
 
-        override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean = when (keyCode) {
-            android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_MINUS -> { stepSpeed(currentSpeed - step); true }
-            android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.KEYCODE_PLUS -> { stepSpeed(currentSpeed + step); true }
-            else -> super.onKeyDown(keyCode, event)
+        override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+            if (!isEnabled) return super.onKeyDown(keyCode, event)
+            return when (keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_MINUS -> { stepSpeed(currentSpeed - step); true }
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.KEYCODE_PLUS -> { stepSpeed(currentSpeed + step); true }
+                else -> super.onKeyDown(keyCode, event)
+            }
         }
 
         override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
@@ -2955,7 +3013,9 @@ class AudioSheetController(
             info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
         }
 
-        override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean = when (action) {
+        override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+            if (!isEnabled) return false
+            return when (action) {
             android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> { stepSpeed(currentSpeed + step); true }
             android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> { stepSpeed(currentSpeed - step); true }
             android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id -> {
@@ -2964,9 +3024,11 @@ class AudioSheetController(
                 true
             }
             else -> super.performAccessibilityAction(action, arguments)
+            }
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!isEnabled) return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     parent?.requestDisallowInterceptTouchEvent(true)
