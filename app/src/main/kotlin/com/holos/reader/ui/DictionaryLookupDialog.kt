@@ -679,6 +679,7 @@ object DictionaryLookupDialog {
                     stressedForm = entry?.stressedHeadword ?: surface,
                     definition = entry?.definition.orEmpty(),
                     translation = entry?.translation.orEmpty(),
+                    example = entry?.example.orEmpty(),
                     // R444: Save the selected entry's actual language pair (e.g. bilingual fallback uk->en).
                     sourceLang = entry?.sourceLang?.ifBlank { res.resolvedSourceLang } ?: res.resolvedSourceLang,
                     targetLang = entry?.targetLang?.ifBlank { res.targetLang } ?: res.targetLang,

@@ -19,7 +19,28 @@ import com.holos.reader.tts.ReaderPreferences
  * Offline vocabulary review & study history dialog (#194) with review tracking, optional jump
  * back to context, and Markdown/CSV SAF export.
  */
+internal data class VocabularyReviewCardText(
+    val definitionText: String?,
+    val exampleText: String?,
+    val contextText: String?,
+)
+
 object VocabularyReviewDialog {
+
+    internal fun formatReviewCardText(
+        item: VocabularyEntry,
+        exampleLabel: String,
+        contextLabel: String,
+    ): VocabularyReviewCardText {
+        val def = item.definition.trim().takeIf { it.isNotEmpty() }
+        val ex = item.example.trim().takeIf { it.isNotEmpty() }?.let { "$exampleLabel: $it" }
+        val ctx = item.contextSnippet.trim().takeIf { it.isNotEmpty() }?.let { "$contextLabel: $it" }
+        return VocabularyReviewCardText(
+            definitionText = def,
+            exampleText = ex,
+            contextText = ctx,
+        )
+    }
 
     fun show(
         activity: Activity,
@@ -107,12 +128,11 @@ object VocabularyReviewDialog {
                     textSize = 12f
                     setTextColor(p.secondaryText)
                 }
-                val def = TextView(activity).apply {
-                    text = item.definition.ifBlank { item.contextSnippet }
-                    textSize = 13f
-                    setTextColor(p.primaryText)
-                    setPadding(0, d(4), 0, d(4))
-                }
+                val cardText = formatReviewCardText(
+                    item = item,
+                    exampleLabel = tr("Приклад", "Example"),
+                    contextLabel = tr("Контекст", "Context"),
+                )
                 val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
                 val reviewBtn = Button(activity).apply {
                     text = if (item.mastered) tr("Повторити", "Review again") else tr("Вивчено", "Mark reviewed")
@@ -142,7 +162,32 @@ object VocabularyReviewDialog {
 
                 card.addView(title)
                 card.addView(sub)
-                card.addView(def)
+                cardText.definitionText?.let { defStr ->
+                    card.addView(TextView(activity).apply {
+                        text = defStr
+                        textSize = 13f
+                        setTextColor(p.primaryText)
+                        setPadding(0, d(4), 0, d(2))
+                    })
+                }
+                cardText.exampleText?.let { exStr ->
+                    card.addView(TextView(activity).apply {
+                        text = exStr
+                        textSize = 13f
+                        setTypeface(null, Typeface.ITALIC)
+                        setTextColor(p.primaryText)
+                        setPadding(0, d(2), 0, d(2))
+                        tag = "vocab_example_${item.id}"
+                    })
+                }
+                cardText.contextText?.let { ctxStr ->
+                    card.addView(TextView(activity).apply {
+                        text = ctxStr
+                        textSize = 12f
+                        setTextColor(p.secondaryText)
+                        setPadding(0, d(2), 0, d(4))
+                    })
+                }
                 card.addView(btnRow)
                 listContainer.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = d(8) })
             }

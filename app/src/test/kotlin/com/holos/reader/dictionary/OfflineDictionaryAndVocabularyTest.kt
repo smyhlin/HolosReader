@@ -538,4 +538,103 @@ class OfflineDictionaryAndVocabularyTest {
         assertEquals("поїзд", UkrainianMorphology.normalizeForLookup("по\u0456\u0308зд"))
         assertEquals("за\u0301мок", UkrainianMorphology.normalizeForStressedComparison("«за\u0301мок»"))
     }
+
+    @Test
+    fun r642_vocabularyPersistsExampleIndependentlyOfDefinitionAndBookContextInReviewAndExports() {
+        val hdict = listOf(
+            "# id: quay-example-only",
+            "# name: Quay Pack",
+            "# source_lang: en",
+            "# target_lang: en",
+            "quay\tquay\tnoun\t\t\tThe ferry is at the quay.",
+            "wharf\twharf\tnoun\tA platform built along the water.\t\tThe ship is by the wharf.",
+        ).joinToString("\n")
+        val engine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(hdict.toByteArray(StandardCharsets.UTF_8)), "quay-example-only")),
+        )
+
+        val quayHit = engine.lookup(DictionaryLookupRequest("quay", sourceLang = "en", targetLang = "en")).entries.single()
+        val exampleOnlyCard = VocabularyEntry(
+            id = 10L,
+            bookId = "book-quay",
+            editionKey = "ed-1",
+            surfaceForm = "quay",
+            lemma = quayHit.lemma,
+            stressedForm = quayHit.stressedHeadword,
+            definition = quayHit.definition,
+            translation = quayHit.translation,
+            example = quayHit.example,
+            sourceLang = quayHit.sourceLang,
+            targetLang = quayHit.targetLang,
+            dictionaryName = quayHit.packName,
+            contextSnippet = "I saw the quay at noon.",
+            spineIndex = 1,
+            blockIndex = 3,
+            reviewCount = 2,
+            mastered = true,
+        )
+
+        // 1. Example-only review card shows labeled dictionary example AND book context separately
+        val exOnlyReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = exampleOnlyCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals(null, exOnlyReview.definitionText)
+        assertEquals("Example: The ferry is at the quay.", exOnlyReview.exampleText)
+        assertEquals("Context: I saw the quay at noon.", exOnlyReview.contextText)
+
+        // 2. Definition + example card keeps all three fields distinct
+        val wharfHit = engine.lookup(DictionaryLookupRequest("wharf", sourceLang = "en", targetLang = "en")).entries.single()
+        val defPlusExCard = exampleOnlyCard.copy(
+            id = 11L,
+            surfaceForm = "wharf",
+            lemma = wharfHit.lemma,
+            stressedForm = wharfHit.stressedHeadword,
+            definition = wharfHit.definition,
+            example = wharfHit.example,
+            contextSnippet = "We walked past the wharf.",
+        )
+        val defPlusExReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = defPlusExCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals("A platform built along the water.", defPlusExReview.definitionText)
+        assertEquals("Example: The ship is by the wharf.", defPlusExReview.exampleText)
+        assertEquals("Context: We walked past the wharf.", defPlusExReview.contextText)
+
+        // 3. Ordinary card without example leaves NO empty example label in review or Markdown
+        val noExCard = exampleOnlyCard.copy(
+            id = 12L,
+            definition = "A landing place.",
+            translation = "причал",
+            example = "",
+        )
+        val noExReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = noExCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals("A landing place.", noExReview.definitionText)
+        assertEquals(null, noExReview.exampleText)
+        assertFalse(VocabularyExporter.toMarkdown("Harbor", listOf(noExCard)).contains("**Example:**"))
+
+        // 4. Markdown and CSV exports preserve both dictionary example and book context in distinct roles
+        val md = VocabularyExporter.toMarkdown("Harbor", listOf(exampleOnlyCard))
+        assertTrue("Markdown should contain labeled example", md.contains("- **Example:** The ferry is at the quay."))
+        assertTrue("Markdown should preserve book context quote", md.contains("> I saw the quay at noon."))
+        assertFalse("Empty definition should not emit empty Definition bullet", md.contains("**Definition:**"))
+
+        val csv = VocabularyExporter.toCsv(listOf(exampleOnlyCard))
+        val csvLines = csv.trim().lines()
+        assertTrue("CSV header should include example column", csvLines[0].contains(",definition,example,context_snippet,"))
+        assertTrue("CSV row should place example and context in separate columns", csvLines[1].contains(",,The ferry is at the quay.,I saw the quay at noon.,"))
+
+        // 5. Sense key preserves re-save identity (mastery/review count) while distinguishing different examples
+        val resavedSame = exampleOnlyCard.copy(contextSnippet = "Another paragraph with quay.", blockIndex = 9)
+        val differentExample = exampleOnlyCard.copy(example = "We walked along the quay.")
+        assertEquals(VocabularyStore.senseKey(exampleOnlyCard), VocabularyStore.senseKey(resavedSame))
+        assertFalse(VocabularyStore.senseKey(exampleOnlyCard) == VocabularyStore.senseKey(differentExample))
+    }
 }

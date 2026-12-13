@@ -20,6 +20,7 @@ data class VocabularyEntry(
     val stressedForm: String,
     val definition: String,
     val translation: String,
+    val example: String = "",
     val sourceLang: String,
     val targetLang: String,
     val dictionaryName: String,
@@ -49,6 +50,7 @@ object VocabularyStore {
                 stressed_form TEXT NOT NULL DEFAULT '',
                 definition TEXT NOT NULL DEFAULT '',
                 translation TEXT NOT NULL DEFAULT '',
+                example TEXT NOT NULL DEFAULT '',
                 source_lang TEXT NOT NULL DEFAULT 'uk',
                 target_lang TEXT NOT NULL DEFAULT 'en',
                 dictionary_name TEXT NOT NULL DEFAULT '',
@@ -65,18 +67,35 @@ object VocabularyStore {
             )
             """
         )
+        ensureExampleColumn(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vocab_book ON vocabulary_entries(book_id, updated_at DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vocab_lemma ON vocabulary_entries(book_id, lemma)")
     }
 
+    private fun ensureExampleColumn(db: SQLiteDatabase) {
+        var hasExample = false
+        db.rawQuery("PRAGMA table_info(vocabulary_entries)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0 && c.getString(nameIdx).equals("example", ignoreCase = true)) {
+                    hasExample = true
+                    break
+                }
+            }
+        }
+        if (!hasExample) {
+            db.execSQL("ALTER TABLE vocabulary_entries ADD COLUMN example TEXT NOT NULL DEFAULT ''")
+        }
+    }
+
     /**
-     * Stable sense identity within a book and language pair (#395).
-     * Distinguishes stressed homographs (e.g. за́мок vs замо́к) and distinct definitions under the same stress,
-     * while matching re-saves of the same sense or manual entry so review history is preserved.
+     * Stable sense identity within a book and language pair (#395, #642).
+     * Distinguishes stressed homographs (e.g. за́мок vs замо́к), distinct definitions, and distinct
+     * dictionary usage examples while matching re-saves of the same sense so review history is preserved.
      */
     fun senseKey(entry: VocabularyEntry): String =
         "${entry.bookId}\u0000${entry.lemma}\u0000${entry.sourceLang}\u0000${entry.targetLang}" +
-            "\u0000${entry.stressedForm}\u0000${entry.definition}\u0000${entry.translation}"
+            "\u0000${entry.stressedForm}\u0000${entry.definition}\u0000${entry.translation}\u0000${entry.example}"
 
     fun saveOrUpdate(db: SQLiteDatabase, entry: VocabularyEntry): Long {
         val now = System.currentTimeMillis()
@@ -84,7 +103,7 @@ object VocabularyStore {
             """
             SELECT id FROM vocabulary_entries
             WHERE book_id = ? AND lemma = ? AND source_lang = ? AND target_lang = ?
-              AND stressed_form = ? AND definition = ? AND translation = ?
+              AND stressed_form = ? AND definition = ? AND translation = ? AND example = ?
             LIMIT 1
             """.trimIndent(),
             arrayOf(
@@ -95,6 +114,7 @@ object VocabularyStore {
                 entry.stressedForm,
                 entry.definition,
                 entry.translation,
+                entry.example,
             ),
         ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
 
@@ -106,6 +126,7 @@ object VocabularyStore {
             put("stressed_form", entry.stressedForm)
             put("definition", entry.definition)
             put("translation", entry.translation)
+            put("example", entry.example)
             put("source_lang", entry.sourceLang)
             put("target_lang", entry.targetLang)
             put("dictionary_name", entry.dictionaryName)
@@ -162,7 +183,7 @@ object VocabularyStore {
         db.rawQuery(
             """
             SELECT id, book_id, edition_key, surface_form, lemma, stressed_form, definition, translation,
-                   source_lang, target_lang, dictionary_name, context_snippet, spine_index, block_index,
+                   example, source_lang, target_lang, dictionary_name, context_snippet, spine_index, block_index,
                    start_offset, end_offset, locator_json, review_count, mastered, created_at, updated_at
             FROM vocabulary_entries $clause
             """,
@@ -179,19 +200,20 @@ object VocabularyStore {
                         stressedForm = c.getString(5),
                         definition = c.getString(6),
                         translation = c.getString(7),
-                        sourceLang = c.getString(8),
-                        targetLang = c.getString(9),
-                        dictionaryName = c.getString(10),
-                        contextSnippet = c.getString(11),
-                        spineIndex = c.getInt(12),
-                        blockIndex = c.getInt(13),
-                        startOffset = c.getInt(14),
-                        endOffset = c.getInt(15),
-                        locatorJson = c.getString(16),
-                        reviewCount = c.getInt(17),
-                        mastered = c.getInt(18) != 0,
-                        createdAtMs = c.getLong(19),
-                        updatedAtMs = c.getLong(20),
+                        example = c.getString(8).orEmpty(),
+                        sourceLang = c.getString(9),
+                        targetLang = c.getString(10),
+                        dictionaryName = c.getString(11),
+                        contextSnippet = c.getString(12),
+                        spineIndex = c.getInt(13),
+                        blockIndex = c.getInt(14),
+                        startOffset = c.getInt(15),
+                        endOffset = c.getInt(16),
+                        locatorJson = c.getString(17),
+                        reviewCount = c.getInt(18),
+                        mastered = c.getInt(19) != 0,
+                        createdAtMs = c.getLong(20),
+                        updatedAtMs = c.getLong(21),
                     )
                 )
             }
@@ -220,6 +242,7 @@ object VocabularyExporter {
             append('\n')
             if (e.translation.isNotBlank()) append("- **Translation:** ").append(e.translation).append('\n')
             if (e.definition.isNotBlank()) append("- **Definition:** ").append(e.definition).append('\n')
+            if (e.example.isNotBlank()) append("- **Example:** ").append(e.example).append('\n')
             if (e.contextSnippet.isNotBlank()) append("> ").append(e.contextSnippet).append('\n')
             if (e.dictionaryName.isNotBlank()) {
                 append("- **Source:** ").append(e.dictionaryName)
@@ -230,7 +253,7 @@ object VocabularyExporter {
     }
 
     fun toCsv(entries: List<VocabularyEntry>): String = buildString {
-        append("surface_form,lemma,stressed_form,source_lang,target_lang,translation,definition,context_snippet,chapter,paragraph,review_count,mastered,dictionary_name\n")
+        append("surface_form,lemma,stressed_form,source_lang,target_lang,translation,definition,example,context_snippet,chapter,paragraph,review_count,mastered,dictionary_name\n")
         for (e in entries) {
             append(csvCell(e.surfaceForm)).append(',')
             append(csvCell(e.lemma)).append(',')
@@ -239,6 +262,7 @@ object VocabularyExporter {
             append(csvCell(e.targetLang)).append(',')
             append(csvCell(e.translation)).append(',')
             append(csvCell(e.definition)).append(',')
+            append(csvCell(e.example)).append(',')
             append(csvCell(e.contextSnippet)).append(',')
             append(e.spineIndex + 1).append(',')
             append(e.blockIndex + 1).append(',')
