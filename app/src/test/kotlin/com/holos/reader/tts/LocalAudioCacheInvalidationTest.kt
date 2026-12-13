@@ -302,4 +302,63 @@ class LocalAudioCacheInvalidationTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun r595_localSaveOperationBindsRunningOverlayAndCompletionToCapturedChapter() {
+        val opA = com.holos.reader.ui.LocalSaveOperation(
+            operationId = 7L,
+            bookId = "book1",
+            chapterIndex = 0,
+            chapterLabel = "Chapter 1",
+            speed = 1.0f,
+            totalBlocks = 10,
+            completedBlocks = 4,
+        )
+
+        // While viewing A, running overlay shows A's progress and plain Stop.
+        val (subA, badgeA) = com.holos.reader.ui.formatLocalSaveRunningOverlay(
+            op = opA, visibleBookId = "book1", visibleChapterIndex = 0, english = true,
+        )
+        assertTrue(subA.contains("40%") && subA.contains("4/10"))
+        assertEquals("Stop", badgeA)
+
+        // While viewing unsaved chapter B, running overlay identifies A and labels the Stop target.
+        val (subB, badgeB) = com.holos.reader.ui.formatLocalSaveRunningOverlay(
+            op = opA, visibleBookId = "book1", visibleChapterIndex = 1, english = true,
+        )
+        assertTrue(subB.contains("another chapter") && subB.contains("Chapter 1"))
+        assertEquals("Stop Ch. 1", badgeB)
+
+        // Completion for A applies ONLY when A is visible with matching speed and local mode.
+        assertTrue(
+            com.holos.reader.ui.shouldApplyLocalSaveCompletionToVisible(
+                op = opA, latestOperationId = 7L,
+                visibleBookId = "book1", visibleChapterIndex = 0, visibleSpeed = 1.0f, visibleRemote = false,
+            ),
+        )
+        assertFalse(
+            com.holos.reader.ui.shouldApplyLocalSaveCompletionToVisible(
+                op = opA, latestOperationId = 7L,
+                visibleBookId = "book1", visibleChapterIndex = 1, visibleSpeed = 1.0f, visibleRemote = false,
+            ),
+        )
+        assertFalse(
+            com.holos.reader.ui.shouldApplyLocalSaveCompletionToVisible(
+                op = opA, latestOperationId = 7L,
+                visibleBookId = "book1", visibleChapterIndex = 0, visibleSpeed = 1.5f, visibleRemote = false,
+            ),
+        )
+        assertFalse(
+            com.holos.reader.ui.shouldApplyLocalSaveCompletionToVisible(
+                op = opA, latestOperationId = 7L,
+                visibleBookId = "book1", visibleChapterIndex = 0, visibleSpeed = 1.0f, visibleRemote = true,
+            ),
+        )
+        assertFalse(
+            com.holos.reader.ui.shouldApplyLocalSaveCompletionToVisible(
+                op = opA, latestOperationId = 8L,
+                visibleBookId = "book1", visibleChapterIndex = 0, visibleSpeed = 1.0f, visibleRemote = false,
+            ),
+        )
+    }
 }

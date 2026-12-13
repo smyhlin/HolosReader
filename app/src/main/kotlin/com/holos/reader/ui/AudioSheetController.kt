@@ -127,6 +127,8 @@ class AudioSheetController(
     private var voicePreview: PreviewAudioRequests.Request? = null
     private val offlineRenderCancel = AtomicBoolean(false)
     private val offlineRendering = AtomicBoolean(false)
+    private val localSaveOpSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activeLocalSave: LocalSaveOperation? = null
     private var lastRemoteSaveRevision: Long = -1L
     private val remoteSaveObserver: (RemoteSaveStatus?) -> Unit = { status ->
         if (!activity.isDestroyed && !activity.isFinishing) {
@@ -542,7 +544,9 @@ class AudioSheetController(
             scrubber.progress = idx
         }
 
-        if (!offlineRendering.get()) {
+        if (offlineRendering.get()) {
+            activeLocalSave?.let(::applyLocalSaveRunningUi)
+        } else {
             val remoteStatus = RemoteSaveService.status
             if (remoteStatus != null && shouldDisplayRemoteSave(remoteStatus)) {
                 applyRemoteSaveStatus(remoteStatus)
@@ -2387,7 +2391,13 @@ class AudioSheetController(
         }
         if (offlineRendering.get()) {
             offlineRenderCancel.set(true)
-            offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
+            val currentOp = activeLocalSave?.copy(stopping = true)
+            activeLocalSave = currentOp
+            if (currentOp != null) {
+                applyLocalSaveRunningUi(currentOp)
+            } else {
+                offlineSubTv.text = tr("Зупинка генерації…", "Stopping generation…")
+            }
             Toast.makeText(activity, tr("Генерацію офлайн-аудіо зупинено", "Offline audio generation stopped"), Toast.LENGTH_SHORT).show()
             return
         }
@@ -2456,26 +2466,34 @@ class AudioSheetController(
         if (blocks.isEmpty()) return
         val renderBookId = callbacks.getBookId()
         val renderChapterIdx = callbacks.getChapterIndex()
+        val renderSpeed = prefs.speechSpeed
         val renderBookLanguage = callbacks.getBookLanguage()
         val renderContentDigest = AudioCacheRecipe.chapterContentDigest(allBlocks)
         val renderBookDigest = runCatching {
             com.holos.reader.epub.BookDatabase(activity).use { it.getBook(renderBookId)?.contentSha256 }
         }.getOrNull()
+        val opId = localSaveOpSeq.incrementAndGet()
+        val initialOp = LocalSaveOperation(
+            operationId = opId,
+            bookId = renderBookId,
+            chapterIndex = renderChapterIdx,
+            chapterLabel = chapterTv.text?.toString()?.trim().orEmpty(),
+            speed = renderSpeed,
+            totalBlocks = blocks.size,
+        )
         offlineRenderCancel.set(false)
+        activeLocalSave = initialOp
         offlineRendering.set(true)
-        offlineSubTv.text = tr("Генерація офлайн-аудіо розділу (0/${blocks.size})…", "Generating chapter offline audio (0/${blocks.size})…")
-        offlineBadgeTv.text = tr("Зупинити", "Stop")
-        offlineBadgeTv.setTextColor(0xFFE53935.toInt())
+        applyLocalSaveRunningUi(initialOp)
 
         previewWorker.execute {
+            var completedPublished = false
+            var completedCancelled = false
+            var completedError: String? = null
             try {
             val lease = HolosEngineHolder.acquireEngineLease(activity)
             if (lease == null) {
-                activity.runOnUiThread {
-                    offlineSubTv.text = AppStrings.t(activity, "Спочатку завантажте модель TTS", "Download a TTS model first")
-                    offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
-                }
+                completedError = AppStrings.t(activity, "Спочатку завантажте модель TTS", "Download a TTS model first")
                 return@execute
             }
             lease.use { activeLease ->
@@ -2590,9 +2608,16 @@ class AudioSheetController(
                             writeFloats(paraPause)
                         }
                         if (i % 4 == 0 || i == blocks.lastIndex) {
-                            val pct = ((i + 1) * 100) / blocks.size
-                            activity.runOnUiThread {
-                                offlineSubTv.text = tr("Збереження розділу: $pct% (${i + 1}/${blocks.size})", "Saving chapter: $pct% (${i + 1}/${blocks.size})")
+                            val updatedOp = activeLocalSave
+                                ?.takeIf { it.operationId == opId }
+                                ?.copy(completedBlocks = i + 1)
+                            if (updatedOp != null) {
+                                activeLocalSave = updatedOp
+                                activity.runOnUiThread {
+                                    if (offlineRendering.get() && activeLocalSave?.operationId == opId) {
+                                        applyLocalSaveRunningUi(updatedOp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -2601,7 +2626,7 @@ class AudioSheetController(
                     raf.fd.sync()
                 }
                 if (!offlineRenderCancel.get() && totalPcmBytes > 0L) {
-                    val published = OfflineAudioCache.publishAtomically(
+                    completedPublished = OfflineAudioCache.publishAtomically(
                         tmpWav = tmp,
                         entries = blockIndices.map { OfflineAudioCache.BlockEntry(it.blockIndex, it.startSample, it.speechSamples) },
                         sampleRate = outputRate,
@@ -2622,35 +2647,16 @@ class AudioSheetController(
                             }
                         },
                     )
-                    activity.runOnUiThread {
-                        cachedOfflineKey = ""
-                        if (published) {
-                            cachedOfflineReady = true
-                            offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
-                            offlineBadgeTv.text = tr("Готово", "Ready")
-                            offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
-                        } else {
-                            cachedOfflineReady = false
-                            offlineSubTv.text = tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
-                            offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                            offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
-                        }
+                    if (!completedPublished && offlineRenderCancel.get()) {
+                        completedCancelled = true
                     }
                 } else {
                     tmp.delete()
-                    activity.runOnUiThread {
-                        offlineSubTv.text = tr("Генерацію зупинено", "Generation stopped")
-                        offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
-                    }
+                    completedCancelled = true
                 }
             } catch (e: Exception) {
                 tmp.delete()
-                activity.runOnUiThread {
-                    offlineSubTv.text = tr("Помилка: ${e.message}", "Error: ${e.message}")
-                    offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
-                }
+                completedError = tr("Помилка: ${e.message}", "Error: ${e.message}")
             } finally {
                 cacheLease.close()
                 emotionLease?.close()
@@ -2659,15 +2665,59 @@ class AudioSheetController(
             }
             }
             } catch (e: Exception) {
-                activity.runOnUiThread {
-                    offlineSubTv.text = AppStrings.t(activity, "Помилка: ${e.message}", "Error: ${e.message}")
-                    offlineBadgeTv.text = AppStrings.t(activity, "Офлайн ›", "Offline ›")
-                    offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
-                }
+                completedError = AppStrings.t(activity, "Помилка: ${e.message}", "Error: ${e.message}")
             } finally {
+                if (activeLocalSave?.operationId == opId) {
+                    activeLocalSave = null
+                }
                 offlineRendering.set(false)
+                val finalOp = initialOp
+                activity.runOnUiThread {
+                    if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                    cachedOfflineKey = ""
+                    val visibleRemote = ReaderServerSettings(activity).forNarration() != null
+                    val matchesVisible = shouldApplyLocalSaveCompletionToVisible(
+                        op = finalOp,
+                        latestOperationId = localSaveOpSeq.get(),
+                        visibleBookId = callbacks.getBookId(),
+                        visibleChapterIndex = callbacks.getChapterIndex(),
+                        visibleSpeed = prefs.speechSpeed,
+                        visibleRemote = visibleRemote,
+                    )
+                    if (matchesVisible && completedPublished) {
+                        cachedOfflineReady = true
+                        offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
+                        offlineBadgeTv.text = tr("Готово", "Ready")
+                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
+                    } else if (matchesVisible && (completedCancelled || completedError != null)) {
+                        cachedOfflineReady = false
+                        offlineSubTv.text = completedError ?: tr("Генерацію зупинено", "Generation stopped")
+                        offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
+                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
+                        // Revalidate in case a prior valid cache still exists for this chapter.
+                        lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+                    } else {
+                        // R595: Navigated to a different chapter/book/speed/source while A was saving:
+                        // never mark the visible chapter Ready; refresh validated cache for the visible chapter.
+                        cachedOfflineReady = false
+                        lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+                    }
+                }
             }
         }
+    }
+
+    private fun applyLocalSaveRunningUi(op: LocalSaveOperation) {
+        if (!::offlineSubTv.isInitialized || !::offlineBadgeTv.isInitialized) return
+        val (sub, badge) = formatLocalSaveRunningOverlay(
+            op = op,
+            visibleBookId = callbacks.getBookId(),
+            visibleChapterIndex = callbacks.getChapterIndex(),
+            english = tr("uk", "en") == "en",
+        )
+        offlineSubTv.text = sub
+        offlineBadgeTv.text = badge
+        offlineBadgeTv.setTextColor(0xFFE53935.toInt())
     }
 
     private fun hasDisplayedRemoteSave(): Boolean =
@@ -2963,6 +3013,79 @@ class AudioSheetController(
  * Active runs always overlay; terminal FAILED/CANCELLED/TIMED_OUT results overlay only while
  * unpresented so returning to valid cached settings or local narration resolves real Ready state.
  */
+/**
+ * R595: Tracks the active local Save Audio job with operation ID and captured target chapter/speed
+ * so navigating to another chapter never attributes A's progress or Ready badge to B.
+ */
+internal data class LocalSaveOperation(
+    val operationId: Long,
+    val bookId: String,
+    val chapterIndex: Int,
+    val chapterLabel: String = "",
+    val speed: Float,
+    val totalBlocks: Int,
+    val completedBlocks: Int = 0,
+    val stopping: Boolean = false,
+) {
+    fun matchesVisible(visibleBookId: String, visibleChapterIndex: Int): Boolean =
+        bookId == visibleBookId && chapterIndex == visibleChapterIndex
+}
+
+internal fun formatLocalSaveRunningOverlay(
+    op: LocalSaveOperation,
+    visibleBookId: String,
+    visibleChapterIndex: Int,
+    english: Boolean,
+): Pair<String, String> {
+    val pct = if (op.totalBlocks > 0) (op.completedBlocks * 100) / op.totalBlocks else 0
+    if (op.matchesVisible(visibleBookId, visibleChapterIndex)) {
+        val sub = when {
+            op.stopping -> if (english) "Stopping generation…" else "Зупинка генерації…"
+            op.completedBlocks <= 0 ->
+                if (english) "Generating chapter offline audio (0/${op.totalBlocks})…"
+                else "Генерація офлайн-аудіо розділу (0/${op.totalBlocks})…"
+            else ->
+                if (english) "Saving chapter: $pct% (${op.completedBlocks}/${op.totalBlocks})"
+                else "Збереження розділу: $pct% (${op.completedBlocks}/${op.totalBlocks})"
+        }
+        val badge = if (op.stopping) {
+            if (english) "Stopping…" else "Зупинка…"
+        } else {
+            if (english) "Stop" else "Зупинити"
+        }
+        return sub to badge
+    }
+    val shortTarget = if (english) "Ch. ${op.chapterIndex + 1}" else "Розд. ${op.chapterIndex + 1}"
+    val label = op.chapterLabel.takeIf { it.isNotBlank() && it.length <= 24 } ?: shortTarget
+    val sub = if (op.stopping) {
+        if (english) "Stopping $label…" else "Зупинка $label…"
+    } else if (op.completedBlocks <= 0) {
+        if (english) "Saving another chapter ($label): 0/${op.totalBlocks}…"
+        else "Збереження іншого розділу ($label): 0/${op.totalBlocks}…"
+    } else {
+        if (english) "Saving another chapter ($label): $pct% (${op.completedBlocks}/${op.totalBlocks})"
+        else "Збереження іншого розділу ($label): $pct% (${op.completedBlocks}/${op.totalBlocks})"
+    }
+    val badge = if (op.stopping) {
+        if (english) "Stopping…" else "Зупинка…"
+    } else {
+        if (english) "Stop $shortTarget" else "Зупинити $shortTarget"
+    }
+    return sub to badge
+}
+
+internal fun shouldApplyLocalSaveCompletionToVisible(
+    op: LocalSaveOperation,
+    latestOperationId: Long,
+    visibleBookId: String,
+    visibleChapterIndex: Int,
+    visibleSpeed: Float,
+    visibleRemote: Boolean,
+): Boolean = op.operationId == latestOperationId &&
+    op.matchesVisible(visibleBookId, visibleChapterIndex) &&
+    !visibleRemote &&
+    kotlin.math.abs(op.speed - visibleSpeed) < 0.001f
+
 internal fun shouldOverlayRemoteSaveStatus(
     status: RemoteSaveStatus,
     visibleBookId: String,
