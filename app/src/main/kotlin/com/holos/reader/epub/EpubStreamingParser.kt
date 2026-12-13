@@ -338,9 +338,10 @@ object EpubStreamingParser {
             val drmEntries = if (encryptionXml != null) parseDrmProtectedEntries(encryptionXml) else emptyList()
 
             return ParsedEpubMeta(
-                title = decodeEntities(title).trim(),
-                author = decodeEntities(author).trim(),
-                description = decodeEntities(description).trim(),
+                // Already decoded once during OPF tag extraction; do not decode a second time.
+                title = title.trim(),
+                author = author.trim(),
+                description = description.trim(),
                 language = language.trim(),
                 coverEntryPath = coverPath,
                 spine = spine,

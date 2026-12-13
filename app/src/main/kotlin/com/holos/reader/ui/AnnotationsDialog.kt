@@ -142,10 +142,10 @@ object AnnotationsDialog {
     }
 
     internal fun listSyncConflicts(db: BookDatabase, bookId: String? = null): List<SyncConflictRecord> =
-        SyncLocalStore.listUnresolvedConflicts(db.readableDatabase).filter { conflict ->
-            if (bookId == null) conflict.entityType == SyncEntityType.ANNOTATION || conflict.blocksPush
-            else conflict.entityType == SyncEntityType.ANNOTATION && conflict.bookId == bookId
-        }
+        SyncConflictPresentation.filterReviewableConflicts(
+            SyncLocalStore.listUnresolvedConflicts(db.readableDatabase),
+            bookId = bookId,
+        )
 
     @SuppressLint("SetTextI18n")
     internal fun showSyncConflictsDialog(

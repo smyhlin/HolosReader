@@ -835,6 +835,23 @@ object SyncLocalStore {
             bindingArgs(syncId, scope),
         ).use { it.moveToFirst() }
 
+    internal fun findBookIdBySyncId(
+        db: SQLiteDatabase,
+        type: SyncEntityType,
+        syncId: String,
+        scope: String,
+    ): String? {
+        val table = when (type) {
+            SyncEntityType.ANNOTATION -> "annotations"
+            SyncEntityType.BOOKMARK -> "bookmarks"
+            SyncEntityType.POSITION -> return null
+        }
+        return db.rawQuery(
+            "SELECT book_id FROM $table WHERE ${bindingFilter(scope)} LIMIT 1",
+            bindingArgs(syncId, scope),
+        ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+    }
+
     fun ensureAnnotationSyncId(db: SQLiteDatabase, annotationId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM annotations WHERE id = ? LIMIT 1",
@@ -880,6 +897,7 @@ object SyncLocalStore {
         revision: Long,
         updatedAtMs: Long,
         ownerScope: String? = null,
+        createdAtMs: Long = updatedAtMs,
     ): Long {
         db.rawQuery("SELECT id FROM annotations WHERE ${bindingFilter(ownerScope)} LIMIT 1", bindingArgs(syncId, ownerScope)).use { c ->
             if (c.moveToFirst()) {
@@ -914,7 +932,7 @@ object SyncLocalStore {
             put("start_offset", startOffset)
             put("end_offset", endOffset)
             put("locator_json", locatorJson)
-            put("created_at", updatedAtMs)
+            put("created_at", createdAtMs.takeIf { it > 0L } ?: updatedAtMs)
             put("updated_at", updatedAtMs)
             put("sync_id", syncId)
             put("sync_revision", revision)

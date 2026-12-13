@@ -21,7 +21,15 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-/** Opening the reader establishes a baseline; only moving the reading position creates a sync mutation. */
+/** Outcome of evaluating a reader progress save against the last committed viewport position (#600). */
+internal enum class PositionSaveAction {
+    /** Viewport did not move since open or last save: only flush reading time / status without overwriting stored coordinates. */
+    RECORD_TIME_ONLY,
+    /** User or playback moved to a new position: persist coordinates and queue a sync update. */
+    SAVE_AND_SYNC,
+}
+
+/** Opening the reader establishes a baseline; only moving the reading position mutates stored/synced coordinates. */
 internal class ReadingSyncCheckpoint {
     private var chapterIndex = -1
     private var blockIndex = -1
@@ -36,6 +44,10 @@ internal class ReadingSyncCheckpoint {
         restore(chapterIndex, blockIndex)
         return true
     }
+
+    fun classifySave(chapterIndex: Int, blockIndex: Int): PositionSaveAction =
+        if (moveTo(chapterIndex, blockIndex)) PositionSaveAction.SAVE_AND_SYNC
+        else PositionSaveAction.RECORD_TIME_ONLY
 }
 
 /**
@@ -443,14 +455,7 @@ object ReaderSyncController {
 
     internal fun observeWriteStatus(listener: () -> Unit): () -> Unit = foregroundSync.observeWriteStatus(listener)
 
-    private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef(
-        bookId = book.id,
-        contentSha256 = book.contentSha256,
-        title = book.title,
-        author = book.author,
-        lastChapter = book.lastChapterIndex,
-        lastBlock = book.lastBlockIndex,
-    )
+    private fun bookRef(book: BookRecord): SyncBookRef = SyncBookRef.fromBookRecord(book)
 
     private fun bridge(appCtx: Context): ReaderSyncMutationBridge = ReaderSyncMutationBridge(
         executor = executor,

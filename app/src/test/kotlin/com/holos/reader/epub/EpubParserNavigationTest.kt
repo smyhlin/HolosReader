@@ -92,4 +92,71 @@ class EpubParserNavigationTest {
         assertEquals("Третій абзац у div.", blocks[3].text)
         assertEquals("p3", blocks[3].anchorId)
     }
+
+    @Test
+    fun r557_parsePackageDecodesOpfTitleAuthorAndDescriptionOnce() {
+        fun buildSyntheticEpub(rawTitle: String, rawAuthor: String, rawDesc: String = ""): java.io.File {
+            val tmp = java.io.File.createTempFile("r557-", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("META-INF/container.xml", """
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>
+                """.trimIndent())
+                put("OEBPS/content.opf", """
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>$rawTitle</dc:title>
+                        <dc:creator>$rawAuthor</dc:creator>
+                        <dc:description>$rawDesc</dc:description>
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                """.trimIndent())
+                put("OEBPS/ch1.xhtml", "<html><body><p>Hello</p></body></html>")
+            }
+            return tmp
+        }
+
+        val literalFile = buildSyntheticEpub("XML in &amp;lt;Tag&amp;gt;", "Example &amp;lt;Author&amp;gt;", "Desc &amp;amp; note")
+        val angleFile = buildSyntheticEpub("XML in &lt;Tag&gt;", "Example &lt;Author&gt;", "Desc &amp; note")
+        val ordinaryFile = buildSyntheticEpub("R&amp;D &lt;Guide&gt; &#x26; &#38;", "Example Author", "A &#60; B")
+        try {
+            val literalMeta = EpubStreamingParser.parsePackage(literalFile)
+            val angleMeta = EpubStreamingParser.parsePackage(angleFile)
+            val ordinaryMeta = EpubStreamingParser.parsePackage(ordinaryFile)
+
+            assertEquals("XML in &lt;Tag&gt;", literalMeta.title)
+            assertEquals("Example &lt;Author&gt;", literalMeta.author)
+            assertEquals("Desc &amp; note", literalMeta.description)
+
+            assertEquals("XML in <Tag>", angleMeta.title)
+            assertEquals("Example <Author>", angleMeta.author)
+            assertEquals("Desc & note", angleMeta.description)
+
+            assertEquals("R&D <Guide> & &", ordinaryMeta.title)
+            assertEquals("Example Author", ordinaryMeta.author)
+            assertEquals("A < B", ordinaryMeta.description)
+
+            val literalPosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(literalMeta.title, "Example Author"),
+            )
+            val anglePosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(angleMeta.title, "Example Author"),
+            )
+            assertTrue("Distinct titles must not collide in Reading Sync position ID", literalPosId != anglePosId)
+        } finally {
+            literalFile.delete()
+            angleFile.delete()
+            ordinaryFile.delete()
+        }
+    }
 }

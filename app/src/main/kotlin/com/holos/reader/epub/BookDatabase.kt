@@ -1504,6 +1504,95 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /**
+     * Records reading time and status without modifying `last_chapter`, `last_block`, or
+     * [pendingPositions] (#600), so idle lifecycle checkpoints cannot overwrite a newer
+     * foreground-synced reading position.
+     */
+    fun recordReadingTime(
+        bookId: String,
+        addSeconds: Long = 0L,
+        reachedEnd: Boolean = false,
+        markOpened: Boolean = false,
+        recordedAtMs: Long = System.currentTimeMillis(),
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
+    ) {
+        val safeReadSec = (addReadingSeconds ?: addSeconds).coerceAtLeast(0L)
+        val safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+        val safeAddSec = if (addReadingSeconds != null || addListeningSeconds != null) {
+            safeReadSec + safeListenSec
+        } else {
+            addSeconds.coerceAtLeast(0L)
+        }
+        if (safeAddSec == 0L && !reachedEnd && !markOpened) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var prevStatus = ReadingStatus.UNREAD
+            var found = false
+            db.rawQuery("SELECT status FROM books WHERE id=? LIMIT 1", arrayOf(bookId)).use { c ->
+                if (c.moveToFirst()) {
+                    found = true
+                    prevStatus = ReadingStatus.fromCode(c.getString(0))
+                }
+            }
+            if (!found) return
+            val newStatus = when {
+                prevStatus == ReadingStatus.FINISHED -> ReadingStatus.FINISHED
+                reachedEnd -> ReadingStatus.FINISHED
+                markOpened || safeAddSec > 0L -> ReadingStatus.READING
+                else -> prevStatus
+            }
+            db.execSQL(
+                "UPDATE books SET status=?, reading_time_sec = reading_time_sec + ?, last_read_at = MAX(last_read_at, ?) WHERE id=?",
+                arrayOf<Any>(newStatus.code, safeAddSec, recordedAtMs, bookId),
+            )
+            if (safeAddSec > 0L) {
+                val dayKey = com.holos.reader.tts.LocalDayKeyResolver.dayKeyForInstant(recordedAtMs)
+                upsertReadingActivity(db, dayKey, safeReadSec, safeListenSec)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Queues reading-time accounting without touching stored coordinates or [pendingPositions] (#600). */
+    fun enqueueReadingTime(
+        bookId: String,
+        addSeconds: Long = 0L,
+        reachedEnd: Boolean = false,
+        markOpened: Boolean = false,
+        addReadingSeconds: Long? = null,
+        addListeningSeconds: Long? = null,
+    ) {
+        val safeReadSec = (addReadingSeconds ?: addSeconds).coerceAtLeast(0L)
+        val safeListenSec = (addListeningSeconds ?: 0L).coerceAtLeast(0L)
+        val safeAddSec = if (addReadingSeconds != null || addListeningSeconds != null) {
+            safeReadSec + safeListenSec
+        } else {
+            addSeconds.coerceAtLeast(0L)
+        }
+        if (safeAddSec == 0L && !reachedEnd && !markOpened) return
+        val now = System.currentTimeMillis()
+        progressExecutor.execute {
+            try {
+                recordReadingTime(
+                    bookId = bookId,
+                    addSeconds = safeAddSec,
+                    reachedEnd = reachedEnd,
+                    markOpened = markOpened,
+                    recordedAtMs = now,
+                    addReadingSeconds = addReadingSeconds,
+                    addListeningSeconds = addListeningSeconds,
+                )
+            } catch (error: android.database.sqlite.SQLiteException) {
+                android.util.Log.w("BookDatabase", "Reading time write failed", error)
+            }
+        }
+    }
+
     /** Queue progress in event order: navigation, consumption and completion have distinct accounting. */
     fun enqueueProgress(
         bookId: String,

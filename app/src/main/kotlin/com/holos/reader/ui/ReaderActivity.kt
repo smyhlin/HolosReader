@@ -691,17 +691,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val drained = sessionTracker.setTrackingEnabledDelta(prefs.readingTimeTrackingEnabled)
         val b = book
         if (!drained.isEmpty && b != null) {
-            db.updateProgress(
-                b.id,
-                chapterIndex,
-                viewportBlockIndex,
+            db.recordReadingTime(
+                bookId = b.id,
                 addSeconds = drained.totalSeconds,
-                reachedEnd = false,
-                event = com.holos.reader.tts.ProgressEvent.CHECKPOINT,
                 addReadingSeconds = drained.readingSeconds,
                 addListeningSeconds = drained.listeningSeconds,
             )
-            syncMovedPosition(b, viewportBlockIndex)
         }
     }
 
@@ -2790,17 +2785,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay)
     }
 
-    private fun syncMovedPosition(book: BookRecord, blockIndex: Int) {
-        val chapter = chapterIndex
-        if (contentCommitted && readingSyncCheckpoint.moveTo(chapter, blockIndex)) {
-            ReaderSyncController.onPositionUpdated(applicationContext, book, chapter, blockIndex) {
-                currentBlocks.getOrNull(blockIndex)?.let { block ->
-                    PublicationLocatorResolver.capturePosition(book.id, book.contentSha256, currentChapterSpine, chapter, block)
-                }
-            }
-        }
-    }
-
     private fun saveProgress(
         blockIdx: Int = currentAnchorBlock(),
         event: com.holos.reader.tts.ProgressEvent,
@@ -2817,17 +2801,38 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             lastBlockIndex = currentBlocks.lastIndex,
             isFinalLinearChapter = isFinalLinear,
         )
-        db.enqueueProgress(
-            b.id,
-            chapterIndex,
-            blockIdx,
-            addSeconds = delta.totalSeconds,
-            reachedEnd = reachedEnd,
-            event = event,
-            addReadingSeconds = delta.readingSeconds,
-            addListeningSeconds = delta.listeningSeconds,
-        )
-        syncMovedPosition(b, blockIdx)
+        val chapter = chapterIndex
+        when (readingSyncCheckpoint.classifySave(chapter, blockIdx)) {
+            com.holos.reader.remote.PositionSaveAction.RECORD_TIME_ONLY -> {
+                // R600: Idle/unchanged checkpoint must not overwrite a newer foreground-synced
+                // position in SQLite or pendingPositions; only flush reading time / status.
+                db.enqueueReadingTime(
+                    bookId = b.id,
+                    addSeconds = delta.totalSeconds,
+                    reachedEnd = reachedEnd,
+                    markOpened = event == com.holos.reader.tts.ProgressEvent.NAVIGATION,
+                    addReadingSeconds = delta.readingSeconds,
+                    addListeningSeconds = delta.listeningSeconds,
+                )
+            }
+            com.holos.reader.remote.PositionSaveAction.SAVE_AND_SYNC -> {
+                db.enqueueProgress(
+                    bookId = b.id,
+                    chapterIndex = chapter,
+                    blockIndex = blockIdx,
+                    addSeconds = delta.totalSeconds,
+                    reachedEnd = reachedEnd,
+                    event = event,
+                    addReadingSeconds = delta.readingSeconds,
+                    addListeningSeconds = delta.listeningSeconds,
+                )
+                ReaderSyncController.onPositionUpdated(applicationContext, b, chapter, blockIdx) {
+                    currentBlocks.getOrNull(blockIdx)?.let { block ->
+                        PublicationLocatorResolver.capturePosition(b.id, b.contentSha256, currentChapterSpine, chapter, block)
+                    }
+                }
+            }
+        }
     }
 
     // --- TtsPlaybackController.Listener ---
