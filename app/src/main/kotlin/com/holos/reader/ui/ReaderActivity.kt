@@ -612,11 +612,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         contentCommitted = false
-        val restoredCh = savedInstanceState?.getInt(STATE_CHAPTER_IDX, loaded.lastChapterIndex) ?: loaded.lastChapterIndex
-        val restoredBlock = savedInstanceState?.getInt(STATE_BLOCK_IDX, loaded.lastBlockIndex) ?: loaded.lastBlockIndex
+        val restoreSameBookState = shouldRestoreSavedReaderState(
+            hasSavedState = savedInstanceState != null,
+            savedBookId = savedInstanceState?.getString(STATE_BOOK_ID),
+            loadedBookId = loaded.id,
+        )
+        val restoredCh = if (restoreSameBookState) {
+            savedInstanceState!!.getInt(STATE_CHAPTER_IDX, loaded.lastChapterIndex)
+        } else {
+            loaded.lastChapterIndex
+        }
+        val restoredBlock = if (restoreSameBookState) {
+            savedInstanceState!!.getInt(STATE_BLOCK_IDX, loaded.lastBlockIndex)
+        } else {
+            loaded.lastBlockIndex
+        }
         chapterIndex = restoredCh.coerceIn(0, (loaded.chapterCount - 1).coerceAtLeast(0))
-        if (savedInstanceState != null) {
-            val backChapters = savedInstanceState.getIntArray(STATE_NAV_BACK_CHAPTERS)
+        if (restoreSameBookState) {
+            val backChapters = savedInstanceState!!.getIntArray(STATE_NAV_BACK_CHAPTERS)
             val backBlocks = savedInstanceState.getIntArray(STATE_NAV_BACK_BLOCKS)
             if (backChapters != null && backBlocks != null && backChapters.size == backBlocks.size && backChapters.isNotEmpty()) {
                 val entries = backChapters.indices.map { i -> backChapters[i] to backBlocks[i] }
@@ -665,6 +678,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private var syncNetworkCallback: Any? = null
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val incomingBookId = intent.getStringExtra(EXTRA_BOOK_ID)
+        when (resolveReaderNewIntentAction(book?.id, incomingBookId)) {
+            NewIntentBookAction.KEEP_CURRENT -> {
+                setIntent(intent)
+            }
+            NewIntentBookAction.SWITCH_BOOK -> {
+                val targetId = incomingBookId?.trim().orEmpty()
+                if (db.getBookForReader(targetId) == null) {
+                    Toast.makeText(this, tr("Книгу не знайдено", "Book not found"), Toast.LENGTH_SHORT).show()
+                    return
+                }
+                finishScrubberPreview()
+                saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+                setIntent(intent)
+                recreate()
+            }
+        }
+    }
 
     override fun onStart() {
         super.onStart()
@@ -829,6 +863,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        book?.id?.let { outState.putString(STATE_BOOK_ID, it) }
         outState.putInt(STATE_CHAPTER_IDX, chapterIndex)
         outState.putInt(STATE_BLOCK_IDX, currentAnchorBlock())
         val backSnap = navigationHistory.snapshotBack()
@@ -6845,6 +6880,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val REQ_EXPORT_VOCAB_MD = 9218
         private const val REQ_EXPORT_VOCAB_CSV = 9219
         const val EXTRA_BOOK_ID = "book_id"
+        private const val STATE_BOOK_ID = "state_book_id"
         private const val STATE_CHAPTER_IDX = "state_chapter_idx"
         private const val STATE_BLOCK_IDX = "state_block_idx"
         private const val STATE_NAV_BACK_CHAPTERS = "state_nav_back_chapters"
@@ -6855,4 +6891,32 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002
     }
+}
+
+internal enum class NewIntentBookAction {
+    KEEP_CURRENT,
+    SWITCH_BOOK,
+}
+
+internal fun resolveReaderNewIntentAction(
+    currentBookId: String?,
+    incomingBookId: String?,
+): NewIntentBookAction {
+    val normalizedIncoming = incomingBookId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return NewIntentBookAction.KEEP_CURRENT
+    val normalizedCurrent = currentBookId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (normalizedIncoming == normalizedCurrent) {
+        NewIntentBookAction.KEEP_CURRENT
+    } else {
+        NewIntentBookAction.SWITCH_BOOK
+    }
+}
+
+internal fun shouldRestoreSavedReaderState(
+    hasSavedState: Boolean,
+    savedBookId: String?,
+    loadedBookId: String,
+): Boolean {
+    if (!hasSavedState) return false
+    return savedBookId == null || savedBookId == loadedBookId
 }

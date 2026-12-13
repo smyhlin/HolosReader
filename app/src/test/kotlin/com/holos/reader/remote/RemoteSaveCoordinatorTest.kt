@@ -323,4 +323,64 @@ class RemoteSaveCoordinatorTest {
             ),
         )
     }
+
+    @Test
+    fun r598_newIntentSwitchesBookOverAnotherReaderAndDropsStaleBookSavedState() {
+        // Tapping Book A's Remote Save notification while Book B is open switches to Book A.
+        assertEquals(
+            com.holos.reader.ui.NewIntentBookAction.SWITCH_BOOK,
+            com.holos.reader.ui.resolveReaderNewIntentAction(
+                currentBookId = "book-b",
+                incomingBookId = "book-a",
+            ),
+        )
+        // Tapping Book A's notification while Book A is already open keeps the current session.
+        assertEquals(
+            com.holos.reader.ui.NewIntentBookAction.KEEP_CURRENT,
+            com.holos.reader.ui.resolveReaderNewIntentAction(
+                currentBookId = "book-a",
+                incomingBookId = "book-a",
+            ),
+        )
+        // Blank or missing EXTRA_BOOK_ID keeps the current session.
+        assertEquals(
+            com.holos.reader.ui.NewIntentBookAction.KEEP_CURRENT,
+            com.holos.reader.ui.resolveReaderNewIntentAction(
+                currentBookId = "book-b",
+                incomingBookId = "   ",
+            ),
+        )
+        assertEquals(
+            com.holos.reader.ui.NewIntentBookAction.KEEP_CURRENT,
+            com.holos.reader.ui.resolveReaderNewIntentAction(
+                currentBookId = "book-b",
+                incomingBookId = null,
+            ),
+        )
+
+        // When recreate() switches from Book B to Book A, Book B's saved chapter/block/nav state is NOT restored onto Book A.
+        assertFalse(
+            com.holos.reader.ui.shouldRestoreSavedReaderState(
+                hasSavedState = true,
+                savedBookId = "book-b",
+                loadedBookId = "book-a",
+            ),
+        )
+        // Same-book recreation (e.g. configuration change) still restores saved state.
+        assertTrue(
+            com.holos.reader.ui.shouldRestoreSavedReaderState(
+                hasSavedState = true,
+                savedBookId = "book-a",
+                loadedBookId = "book-a",
+            ),
+        )
+        // Cold launch (no savedInstanceState) never restores.
+        assertFalse(
+            com.holos.reader.ui.shouldRestoreSavedReaderState(
+                hasSavedState = false,
+                savedBookId = null,
+                loadedBookId = "book-a",
+            ),
+        )
+    }
 }
