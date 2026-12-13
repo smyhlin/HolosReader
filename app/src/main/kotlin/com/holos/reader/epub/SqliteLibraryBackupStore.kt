@@ -135,16 +135,41 @@ class SqliteLibraryBackupStore internal constructor(
     }
 
     override fun snapshotReadingActivity(): List<BackupActivityEntry> {
-        val out = ArrayList<BackupActivityEntry>()
-        bookDb.readableDatabase.rawQuery(
+        val db = bookDb.readableDatabase
+        val totals = LinkedHashMap<String, Pair<Long, Long>>()
+        db.rawQuery(
             "SELECT day_key, seconds, pages FROM reading_activity ORDER BY day_key ASC",
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(BackupActivityEntry(c.getString(0), c.getLong(1), c.getLong(2)))
+                totals[c.getString(0)] = c.getLong(1).coerceAtLeast(0L) to c.getLong(2).coerceAtLeast(0L)
             }
         }
-        return out
+        val modality = LibraryOrganizationStore.listModalityActivity(db)
+        val allDays = (totals.keys + modality.keys).sorted()
+        return allDays.map { dayKey ->
+            val (totalSec, pages) = totals[dayKey] ?: (0L to 0L)
+            val mod = modality[dayKey]
+            if (mod != null) {
+                val listenSec = mod.second.coerceAtLeast(0L)
+                val readSec = maxOf(mod.first.coerceAtLeast(0L), (totalSec - listenSec).coerceAtLeast(0L))
+                BackupActivityEntry(
+                    dayKey = dayKey,
+                    seconds = readSec + listenSec,
+                    pages = pages,
+                    readingSeconds = readSec,
+                    listeningSeconds = listenSec,
+                )
+            } else {
+                BackupActivityEntry(
+                    dayKey = dayKey,
+                    seconds = totalSec,
+                    pages = pages,
+                    readingSeconds = totalSec,
+                    listeningSeconds = 0L,
+                )
+            }
+        }
     }
 
     override fun snapshotSafePreferences(): Map<String, Any> = prefs.exportSafePreferences()
@@ -499,21 +524,68 @@ class SqliteLibraryBackupStore internal constructor(
         }
 
         override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
+            upsertReadingActivity(BackupActivityEntry(dayKey, seconds, pages), replace)
+        }
+
+        override fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+            val existing = if (replace) null else queryActivityEntry(entry.dayKey)
+            val merged = PortableLibraryBackup.mergeDailyActivity(existing, entry, replace)
             db.execSQL(
                 "INSERT OR IGNORE INTO reading_activity(day_key, seconds, pages) VALUES(?, 0, 0)",
-                arrayOf<Any>(dayKey),
+                arrayOf<Any>(merged.dayKey),
             )
-            if (replace) {
+            db.execSQL(
+                "UPDATE reading_activity SET seconds = ?, pages = ? WHERE day_key = ?",
+                arrayOf<Any>(merged.seconds, merged.pages, merged.dayKey),
+            )
+            if (merged.readingSeconds != null || merged.listeningSeconds != null) {
                 db.execSQL(
-                    "UPDATE reading_activity SET seconds = ?, pages = ? WHERE day_key = ?",
-                    arrayOf<Any>(seconds, pages, dayKey),
+                    "INSERT OR IGNORE INTO reading_activity_modality(day_key, reading_sec, listening_sec) VALUES(?, 0, 0)",
+                    arrayOf<Any>(merged.dayKey),
                 )
-            } else {
                 db.execSQL(
-                    "UPDATE reading_activity SET seconds = MAX(seconds, ?), pages = MAX(pages, ?) WHERE day_key = ?",
-                    arrayOf<Any>(seconds, pages, dayKey),
+                    "UPDATE reading_activity_modality SET reading_sec = ?, listening_sec = ? WHERE day_key = ?",
+                    arrayOf<Any>(merged.readingSeconds ?: 0L, merged.listeningSeconds ?: 0L, merged.dayKey),
                 )
+            } else if (replace) {
+                db.delete("reading_activity_modality", "day_key = ?", arrayOf(merged.dayKey))
             }
+        }
+
+        private fun queryActivityEntry(dayKey: String): BackupActivityEntry? {
+            var totalSec: Long? = null
+            var pages = 0L
+            db.rawQuery(
+                "SELECT seconds, pages FROM reading_activity WHERE day_key = ? LIMIT 1",
+                arrayOf(dayKey),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    totalSec = c.getLong(0).coerceAtLeast(0L)
+                    pages = c.getLong(1).coerceAtLeast(0L)
+                }
+            }
+            var readSec: Long? = null
+            var listenSec: Long? = null
+            runCatching {
+                db.rawQuery(
+                    "SELECT reading_sec, listening_sec FROM reading_activity_modality WHERE day_key = ? LIMIT 1",
+                    arrayOf(dayKey),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        readSec = c.getLong(0).coerceAtLeast(0L)
+                        listenSec = c.getLong(1).coerceAtLeast(0L)
+                    }
+                }
+            }
+            if (totalSec == null && readSec == null && listenSec == null) return null
+            val resolvedTotal = totalSec ?: ((readSec ?: 0L) + (listenSec ?: 0L))
+            return BackupActivityEntry(
+                dayKey = dayKey,
+                seconds = resolvedTotal,
+                pages = pages,
+                readingSeconds = readSec,
+                listeningSeconds = listenSec,
+            )
         }
 
         override fun listCollections(): List<LibraryCollection> =

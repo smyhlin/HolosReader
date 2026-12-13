@@ -89,9 +89,15 @@ class AnnotationsAndPortableBackupTest {
                         annotations[annotations.indexOfFirst { it.id == ann.id }] = ann
                     }
                     override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
-                        val cur = activity[dayKey]
-                        activity[dayKey] = if (cur == null || replace) BackupActivityEntry(dayKey, seconds, pages)
-                        else BackupActivityEntry(dayKey, maxOf(cur.seconds, seconds), maxOf(cur.pages, pages))
+                        upsertReadingActivity(BackupActivityEntry(dayKey, seconds, pages), replace)
+                    }
+
+                    override fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+                        activity[entry.dayKey] = PortableLibraryBackup.mergeDailyActivity(
+                            existing = if (replace) null else activity[entry.dayKey],
+                            incoming = entry,
+                            replace = replace,
+                        )
                     }
                 })
             } catch (t: Throwable) {
@@ -796,6 +802,82 @@ class AnnotationsAndPortableBackupTest {
         legacyArchive.outputStream().use { PortableLibraryBackup.exportArchive(legacySrc, it, includePublications = false) }
         PortableLibraryBackup.restoreArchive(dstMerge, legacyArchive, RestoreMode.MERGE)
         assertEquals("KOI8-U", dstMerge.books.getValue("local-koi8").sourceCharset)
+    }
+
+    @Test
+    fun portableBackupRoundTripsDailyReadingAndListeningBreakdownIdempotently() {
+        val day = "2026-12-13"
+        val src = InMemoryBackupStore()
+        src.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 600L,
+            pages = 7L,
+            readingSeconds = 120L,
+            listeningSeconds = 480L,
+        )
+        val archive = tmp.newFile("r618-modality.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+
+        // 1. REPLACE into empty store preserves exact readingSeconds/listeningSeconds/seconds/pages
+        val dstReplace = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.REPLACE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstReplace.activity[day],
+        )
+
+        // 2. MERGE into empty store preserves exact breakdown, and repeating MERGE is strictly idempotent
+        val dstEmptyMerge = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstEmptyMerge, archive, RestoreMode.MERGE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstEmptyMerge.activity[day],
+        )
+        PortableLibraryBackup.restoreArchive(dstEmptyMerge, archive, RestoreMode.MERGE)
+        assertEquals(
+            BackupActivityEntry(day, seconds = 600L, pages = 7L, readingSeconds = 120L, listeningSeconds = 480L),
+            dstEmptyMerge.activity[day],
+        )
+
+        // 3. MERGE into existing activity on same date keeps max per modality and keeps sum == total
+        val dstExisting = InMemoryBackupStore()
+        dstExisting.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 350L,
+            pages = 10L,
+            readingSeconds = 250L,
+            listeningSeconds = 100L,
+        )
+        PortableLibraryBackup.restoreArchive(dstExisting, archive, RestoreMode.MERGE)
+        val merged = dstExisting.activity.getValue(day)
+        assertEquals(250L, merged.readingSeconds)
+        assertEquals(480L, merged.listeningSeconds)
+        assertEquals(730L, merged.seconds)
+        assertEquals(10L, merged.pages)
+        // Repeating the merge produces identical result
+        PortableLibraryBackup.restoreArchive(dstExisting, archive, RestoreMode.MERGE)
+        assertEquals(merged, dstExisting.activity[day])
+
+        // 4. Legacy archive without readingSeconds/listeningSeconds preserves existing local listeningSeconds on MERGE
+        val legacySrc = InMemoryBackupStore()
+        legacySrc.activity[day] = BackupActivityEntry(
+            dayKey = day,
+            seconds = 900L,
+            pages = 12L,
+            readingSeconds = null,
+            listeningSeconds = null,
+        )
+        val legacyArchive = tmp.newFile("r618-legacy.zip")
+        legacyArchive.outputStream().use { PortableLibraryBackup.exportArchive(legacySrc, it, includePublications = false) }
+        PortableLibraryBackup.restoreArchive(dstExisting, legacyArchive, RestoreMode.MERGE)
+        val afterLegacy = dstExisting.activity.getValue(day)
+        assertEquals(900L, afterLegacy.seconds)
+        assertEquals(480L, afterLegacy.listeningSeconds)
+        assertEquals(420L, afterLegacy.readingSeconds)
+        assertEquals(12L, afterLegacy.pages)
+        // Repeating legacy merge is also idempotent
+        PortableLibraryBackup.restoreArchive(dstExisting, legacyArchive, RestoreMode.MERGE)
+        assertEquals(afterLegacy, dstExisting.activity[day])
     }
 
     private fun assertValidationFails(block: () -> Unit) {

@@ -157,6 +157,8 @@ data class BackupActivityEntry(
     val dayKey: String,
     val seconds: Long,
     val pages: Long,
+    val readingSeconds: Long? = null,
+    val listeningSeconds: Long? = null,
 )
 
 data class BackupBookCollectionEntry(
@@ -281,6 +283,9 @@ interface LibraryBackupTxn {
     fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?)
     fun updateAnnotation(ann: BookAnnotation)
     fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean)
+    fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+        upsertReadingActivity(entry.dayKey, entry.seconds, entry.pages, replace)
+    }
     fun stageSafePreferences(prefs: Map<String, Any>) {}
     fun listCollections(): List<LibraryCollection> = emptyList()
     fun upsertCollection(collection: LibraryCollection) {}
@@ -766,7 +771,7 @@ object PortableLibraryBackup {
 
             for (act in parsed.activity) {
                 if (isCancelled()) throw BackupCancelledException()
-                txn.upsertReadingActivity(act.dayKey, act.seconds, act.pages, replace = (mode == RestoreMode.REPLACE))
+                txn.upsertReadingActivity(act, replace = (mode == RestoreMode.REPLACE))
                 activityDaysMerged++
             }
 
@@ -957,6 +962,80 @@ object PortableLibraryBackup {
     private fun normalizeSourceCharset(raw: String?): String? {
         val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return TxtImporter.resolveCanonicalCharset(trimmed) ?: trimmed
+    }
+
+    fun mergeDailyActivity(
+        existing: BackupActivityEntry?,
+        incoming: BackupActivityEntry,
+        replace: Boolean,
+    ): BackupActivityEntry {
+        val inPages = incoming.pages.coerceAtLeast(0L)
+        val inTotalRaw = incoming.seconds.coerceAtLeast(0L)
+        val hasIncomingBreakdown = incoming.readingSeconds != null || incoming.listeningSeconds != null
+        if (hasIncomingBreakdown) {
+            val inListen = (incoming.listeningSeconds ?: 0L).coerceAtLeast(0L)
+            val inReadRaw = (incoming.readingSeconds ?: 0L).coerceAtLeast(0L)
+            val inRead = maxOf(inReadRaw, (inTotalRaw - inListen).coerceAtLeast(0L))
+            val inTotal = inRead + inListen
+            if (replace || existing == null) {
+                return BackupActivityEntry(
+                    dayKey = incoming.dayKey,
+                    seconds = inTotal,
+                    pages = inPages,
+                    readingSeconds = inRead,
+                    listeningSeconds = inListen,
+                )
+            }
+            val locTotal = existing.seconds.coerceAtLeast(0L)
+            val hasLocBreakdown = existing.readingSeconds != null || existing.listeningSeconds != null
+            val locListen = if (hasLocBreakdown) (existing.listeningSeconds ?: 0L).coerceAtLeast(0L) else 0L
+            val locRead = if (hasLocBreakdown) {
+                maxOf((existing.readingSeconds ?: 0L).coerceAtLeast(0L), (locTotal - locListen).coerceAtLeast(0L))
+            } else {
+                locTotal
+            }
+            val mergedRead = maxOf(locRead, inRead)
+            val mergedListen = maxOf(locListen, inListen)
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = mergedRead + mergedListen,
+                pages = maxOf(existing.pages.coerceAtLeast(0L), inPages),
+                readingSeconds = mergedRead,
+                listeningSeconds = mergedListen,
+            )
+        }
+        // Legacy archive without modality breakdown
+        if (replace || existing == null) {
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = inTotalRaw,
+                pages = inPages,
+                readingSeconds = null,
+                listeningSeconds = null,
+            )
+        }
+        val locTotal = existing.seconds.coerceAtLeast(0L)
+        val mergedTotal = maxOf(locTotal, inTotalRaw)
+        val mergedPages = maxOf(existing.pages.coerceAtLeast(0L), inPages)
+        val hasLocBreakdown = existing.readingSeconds != null || existing.listeningSeconds != null
+        if (!hasLocBreakdown) {
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = mergedTotal,
+                pages = mergedPages,
+                readingSeconds = null,
+                listeningSeconds = null,
+            )
+        }
+        val locListen = (existing.listeningSeconds ?: 0L).coerceAtLeast(0L).coerceAtMost(mergedTotal)
+        val mergedRead = (mergedTotal - locListen).coerceAtLeast(0L)
+        return BackupActivityEntry(
+            dayKey = incoming.dayKey,
+            seconds = mergedTotal,
+            pages = mergedPages,
+            readingSeconds = mergedRead,
+            listeningSeconds = locListen,
+        )
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1274,10 +1353,18 @@ object PortableLibraryBackup {
     private fun parseActivity(raw: List<Any?>): List<BackupActivityEntry> = raw.mapNotNull { item ->
         val m = item as? Map<String, Any?> ?: return@mapNotNull null
         val dayKey = (m["dayKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val readingSec = (m["readingSeconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val listeningSec = (m["listeningSeconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val rawSec = (m["seconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val effectiveSec = rawSec ?: if (readingSec != null || listeningSec != null) {
+            (readingSec ?: 0L) + (listeningSec ?: 0L)
+        } else 0L
         BackupActivityEntry(
             dayKey = dayKey,
-            seconds = (m["seconds"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            seconds = effectiveSec,
             pages = (m["pages"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            readingSeconds = readingSec,
+            listeningSeconds = listeningSec,
         )
     }
 
@@ -1459,7 +1546,10 @@ object PortableLibraryBackup {
             if (idx > 0) append(',')
             append("\n    {\"dayKey\": ").append(jStr(act.dayKey))
             append(", \"seconds\": ").append(act.seconds)
-            append(", \"pages\": ").append(act.pages).append("}")
+            append(", \"pages\": ").append(act.pages)
+            act.readingSeconds?.let { append(", \"readingSeconds\": ").append(it.coerceAtLeast(0L)) }
+            act.listeningSeconds?.let { append(", \"listeningSeconds\": ").append(it.coerceAtLeast(0L)) }
+            append("}")
         }
         if (activity.isNotEmpty()) append("\n  ")
         append("],\n  \"preferences\": {")
