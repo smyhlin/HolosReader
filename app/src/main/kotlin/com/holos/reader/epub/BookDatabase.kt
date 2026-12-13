@@ -53,8 +53,16 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 booksDir = booksDir,
                 prefs = com.holos.reader.tts.ReaderPreferences(appCtx),
             )
+            SerialEpubReplacer.recoverPendingReplaces(booksDir) { bookId ->
+                readBookFileName(db, bookId)
+            }
         }
     }
+
+    private fun readBookFileName(db: SQLiteDatabase, bookId: String): String? =
+        db.rawQuery("SELECT file_name FROM books WHERE id=?", arrayOf(bookId)).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -811,41 +819,44 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             return synchronized(importIndexLock) {
                 val existing = getBook(bookId)
                     ?: return@synchronized importReviewedArticle(article, title, selected).first
-                val dest = getBookFile(existing)
-                val backup = File(booksDir, "${existing.fileName}.bak")
-                if (dest.isFile) dest.copyTo(backup, overwrite = true)
                 val db = writableDatabase
-                db.beginTransaction()
-                var replaced = false
-                try {
-                    checkImportCancelled()
-                    check(staged.renameTo(dest)) { "Unable to replace chapter EPUB file" }
-                    replaced = true
-                    db.update(
-                        "books",
-                        ContentValues().apply {
-                            put("title", title)
-                            put("content_sha256", fileSha256)
-                            put("web_content_sha256", contentDigest)
-                        },
-                        "id=?",
-                        arrayOf(bookId),
-                    )
-                    db.update(
-                        "toc",
-                        ContentValues().apply { put("title", title) },
-                        "book_id=? AND ord=0",
-                        arrayOf(bookId),
-                    )
-                    db.setTransactionSuccessful()
-                } finally {
-                    try {
-                        db.endTransaction()
-                    } finally {
-                        if (replaced && backup.isFile) backup.delete()
-                        if (!replaced && backup.isFile) backup.renameTo(dest)
-                    }
-                }
+                SerialEpubReplacer.replaceAtomically(
+                    booksDir = booksDir,
+                    bookId = bookId,
+                    oldFileName = existing.fileName,
+                    oldSha256 = existing.contentSha256.orEmpty(),
+                    stagedFile = staged,
+                    newSha256 = fileSha256,
+                    checkCancelled = { checkImportCancelled() },
+                    commitDbUpdate = { newFileName ->
+                        db.beginTransaction()
+                        try {
+                            checkImportCancelled()
+                            val booksUpdated = db.update(
+                                "books",
+                                ContentValues().apply {
+                                    put("file_name", newFileName)
+                                    put("title", title)
+                                    put("content_sha256", fileSha256)
+                                    put("web_content_sha256", contentDigest)
+                                },
+                                "id=?",
+                                arrayOf(bookId),
+                            )
+                            check(booksUpdated == 1) { "Unable to update chapter row in books table" }
+                            db.update(
+                                "toc",
+                                ContentValues().apply { put("title", title) },
+                                "book_id=? AND ord=0",
+                                arrayOf(bookId),
+                            )
+                            db.setTransactionSuccessful()
+                        } finally {
+                            db.endTransaction()
+                        }
+                    },
+                    readCurrentDbFileName = { id -> readBookFileName(db, id) },
+                )
                 getBook(bookId) ?: existing
             }
         } finally {
