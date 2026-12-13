@@ -68,3 +68,59 @@ internal object ReaderSeekIntentRouter {
         else -> SeekRouteOutcome.TTS_ACTIVE_SEEK
     }
 }
+
+internal enum class SameChapterJumpOutcome {
+    SEEK_ACTIVE_SOURCE,
+    SILENT_UPDATE,
+}
+
+/**
+ * Unified ownership policy across synthesized TTS / offline WAV and EPUB Media Overlays (SMIL)
+ * for volume-key passthrough, mini-player visibility, chapter-button autoplay, follow-audio chip,
+ * same-chapter Book Position / history seeks, and committed chapter save labels.
+ */
+internal object ReaderNarrationOwnerPolicy {
+    fun isActivelyPlaying(
+        isTtsPlaying: Boolean,
+        isTtsPaused: Boolean,
+        isMediaOverlayPlaying: Boolean,
+        isMediaOverlayPaused: Boolean,
+    ): Boolean = (isTtsPlaying && !isTtsPaused) || (isMediaOverlayPlaying && !isMediaOverlayPaused)
+
+    fun isSessionActive(
+        isTtsPlaying: Boolean,
+        isTtsPaused: Boolean,
+        isMediaOverlayPlaying: Boolean,
+        isMediaOverlayPaused: Boolean,
+    ): Boolean = isTtsPlaying || isTtsPaused || isMediaOverlayPlaying || isMediaOverlayPaused
+
+    fun resolveSameChapterJump(
+        isTtsPlaying: Boolean,
+        isTtsPaused: Boolean,
+        isMediaOverlayPlaying: Boolean,
+        isMediaOverlayPaused: Boolean,
+    ): SameChapterJumpOutcome = if (isSessionActive(isTtsPlaying, isTtsPaused, isMediaOverlayPlaying, isMediaOverlayPaused)) {
+        SameChapterJumpOutcome.SEEK_ACTIVE_SOURCE
+    } else {
+        SameChapterJumpOutcome.SILENT_UPDATE
+    }
+
+    fun shouldShowMiniPlayer(
+        chromeVisible: Boolean,
+        anyQuickPanelOpen: Boolean,
+        isTtsPlaying: Boolean,
+        isTtsPaused: Boolean,
+        isMediaOverlayPlaying: Boolean,
+        isMediaOverlayPaused: Boolean,
+    ): Boolean = chromeVisible && !anyQuickPanelOpen &&
+        isSessionActive(isTtsPlaying, isTtsPaused, isMediaOverlayPlaying, isMediaOverlayPaused)
+
+    fun formatSaveChapterTitle(
+        bookTitle: String,
+        chapterTitle: String,
+        fallback: String,
+    ): String = listOf(bookTitle.trim(), chapterTitle.trim())
+        .filter { it.isNotEmpty() }
+        .joinToString(" · ")
+        .ifBlank { fallback }
+}

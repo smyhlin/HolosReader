@@ -742,9 +742,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun isAudioActivelyPlaying(): Boolean =
+        com.holos.reader.tts.ReaderNarrationOwnerPolicy.isActivelyPlaying(
+            isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+            isTtsPaused = ::controller.isInitialized && controller.isPaused,
+            isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+            isMediaOverlayPaused = ::mediaOverlayController.isInitialized && mediaOverlayController.isPaused,
+        )
+
+    private fun hasActiveNarrationSession(): Boolean =
+        com.holos.reader.tts.ReaderNarrationOwnerPolicy.isSessionActive(
+            isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+            isTtsPaused = ::controller.isInitialized && controller.isPaused,
+            isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+            isMediaOverlayPaused = ::mediaOverlayController.isInitialized && mediaOverlayController.isPaused,
+        )
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (::blocksListView.isInitialized && !isOverlaySheetVisible()) {
-            val isAudioActivelyPlaying = ::controller.isInitialized && controller.isPlaying && !controller.isPaused
+            val isAudioActivelyPlaying = isAudioActivelyPlaying()
             val decision = EInkProfilePolicy.resolveHardwareKeyAction(
                 keyCode = keyCode,
                 repeatCount = event?.repeatCount ?: 0,
@@ -974,12 +990,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
                         sessionTracker.recordUserActivity()
                     }
-                    if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL && controller.isPlaying) {
+                    if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL && hasActiveNarrationSession()) {
                         followAudio = false
                         updateFollowAudioChip()
                     }
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_IDLE && contentCommitted &&
-                        !suppressViewportScroll && scrubberPreview.active == null && !controller.isPlaying
+                        !suppressViewportScroll && scrubberPreview.active == null && !hasActiveNarrationSession()
                     ) {
                         updateBookmarkIcon()
                         saveProgress(viewportBlockIndex, com.holos.reader.tts.ProgressEvent.CONSUMED_READING)
@@ -1235,13 +1251,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
                 override fun onSpreadChanged(spread: LayoutSpread, anchorBlockIndex: Int, fromUserGesture: Boolean) {
                     viewportBlockIndex = anchorBlockIndex.coerceIn(0, (currentBlocks.size - 1).coerceAtLeast(0))
-                    if (fromUserGesture && ::controller.isInitialized && controller.isPlaying) {
+                    val narrationActive = hasActiveNarrationSession()
+                    if (fromUserGesture && narrationActive) {
                         followAudio = false
                         updateFollowAudioChip()
                     }
                     updatePageFooter(viewportBlockIndex, spread.endBlockIndex - spread.startBlockIndex + 1)
                     updateBookmarkIcon()
-                    if (fromUserGesture && contentCommitted && scrubberPreview.active == null && !controller.isPlaying) {
+                    if (fromUserGesture && contentCommitted && scrubberPreview.active == null && !narrationActive) {
                         saveProgress(viewportBlockIndex, com.holos.reader.tts.ProgressEvent.CONSUMED_READING)
                     }
                 }
@@ -1330,7 +1347,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun onPlayPause() = togglePlayPause()
             override fun onJumpBlock(delta: Int) = jumpBlock(delta)
             override fun onSeekBlock(blockIndex: Int) = seekPlaybackAt(blockIndex)
-            override fun onJumpChapter(delta: Int) = jumpChapter(chapterIndex + delta, autoPlay = controller.isPlaying)
+            override fun onJumpChapter(delta: Int) = jumpChapter(chapterIndex + delta, autoPlay = isAudioActivelyPlaying())
             override fun onPlayPreviousDownload(wavFile: java.io.File) {
                 startPlaybackInternal(
                     blockIdx = currentAnchorBlock(),
@@ -1880,7 +1897,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         ChapterTarget(badgeLabel = "${idx + 1}", title = chapterTitleLabel(nextTitle, idx, b.chapterCount))
                     }
                 }
-                if (::audioSheet.isInitialized) audioSheet.onChapterCommitted(chapterTimeline)
+                if (::audioSheet.isInitialized) audioSheet.onChapterCommitted(chapterTimeline, b.title, chapterTitle)
                 val openingFresh = !contentCommitted
                 if (!contentCommitted) {
                     contentCommitted = true
@@ -1958,7 +1975,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 updateReturnNavChip()
                 refreshBookScrubberUi()
                 if (audioSheet.isVisible()) {
-                    audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
+                    val overlayActive = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying
+                    audioSheet.updateState(
+                        activeBlockIndex,
+                        overlayActive || controller.isPlaying,
+                        if (overlayActive) mediaOverlayController.isPaused else controller.isPaused,
+                    )
                 }
                 if (autoPlay &&
                     chapterAutoPlayGate.isStillValid(autoPlayEpoch) &&
@@ -2057,15 +2079,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     offlineOnly = pinnedWav != null,
                 )
                 if (gen > 0L) {
+                    val prevActive = activeBlockIndex
                     activeBlockIndex = idx
+                    refreshVisibleActiveNarrationBlock(prevActive, idx, isWordTick = false)
                     blocksAdapter.notifyDataSetChanged()
-                    if (scrubberPreview.active == null && followAudio) {
-                        val first = blocksListView.firstVisiblePosition
-                        val last = blocksListView.lastVisiblePosition
-                        if (idx < first || idx > last) {
-                            blocksListView.setSelectionFromTop(idx, blocksListView.height / 3)
-                        }
-                    }
                     saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                     val (posMs, durMs) = estimateChapterAudioTiming(idx)
                     val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
@@ -2278,35 +2295,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     activeWordAlpha = 1.0f
                     saveProgress(target.blockIndex, com.holos.reader.tts.ProgressEvent.CHECKPOINT)
                     if (isUiVisible) {
-                        val first = blocksListView.firstVisiblePosition
-                        val last = blocksListView.lastVisiblePosition
-                        val p = UiTheme.readerPalette(prefs)
-                        fun refreshVisibleBlock(idx: Int) {
-                            if (idx !in currentBlocks.indices) return
-                            val child = blocksListView.getChildAt(idx - first) as? HighlightTextView ?: return
-                            val blk = currentBlocks[idx]
-                            if (blk.type == BlockType.IMAGE || blk.type == BlockType.HR) return
-                            applyBlockHighlightToView(child, idx, p)
-                            if (prefs.ttsHighlightStyle == "TEXT_COLOR") {
-                                child.text = buildBlockSpannable(blk, idx, p)
-                            }
-                        }
-                        if (blocksListView.childCount > 0) {
-                            refreshVisibleBlock(prevActive)
-                            refreshVisibleBlock(target.blockIndex)
-                        } else {
-                            blocksAdapter.notifyDataSetChanged()
-                        }
-                        if (scrubberPreview.active == null && followAudio &&
-                            (target.blockIndex < first || target.blockIndex > last)
-                        ) {
-                            blocksListView.setSelectionFromTop(target.blockIndex, blocksListView.height / 3)
-                        }
+                        refreshVisibleActiveNarrationBlock(prevActive, target.blockIndex, isWordTick = false)
                         if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                             audioSheet.updateState(target.blockIndex, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
                             audioSheet.updateActiveWord(target.startOffset, target.endOffset)
                         }
-                        updateBookmarkIcon()
                     }
                 }
                 val snippet = currentBlocks.getOrNull(activeBlockIndex)?.text?.trim()?.take(90)
@@ -2791,7 +2784,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             // Always persist checkpoint even when screen is locked; skip invisible ListView/bookmark work.
             saveProgress(blockIndex, com.holos.reader.tts.ProgressEvent.CHECKPOINT)
             if (!isUiVisible) return@runOnUiThread
-            // Update active block highlight in place when attached to avoid resetting TalkBack focus (#209)
+            refreshVisibleActiveNarrationBlock(prevActive, blockIndex, isWordTick = false)
+        }
+    }
+
+    private fun refreshVisibleActiveNarrationBlock(prevActive: Int, blockIndex: Int, isWordTick: Boolean = false) {
+        if (!isUiVisible) return
+        val pages = visiblePagination
+        if (pages != null) {
+            pages.refreshActiveBlockHighlight(prevActive, blockIndex, isWordTick = isWordTick)
+            if (scrubberPreview.active == null && followAudio) {
+                pages.goToBlock(blockIndex, focusAccessibility = false)
+            }
+        } else if (::chapterPullLayout.isInitialized && chapterPullLayout.visibility == View.VISIBLE) {
             val first = blocksListView.firstVisiblePosition
             val last = blocksListView.lastVisiblePosition
             val p = UiTheme.palette(prefs.effectiveReaderTheme)
@@ -2805,33 +2810,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     child.text = buildBlockSpannable(blk, idx, p)
                 }
             }
-            val pages = visiblePagination
-            if (pages != null) {
-                pages.refreshActiveBlockHighlight(prevActive, blockIndex, isWordTick = false)
-                if (scrubberPreview.active == null && followAudio) {
-                    pages.goToBlock(blockIndex, focusAccessibility = false)
-                }
-            } else if (chapterPullLayout.visibility == View.VISIBLE) {
-                if (blocksListView.childCount > 0) {
-                    if (prevActive != blockIndex) refreshVisibleBlock(prevActive)
-                    refreshVisibleBlock(blockIndex)
-                } else {
-                    blocksAdapter.notifyDataSetChanged()
-                }
-                // Smoothly keep active block in the middle third of the screen only when user enabled followAudio
-                if (scrubberPreview.active == null && followAudio && (blockIndex < first + 1 || blockIndex > last - 1)) {
-                    val dur = if (prefs.shouldReduceMotion(this)) 0 else 250
-                    blocksListView.smoothScrollToPositionFromTop(blockIndex, blocksListView.height / 3, dur)
-                }
+            if (blocksListView.childCount > 0) {
+                if (prevActive != blockIndex) refreshVisibleBlock(prevActive)
+                refreshVisibleBlock(blockIndex)
+            } else {
+                blocksAdapter.notifyDataSetChanged()
             }
-            updateBookmarkIcon()
+            if (scrubberPreview.active == null && followAudio && (blockIndex < first + 1 || blockIndex > last - 1)) {
+                val dur = if (prefs.shouldReduceMotion(this)) 0 else 250
+                blocksListView.smoothScrollToPositionFromTop(blockIndex, blocksListView.height / 3, dur)
+            }
         }
+        updateBookmarkIcon()
     }
 
     private fun setFollowAudioEnabled(enabled: Boolean, announce: Boolean) {
         followAudio = enabled
         updateFollowAudioChip()
-        if (enabled && controller.isPlaying && activeBlockIndex in currentBlocks.indices) {
+        val narrationActive = hasActiveNarrationSession()
+        if (enabled && narrationActive && activeBlockIndex in currentBlocks.indices) {
             if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
                 paginatedController.goToBlock(activeBlockIndex, focusAccessibility = false)
             } else {
@@ -2842,14 +2839,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (announce) {
             val label = ReaderAccessibilitySemantics.audioFollowActionLabel(enabled, AppStrings.isEnglish(this))
             Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
-            if (::readerCanvas.isInitialized && !controller.isPlaying) {
+            if (::readerCanvas.isInitialized && !narrationActive) {
                 readerCanvas.announceForAccessibility(label)
             }
         }
     }
 
     private fun updateFollowAudioChip() {
-        followAudioChip.visibility = if (!followAudio && controller.isPlaying) View.VISIBLE else View.GONE
+        followAudioChip.visibility = if (!followAudio && hasActiveNarrationSession()) View.VISIBLE else View.GONE
     }
 
     private fun updateReaderCanvasAccessibilityForOverlays() {
@@ -4646,7 +4643,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             (::quickFontBar.isInitialized && quickFontBar.visibility == View.VISIBLE)
         if (anyOpen) {
             miniPlayerPill.visibility = View.GONE
-        } else if (chromeVisible && (controller.isPlaying || controller.isPaused)) {
+        } else if (com.holos.reader.tts.ReaderNarrationOwnerPolicy.shouldShowMiniPlayer(
+                chromeVisible = chromeVisible,
+                anyQuickPanelOpen = false,
+                isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+                isTtsPaused = ::controller.isInitialized && controller.isPaused,
+                isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+                isMediaOverlayPaused = ::mediaOverlayController.isInitialized && mediaOverlayController.isPaused,
+            )
+        ) {
             miniPlayerPill.visibility = View.VISIBLE
         }
         refreshQuickPanelsUi()
@@ -5606,7 +5611,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (!chromeVisible) {
             miniPlayerPill.visibility = View.GONE
             closeAllBottomPanels()
-        } else if (controller.isPlaying || controller.isPaused) {
+        } else if (hasActiveNarrationSession()) {
             miniPlayerPill.visibility = View.VISIBLE
         }
         if (::fixedLayoutController.isInitialized) {
@@ -5865,6 +5870,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         returnNavChip.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
+    private fun syncActiveAudioAfterSameChapterJump(blockIdx: Int) {
+        when (com.holos.reader.tts.ReaderNarrationOwnerPolicy.resolveSameChapterJump(
+            isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+            isTtsPaused = ::controller.isInitialized && controller.isPaused,
+            isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+            isMediaOverlayPaused = ::mediaOverlayController.isInitialized && mediaOverlayController.isPaused,
+        )) {
+            com.holos.reader.tts.SameChapterJumpOutcome.SEEK_ACTIVE_SOURCE -> seekPlaybackAt(blockIdx)
+            com.holos.reader.tts.SameChapterJumpOutcome.SILENT_UPDATE -> {
+                val prevActive = activeBlockIndex
+                activeBlockIndex = blockIdx
+                refreshVisibleActiveNarrationBlock(prevActive, blockIdx, isWordTick = false)
+                if (chapterPullLayout.visibility == View.VISIBLE) {
+                    blocksAdapter.notifyDataSetChanged()
+                }
+            }
+        }
+    }
+
     private fun moveThroughHistory(undo: Boolean) {
         if (!contentCommitted || chapterLoadPending) return
         val origin = chapterIndex to viewportBlockIndex
@@ -5876,12 +5900,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (undo && !navigationHistory.canUndo) showReturnNavChip = false
                 positionHistoryTarget(blk)
                 saveProgress(blk, com.holos.reader.tts.ProgressEvent.NAVIGATION)
-                if (controller.isPlaying && !controller.isPaused) {
-                    startPlaybackAt(blk)
-                } else {
-                    activeBlockIndex = blk
-                    blocksAdapter.notifyDataSetChanged()
-                }
+                syncActiveAudioAfterSameChapterJump(blk)
                 updatePageFooter(blk, blocksListView.childCount.coerceAtLeast(1))
                 updateReturnNavChip()
                 refreshBookScrubberUi()
@@ -5889,7 +5908,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 loadChapter(
                     move.destination.first,
                     scrollToBlock = move.destination.second,
-                    autoPlay = controller.isPlaying && !controller.isPaused,
+                    autoPlay = isAudioActivelyPlaying(),
                     onCommitted = {
                         navigationHistory.commit(move)
                         if (undo && !navigationHistory.canUndo) showReturnNavChip = false
@@ -5997,12 +6016,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             positionHistoryTarget(resolvedBlock)
             saveProgress(resolvedBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
-            if (controller.isPlaying && !controller.isPaused) {
-                startPlaybackAt(resolvedBlock)
-            } else {
-                activeBlockIndex = resolvedBlock
-                blocksAdapter.notifyDataSetChanged()
-            }
+            syncActiveAudioAfterSameChapterJump(resolvedBlock)
             updatePageFooter(resolvedBlock, blocksListView.childCount.coerceAtLeast(1))
             updateReturnNavChip()
             refreshBookScrubberUi()
@@ -6011,7 +6025,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         loadChapter(
             clamped,
             scrollToBlock = targetBlock,
-            autoPlay = controller.isPlaying && !controller.isPaused,
+            autoPlay = isAudioActivelyPlaying(),
             targetFraction = targetFraction,
             targetFragment = targetFragment,
             targetExcerpt = targetExcerpt,
@@ -6039,7 +6053,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 return
             }
             if (visiblePagination != null) {
-                if (controller.isPlaying && controller.isPaused) controller.stop()
                 navigateWithHistory(targetCh, targetBlock = blk, origin = previous)
                 return
             }
@@ -6047,15 +6060,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             viewportBlockIndex = blk
             blocksListView.setSelection(blk)
             saveProgress(blk, com.holos.reader.tts.ProgressEvent.NAVIGATION)
-            if (controller.isPlaying && !controller.isPaused) {
-                startPlaybackAt(blk)
-            } else {
-                if (controller.isPlaying && controller.isPaused) {
-                    controller.stop()
-                }
-                activeBlockIndex = blk
-                blocksAdapter.notifyDataSetChanged()
-            }
+            syncActiveAudioAfterSameChapterJump(blk)
             refreshBookScrubberUi()
         } else {
             navigateWithHistory(targetCh, 0, targetFraction = target.fraction, origin = origin)

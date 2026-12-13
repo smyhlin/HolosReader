@@ -321,4 +321,130 @@ class ReaderPlaybackIntentAndStopTest {
             ReaderSeekIntentRouter.route(isMediaOverlayActive = false, isTtsPlaying = false, isTtsPaused = false),
         )
     }
+
+    @Test
+    fun narrationOwnerPolicyCoversVolumeKeysMiniPlayerChapterAutoplaySameChapterJumpAndSaveTitle() {
+        // R631: Active Authored Audio with stopped TTS lets volume keys pass through for media volume.
+        val overlayPlaying = ReaderNarrationOwnerPolicy.isActivelyPlaying(
+            isTtsPlaying = false,
+            isTtsPaused = false,
+            isMediaOverlayPlaying = true,
+            isMediaOverlayPaused = false,
+        )
+        assertTrue(overlayPlaying)
+        val volDownWhileOverlayPlaying = com.holos.reader.ui.EInkProfilePolicy.resolveHardwareKeyAction(
+            keyCode = android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+            repeatCount = 0,
+            nowMs = 1_000L,
+            lastAcceptedMs = 0L,
+            eInkModeEnabled = true,
+            volumeKeyScroll = true,
+            volumeKeysInverted = false,
+            isAudioActivelyPlaying = overlayPlaying,
+            isPaginated = true,
+            isRtl = false,
+            hasModifier = false,
+        )
+        assertFalse(volDownWhileOverlayPlaying.consumed)
+        assertEquals(com.holos.reader.ui.HardwarePageKeyAction.NONE, volDownWhileOverlayPlaying.action)
+
+        // R579: Paused TTS must NOT autoplay destination chapter; active Authored Audio MUST continue.
+        assertFalse(
+            ReaderNarrationOwnerPolicy.isActivelyPlaying(
+                isTtsPlaying = true,
+                isTtsPaused = true,
+                isMediaOverlayPlaying = false,
+                isMediaOverlayPaused = false,
+            ),
+        )
+        assertFalse(
+            ReaderNarrationOwnerPolicy.isActivelyPlaying(
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = true,
+                isMediaOverlayPaused = true,
+            ),
+        )
+
+        // R625: Mini-player restores for active or paused Authored Audio when chrome is visible and no quick panel is open.
+        assertTrue(
+            ReaderNarrationOwnerPolicy.shouldShowMiniPlayer(
+                chromeVisible = true,
+                anyQuickPanelOpen = false,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = true,
+                isMediaOverlayPaused = true,
+            ),
+        )
+        assertFalse(
+            ReaderNarrationOwnerPolicy.shouldShowMiniPlayer(
+                chromeVisible = false,
+                anyQuickPanelOpen = false,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = true,
+                isMediaOverlayPaused = false,
+            ),
+        )
+        assertFalse(
+            ReaderNarrationOwnerPolicy.shouldShowMiniPlayer(
+                chromeVisible = true,
+                anyQuickPanelOpen = true,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = true,
+                isMediaOverlayPaused = false,
+            ),
+        )
+        assertFalse(
+            ReaderNarrationOwnerPolicy.shouldShowMiniPlayer(
+                chromeVisible = true,
+                anyQuickPanelOpen = false,
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = false,
+                isMediaOverlayPaused = false,
+            ),
+        )
+
+        // R549: Same-chapter Book Position / history jumps seek active/paused TTS or SMIL, and stay silent when idle.
+        assertEquals(
+            SameChapterJumpOutcome.SEEK_ACTIVE_SOURCE,
+            ReaderNarrationOwnerPolicy.resolveSameChapterJump(
+                isTtsPlaying = true,
+                isTtsPaused = true,
+                isMediaOverlayPlaying = false,
+                isMediaOverlayPaused = false,
+            ),
+        )
+        assertEquals(
+            SameChapterJumpOutcome.SEEK_ACTIVE_SOURCE,
+            ReaderNarrationOwnerPolicy.resolveSameChapterJump(
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = true,
+                isMediaOverlayPaused = false,
+            ),
+        )
+        assertEquals(
+            SameChapterJumpOutcome.SILENT_UPDATE,
+            ReaderNarrationOwnerPolicy.resolveSameChapterJump(
+                isTtsPlaying = false,
+                isTtsPaused = false,
+                isMediaOverlayPlaying = false,
+                isMediaOverlayPaused = false,
+            ),
+        )
+
+        // R593: Committed save label uses current book & chapter titles with fallback.
+        assertEquals(
+            "Book Title · Chapter B",
+            ReaderNarrationOwnerPolicy.formatSaveChapterTitle("Book Title", "Chapter B", "Saving chapter audio"),
+        )
+        assertEquals(
+            "Saving chapter audio",
+            ReaderNarrationOwnerPolicy.formatSaveChapterTitle("", "  ", "Saving chapter audio"),
+        )
+    }
 }
