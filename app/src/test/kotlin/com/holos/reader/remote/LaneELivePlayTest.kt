@@ -8,6 +8,7 @@ import com.holos.reader.tts.TimingGranularity
 import com.holos.reader.tts.resolveEmotionPcmLiveTransport
 import com.holos.reader.ui.resolveRemotePreviewPlan
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -739,5 +740,349 @@ class LaneELivePlayTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun singleVoiceLiveSendsRecipePreconditionAndMaps412ToRecipeChanged() {
+        val origin = ReaderOrigin.parse("https://reader.example")
+        val seenBodies = mutableListOf<String>()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = "tok",
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        seenBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            412,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"error":"recipe_changed"}""".toByteArray(),
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val voice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "holos-fp32-speaker84-r4",
+            backend = "ort-cpu",
+            sampleRate = 24000,
+            acceptsPreparedText = true,
+            recipePrecondition = true,
+        )
+        val caps = ReaderCapabilities(maxTextCodePoints = 2000, live = voice, offline = null)
+        val ex = runCatching {
+            api.streamBlock(
+                capabilities = caps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.problem)
+        assertEquals(412, ex?.httpStatus)
+        assertEquals(1, seenBodies.size)
+        assertTrue(seenBodies.single().contains(""""recipe":"holos-fp32-speaker84-r4""""))
+    }
+
+    @Test
+    fun r545_singleVoiceSaveRejectsDriftedOfflineProfileBeforeSubmittingText() {
+        val jobSubmissions = AtomicInteger(0)
+        val capsJson = """
+            {
+              "apiVersion": 1,
+              "maxTextCodePoints": 2000,
+              "live": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r4",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"]
+              },
+              "offline": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r5",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"],
+                "cacheVersion": 2,
+                "pauseMs": 260,
+                "maxRequestBytes": 2097152,
+                "maxChapters": 16,
+                "maxBlocksPerChapter": 64,
+                "maxSegmentsPerBlock": 8
+              }
+            }
+        """.trimIndent()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, _, _ ->
+                    when {
+                        method == "GET" && path == "/v1/capabilities" ->
+                            FakeResponse(200, mapOf("Content-Type" to "application/json"), capsJson.toByteArray())
+                        path.startsWith("/v1/jobs/") -> {
+                            jobSubmissions.incrementAndGet()
+                            FakeResponse(500)
+                        }
+                        else -> FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val tmpDir = Files.createTempDirectory("r545-single-voice-drift").toFile()
+        try {
+            val testedProfile = ReaderSingleVoiceProfile("holos-uk", "holos-fp32-speaker84-r4", 24000)
+            val cache = ReaderChapterCache(
+                directory = tmpDir,
+                bookId = "book1",
+                chapterIndex = 0,
+                origin = origin,
+                speed = 1.0f,
+                blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе.")),
+                singleVoiceProfile = testedProfile,
+            )
+            val ex = runCatching {
+                ReaderChapterRender(api) { it }.render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+            }.exceptionOrNull() as? ReaderSaveException
+            assertNotNull(ex)
+            assertEquals(ReaderSaveStage.DISCOVER, ex?.stage)
+            assertEquals(ReaderSaveProblem.API, ex?.problem)
+            assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.api?.problem)
+            assertEquals(0, jobSubmissions.get())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun r622_meteredDataSaverUpgrades44kSupertonicToOpusCapable48kMixedProfile() {
+        val nativeSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-44k-r1",
+            backend = "ort-cpu",
+            sampleRate = 44100,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = false,
+        )
+        val mixedSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-48k-r1",
+            backend = "ort-cpu",
+            sampleRate = 48000,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 48000),
+        )
+        val adaptiveCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to nativeSupertonic),
+            offline = mapOf("supertonic-uk" to nativeSupertonic),
+            offlineRecipe = "adaptive-44k",
+        )
+        val mixedCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to mixedSupertonic),
+            offline = mapOf("supertonic-uk" to mixedSupertonic),
+            offlineRecipe = "mixed-48k",
+        )
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = nativeSupertonic,
+            offline = null,
+            adaptive = adaptiveCat,
+            mixedVoices = mixedCat,
+        )
+        val nativePlan = adaptiveCat.choices()!!.plan(listOf("supertonic-uk", "supertonic-uk", "supertonic-uk"))!!
+        assertEquals(44100, nativePlan.liveRate)
+
+        val upgraded = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertNotNull(upgraded)
+        assertEquals(48000, upgraded!!.liveRate)
+        assertEquals("supertonic-48k-r1", upgraded.liveRecipes.first())
+
+        // Unmetered Wi-Fi keeps native 44.1 kHz plan unchanged.
+        val wifiPlan = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.UNMETERED_WIFI,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertEquals(nativePlan, wifiPlan)
+    }
+
+    @Test
+    fun r654_singleVoiceRecipePreconditionOmittedOnLegacyServerAndPinnedAcrossRetriesAndOpus() {
+        // 1. Legacy server without live.recipePrecondition omits "recipe" from single-voice Live Play.
+        val legacyBodies = mutableListOf<String>()
+        val legacyPcm = ByteArray(480)
+        val legacyApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "GET" && path == "/v1/capabilities") {
+                        FakeResponse(
+                            200,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"apiVersion":1,"maxTextCodePoints":2000,"offline":null,"live":{"voice":"holos-uk","recipe":"recipe-A","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}}""".toByteArray(),
+                        )
+                    } else if (method == "POST" && path == "/v1/synthesize") {
+                        legacyBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            200,
+                            mapOf(
+                                "Content-Type" to "audio/pcm",
+                                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                                "X-Holos-Audio-Format" to "pcm_s16le",
+                                "X-Holos-Sample-Rate" to "24000",
+                                "X-Holos-Channels" to "1",
+                                "X-Holos-Voice" to "holos-uk",
+                                "X-Holos-Recipe" to "recipe-A",
+                            ),
+                            legacyPcm,
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val legacyCaps = legacyApi.discover(ReaderRequestCancellation { false })
+        assertFalse(legacyCaps.live.recipePrecondition)
+        legacyApi.streamBlock(
+            capabilities = legacyCaps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation { false },
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            onPcm = { _ -> },
+        )
+        assertEquals(1, legacyBodies.size)
+        assertFalse("Legacy server must not receive recipe precondition", legacyBodies.single().contains(""""recipe":"""))
+
+        // 2. Retry on 503 BUSY keeps the same pinned recipe, and subsequent 412 surfaces RECIPE_CHANGED
+        //    without silently retrying without precondition.
+        val retryBodies = mutableListOf<String>()
+        var attempts = 0
+        val retryApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            sleepMillis = {},
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        retryBodies += String(body, Charsets.UTF_8)
+                        attempts++
+                        if (attempts == 1) {
+                            FakeResponse(
+                                503,
+                                mapOf("Content-Type" to "application/json", "Retry-After" to "1"),
+                                """{"error":"synthesis_busy"}""".toByteArray(),
+                            )
+                        } else {
+                            FakeResponse(
+                                412,
+                                mapOf("Content-Type" to "application/json"),
+                                """{"error":"recipe_changed"}""".toByteArray(),
+                            )
+                        }
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val pinnedVoice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "recipe-A",
+            backend = "ort-cpu",
+            sampleRate = 24000,
+            acceptsPreparedText = true,
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 24000),
+            recipePrecondition = true,
+        )
+        val pinnedCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pinnedVoice, offline = null)
+        val retryEx = runCatching {
+            retryApi.streamBlock(
+                capabilities = pinnedCaps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, retryEx?.problem)
+        assertEquals(412, retryEx?.httpStatus)
+        assertEquals(2, retryBodies.size)
+        assertTrue(retryBodies.all { it.contains(""""recipe":"recipe-A"""") })
+
+        // 3. Negotiated Opus also includes the pinned recipe and fails fast on 412 without fallback to PCM.
+        val opusBodies = mutableListOf<String>()
+        val opusApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        opusBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            412,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"error":"recipe_changed"}""".toByteArray(),
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val opusEx = runCatching {
+            opusApi.streamBlock(
+                capabilities = pinnedCaps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, opusEx?.problem)
+        assertEquals(1, opusBodies.size)
+        assertTrue(opusBodies.single().contains(""""audioFormat":"ogg_opus""""))
+        assertTrue(opusBodies.single().contains(""""recipe":"recipe-A""""))
     }
 }

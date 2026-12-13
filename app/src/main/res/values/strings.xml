@@ -4,4 +4,22 @@
     <string name="title_stress_editor">Custom Stress Dictionary</string>
     <string name="title_statistics">Reading Statistics</string>
     <string name="title_settings">Settings</string>
+    <string name="toc_remove_unplaced_bookmark">Remove unplaced bookmark</string>
+    <string name="toc_remove_bookmark_title">Remove bookmark?</string>
+    <string name="toc_remove_bookmark_sync_on">Reading Sync is enabled. Removing this unplaced bookmark will also remove it from your other synced devices.</string>
+    <string name="toc_remove_bookmark_sync_off">Reading Sync is off. This will remove the unplaced bookmark only on this device.</string>
+    <string name="toc_remove_bookmark_confirm">Remove</string>
+    <string name="toc_remove_bookmark_cancel">Cancel</string>
+    <string name="annotation_edit_merged_remote">Updated with newer synced changes preserved.</string>
+    <string name="annotation_edit_conflict_title">Note changed while editing</string>
+    <string name="annotation_edit_remote_deleted_message">This note was deleted elsewhere while you were editing. Your draft was preserved so you can save it as a new note.</string>
+    <string name="annotation_edit_stale_delete_message">This note was updated elsewhere while open. Review the newer version before deleting.</string>
+    <string name="annotation_edit_save_as_new">Save draft as new note</string>
+    <string name="narration_export_checking_book">Checking full book readiness…</string>
+    <string name="narration_export_silent_omitted">Silent covers/dividers omitted: %1$d</string>
+    <string name="narration_export_all_silent">No spoken chapters to export (all chapters are silent covers or dividers).</string>
+    <string name="narration_export_chapter_silent">This chapter has no spoken text to export.</string>
+    <string name="narration_export_unreadable_chapters">Some chapters could not be read (%1$s). Re-import the EPUB before exporting the full book.</string>
+    <string name="narration_export_too_many_chapters">Full-book M4B supports at most %1$d spoken chapters (%2$d found). Export individual chapters instead.</string>
+    <string name="narration_export_request_expired">Export request expired or became unavailable. Please start the export again.</string>
 </resources>

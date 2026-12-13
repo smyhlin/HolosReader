@@ -19,6 +19,50 @@ import java.util.zip.ZipOutputStream
 class BackupValidationException(message: String, cause: Throwable? = null) : IOException(message, cause)
 class BackupCancelledException(message: String = "Restore cancelled") : IOException(message)
 
+/**
+ * Tracks an in-flight SAF portable backup export request across Activity recreation (#616).
+ * Distinguishes an explicit unchecked request (`false`), an explicit checked request (`true`),
+ * and a lost/uninitialized request (`null`) so a recreated Activity never silently downgrades
+ * to metadata-only export.
+ */
+class PendingBackupExportState(initialIncludePublications: Boolean? = null) {
+    var includePublications: Boolean? = initialIncludePublications
+        private set
+
+    sealed class Result {
+        data class Proceed(val includePublications: Boolean) : Result()
+        object Cancelled : Result()
+        object LostRequiresRetry : Result()
+    }
+
+    fun start(includePublications: Boolean) {
+        this.includePublications = includePublications
+    }
+
+    fun clear() {
+        this.includePublications = null
+    }
+
+    fun consumeOnResult(resultOk: Boolean): Result {
+        val saved = includePublications
+        includePublications = null
+        if (!resultOk) return Result.Cancelled
+        return if (saved != null) Result.Proceed(saved) else Result.LostRequiresRetry
+    }
+
+    companion object {
+        const val STATE_PRESENT_KEY = "library.backupExport.pending"
+        const val STATE_INCLUDE_PUBS_KEY = "library.backupExport.includePublications"
+
+        fun formatExportSummary(bookCount: Int, epubCount: Int, annotationCount: Int, english: Boolean): String =
+            if (english) {
+                "Backup saved: $bookCount books ($epubCount EPUBs), $annotationCount annotations"
+            } else {
+                "Збережено: $bookCount книг (EPUB: $epubCount), $annotationCount нотаток"
+            }
+    }
+}
+
 enum class RestoreMode {
     MERGE,
     REPLACE,
@@ -60,6 +104,8 @@ data class BackupBookEntry(
     val addedAtMs: Long = 0L,
     val lastReadAtMs: Long = 0L,
     val spineHrefs: List<String> = emptyList(),
+    val sourceSha256: String? = null,
+    val sourceCharset: String? = null,
 )
 
 data class BackupBookmarkEntry(
@@ -111,6 +157,8 @@ data class BackupActivityEntry(
     val dayKey: String,
     val seconds: Long,
     val pages: Long,
+    val readingSeconds: Long? = null,
+    val listeningSeconds: Long? = null,
 )
 
 data class BackupBookCollectionEntry(
@@ -235,6 +283,9 @@ interface LibraryBackupTxn {
     fun insertAnnotation(ann: BookAnnotation, syncIdentity: BackupAnnotationSyncIdentity?)
     fun updateAnnotation(ann: BookAnnotation)
     fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean)
+    fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+        upsertReadingActivity(entry.dayKey, entry.seconds, entry.pages, replace)
+    }
     fun stageSafePreferences(prefs: Map<String, Any>) {}
     fun listCollections(): List<LibraryCollection> = emptyList()
     fun upsertCollection(collection: LibraryCollection) {}
@@ -720,37 +771,81 @@ object PortableLibraryBackup {
 
             for (act in parsed.activity) {
                 if (isCancelled()) throw BackupCancelledException()
-                txn.upsertReadingActivity(act.dayKey, act.seconds, act.pages, replace = (mode == RestoreMode.REPLACE))
+                txn.upsertReadingActivity(act, replace = (mode == RestoreMode.REPLACE))
                 activityDaysMerged++
             }
 
-            // Restore collections (#191)
+            // Restore collections (#191, #626): reserve unambiguous ID matches before name fallback
             val collectionIdMap = HashMap<String, String>()
-            val existingCollections = if (mode == RestoreMode.MERGE) txn.listCollections() else emptyList()
-            val existingColById = existingCollections.associateBy { it.id }.toMutableMap()
-            val existingColByName = existingCollections.associateBy { it.name.trim().lowercase(Locale.ROOT) }.toMutableMap()
-            for (col in parsed.collections) {
-                if (isCancelled()) throw BackupCancelledException()
-                val match = if (mode == RestoreMode.MERGE) {
-                    existingColById[col.id] ?: existingColByName[col.name.trim().lowercase(Locale.ROOT)]
-                } else null
-                if (match == null) {
+            if (mode == RestoreMode.REPLACE) {
+                for (col in parsed.collections) {
+                    if (isCancelled()) throw BackupCancelledException()
                     txn.upsertCollection(col)
                     collectionIdMap[col.id] = col.id
-                    existingColById[col.id] = col
-                    existingColByName[col.name.trim().lowercase(Locale.ROOT)] = col
                     collectionsRestored++
                     outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.CREATED))
-                } else {
-                    collectionIdMap[col.id] = match.id
-                    if (col.updatedAtMs > match.updatedAtMs) {
-                        val updated = match.copy(name = col.name, updatedAtMs = col.updatedAtMs)
-                        txn.upsertCollection(updated)
-                        existingColById[match.id] = updated
-                        collectionsRestored++
-                        outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                }
+            } else {
+                val existingCollections = txn.listCollections()
+                val existingColById = existingCollections.associateBy { it.id }.toMutableMap()
+                val matchedLocalIds = HashSet<String>()
+                val unmatchedIncoming = ArrayList<LibraryCollection>()
+
+                // Pass 1: Match incoming collections by stable ID first so renamed collections
+                // reserve their local record and cannot be hijacked by a new same-name collection.
+                for (col in parsed.collections) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val idMatch = existingColById[col.id]
+                    if (idMatch != null) {
+                        collectionIdMap[col.id] = idMatch.id
+                        matchedLocalIds.add(idMatch.id)
+                        if (col.updatedAtMs > idMatch.updatedAtMs) {
+                            val updated = idMatch.copy(name = col.name, updatedAtMs = col.updatedAtMs)
+                            txn.upsertCollection(updated)
+                            existingColById[idMatch.id] = updated
+                            collectionsRestored++
+                            outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("collection", idMatch.name, RestoreItemStatus.MERGED))
+                        }
                     } else {
-                        outcomes.add(RestoreItemOutcome("collection", match.name, RestoreItemStatus.MERGED))
+                        unmatchedIncoming.add(col)
+                    }
+                }
+
+                // Pass 2: Fall back to case-insensitive name matching only against remaining
+                // unmatched local collections when the name resolves unambiguously.
+                val unmatchedLocalByName = HashMap<String, MutableList<LibraryCollection>>()
+                for (local in existingColById.values) {
+                    if (local.id in matchedLocalIds) continue
+                    val key = local.name.trim().lowercase(Locale.ROOT)
+                    unmatchedLocalByName.getOrPut(key) { ArrayList() }.add(local)
+                }
+                for (col in unmatchedIncoming) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val key = col.name.trim().lowercase(Locale.ROOT)
+                    val candidates = unmatchedLocalByName[key]
+                    val nameMatch = if (candidates != null && candidates.size == 1) candidates[0] else null
+                    if (nameMatch != null) {
+                        collectionIdMap[col.id] = nameMatch.id
+                        matchedLocalIds.add(nameMatch.id)
+                        unmatchedLocalByName.remove(key)
+                        if (col.updatedAtMs > nameMatch.updatedAtMs) {
+                            val updated = nameMatch.copy(name = col.name, updatedAtMs = col.updatedAtMs)
+                            txn.upsertCollection(updated)
+                            existingColById[nameMatch.id] = updated
+                            collectionsRestored++
+                            outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("collection", nameMatch.name, RestoreItemStatus.MERGED))
+                        }
+                    } else {
+                        txn.upsertCollection(col)
+                        collectionIdMap[col.id] = col.id
+                        matchedLocalIds.add(col.id)
+                        existingColById[col.id] = col
+                        collectionsRestored++
+                        outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.CREATED))
                     }
                 }
             }
@@ -785,7 +880,7 @@ object PortableLibraryBackup {
                     txn.upsertUserMetadata(incomingMeta)
                     userMetadataRestored++
                     outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.CREATED))
-                } else if (incomingMeta.updatedAtMs >= localMeta.updatedAtMs) {
+                } else if (incomingMeta.updatedAtMs > localMeta.updatedAtMs) {
                     val merged = incomingMeta.copy(
                         importedSeriesName = incomingMeta.importedSeriesName ?: localMeta.importedSeriesName,
                         importedSeriesIndex = incomingMeta.importedSeriesIndex ?: localMeta.importedSeriesIndex,
@@ -794,7 +889,29 @@ object PortableLibraryBackup {
                     userMetadataRestored++
                     outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.UPDATED_FROM_BACKUP))
                 } else {
-                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.KEPT_LOCAL_NEWER))
+                    val needsImportedBackfill =
+                        (localMeta.importedSeriesName == null && incomingMeta.importedSeriesName != null) ||
+                            (localMeta.importedSeriesIndex == null && incomingMeta.importedSeriesIndex != null)
+                    if (needsImportedBackfill) {
+                        txn.upsertUserMetadata(
+                            localMeta.copy(
+                                importedSeriesName = localMeta.importedSeriesName ?: incomingMeta.importedSeriesName,
+                                importedSeriesIndex = localMeta.importedSeriesIndex ?: incomingMeta.importedSeriesIndex,
+                            ),
+                        )
+                    }
+                    val sameOverrides = localMeta.titleOverride == incomingMeta.titleOverride &&
+                        localMeta.authorOverride == incomingMeta.authorOverride &&
+                        localMeta.descriptionOverride == incomingMeta.descriptionOverride &&
+                        localMeta.seriesName == incomingMeta.seriesName &&
+                        localMeta.seriesIndex == incomingMeta.seriesIndex &&
+                        localMeta.seriesIndexCleared == incomingMeta.seriesIndexCleared
+                    val status = if (incomingMeta.updatedAtMs == localMeta.updatedAtMs && sameOverrides) {
+                        RestoreItemStatus.SKIPPED_DUPLICATE
+                    } else {
+                        RestoreItemStatus.KEPT_LOCAL_NEWER
+                    }
+                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, status))
                 }
             }
 
@@ -903,6 +1020,87 @@ object PortableLibraryBackup {
             tags = mergedTags,
             status = mergedStatus,
             contentSha256 = existing.contentSha256 ?: incoming.contentSha256,
+            sourceSha256 = existing.sourceSha256 ?: incoming.sourceSha256,
+            sourceCharset = normalizeSourceCharset(existing.sourceCharset) ?: normalizeSourceCharset(incoming.sourceCharset),
+        )
+    }
+
+    private fun normalizeSourceCharset(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return TxtImporter.resolveCanonicalCharset(trimmed) ?: trimmed
+    }
+
+    fun mergeDailyActivity(
+        existing: BackupActivityEntry?,
+        incoming: BackupActivityEntry,
+        replace: Boolean,
+    ): BackupActivityEntry {
+        val inPages = incoming.pages.coerceAtLeast(0L)
+        val inTotalRaw = incoming.seconds.coerceAtLeast(0L)
+        val hasIncomingBreakdown = incoming.readingSeconds != null || incoming.listeningSeconds != null
+        if (hasIncomingBreakdown) {
+            val inListen = (incoming.listeningSeconds ?: 0L).coerceAtLeast(0L)
+            val inReadRaw = (incoming.readingSeconds ?: 0L).coerceAtLeast(0L)
+            val inRead = maxOf(inReadRaw, (inTotalRaw - inListen).coerceAtLeast(0L))
+            val inTotal = inRead + inListen
+            if (replace || existing == null) {
+                return BackupActivityEntry(
+                    dayKey = incoming.dayKey,
+                    seconds = inTotal,
+                    pages = inPages,
+                    readingSeconds = inRead,
+                    listeningSeconds = inListen,
+                )
+            }
+            val locTotal = existing.seconds.coerceAtLeast(0L)
+            val hasLocBreakdown = existing.readingSeconds != null || existing.listeningSeconds != null
+            val locListen = if (hasLocBreakdown) (existing.listeningSeconds ?: 0L).coerceAtLeast(0L) else 0L
+            val locRead = if (hasLocBreakdown) {
+                maxOf((existing.readingSeconds ?: 0L).coerceAtLeast(0L), (locTotal - locListen).coerceAtLeast(0L))
+            } else {
+                locTotal
+            }
+            val mergedRead = maxOf(locRead, inRead)
+            val mergedListen = maxOf(locListen, inListen)
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = mergedRead + mergedListen,
+                pages = maxOf(existing.pages.coerceAtLeast(0L), inPages),
+                readingSeconds = mergedRead,
+                listeningSeconds = mergedListen,
+            )
+        }
+        // Legacy archive without modality breakdown
+        if (replace || existing == null) {
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = inTotalRaw,
+                pages = inPages,
+                readingSeconds = null,
+                listeningSeconds = null,
+            )
+        }
+        val locTotal = existing.seconds.coerceAtLeast(0L)
+        val mergedTotal = maxOf(locTotal, inTotalRaw)
+        val mergedPages = maxOf(existing.pages.coerceAtLeast(0L), inPages)
+        val hasLocBreakdown = existing.readingSeconds != null || existing.listeningSeconds != null
+        if (!hasLocBreakdown) {
+            return BackupActivityEntry(
+                dayKey = incoming.dayKey,
+                seconds = mergedTotal,
+                pages = mergedPages,
+                readingSeconds = null,
+                listeningSeconds = null,
+            )
+        }
+        val locListen = (existing.listeningSeconds ?: 0L).coerceAtLeast(0L).coerceAtMost(mergedTotal)
+        val mergedRead = (mergedTotal - locListen).coerceAtLeast(0L)
+        return BackupActivityEntry(
+            dayKey = incoming.dayKey,
+            seconds = mergedTotal,
+            pages = mergedPages,
+            readingSeconds = mergedRead,
+            listeningSeconds = locListen,
         )
     }
 
@@ -1163,6 +1361,8 @@ object PortableLibraryBackup {
             addedAtMs = (m["addedAtMs"] as? Number)?.toLong() ?: 0L,
             lastReadAtMs = (m["lastReadAtMs"] as? Number)?.toLong() ?: 0L,
             spineHrefs = (m["spineHrefs"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList(),
+            sourceSha256 = (m["sourceSha256"] as? String)?.takeIf { it.isNotBlank() },
+            sourceCharset = normalizeSourceCharset(m["sourceCharset"] as? String),
         )
     }
 
@@ -1219,10 +1419,18 @@ object PortableLibraryBackup {
     private fun parseActivity(raw: List<Any?>): List<BackupActivityEntry> = raw.mapNotNull { item ->
         val m = item as? Map<String, Any?> ?: return@mapNotNull null
         val dayKey = (m["dayKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val readingSec = (m["readingSeconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val listeningSec = (m["listeningSeconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val rawSec = (m["seconds"] as? Number)?.toLong()?.coerceAtLeast(0L)
+        val effectiveSec = rawSec ?: if (readingSec != null || listeningSec != null) {
+            (readingSec ?: 0L) + (listeningSec ?: 0L)
+        } else 0L
         BackupActivityEntry(
             dayKey = dayKey,
-            seconds = (m["seconds"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            seconds = effectiveSec,
             pages = (m["pages"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            readingSeconds = readingSec,
+            listeningSeconds = listeningSec,
         )
     }
 
@@ -1354,6 +1562,10 @@ object PortableLibraryBackup {
             append(", \"addedAtMs\": ").append(b.addedAtMs)
             append(", \"lastReadAtMs\": ").append(b.lastReadAtMs)
             append(", \"spineHrefs\": [").append(b.spineHrefs.joinToString(", ") { jStr(it) }).append("]")
+            if (!b.sourceSha256.isNullOrBlank()) append(", \"sourceSha256\": ").append(jStr(b.sourceSha256))
+            normalizeSourceCharset(b.sourceCharset)?.let { cs ->
+                append(", \"sourceCharset\": ").append(jStr(cs))
+            }
             append("}")
         }
         if (books.isNotEmpty()) append("\n  ")
@@ -1400,7 +1612,10 @@ object PortableLibraryBackup {
             if (idx > 0) append(',')
             append("\n    {\"dayKey\": ").append(jStr(act.dayKey))
             append(", \"seconds\": ").append(act.seconds)
-            append(", \"pages\": ").append(act.pages).append("}")
+            append(", \"pages\": ").append(act.pages)
+            act.readingSeconds?.let { append(", \"readingSeconds\": ").append(it.coerceAtLeast(0L)) }
+            act.listeningSeconds?.let { append(", \"listeningSeconds\": ").append(it.coerceAtLeast(0L)) }
+            append("}")
         }
         if (activity.isNotEmpty()) append("\n  ")
         append("],\n  \"preferences\": {")

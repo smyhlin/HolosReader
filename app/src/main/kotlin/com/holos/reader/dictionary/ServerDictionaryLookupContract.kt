@@ -7,6 +7,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -160,6 +161,24 @@ class ServerDictionaryCache(private val maxEntries: Int = 128) {
     fun size(): Int = map.size
 }
 
+/**
+ * R583: Bound pagination cursor for fetching subsequent server dictionary pages.
+ * Anchored to the exact approved selection, language direction, mode, provider origin,
+ * and server source identity/version so stale continuations are discarded on any change.
+ */
+data class ServerLookupContinuation(
+    val origin: String,
+    val endpoint: String,
+    val providerLabel: String,
+    val sourceId: String,
+    val sourceVersion: String,
+    val disclosure: ServerLookupDisclosure,
+    val nextOffset: Int,
+    val totalMatches: Int?,
+    val maxTextCodePoints: Int = 128,
+    val maxContextCodePoints: Int = 256,
+)
+
 sealed class ServerLookupOutcome {
     data class Disabled(val fallback: DictionaryLookupResult) : ServerLookupOutcome()
     data class Unsupported(val reason: String, val fallback: DictionaryLookupResult) : ServerLookupOutcome()
@@ -174,6 +193,7 @@ sealed class ServerLookupOutcome {
         val sourceId: String = "",
         val sourceVersion: String = "",
         val translationText: String = "",
+        val continuation: ServerLookupContinuation? = null,
     ) : ServerLookupOutcome()
 }
 
@@ -284,18 +304,32 @@ object OptionalServerDictionaryClient {
         if (cache != null) {
             val cached = cache.get(cacheKey)
             if (cached != null) {
-                val trans = cached.entries.firstOrNull()?.translation.orEmpty()
+                val resolvedResult = if (cached.query == disclosure.selectedTextToSend) cached else cached.copy(
+                    query = disclosure.selectedTextToSend,
+                    normalizedQuery = UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend),
+                )
+                val providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel }
+                val trans = resolvedResult.entries.firstOrNull()?.translation.orEmpty()
+                val continuation = buildContinuation(
+                    result = resolvedResult,
+                    origin = origin,
+                    endpoint = capability.endpoint.ifBlank { "/v1/dictionary/lookup" },
+                    providerLabel = providerLabel,
+                    sourceId = capability.sourceId,
+                    sourceVersion = capability.sourceVersion,
+                    disclosure = disclosure,
+                    maxTextCodePoints = capability.maxTextCodePoints,
+                    maxContextCodePoints = capability.maxContextCodePoints,
+                )
                 return ServerLookupOutcome.Success(
-                    result = if (cached.query == disclosure.selectedTextToSend) cached else cached.copy(
-                        query = disclosure.selectedTextToSend,
-                        normalizedQuery = UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend),
-                    ),
-                    providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
+                    result = resolvedResult,
+                    providerLabel = providerLabel,
                     mode = mode,
                     fromCache = true,
                     sourceId = capability.sourceId,
                     sourceVersion = capability.sourceVersion,
                     translationText = trans,
+                    continuation = continuation,
                 )
             }
         }
@@ -359,14 +393,29 @@ object OptionalServerDictionaryClient {
                                 cache.put(actualKey, parsed.result)
                             }
                         }
+                        val effectiveSourceId = returnedSourceId.ifBlank { capability.sourceId }
+                        val effectiveSourceVersion = returnedSourceVersion.ifBlank { capability.sourceVersion }
+                        val providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel }
+                        val continuation = buildContinuation(
+                            result = parsed.result,
+                            origin = origin,
+                            endpoint = endpoint,
+                            providerLabel = providerLabel,
+                            sourceId = effectiveSourceId,
+                            sourceVersion = effectiveSourceVersion,
+                            disclosure = disclosure,
+                            maxTextCodePoints = capability.maxTextCodePoints,
+                            maxContextCodePoints = capability.maxContextCodePoints,
+                        )
                         ServerLookupOutcome.Success(
                             result = parsed.result,
-                            providerLabel = capability.sourceNames.firstOrNull().orEmpty().ifBlank { config.providerLabel },
+                            providerLabel = providerLabel,
                             mode = mode,
                             fromCache = false,
-                            sourceId = returnedSourceId.ifBlank { capability.sourceId },
-                            sourceVersion = returnedSourceVersion.ifBlank { capability.sourceVersion },
+                            sourceId = effectiveSourceId,
+                            sourceVersion = effectiveSourceVersion,
                             translationText = parsed.translationText,
+                            continuation = continuation,
                         )
                     } else {
                         ServerLookupOutcome.Unavailable("Invalid server dictionary payload", localFallback)
@@ -401,6 +450,247 @@ object OptionalServerDictionaryClient {
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * R583: Fetches the next page of a truncated server dictionary response using the bound
+     * [continuation], advancing strictly by the server's `returned_matches` count while guarding
+     * against stale selections, origin/source-version drift, oversized inputs, and zero-progress loops.
+     */
+    fun loadNextPage(
+        config: OptionalServerLookupConfig,
+        currentResult: DictionaryLookupResult,
+        continuation: ServerLookupContinuation,
+        cancelled: AtomicBoolean = AtomicBoolean(false),
+        limit: Int? = null,
+        cache: ServerDictionaryCache? = sharedCache,
+    ): ServerLookupOutcome {
+        if (!config.enabled || config.baseOrigin.isBlank()) {
+            return ServerLookupOutcome.Disabled(currentResult)
+        }
+        if (cancelled.get()) {
+            return ServerLookupOutcome.Cancelled(currentResult)
+        }
+        val origin = config.baseOrigin.trim().trimEnd('/')
+        if (origin != continuation.origin) {
+            return ServerLookupOutcome.Unsupported("Server origin changed; run a new lookup.", currentResult)
+        }
+        val d = continuation.disclosure
+        if (currentResult.isOfflineLocal ||
+            currentResult.query.trim() != d.selectedTextToSend.trim() ||
+            !currentResult.resolvedSourceLang.equals(d.sourceLang, ignoreCase = true) ||
+            !currentResult.targetLang.equals(d.targetLang, ignoreCase = true)
+        ) {
+            return ServerLookupOutcome.Unsupported("Lookup selection changed; run a new lookup.", currentResult)
+        }
+        if (!currentResult.truncated ||
+            continuation.nextOffset <= 0 ||
+            (continuation.totalMatches != null && continuation.nextOffset >= continuation.totalMatches)
+        ) {
+            return ServerLookupOutcome.Success(
+                result = currentResult.copy(truncated = false),
+                providerLabel = continuation.providerLabel,
+                mode = d.mode,
+                fromCache = false,
+                sourceId = continuation.sourceId,
+                sourceVersion = continuation.sourceVersion,
+                translationText = currentResult.entries.firstOrNull()?.translation.orEmpty(),
+                continuation = null,
+            )
+        }
+
+        val textCodePoints = d.selectedTextToSend.codePointCount(0, d.selectedTextToSend.length)
+        if (textCodePoints > continuation.maxTextCodePoints) {
+            return ServerLookupOutcome.Unsupported(
+                "Selected text exceeds server dictionary limit ($textCodePoints/${continuation.maxTextCodePoints} characters); shorten the selection.",
+                currentResult,
+            )
+        }
+        val ctxText = d.approvedContextToSend
+        if (!ctxText.isNullOrEmpty()) {
+            val ctxCodePoints = ctxText.codePointCount(0, ctxText.length)
+            if (ctxCodePoints > continuation.maxContextCodePoints) {
+                return ServerLookupOutcome.Unsupported(
+                    "Context exceeds server dictionary limit ($ctxCodePoints/${continuation.maxContextCodePoints} characters); omit or shorten context.",
+                    currentResult,
+                )
+            }
+        }
+
+        val payload = buildLookupPayload(d, offset = continuation.nextOffset, limit = limit)
+        val endpoint = continuation.endpoint.ifBlank { "/v1/dictionary/lookup" }
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("$origin$endpoint")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = config.timeoutMs.coerceIn(250, 30_000)
+                readTimeout = config.timeoutMs.coerceIn(250, 30_000)
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                if (config.bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${config.bearerToken}")
+                }
+            }
+            if (cancelled.get()) {
+                conn.disconnect()
+                return ServerLookupOutcome.Cancelled(currentResult)
+            }
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(StandardCharsets.UTF_8))
+            }
+            if (cancelled.get()) {
+                conn.disconnect()
+                return ServerLookupOutcome.Cancelled(currentResult)
+            }
+
+            val code = conn.responseCode
+            when (code) {
+                200 -> {
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    val parsed = parseServerResponse(
+                        body = body,
+                        disclosure = d,
+                        providerLabel = continuation.providerLabel,
+                        requestOffset = continuation.nextOffset,
+                    ) ?: return ServerLookupOutcome.Unavailable("Invalid server dictionary payload", currentResult)
+
+                    val sourceIdMismatch = parsed.sourceId.isNotBlank() &&
+                        continuation.sourceId.isNotBlank() &&
+                        parsed.sourceId != continuation.sourceId
+                    val sourceVersionMismatch = parsed.sourceVersion.isNotBlank() &&
+                        continuation.sourceVersion.isNotBlank() &&
+                        parsed.sourceVersion != continuation.sourceVersion
+                    if (sourceIdMismatch || sourceVersionMismatch) {
+                        return ServerLookupOutcome.Unsupported(
+                            "Server dictionary source changed; run a new lookup.",
+                            currentResult,
+                        )
+                    }
+
+                    // Zero-progress guard: stop pagination if the server returned 0 matches or failed to advance.
+                    if (parsed.result.returnedMatches <= 0 || parsed.result.nextOffset <= continuation.nextOffset) {
+                        val settled = currentResult.copy(truncated = false)
+                        return ServerLookupOutcome.Success(
+                            result = settled,
+                            providerLabel = continuation.providerLabel,
+                            mode = d.mode,
+                            fromCache = false,
+                            sourceId = continuation.sourceId,
+                            sourceVersion = continuation.sourceVersion,
+                            translationText = settled.entries.firstOrNull()?.translation.orEmpty(),
+                            continuation = null,
+                        )
+                    }
+
+                    val mergedEntries = ArrayList<DictionaryEntry>(currentResult.entries.size + parsed.result.entries.size)
+                    val seenEntries = HashSet<DictionaryEntry>(currentResult.entries.size + parsed.result.entries.size)
+                    for (entry in currentResult.entries) {
+                        if (seenEntries.add(entry)) mergedEntries.add(entry)
+                    }
+                    for (entry in parsed.result.entries) {
+                        if (seenEntries.add(entry)) mergedEntries.add(entry)
+                    }
+
+                    val mergedTotal = parsed.result.totalMatches ?: currentResult.totalMatches
+                    val advancedOffset = parsed.result.nextOffset
+                    val stillTruncated = parsed.result.truncated &&
+                        (mergedTotal == null || advancedOffset < mergedTotal)
+                    val mergedStatus = when {
+                        mergedEntries.isEmpty() -> DictionaryLookupStatus.NOT_FOUND
+                        mergedEntries.size > 1 -> DictionaryLookupStatus.AMBIGUOUS
+                        else -> DictionaryLookupStatus.FOUND
+                    }
+                    val mergedResult = currentResult.copy(
+                        status = mergedStatus,
+                        entries = mergedEntries,
+                        alternatives = mergedEntries.map { entry ->
+                            if (entry.partOfSpeech.isNotBlank()) "${entry.stressedHeadword} (${entry.partOfSpeech})"
+                            else entry.stressedHeadword
+                        }.distinct(),
+                        truncated = stillTruncated,
+                        totalMatches = mergedTotal,
+                        returnedMatches = advancedOffset,
+                        nextOffset = advancedOffset,
+                    )
+                    if (cache != null) {
+                        val cacheKey = buildCacheKeyForSource(
+                            origin = origin,
+                            sourceId = continuation.sourceId,
+                            sourceVersion = continuation.sourceVersion,
+                            disclosure = d,
+                        )
+                        cache.put(cacheKey, mergedResult)
+                    }
+                    val nextContinuation = buildContinuation(
+                        result = mergedResult,
+                        origin = origin,
+                        endpoint = endpoint,
+                        providerLabel = continuation.providerLabel,
+                        sourceId = continuation.sourceId,
+                        sourceVersion = continuation.sourceVersion,
+                        disclosure = d,
+                        maxTextCodePoints = continuation.maxTextCodePoints,
+                        maxContextCodePoints = continuation.maxContextCodePoints,
+                    )
+                    ServerLookupOutcome.Success(
+                        result = mergedResult,
+                        providerLabel = continuation.providerLabel,
+                        mode = d.mode,
+                        fromCache = false,
+                        sourceId = continuation.sourceId,
+                        sourceVersion = continuation.sourceVersion,
+                        translationText = mergedResult.entries.firstOrNull()?.translation.orEmpty(),
+                        continuation = nextContinuation,
+                    )
+                }
+                413 -> ServerLookupOutcome.Unsupported(
+                    "Request exceeds server dictionary size limit (${continuation.maxTextCodePoints} text / ${continuation.maxContextCodePoints} context characters).",
+                    currentResult,
+                )
+                404, 422, 501 -> ServerLookupOutcome.Unsupported("Server dictionary pagination unsupported (HTTP $code)", currentResult)
+                408, 504 -> ServerLookupOutcome.Timeout("Server dictionary lookup timed out (HTTP $code)", currentResult)
+                else -> ServerLookupOutcome.Unavailable("Server dictionary unavailable (HTTP $code)", currentResult)
+            }
+        } catch (_: SocketTimeoutException) {
+            ServerLookupOutcome.Timeout("Server dictionary lookup timed out", currentResult)
+        } catch (_: InterruptedIOException) {
+            if (cancelled.get()) ServerLookupOutcome.Cancelled(currentResult)
+            else ServerLookupOutcome.Timeout("Server dictionary lookup interrupted", currentResult)
+        } catch (_: Exception) {
+            if (cancelled.get()) ServerLookupOutcome.Cancelled(currentResult)
+            else ServerLookupOutcome.Unavailable("Server dictionary unreachable", currentResult)
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun buildContinuation(
+        result: DictionaryLookupResult,
+        origin: String,
+        endpoint: String,
+        providerLabel: String,
+        sourceId: String,
+        sourceVersion: String,
+        disclosure: ServerLookupDisclosure,
+        maxTextCodePoints: Int,
+        maxContextCodePoints: Int,
+    ): ServerLookupContinuation? {
+        if (!result.truncated || result.nextOffset <= 0) return null
+        if (result.totalMatches != null && result.nextOffset >= result.totalMatches) return null
+        return ServerLookupContinuation(
+            origin = origin,
+            endpoint = endpoint,
+            providerLabel = providerLabel,
+            sourceId = sourceId,
+            sourceVersion = sourceVersion,
+            disclosure = disclosure,
+            nextOffset = result.nextOffset,
+            totalMatches = result.totalMatches,
+            maxTextCodePoints = maxTextCodePoints,
+            maxContextCodePoints = maxContextCodePoints,
+        )
     }
 
     private sealed class CapabilityFetchResult {
@@ -514,14 +804,20 @@ object OptionalServerDictionaryClient {
         origin: String,
         capability: ServerDictionaryCapability,
         disclosure: ServerLookupDisclosure,
+    ): ServerDictionaryCacheKey = buildCacheKeyForSource(
+        origin = origin,
+        sourceId = capability.sourceId,
+        sourceVersion = capability.sourceVersion,
+        disclosure = disclosure,
+    )
+
+    private fun buildCacheKeyForSource(
+        origin: String,
+        sourceId: String,
+        sourceVersion: String,
+        disclosure: ServerLookupDisclosure,
     ): ServerDictionaryCacheKey {
-        // Preserve combining acute stress marks in cache key so stressed vs unstressed queries stay distinct,
-        // while matching canonically equivalent Unicode forms (NFC/NFD).
-        val queryKey = if (UkrainianMorphology.COMBINING_ACUTE in disclosure.selectedTextToSend) {
-            UkrainianMorphology.normalizeForStressedComparison(disclosure.selectedTextToSend)
-        } else {
-            UkrainianMorphology.normalizeForLookup(disclosure.selectedTextToSend)
-        }
+        val text = disclosure.selectedTextToSend
         val contextScope = if (disclosure.approvedContextToSend.isNullOrBlank()) {
             "none"
         } else {
@@ -529,15 +825,32 @@ object OptionalServerDictionaryClient {
         }
         return ServerDictionaryCacheKey(
             origin = origin,
-            sourceId = capability.sourceId,
-            sourceVersion = capability.sourceVersion,
+            sourceId = sourceId,
+            sourceVersion = sourceVersion,
             mode = disclosure.mode,
-            queryKey = queryKey,
+            queryKey = if (disclosure.externalThirdPartyTransfer) text else serverPackQueryKey(text),
             sourceLang = disclosure.sourceLang,
             targetLang = disclosure.targetLang,
             allowExternalTransfer = disclosure.externalThirdPartyTransfer,
             contextPrivacyScope = contextScope,
         )
+    }
+
+    private fun serverPackQueryKey(text: String): String {
+        // The native pack uses whole-string root casing (İ → i + U+0307), not the
+        // offline dictionary's per-character fold. Keep marks and supplementary letters.
+        val spelling = Normalizer.normalize(UkrainianMorphology.normalizeApostrophes(text), Normalizer.Form.NFC)
+            .lowercase(Locale.ROOT)
+            .trim {
+                when (it.category) {
+                    CharCategory.INITIAL_QUOTE_PUNCTUATION, CharCategory.FINAL_QUOTE_PUNCTUATION,
+                    CharCategory.START_PUNCTUATION, CharCategory.END_PUNCTUATION,
+                    CharCategory.OTHER_PUNCTUATION -> it != '\''
+                    else -> false
+                }
+            }
+        // The server checks for an explicit acute on the wire, before NFC composition.
+        return if (UkrainianMorphology.COMBINING_ACUTE in text) "stress:$spelling" else "plain:$spelling"
     }
 
     private fun sha256Hex(input: String): String {
@@ -549,7 +862,11 @@ object OptionalServerDictionaryClient {
         return sb.toString()
     }
 
-    private fun buildLookupPayload(d: ServerLookupDisclosure): String {
+    private fun buildLookupPayload(
+        d: ServerLookupDisclosure,
+        offset: Int = 0,
+        limit: Int? = null,
+    ): String {
         val sb = StringBuilder(256)
         sb.append('{')
         sb.append("\"text\":").append(jsonQuote(d.selectedTextToSend)).append(',')
@@ -559,6 +876,12 @@ object OptionalServerDictionaryClient {
         sb.append("\"allow_external_transfer\":").append(d.externalThirdPartyTransfer)
         if (!d.approvedContextToSend.isNullOrBlank()) {
             sb.append(",\"approved_context\":").append(jsonQuote(d.approvedContextToSend))
+        }
+        if (offset > 0) {
+            sb.append(",\"offset\":").append(offset)
+        }
+        if (limit != null && limit > 0) {
+            sb.append(",\"limit\":").append(limit)
         }
         sb.append('}')
         return sb.toString()
@@ -575,6 +898,7 @@ object OptionalServerDictionaryClient {
         body: String,
         disclosure: ServerLookupDisclosure,
         providerLabel: String,
+        requestOffset: Int = 0,
     ): ParsedServerResponse? {
         val root = runCatching { BoundedJson(body).read() }.getOrNull() ?: return null
         val rawEntries = (root["entries"] as? List<*>) ?: emptyList<Any>()
@@ -584,6 +908,14 @@ object OptionalServerDictionaryClient {
         val serverStatus = (root["status"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val truncated = (root["truncated"] as? Boolean) ?: false
         val totalMatches = (root["total_matches"] as? Number)?.toInt()
+        val returnedMatches = (root["returned_matches"] as? Number)?.toInt()?.coerceAtLeast(0) ?: rawEntries.size
+        val nextOffset = if (returnedMatches > 0 && requestOffset <= Int.MAX_VALUE - returnedMatches) {
+            requestOffset + returnedMatches
+        } else {
+            requestOffset
+        }
+        val effectiveTruncated = truncated && returnedMatches > 0 &&
+            (totalMatches == null || nextOffset < totalMatches)
 
         val entries = ArrayList<DictionaryEntry>(rawEntries.size)
         for (item in rawEntries) {
@@ -646,8 +978,10 @@ object OptionalServerDictionaryClient {
                 else entry.stressedHeadword
             }.distinct(),
             isOfflineLocal = false,
-            truncated = truncated,
+            truncated = effectiveTruncated,
             totalMatches = totalMatches,
+            returnedMatches = returnedMatches,
+            nextOffset = nextOffset,
         )
         return ParsedServerResponse(
             result = result,

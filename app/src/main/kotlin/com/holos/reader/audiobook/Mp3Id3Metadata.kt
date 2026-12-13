@@ -267,6 +267,69 @@ object Mp3Id3Metadata {
         }
     }
 
+    internal fun estimateDurationFromStream(input: java.io.InputStream, totalBytes: Long): Long {
+        if (totalBytes < 4L) return 0L
+        val head = ByteArray(10)
+        val headRead = readUpTo(input, head, head.size)
+        if (headRead < 4) return 0L
+
+        var audioOffset = 0L
+        var prefix = head.copyOf(headRead)
+        if (headRead >= 10 &&
+            head[0] == 'I'.code.toByte() &&
+            head[1] == 'D'.code.toByte() &&
+            head[2] == '3'.code.toByte()
+        ) {
+            val flags = head[5].toInt() and 0xFF
+            val tagSize = readSyncsafeInt(head, 6)
+            val hasFooter = (flags and 0x10) != 0
+            audioOffset = (10L + tagSize.toLong() + (if (hasFooter) 10L else 0L)).coerceIn(0L, totalBytes)
+            val toSkip = (audioOffset - headRead.toLong()).coerceAtLeast(0L)
+            skipExact(input, toSkip)
+            prefix = ByteArray(0)
+        }
+
+        val audioBytes = (totalBytes - audioOffset).coerceAtLeast(0L)
+        if (audioBytes < 4L) return 0L
+        val scanLen = minOf(audioBytes, 16_384L).toInt()
+        val buf = ByteArray(scanLen)
+        var filled = 0
+        if (prefix.isNotEmpty()) {
+            val copyLen = minOf(prefix.size, scanLen)
+            System.arraycopy(prefix, 0, buf, 0, copyLen)
+            filled = copyLen
+        }
+        if (filled < scanLen) {
+            filled += readUpTo(input, buf, scanLen - filled, offset = filled)
+        }
+        return estimateMpegDurationFromBuffer(buf, filled, audioBytes)
+    }
+
+    private fun readUpTo(input: java.io.InputStream, buf: ByteArray, len: Int, offset: Int = 0): Int {
+        var total = 0
+        while (total < len) {
+            val n = input.read(buf, offset + total, len - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun skipExact(input: java.io.InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(4096)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(scratch.size.toLong(), remaining).toInt())
+                if (n <= 0) break
+                remaining -= n.toLong()
+            }
+        }
+    }
+
     private fun estimateMpegDurationMs(raf: RandomAccessFile, audioOffset: Long, fileLen: Long): Long {
         val audioBytes = (fileLen - audioOffset).coerceAtLeast(0L)
         if (audioBytes < 4L) return 0L
@@ -274,7 +337,10 @@ object Mp3Id3Metadata {
         val buf = ByteArray(scanLen)
         raf.seek(audioOffset)
         raf.readFully(buf)
+        return estimateMpegDurationFromBuffer(buf, scanLen, audioBytes)
+    }
 
+    private fun estimateMpegDurationFromBuffer(buf: ByteArray, scanLen: Int, audioBytes: Long): Long {
         // Find first valid MPEG1/2 Layer III frame header
         for (i in 0 until scanLen - 4) {
             val b0 = buf[i].toInt() and 0xFF

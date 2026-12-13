@@ -14,6 +14,62 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
 
+/**
+ * R663: Under metered Data Saver, when the selected native offline profile does not support Ogg Opus
+ * (e.g. single-voice Supertonic 44.1 kHz) but the server advertises a verified 48 kHz Opus-capable
+ * mixedVoiceCatalog offline profile covering every selected role, prefer the Opus-capable mixed
+ * offline plan so Save Audio downloads Ogg Opus instead of failing with OPUS_DATA_SAVER_BLOCKED.
+ */
+internal fun resolveOfflineAdaptivePlanForTransport(
+    capabilities: ReaderCapabilities,
+    offline: ReaderOfflineVoice,
+    adaptivePlan: ReaderAdaptivePlan?,
+    flashSr: ReaderFlashSrProfile?,
+    narrationControl: ReaderNarrationControl? = null,
+    liveTransportPolicy: LiveTransportPolicy,
+    networkCost: NetworkCost,
+    deviceHasOpusDecoder: Boolean,
+): ReaderAdaptivePlan? {
+    if (flashSr != null) return adaptivePlan
+    if (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER ||
+        networkCost != NetworkCost.METERED ||
+        !deviceHasOpusDecoder
+    ) {
+        return adaptivePlan
+    }
+    fun supportsOpus(voice: ReaderVoice?): Boolean =
+        voice != null && voice.supportsOggOpus && (voice.sampleRate == 24000 || voice.sampleRate == 48000)
+
+    val currentAllOpus = if (adaptivePlan != null) {
+        val currentCatalog = adaptivePlan.catalog(capabilities, flash = false, offline = true)
+        currentCatalog != null && adaptivePlan.voiceIds.all { id -> supportsOpus(currentCatalog.offline[id]) }
+    } else {
+        supportsOpus(offline.voice)
+    }
+    if (currentAllOpus) return adaptivePlan
+
+    val mixed = capabilities.mixedVoices ?: return adaptivePlan
+    val targetIds = adaptivePlan?.voiceIds ?: List(3) { offline.voice.voice }
+    val mixedPlan = mixed.choices()?.plan(targetIds) ?: return adaptivePlan
+    if (!mixedPlan.supportsOffline) return adaptivePlan
+    if (!targetIds.all { id ->
+            val v = mixed.offline[id]
+            v != null && v.acceptsPreparedText && supportsOpus(v)
+        }
+    ) {
+        return adaptivePlan
+    }
+    if (narrationControl?.isActive == true) {
+        val controlCap = effectiveNarrationControlsCapability(
+            capabilities, mixedPlan, flashSr = null, includeOffline = true,
+        )
+        if (controlCap == null || controlCap.recipe != narrationControl.recipe || !controlCap.supports(narrationControl)) {
+            return adaptivePlan
+        }
+    }
+    return mixedPlan
+}
+
 internal enum class ReaderChapterArtifact(val nameOnServer: String, val maxBytes: Long) {
     WAV("chapter.wav", 256L * 1024 * 1024 + 44),
     INDEX("chapter.wav.idx", 256L * 1024),
@@ -52,6 +108,7 @@ internal enum class ReaderJobFailure(val wireValue: String) {
     SYNTHESIS_FAILED("synthesis_failed"),
     NO_SPEECH("no_speech"),
     EMOTION_PACING_FAILED("emotion_pacing_failed"),
+    EMOTION_RECEIPT_FAILED("emotion_receipt_failed"),
     OUTPUT_LIMIT("output_limit"),
     ARTIFACT_WRITE_FAILED("artifact_write_failed"),
     ARTIFACT_PUBLISH_FAILED("artifact_publish_failed"),
@@ -433,9 +490,9 @@ internal data class PriorOfflineChapter(
 /** Private immutable generations within the same directory as the local audio cache. */
 internal class ReaderChapterCache(
     private val directory: File,
-    bookId: String,
+    private val bookId: String,
     val chapterIndex: Int,
-    origin: ReaderOrigin,
+    private val origin: ReaderOrigin,
     val speed: Float,
     blocks: List<ReaderBlock>,
     val adaptivePlan: ReaderAdaptivePlan? = null,
@@ -445,11 +502,29 @@ internal class ReaderChapterCache(
     private val legacyAdaptiveFingerprint: String? = null,
     val narrationControl: ReaderNarrationControl? = null,
     val singleVoiceProfile: ReaderSingleVoiceProfile? = null,
+    private val legacyFlashSrCacheKey: String? = null,
 ) {
+    internal fun withAdaptivePlan(plan: ReaderAdaptivePlan): ReaderChapterCache = ReaderChapterCache(
+        directory = directory,
+        bookId = bookId,
+        chapterIndex = chapterIndex,
+        origin = origin,
+        speed = speed,
+        blocks = spoken,
+        adaptivePlan = plan,
+        flashSr = null,
+        pronunciationRevision = pronunciationRevision,
+        emotionPacing = emotionPacing,
+        legacyAdaptiveFingerprint = null,
+        narrationControl = narrationControl,
+        singleVoiceProfile = null,
+        legacyFlashSrCacheKey = null,
+    )
     val spoken: List<ReaderBlock>
     private val prefix: String
     private val legacyPrefix: String
     private val legacyAdaptivePrefixes: List<String>
+    private val legacyFlashSrPrefixes: List<String>
     private val ids: List<Int>
 
     init {
@@ -459,7 +534,12 @@ internal class ReaderChapterCache(
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
         ids = spoken.map { it.index }
-        fun cachePrefix(prepared: Boolean, adaptiveFingerprint: String? = adaptivePlan?.cacheFingerprint): String {
+        fun cachePrefix(
+            prepared: Boolean,
+            adaptiveFingerprint: String? = adaptivePlan?.cacheFingerprint,
+            flashSrKey: String? = flashSr?.cacheKey,
+            flashSrLegacyTag: Boolean = false,
+        ): String {
             val hash = MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
@@ -472,7 +552,11 @@ internal class ReaderChapterCache(
                 add(READER_PREPARATION_REVISION)
                 pronunciationRevision?.let { add("pronunciation"); add(it) }
                 adaptiveFingerprint?.let { add("adaptive-v1"); add(it) }
-                flashSr?.let { add("flashsr-v1"); add(it.encode()) }
+                flashSr?.let { profile ->
+                    val key = flashSrKey ?: profile.cacheKey
+                    val tag = if (!flashSrLegacyTag && profile.combinedPlan != null) "flashsr-v2" else "flashsr-v1"
+                    add(tag); add(key)
+                }
                 emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
                 narrationControl?.takeIf { it.isActive }?.let {
                     add(if ((it.breakMs ?: 0) > 0) "narration-controls-v2" else "narration-controls-v1")
@@ -493,6 +577,12 @@ internal class ReaderChapterCache(
             add(cachePrefix(prepared = true, adaptiveFingerprint = adaptivePlan.legacyCacheFingerprint))
             if (legacyAdaptiveFingerprint != null && legacyAdaptiveFingerprint != adaptivePlan.legacyCacheFingerprint) {
                 add(cachePrefix(prepared = true, adaptiveFingerprint = legacyAdaptiveFingerprint))
+            }
+        }
+        legacyFlashSrPrefixes = if (flashSr?.combinedPlan == null) emptyList() else buildList {
+            add(cachePrefix(prepared = true, flashSrKey = flashSr.legacyCacheKey, flashSrLegacyTag = true))
+            if (legacyFlashSrCacheKey != null && legacyFlashSrCacheKey != flashSr.legacyCacheKey) {
+                add(cachePrefix(prepared = true, flashSrKey = legacyFlashSrCacheKey, flashSrLegacyTag = true))
             }
         }
     }
@@ -531,6 +621,7 @@ internal class ReaderChapterCache(
         // Previously downloaded audio remains playable on the device without a network request.
         return findWithPrefix(prefix, expectedSingle)
             ?: legacyAdaptivePrefixes.firstNotNullOfOrNull { findWithPrefix(it, null) }
+            ?: legacyFlashSrPrefixes.firstNotNullOfOrNull { findWithPrefix(it, null) }
             ?: if (expectedSingle == null && adaptivePlan == null && flashSr == null &&
                 pronunciationRevision == null && emotionPacing == null && narrationControl?.isActive != true
             ) {
@@ -547,6 +638,7 @@ internal class ReaderChapterCache(
         val candidateKeys = buildList {
             add(prefix)
             addAll(legacyAdaptivePrefixes)
+            addAll(legacyFlashSrPrefixes)
             if (adaptivePlan == null && flashSr == null && pronunciationRevision == null &&
                 emotionPacing == null && narrationControl?.isActive != true
             ) {
@@ -765,27 +857,52 @@ internal class ReaderChapterRender(
             checkActive()
             val capabilities = api.discover(cancel)
             val offline = capabilities.offline ?: throw ReaderSaveException(stage, ReaderSaveProblem.NOT_ADVERTISED)
+            if (cache.adaptivePlan == null && cache.flashSr == null && cache.singleVoiceProfile != null) {
+                val discovered = ReaderSingleVoiceProfile(offline.voice.voice, offline.voice.recipe, offline.voice.sampleRate)
+                if (discovered != cache.singleVoiceProfile) {
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                }
+            }
+            val cost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+                ?: networkCost()
+            val effectivePlan = resolveOfflineAdaptivePlanForTransport(
+                capabilities = capabilities,
+                offline = offline,
+                adaptivePlan = cache.adaptivePlan,
+                flashSr = cache.flashSr,
+                narrationControl = cache.narrationControl,
+                liveTransportPolicy = transportPolicy(),
+                networkCost = cost,
+                deviceHasOpusDecoder = deviceHasOpusDecoder(),
+            )
+            val effectiveCache = if (effectivePlan != null && effectivePlan != cache.adaptivePlan) {
+                cache.withAdaptivePlan(effectivePlan)
+            } else {
+                cache
+            }
             enter(ReaderSaveStage.PREPARE)
             contextualStress?.verify(capabilities)
             // Resolve the whole chapter before creating a job. A failed block submits no partial chapter.
             val contextualBlocks = contextualStress?.let { session ->
                 requirePreparedText(offline.voice)
-                if (cache.spoken.isEmpty()) throw ReaderSaveException(stage, ReaderSaveProblem.EMPTY)
-                if (cache.spoken.size > offline.maxBlocksPerChapter) throw ReaderSaveException(
+                if (effectiveCache.spoken.isEmpty()) throw ReaderSaveException(stage, ReaderSaveProblem.EMPTY)
+                if (effectiveCache.spoken.size > offline.maxBlocksPerChapter) throw ReaderSaveException(
                     stage, ReaderSaveProblem.BLOCK_LIMIT, limit = offline.maxBlocksPerChapter,
                 )
-                cache.flashSr?.verify(capabilities, offline = true)
-                cache.adaptivePlan?.verify(capabilities, offline = true)
-                verifyOfflineNarrationControl(capabilities, offline, cache.adaptivePlan, cache.flashSr, cache.narrationControl)
-                cache.spoken.associate { block ->
+                effectiveCache.flashSr?.verify(capabilities, offline = true)
+                effectiveCache.adaptivePlan?.verify(capabilities, offline = true)
+                verifyOfflineNarrationControl(
+                    capabilities, offline, effectiveCache.adaptivePlan, effectiveCache.flashSr, effectiveCache.narrationControl,
+                )
+                effectiveCache.spoken.associate { block ->
                     checkActive()
                     block.index to session.resolve(block.index, block.text, capabilities.maxTextCodePoints,
-                        cache.flashSr?.combinedPlan ?: cache.adaptivePlan, cancel, maySendText)
+                        effectiveCache.flashSr?.combinedPlan ?: effectiveCache.adaptivePlan, cancel, maySendText)
                 }
             }
-            val serverSupportsOpus = offlineSupportsOggOpus(capabilities, offline, cache.adaptivePlan, cache.flashSr)
-            val cost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
-                ?: networkCost()
+            val serverSupportsOpus = offlineSupportsOggOpus(
+                capabilities, offline, effectiveCache.adaptivePlan, effectiveCache.flashSr,
+            )
             val formatDecision = ReaderOpusNegotiator.chooseLiveFormat(
                 policy = transportPolicy(),
                 serverSupportsOpus = serverSupportsOpus,
@@ -796,10 +913,10 @@ internal class ReaderChapterRender(
                 is LiveFormatDecision.Selected -> formatDecision.format
                 is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             }
-            val job = ReaderChapterJob(cache.chapterIndex, cache.spoken, cache.speed, capabilities, offline,
-                cache.adaptivePlan, cache.flashSr, contextualBlocks, cache.emotionPacing, audioFormat,
-                narrationControl = cache.narrationControl, stressify = stressify)
-            val (directory, lease) = cache.stageWithLease()
+            val job = ReaderChapterJob(effectiveCache.chapterIndex, effectiveCache.spoken, effectiveCache.speed, capabilities, offline,
+                effectiveCache.adaptivePlan, effectiveCache.flashSr, contextualBlocks, effectiveCache.emotionPacing, audioFormat,
+                narrationControl = effectiveCache.narrationControl, stressify = stressify)
+            val (directory, lease) = effectiveCache.stageWithLease()
             stagingDir = directory
             stagingLease = lease
             enter(ReaderSaveStage.SUBMIT)
@@ -843,9 +960,9 @@ internal class ReaderChapterRender(
             }
             var stagedRawTimingSidecar: File? = null
             var timingFetched = false
-            val advertisedSidecar = (if (cache.flashSr != null) capabilities.flashSrOfflineVoice?.timing?.sidecar else null)
-                ?: cache.adaptivePlan?.let { plan ->
-                    plan.catalog(capabilities, flash = cache.flashSr != null, offline = true)?.let { cat ->
+            val advertisedSidecar = (if (effectiveCache.flashSr != null) capabilities.flashSrOfflineVoice?.timing?.sidecar else null)
+                ?: effectiveCache.adaptivePlan?.let { plan ->
+                    plan.catalog(capabilities, flash = effectiveCache.flashSr != null, offline = true)?.let { cat ->
                         plan.voiceIds.mapNotNull { cat.offline[it]?.timing?.sidecar }
                             .takeIf { it.size == plan.voiceIds.size }
                             ?.distinct()
@@ -902,7 +1019,7 @@ internal class ReaderChapterRender(
                     throw ReaderSaveException(stage, ReaderSaveProblem.STORAGE)
                 }
             }
-            return cache.publish(
+            return effectiveCache.publish(
                 stagedWav, job,
                 stagedRawTimingSidecar = stagedRawTimingSidecar,
                 onValidated = { enter(ReaderSaveStage.PUBLISH) },
@@ -963,7 +1080,7 @@ internal class ReaderChapterRender(
     ): Boolean {
         val plan = flashSr?.combinedPlan ?: adaptivePlan
         if (plan != null) {
-            val catalog = plan.catalog(capabilities, flash = flashSr != null)?.offline ?: return false
+            val catalog = plan.catalog(capabilities, flash = flashSr != null, offline = true)?.offline ?: return false
             return plan.voiceIds.all { id -> catalog[id]?.supportsOggOpus == true }
         }
         if (flashSr != null) {

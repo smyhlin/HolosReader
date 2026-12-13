@@ -3,6 +3,7 @@ package com.holos.reader.opds
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.text.Normalizer
 import java.util.Locale
 import java.io.InputStream
 import java.net.URI
@@ -372,11 +373,25 @@ internal fun resolveWebUri(base: URI?, href: String, allowLoopbackHttp: Boolean 
     null
 }
 
+internal data class OpdsFilteredPage(
+    val entries: List<OpdsEntry>,
+    val unsupported: List<OpdsUnsupportedEntry>,
+) {
+    val isEmpty: Boolean get() = entries.isEmpty() && unsupported.isEmpty()
+    val visibleCount: Int get() = entries.size + unsupported.size
+}
+
+private fun normalizeOpdsFilterText(text: String): String =
+    Normalizer.normalize(text, Normalizer.Form.NFC).lowercase(Locale.ROOT)
+
+private fun tokenizeOpdsFilter(query: String): List<String> =
+    normalizeOpdsFilterText(query.trim()).split(Regex("\\s+")).filter { it.isNotEmpty() }
+
 internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<OpdsEntry> {
-    val tokens = query.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val tokens = tokenizeOpdsFilter(query)
     if (tokens.isEmpty()) return entries
     return entries.filter { entry ->
-        val haystack = buildString {
+        val haystack = normalizeOpdsFilterText(buildString {
             append(entry.title).append(' ')
             entry.authors.forEach { append(it).append(' ') }
             entry.summary?.let { append(it).append(' ') }
@@ -384,10 +399,32 @@ internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<Op
             entry.section?.let { append(it).append(' ') }
             entry.language?.let { append(it).append(' ') }
             entry.acquisitionTitle?.let { append(it).append(' ') }
-        }.lowercase(Locale.ROOT)
+        })
         tokens.all { it in haystack }
     }
 }
+
+internal fun filterOpdsUnsupportedEntries(
+    entries: List<OpdsUnsupportedEntry>,
+    query: String,
+): List<OpdsUnsupportedEntry> {
+    val tokens = tokenizeOpdsFilter(query)
+    if (tokens.isEmpty()) return entries
+    return entries.filter { entry ->
+        val haystack = normalizeOpdsFilterText(buildString {
+            append(entry.title).append(' ')
+            entry.authors.forEach { append(it).append(' ') }
+        })
+        tokens.all { it in haystack }
+    }
+}
+
+internal fun filterOpdsFeedPage(feed: OpdsFeed, query: String): OpdsFilteredPage = OpdsFilteredPage(
+    entries = filterOpdsEntries(feed.entries, query),
+    unsupported = filterOpdsUnsupportedEntries(feed.unsupported, query),
+)
+
+internal fun opdsVisibleListingCount(feed: OpdsFeed): Int = feed.entries.size + feed.unsupported.size
 
 internal fun formatOpdsUpdatedDate(raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null

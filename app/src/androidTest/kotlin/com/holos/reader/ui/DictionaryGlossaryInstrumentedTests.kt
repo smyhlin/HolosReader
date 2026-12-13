@@ -1,15 +1,19 @@
 package com.holos.reader.ui
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inspector.WindowInspector
 import android.widget.EditText
 import android.widget.TextView
 import com.holos.reader.dictionary.DictionaryLookupMode
@@ -22,6 +26,8 @@ import com.holos.reader.dictionary.ServerDictionaryCache
 import com.holos.reader.dictionary.ServerLookupOutcome
 import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookRecord
+import com.holos.reader.g2p.UserStressOverrides
 import com.holos.reader.glossary.BookLocation
 import com.holos.reader.glossary.GlossaryAliasEvidence
 import com.holos.reader.glossary.GlossaryCategory
@@ -35,7 +41,11 @@ import com.holos.reader.glossary.SafeXRayEngine
 import com.holos.reader.glossary.XRayBlockText
 import com.holos.reader.glossary.XRayCutoff
 import com.holos.reader.glossary.XRayScope
+import com.holos.reader.test.SharedPrefsSnapshot
+import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.ReaderTheme
+import com.holos.reader.tts.internalPreviewAudio
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -239,15 +249,7 @@ object DictionaryGlossaryInstrumentedTests {
                                 waitUntil(10_000) { activity.isChapterCommittedForTest(0) }
                                 fun textVisible(text: String): Boolean =
                                     inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text).orEmpty().isNotEmpty()
-                                fun clickDialogText(text: String) {
-                                    waitUntil(5_000) {
-                                        inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
-                                            .orEmpty().any {
-                                                it.text?.toString()?.equals(text, ignoreCase = true) == true &&
-                                                    it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                                            }
-                                    }
-                                }
+                                fun clickDialogText(text: String) = clickDialogItem(inst, text)
                                 fun open(word: String): AlertDialog = checkNotNull(onUi(inst) { activity.openDictionaryForTest(word) })
                                 fun click(dialog: AlertDialog, tag: String) = onUi(inst) {
                                     val button = checkNotNull(findViewByTag(dialog, tag))
@@ -405,6 +407,173 @@ object DictionaryGlossaryInstrumentedTests {
             prefs.dictionaryServerLookupEnabled = oldServerLookup
             pack.delete()
             epub.delete()
+        }
+    }
+
+    fun glossaryEntryValidationPreservesDraft(inst: Instrumentation) {
+        withDictionaryHost(inst) { activity, db, prefs ->
+            val location = BookLocation(2, 5, 3, 12)
+            val citation = """{"spineIndex":2,"blockIndex":5,"startOffset":3,"endOffset":12}"""
+            val fact = "Марта лагодила годинник. ".repeat(30).trim()
+            for (language in listOf(AppStrings.LANG_EN, AppStrings.LANG_UK)) {
+                prefs.appLanguage = language
+                val errorMessage = if (language == AppStrings.LANG_EN) "Enter a name or term" else "Введіть ім’я або термін"
+                val book = BookRecord("entry-$language", "entry.epub", "Entry", "Author")
+                val edition = GlossaryStore.editionKeyFor(book.id, book.contentSha256)
+                var saves = 0
+                fun openForm(): View {
+                    onUi(inst) {
+                        GlossaryDialog.showCreateEntryDialog(activity, db, prefs, book, "", "", location, citation) { saves++ }
+                    }
+                    inst.waitForIdleSync()
+                    return onUi(inst) {
+                        WindowInspector.getGlobalWindowViews().single { it.findViewWithTag<View>("glossary_entry_name") != null }
+                    }
+                }
+                fun View.field(key: String) = checkNotNull(findViewWithTag<EditText>("glossary_entry_$key"))
+                fun View.click(id: Int) = onUi(inst) { check(checkNotNull(findViewById<View>(id)).performClick()) }
+
+                val cancelled = openForm()
+                onUi(inst) { cancelled.field("fact").setText("Discard me") }
+                cancelled.click(android.R.id.button2)
+                inst.waitForIdleSync()
+                check(!onUi(inst) { cancelled.isAttachedToWindow })
+                check(db.listGlossaryEntries(book.id, edition).isEmpty() && saves == 0)
+
+                val form = openForm()
+                onUi(inst) {
+                    check(form.field("fact").text.isEmpty())
+                    form.field("fact").setText(fact)
+                    form.field("aliases").setText("Тінь, Сова")
+                    form.field("disambiguator").setText("старша")
+                }
+                for (invalid in listOf("", " \t\u00a0 ")) {
+                    onUi(inst) {
+                        form.field("name").setText(invalid)
+                        form.field("fact").requestFocus()
+                    }
+                    form.click(android.R.id.button1)
+                    inst.waitForIdleSync()
+                    onUi(inst) {
+                        check(form.isAttachedToWindow && saves == 0)
+                        val name = form.field("name")
+                        check(name.isFocused && name.error?.toString() == errorMessage)
+                        check(name.text.toString() == invalid)
+                        check(form.field("aliases").text.toString() == "Тінь, Сова")
+                        check(form.field("disambiguator").text.toString() == "старша")
+                        check(form.field("fact").text.toString() == fact)
+                    }
+                    check(db.listGlossaryEntries(book.id, edition).isEmpty())
+                }
+
+                onUi(inst) { form.field("name").setText(" Марта ") }
+                // Failed child writes must roll the entry back and allow retrying the same form.
+                db.writableDatabase.execSQL(
+                    "CREATE TRIGGER fail_fact BEFORE INSERT ON glossary_facts BEGIN SELECT RAISE(ABORT, 'test'); END"
+                )
+                form.click(android.R.id.button1)
+                inst.waitForIdleSync()
+                check(onUi(inst) { form.isAttachedToWindow && saves == 0 })
+                check(db.listGlossaryEntries(book.id, edition).isEmpty())
+                db.writableDatabase.execSQL("DROP TRIGGER fail_fact")
+                form.click(android.R.id.button1)
+                inst.waitForIdleSync()
+                check(onUi(inst) { !form.isAttachedToWindow && saves == 1 })
+                val entry = db.listGlossaryEntries(book.id, edition).single()
+                check(entry.canonicalName == "Марта" && entry.firstLocation == location && entry.firstLocatorJson == citation)
+                val savedFact = db.listGlossaryFacts(book.id, edition).getValue(entry.id).single()
+                check(savedFact.factText == fact && savedFact.location == location && savedFact.locatorJson == citation)
+                val aliases = db.listGlossaryAliasEvidence(book.id, edition).getValue(entry.id)
+                check(aliases.map { it.aliasText } == listOf("Тінь", "Сова"))
+                check(aliases.all { it.evidenceLocation == location && it.evidenceLocatorJson == citation })
+                val detail = db.listGlossaryMetadataEvidence(book.id, edition).getValue(entry.id).single()
+                check(detail.claimKind == GlossaryMetadataClaimKind.DISAMBIGUATOR && detail.claimValue == "старша")
+                check(detail.evidenceLocation == location && detail.evidenceLocatorJson == citation)
+            }
+        }
+    }
+
+    fun stressPreviewKeepsSavedRules(inst: Instrumentation) {
+        val ctx = inst.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val originalPrefs = SharedPrefsSnapshot.capture(ctx, "holos_reader_prefs")
+        val file = HolosEngineHolder.getUserStressFile(ctx)
+        val originalBytes = if (file.exists()) file.readBytes() else null
+        val rules = HolosEngineHolder.getUserOverrides(ctx)
+        val originalText = rules.getRawText()
+        val couldAutoPlay = internalPreviewAudio.automaticPlaybackAllowed
+        fun withEditor(block: (View) -> Unit) {
+            val editor = inst.startActivitySync(Intent(ctx, StressEditorActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            try {
+                val root = onUi(inst) { editor.window.decorView }
+                onUi(inst) {
+                    val save = checkNotNull(root.findViewWithTag<TextView>("stress_save"))
+                    val fill = checkNotNull((save.background as GradientDrawable).color).defaultColor
+                    val foreground = Color.luminance(save.currentTextColor)
+                    val background = Color.luminance(fill)
+                    check((maxOf(foreground, background) + 0.05f) / (minOf(foreground, background) + 0.05f) >= 4.5f)
+                }
+                block(root)
+            } finally {
+                onUi(inst) { editor.finish() }
+                inst.waitForIdleSync()
+            }
+        }
+        fun View.field(tag: String) = checkNotNull(findViewWithTag<EditText>(tag))
+        fun View.press(tag: String) = check(checkNotNull(findViewWithTag<View>(tag)).performClick())
+        try {
+            prefs.theme = ReaderTheme.NORD
+            prefs.appLanguage = AppStrings.LANG_EN
+            val saved = "# original\nза+мок\n"
+            val draft = "замо+к"
+            HolosEngineHolder.saveUserOverrides(ctx, saved)
+            val narration = HolosEngineHolder.getStressifier(ctx)
+            val savedSnapshot = rules.snapshot
+            fun checkUnchanged() {
+                check(file.readText() == saved && rules.snapshot === savedSnapshot)
+                check(narration.stressify("замок") == "за́мок")
+            }
+            withEditor { root ->
+                onUi(inst) {
+                    root.field("stress_rules").setText("")
+                    root.field("stress_sample").setText("  ")
+                    root.press("stress_test")
+                }
+                checkUnchanged()
+                onUi(inst) {
+                    root.field("stress_rules").setText(draft)
+                    root.field("stress_sample").setText("замок")
+                    root.press("stress_test")
+                    root.field("stress_rules").setText("замок=двері+")
+                }
+                waitUntil(10_000) {
+                    onUi(inst) { "замо́к" in checkNotNull(root.findViewWithTag<TextView>("stress_preview")).text }
+                }
+                checkUnchanged()
+                onUi(inst) {
+                    root.press("stress_test")
+                    root.field("stress_sample").setText("")
+                    root.press("stress_test")
+                }
+            }
+            checkUnchanged()
+            prefs.theme = ReaderTheme.LIGHT
+            prefs.appLanguage = AppStrings.LANG_UK
+            withEditor { root ->
+                onUi(inst) {
+                    check(root.field("stress_rules").text.toString() == saved)
+                    root.field("stress_rules").setText(draft)
+                    root.press("stress_save")
+                }
+            }
+            check(narration.stressify("замок") == "замо́к")
+            check(UserStressOverrides().apply { loadFromFile(file) }.getRawText() == draft)
+            withEditor { root -> onUi(inst) { check(root.field("stress_rules").text.toString() == draft) } }
+        } finally {
+            if (couldAutoPlay) internalPreviewAudio.bookPlaybackRequested()
+            rules.loadFromText(originalText)
+            if (originalBytes == null) file.delete() else file.writeBytes(originalBytes)
+            originalPrefs.restore()
         }
     }
 
@@ -867,6 +1036,62 @@ object DictionaryGlossaryInstrumentedTests {
         }
     }
 
+    /** Requires a native server with the two-row TR → UK translation pack installed. */
+    fun optInTurkishTranslationDialogLiveJoin(inst: Instrumentation, serverOrigin: String, bearerToken: String) {
+        withDictionaryHost(inst) { activity, db, prefs ->
+            prefs.dictionaryServerLookupEnabled = true
+            prefs.dictionaryServerOrigin = serverOrigin
+            prefs.dictionaryServerToken = bearerToken
+            prefs.dictionaryServerAllowExternal = false
+            prefs.dictionarySourceLang = "auto"
+            prefs.dictionaryTargetLang = "uk"
+            val engine = LocalDictionaryEngine.loadDefault(activity)
+            val book = BookRecord("turkish", "translation.epub", "Translation", "Author")
+            val rows = mapOf("KIR" to "зламай", "KİR" to "бруд")
+            val dialog = onUi(inst) {
+                DictionaryLookupDialog.show(
+                    activity, db, prefs, book, engine, "KIR", "", 0, 0, null,
+                    onOpenVocabulary = {}, onAddToGlossary = { _, _ -> },
+                )
+            }
+            try {
+                fun view(tag: String) = checkNotNull(findViewByTag(dialog, tag)) as TextView
+                val cached = AppStrings.t(activity, "кеш", "cached")
+                val badge = AppStrings.t(activity, "Сервер · Переклад", "Server · Translate")
+                for (order in listOf(rows.keys.toList(), rows.keys.reversed())) {
+                    OptionalServerDictionaryClient.sharedCache.clear()
+                    for (repeat in listOf(false, true)) {
+                        for (word in order) {
+                            onUi(inst) {
+                                (view("dict_query_input") as EditText).setText(word)
+                                check(view("dict_lookup_btn").performClick())
+                                check(view("dict_server_translate_btn").performClick())
+                            }
+                            clickDialogItem(inst, "TR → UK")
+                            waitUntil(5_000) {
+                                inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText("Direction: tr → uk")
+                                    .orEmpty().isNotEmpty()
+                            }
+                            clickDialogItem(inst, AppStrings.t(activity, "Надіслати", "Send"))
+                            waitUntil(10_000) { onUi(inst) { badge in view("dict_direction_label").text } }
+                            onUi(inst) {
+                                check(("($cached)" in view("dict_direction_label").text) == repeat)
+                                check(view("dict_translation").isShown && rows.getValue(word) in view("dict_translation").text)
+                                val save = view("dict_save_vocab_btn")
+                                check(save.isEnabled && save.performClick())
+                            }
+                            val saved = db.listVocabularyForBook(book.id).single { it.surfaceForm == word }
+                            check(saved.translation == rows.getValue(word) && saved.sourceLang == "tr" && saved.targetLang == "uk")
+                        }
+                    }
+                }
+            } finally {
+                onUi(inst) { dialog.dismiss() }
+                OptionalServerDictionaryClient.sharedCache.clear()
+            }
+        }
+    }
+
     fun optInServerDictionaryAndTranslationLiveJoin(
         inst: Instrumentation,
         serverOrigin: String = "http://127.0.0.1:18509",
@@ -1113,6 +1338,41 @@ object DictionaryGlossaryInstrumentedTests {
             )
         }
         return out
+    }
+
+    private fun withDictionaryHost(inst: Instrumentation, block: (Activity, BookDatabase, ReaderPreferences) -> Unit) {
+        val base = inst.targetContext
+        val root = File(base.cacheDir, "dict-dialog-${UUID.randomUUID()}").apply { mkdirs() }
+        val isolated = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = root
+            override fun getDatabasePath(name: String): File = File(root, name)
+        }
+        val saved = SharedPrefsSnapshot.capture(base, "holos_reader_prefs")
+        try {
+            val host = inst.startActivitySync(Intent(base, StatisticsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            try {
+                BookDatabase(isolated).use { db ->
+                    check(File(db.writableDatabase.path).parentFile == root)
+                    block(host, db, ReaderPreferences(base))
+                }
+            } finally {
+                onUi(inst) { host.finish() }
+                inst.waitForIdleSync()
+            }
+        } finally {
+            saved.restore()
+            root.deleteRecursively()
+        }
+    }
+
+    private fun clickDialogItem(inst: Instrumentation, text: String) {
+        waitUntil(5_000) {
+            inst.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text).orEmpty().any {
+                it.text?.toString()?.equals(text, ignoreCase = true) == true &&
+                    it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        }
     }
 
     private fun <T> onUi(inst: Instrumentation, block: () -> T): T {

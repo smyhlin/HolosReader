@@ -134,4 +134,177 @@ class Batch3Milestone4Test {
         assertTrue(OfflineAudioCache.validate(publishing) != null)
     }
 
+    @Test
+    fun r652_pruneStalePreservesServerSavedChapterThatCommitsBetweenScanAndDelete() {
+        val dir = tmp.newFolder()
+        val serverRecipe = "a".repeat(80)
+        val localCurrentRecipe = "abcdef"
+        val staleLocal = File(dir, "book_ch0_000000.wav").apply { writeText("old local") }
+        val committingServer = File(dir, "book_ch1_${serverRecipe}.wav").apply { writeText("incomplete") }
+        val abandonedServer = File(dir, "book_ch2_${serverRecipe}.wav").apply { writeText("abandoned") }
+        assertTrue(staleLocal.setLastModified(1_000L))
+        assertTrue(committingServer.setLastModified(2_000L))
+        assertTrue(abandonedServer.setLastModified(3_000L))
+
+        val result = OfflineStorageManager.pruneStale(
+            directories = listOf(dir),
+            currentRecipeHex = localCurrentRecipe,
+            deleter = { file ->
+                if (file == staleLocal) {
+                    OfflineStorageManager.acquireWrite(committingServer)!!.use {
+                        createValidChapter(dir, "book", 1, serverRecipe)
+                    }
+                }
+                file.delete()
+            },
+        )
+        assertEquals(2, result.deletedFiles)
+        assertFalse(staleLocal.exists())
+        assertFalse(abandonedServer.exists())
+        assertTrue(OfflineAudioCache.validate(committingServer) != null)
+
+        // deleteBook (preserveNewlyValid = false) still removes the valid server-saved chapter
+        val delBook = OfflineStorageManager.deleteBook(listOf(dir), "book")
+        assertTrue(delBook.deletedFiles >= 3)
+        assertFalse(committingServer.exists())
+    }
+
+    @Test
+    fun r653_timingSidecarGroupedWithValidChapterSurvivesPruneAndDeletedWithBook() {
+        val dir = tmp.newFolder()
+        val curRecipe = "abcdef"
+        val validWav = createValidChapter(dir, "book1", 0, curRecipe)
+        val timingSidecar = File(dir, "${validWav.name}.timing.v1.json").apply {
+            writeText("""{"version":1,"spans":[]}""")
+        }
+        val legacyWav = createValidChapter(dir, "book1", 1, curRecipe)
+        val detachedTiming = File(dir, "book1_ch9_${curRecipe}.wav.timing.v1.json").apply {
+            writeText("""{"version":1,"spans":[]}""")
+        }
+
+        val scan = OfflineStorageManager.scan(listOf(dir), currentRecipeHex = curRecipe)
+        val book = scan.single { it.bookId == "book1" }
+        assertEquals(2, book.validChapterCount)
+        assertEquals(detachedTiming.length(), book.staleBytes)
+        assertTrue(book.totalBytes >= validWav.length() + timingSidecar.length() + legacyWav.length() + detachedTiming.length())
+
+        // Idle pruneStale removes only detachedTiming, preserving valid timingSidecar and legacyWav
+        val pruned = OfflineStorageManager.pruneStale(listOf(dir), currentRecipeHex = curRecipe)
+        assertEquals(1, pruned.deletedFiles)
+        assertFalse(detachedTiming.exists())
+        assertTrue(timingSidecar.exists())
+        assertTrue(validWav.exists())
+        assertTrue(legacyWav.exists())
+
+        // deleteBook removes timingSidecar together with its chapter, respecting active read lease
+        OfflineStorageManager.acquireRead(validWav)!!.use {
+            val leasedDel = OfflineStorageManager.deleteBook(listOf(dir), "book1")
+            assertEquals(4, leasedDel.skippedActiveFiles)
+            assertTrue(timingSidecar.exists())
+            assertFalse(legacyWav.exists())
+        }
+        val finalDel = OfflineStorageManager.deleteBook(listOf(dir), "book1")
+        assertEquals(4, finalDel.deletedFiles)
+        assertFalse(timingSidecar.exists())
+        assertFalse(validWav.exists())
+    }
+
+    @Test
+    fun r658_pruneStalePreservesCurrentLocalChapterDigestRendersAndDeletesObsolete() {
+        val dir = tmp.newFolder()
+        val baseRecipe = AudioCacheRecipe(
+            modelId = "uk-v1",
+            selectedVoice = "voice-a",
+            adaptiveVoicesEnabled = false,
+            speechSpeed = 1.0f,
+        )
+        val obsoleteBase = baseRecipe.copy(selectedVoice = "voice-old")
+        val digestCh0 = AudioCacheRecipe.chapterContentDigest(
+            listOf(com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Перший розділ")),
+        )
+        val digestCh1 = AudioCacheRecipe.chapterContentDigest(
+            listOf(com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Другий розділ")),
+        )
+        val digestCh0Updated = AudioCacheRecipe.chapterContentDigest(
+            listOf(com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Оновлений перший розділ")),
+        )
+
+        val ch0Key = baseRecipe.copy(chapterContentDigest = digestCh0).cacheKeyHex()
+        val ch1Key = baseRecipe.copy(chapterContentDigest = digestCh1).cacheKeyHex()
+        val obsoleteKey = obsoleteBase.copy(chapterContentDigest = digestCh0).cacheKeyHex()
+        val baseHex = baseRecipe.cacheKeyHex()
+
+        fun publishLocalChapter(chIdx: Int, keyHex: String, digest: String, manifestBaseHex: String?): File {
+            val target = File(dir, "book1_ch${chIdx}_${keyHex}.wav")
+            val tmpWav = File(dir, "tmp_${chIdx}_${keyHex}.wav")
+            val dataBytes = 2400L
+            val hdr = ByteArray(44)
+            val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+            bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+            bb.putInt((36L + dataBytes).toInt())
+            bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+            bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+            bb.putInt(16)
+            bb.putShort(1)
+            bb.putShort(1)
+            bb.putInt(24000)
+            bb.putInt(48000)
+            bb.putShort(2)
+            bb.putShort(16)
+            bb.put("data".toByteArray(Charsets.US_ASCII))
+            bb.putInt(dataBytes.toInt())
+            tmpWav.outputStream().use { out ->
+                out.write(hdr)
+                out.write(ByteArray(dataBytes.toInt()) { 1 })
+            }
+            val ok = OfflineAudioCache.publishAtomically(
+                tmpWav = tmpWav,
+                entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 1200L)),
+                sampleRate = 24000,
+                dataBytes = dataBytes,
+                targetWav = target,
+                contentDigest = digest,
+                baseRecipeHex = manifestBaseHex,
+            )
+            assertTrue(ok)
+            return target
+        }
+
+        // ch0 has explicit baseRecipeHex in manifest; ch1 simulates pre-fix render (contentDigest only)
+        val ch0Wav = publishLocalChapter(0, ch0Key, digestCh0, baseHex)
+        val ch1Wav = publishLocalChapter(1, ch1Key, digestCh1, null)
+        val oldWav = publishLocalChapter(0, obsoleteKey, digestCh0, obsoleteBase.cacheKeyHex())
+
+        // With currentRecipe + baseHex (as Settings passes), BOTH ch0 and ch1 are current; only oldWav is stale
+        val scan = OfflineStorageManager.scan(listOf(dir), currentRecipeHex = baseHex, currentRecipe = baseRecipe)
+        val book = scan.single { it.bookId == "book1" }
+        assertEquals(2, book.validChapterCount)
+        val oldGroupBytes = book.generations.single { it.recipeHex == obsoleteKey }.totalBytes
+        assertEquals(oldGroupBytes, book.staleBytes)
+
+        // Prune Stale deletes ONLY obsolete render, preserving both ch0 and ch1
+        val pruned = OfflineStorageManager.pruneStale(listOf(dir), currentRecipeHex = baseHex, currentRecipe = baseRecipe)
+        assertEquals(3, pruned.deletedFiles)
+        assertFalse(oldWav.exists())
+        assertTrue(ch0Wav.exists())
+        assertTrue(ch1Wav.exists())
+        assertTrue(OfflineAudioCache.validate(ch0Wav, expectedContentDigest = digestCh0) != null)
+        assertTrue(OfflineAudioCache.validate(ch1Wav, expectedContentDigest = digestCh1) != null)
+
+        // After text replacement with unchanged block IDs, old audio cannot validate for new digest; replacement survives prune
+        assertTrue(OfflineAudioCache.validate(ch0Wav, expectedContentDigest = digestCh0Updated) == null)
+        val ch0UpdatedKey = baseRecipe.copy(chapterContentDigest = digestCh0Updated).cacheKeyHex()
+        val ch0UpdatedWav = publishLocalChapter(0, ch0UpdatedKey, digestCh0Updated, baseHex)
+        val pruned2 = OfflineStorageManager.pruneStale(listOf(dir), currentRecipeHex = baseHex, currentRecipe = baseRecipe)
+        assertEquals(0, pruned2.deletedFiles)
+        assertTrue(OfflineAudioCache.validate(ch0UpdatedWav, expectedContentDigest = digestCh0Updated) != null)
+
+        // Explicit book deletion still deletes all remaining chapters
+        val del = OfflineStorageManager.deleteBook(listOf(dir), "book1")
+        assertEquals(9, del.deletedFiles)
+        assertFalse(ch0Wav.exists())
+        assertFalse(ch1Wav.exists())
+        assertFalse(ch0UpdatedWav.exists())
+    }
+
 }

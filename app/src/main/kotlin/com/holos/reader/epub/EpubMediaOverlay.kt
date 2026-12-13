@@ -532,8 +532,30 @@ object EpubMediaOverlayParser {
     }
 
     /**
+     * Computes total playable duration in ms for [doc] honoring [skipNotes].
+     * Uses the sum of playable clip durations when known, falling back to [MediaOverlayDocument.declaredDurationMs]
+     * only when clip durations are unknown (e.g. clips with null `clipEndMs`).
+     */
+    fun computePlayableDurationMs(
+        doc: MediaOverlayDocument,
+        skipNotes: Boolean,
+    ): Long {
+        var playableSum = 0L
+        var hasPlayableClip = false
+        for (clip in doc.clips) {
+            if (skipNotes && clip.isSkippable) continue
+            hasPlayableClip = true
+            playableSum += clip.durationMs ?: 0L
+        }
+        if (playableSum > 0L) return playableSum
+        if (!hasPlayableClip) return 0L
+        return doc.declaredDurationMs ?: 0L
+    }
+
+    /**
      * Finds the clip corresponding to an aggregate chapter timeline offset [chapterPositionMs].
-     * Returns `(clip, offsetWithinClipMs)`.
+     * Returns `(clip, offsetWithinClipMs)`. Targets at or beyond the playable end clamp to the
+     * end of the final playable clip so forward seeks remain monotonic.
      */
     fun findClipAtChapterPositionMs(
         clips: List<MediaOverlayClip>,
@@ -552,7 +574,10 @@ object EpubMediaOverlayParser {
             }
             cursorMs += dur
         }
-        return lastPlayable?.let { it to 0L }
+        return lastPlayable?.let { last ->
+            val endOffset = (last.durationMs ?: 0L).coerceAtLeast(0L)
+            last to endOffset
+        }
     }
 
     /**
@@ -585,21 +610,8 @@ object EpubMediaOverlayParser {
             .toSet()
     }
 
-    private fun splitHrefAndFragment(rawHref: String): Pair<String, String?> {
-        val hash = rawHref.indexOf('#')
-        val rawPath = if (hash >= 0) rawHref.substring(0, hash) else rawHref
-        val rawFrag = if (hash >= 0) rawHref.substring(hash + 1).trim().takeIf { it.isNotEmpty() } else null
-        return decodePercentSafe(rawPath.trim()) to rawFrag?.let { decodePercentSafe(it) }
-    }
-
-    private fun decodePercentSafe(s: String): String {
-        if (!s.contains('%')) return s
-        return try {
-            URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
-        } catch (_: Exception) {
-            s
-        }
-    }
+    private fun splitHrefAndFragment(rawHref: String): Pair<String, String?> =
+        EpubStreamingParser.splitRawHref(rawHref)
 
     private fun parentDir(path: String): String {
         val norm = normalizeZipPath(path)

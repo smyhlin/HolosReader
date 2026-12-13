@@ -81,7 +81,9 @@ class ChapterPullLayout @JvmOverloads constructor(
     var horizontalSwipeEnabled: () -> Boolean = { false }
     var isHorizontalSwipeRtl: () -> Boolean = { layoutDirection == View.LAYOUT_DIRECTION_RTL }
     var hasActiveTextSelection: () -> Boolean = { false }
-    var reduceMotionProvider: () -> Boolean = { false }
+    var reduceMotionProvider: () -> Boolean
+        get() = indicatorView.reduceMotionProvider
+        set(value) { indicatorView.reduceMotionProvider = value }
     var onHorizontalPreviousChapter: (() -> Unit)? = null
     var onHorizontalNextChapter: (() -> Unit)? = null
     var onHorizontalBoundaryReached: ((ChapterSwipeDirection) -> Unit)? = null
@@ -148,19 +150,18 @@ class ChapterPullLayout @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w != oldw || h != oldh) {
-            if (isHorizontalDragging || isTouchDragging) {
-                isHorizontalDragging = false
-                isTouchDragging = false
-                isArmed = false
-                rawDragPx = 0f
-                visualOffsetPx = 0f
-                recycleHorizontalVelocityTracker()
-            }
-            settleAnimator?.cancel()
-            resetHorizontalTranslation(animate = false)
-            contentView()?.translationY = 0f
-        }
+        resetGesture()
+    }
+
+    private fun resetGesture() {
+        isHorizontalDragging = false
+        isTouchDragging = false
+        isArmed = false
+        rawDragPx = 0f
+        recycleHorizontalVelocityTracker()
+        settleAnimator?.cancel()
+        resetHorizontalTranslation(animate = false)
+        applyVisualOffset(0f)
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
@@ -312,20 +313,24 @@ class ChapterPullLayout @JvmOverloads constructor(
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         val child = contentView() ?: return false
+        // Cancel alone leaves the last frame in place. Restore it before child hit testing,
+        // even if chapter navigation was disabled while the return was in flight.
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            (isTouchDragging || isHorizontalDragging ||
+                settleAnimator?.isStarted == true || horizontalSettleAnimator?.isStarted == true)
+        ) {
+            resetGesture()
+        }
         val allowPull = pullEnabled()
         val allowHorizontal = allowPull && horizontalSwipeEnabled()
         if (!allowPull) return false
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                settleAnimator?.cancel()
-                horizontalSettleAnimator?.cancel()
                 downTouchX = ev.x
                 downTouchY = ev.y
                 lastTouchX = ev.x
                 lastTouchY = ev.y
-                isTouchDragging = false
-                isHorizontalDragging = false
                 recycleHorizontalVelocityTracker()
                 if (allowHorizontal) {
                     horizontalVelocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
@@ -593,7 +598,7 @@ class ChapterPullLayout @JvmOverloads constructor(
 
         settleAnimator?.cancel()
         val startOffset = visualOffsetPx
-        if (abs(startOffset) <= 0.5f) {
+        if (abs(startOffset) <= 0.5f || reduceMotionProvider()) {
             applyVisualOffset(0f)
             return
         }

@@ -36,7 +36,7 @@ enum class PullDirection {
  * Metadata describing the adjacent chapter target shown during the pull gesture.
  */
 data class ChapterTarget(
-    /** Short badge text displayed inside the circular badge (e.g., "14", "Ch.14", "I"). */
+    /** Full label for the auto-sizing badge (e.g., "1000", "Ch.14", "I"). */
     val badgeLabel: String,
     /** Full or truncated chapter title shown when armed (e.g., "Chapter 14: The Shadow Gate"). */
     val title: String,

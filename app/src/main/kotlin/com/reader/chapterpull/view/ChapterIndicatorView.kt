@@ -64,6 +64,8 @@ class ChapterIndicatorView @JvmOverloads constructor(
             }
         }
 
+    internal var reduceMotionProvider: () -> Boolean = { false }
+
     private var direction: PullDirection = PullDirection.BOTTOM
     private var progress: Float = 0f
     private var overPullRatio: Float = 0f
@@ -119,7 +121,6 @@ class ChapterIndicatorView @JvmOverloads constructor(
         isArmed: Boolean,
         target: ChapterTarget?,
     ) {
-        val justArmed = !this.isArmed && isArmed
         val armedChanged = this.isArmed != isArmed
 
         this.direction = direction
@@ -130,10 +131,13 @@ class ChapterIndicatorView @JvmOverloads constructor(
         this.target = target
 
         if (armedChanged) {
-            animateArmedTo(if (isArmed) 1f else 0f)
-        }
-        if (justArmed) {
-            startHaloPulse()
+            val fraction = if (isArmed) 1f else 0f
+            if (reduceMotionProvider()) {
+                snapArmedTo(fraction)
+            } else {
+                animateArmedTo(fraction)
+                if (isArmed) startHaloPulse()
+            }
         }
         invalidate()
     }
@@ -142,11 +146,15 @@ class ChapterIndicatorView @JvmOverloads constructor(
         isArmed = false
         progress = 0f
         visualGapPx = 0f
+        snapArmedTo(0f)
+        invalidate()
+    }
+
+    private fun snapArmedTo(fraction: Float) {
         armedAnimator?.cancel()
-        armedFraction = 0f
+        armedFraction = fraction
         haloAnimator?.cancel()
         haloFraction = 1f
-        invalidate()
     }
 
     private fun animateArmedTo(targetValue: Float) {
@@ -291,7 +299,7 @@ class ChapterIndicatorView @JvmOverloads constructor(
         val textBaseline = pillCy - (textPaint.descent() + textPaint.ascent()) / 2f
         canvas.drawText(ellipsizeText(prompt, pillW - dp(20f)), cx, textBaseline, textPaint)
 
-        if (!hasTarget) return
+        val chapter = target ?: return
 
         val stretchedH = dp(42f) + dp(34f) * progress
         val armedSize = dp(46f)
@@ -347,37 +355,43 @@ class ChapterIndicatorView @JvmOverloads constructor(
         }
         val badgeCy = lerp(restBadgeCy, capsuleCy, armedFraction.coerceIn(0f, 1f))
         val badgeScale = (0.84f + 0.16f * progress) + (0.14f * armedFraction)
-        val badgeR = dp(18f) * badgeScale
-
-        fillPaint.shader = LinearGradient(
-            cx - badgeR,
-            badgeCy - badgeR,
-            cx + badgeR,
-            badgeCy + badgeR,
-            scaleAlpha(palette.badgeAccentArgb, alphaInt),
-            scaleAlpha(palette.accentArgb, alphaInt),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(cx, badgeCy, badgeR, fillPaint)
-        fillPaint.shader = null
-
         textPaint.textSize = sp(12f)
         textPaint.typeface = Typeface.DEFAULT_BOLD
+        val ascent = textPaint.ascent()
+        val descent = textPaint.descent()
+        val halfTextH = (descent - ascent) / 2f
+        val badgeR = max(dp(18f) * badgeScale, halfTextH + dp(4f))
+        // Leave room for the rounded ends even at the smallest point of the spring.
+        val halfBadgeW = max(badgeR, textPaint.measureText(chapter.badgeLabel) / 2f + halfTextH)
+        pillRect.set(cx - halfBadgeW, badgeCy - badgeR, cx + halfBadgeW, badgeCy + badgeR)
+
+        // The fading capsule's paint alpha must not fade the badge behind the digits.
+        fillPaint.alpha = alphaInt
+        fillPaint.shader = LinearGradient(
+            pillRect.left,
+            pillRect.top,
+            pillRect.right,
+            pillRect.bottom,
+            palette.badgeAccentArgb.toInt(),
+            palette.accentArgb.toInt(),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRoundRect(pillRect, badgeR, badgeR, fillPaint)
+        fillPaint.shader = null
+
         textPaint.color = scaleAlpha(palette.onAccentArgb, alphaInt)
-        val badgeBaseline = badgeCy - (textPaint.descent() + textPaint.ascent()) / 2f
-        canvas.drawText(target?.badgeLabel.orEmpty(), cx, badgeBaseline, textPaint)
+        canvas.drawText(chapter.badgeLabel, cx, badgeCy - (descent + ascent) / 2f, textPaint)
 
         val titleAlpha = (armedFraction.coerceIn(0f, 1f) * alphaInt).toInt()
-        if (titleAlpha > 5 && !target?.title.isNullOrBlank()) {
-            val titleCy = if (direction == PullDirection.TOP) {
-                capsuleCy + badgeR + dp(18f)
-            } else {
-                capsuleCy - badgeR - dp(12f)
-            }
+        if (titleAlpha > 5 && chapter.title.isNotBlank()) {
             textPaint.textSize = sp(13f)
-            textPaint.typeface = Typeface.DEFAULT_BOLD
             textPaint.color = withAlpha(palette.textPrimaryArgb, titleAlpha)
-            canvas.drawText(ellipsizeText(target!!.title, width - dp(48f)), cx, titleCy, textPaint)
+            val titleBaseline = if (direction == PullDirection.TOP) {
+                max(capsuleCy + capsuleH / 2f, pillRect.bottom) + dp(4f) - textPaint.ascent()
+            } else {
+                min(capsuleCy - capsuleH / 2f, pillRect.top) - dp(4f) - textPaint.descent()
+            }
+            canvas.drawText(ellipsizeText(chapter.title, width - dp(48f)), cx, titleBaseline, textPaint)
         }
     }
 

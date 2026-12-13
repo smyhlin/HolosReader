@@ -2,18 +2,15 @@ package com.holos.reader.update
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.view.ViewGroup.LayoutParams.MATCH_PARENT
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.TtsDiagnostics
+import com.holos.reader.tts.VerifiedHttpDownloader
 import com.holos.reader.ui.AppStrings
 import com.holos.reader.ui.UiTheme
 import org.json.JSONObject
@@ -32,6 +29,7 @@ object GitHubUpdater {
 
     private const val RELEASES_LATEST_API = "https://api.github.com/repos/smyhlin/HolosReader/releases/latest"
     private val worker = Executors.newSingleThreadExecutor()
+    private var handoffActive = false
 
     private val backgroundCheck = java.util.concurrent.atomic.AtomicReference(CheckState.IDLE)
 
@@ -49,7 +47,7 @@ object GitHubUpdater {
     )
 
     fun checkInBackground(activity: Activity, prefs: ReaderPreferences) {
-        if (TtsDiagnostics.ENABLED) return
+        if (TtsDiagnostics.ENABLED || handoffActive) return
         if (!backgroundCheck.compareAndSet(CheckState.IDLE, CheckState.RUNNING)) return
         check(activity, prefs, silent = true)
     }
@@ -110,6 +108,7 @@ object GitHubUpdater {
 
             val isNewer = compareVersions(release.version, installedVersion) > 0
             activity.runOnUiThread {
+                if (handoffActive) return@runOnUiThread
                 if (activity.isFinishing || activity.isDestroyed || (silent && isNewer && !activity.hasWindowFocus())) {
                     if (silent) backgroundCheck.set(CheckState.IDLE)
                     return@runOnUiThread
@@ -211,8 +210,10 @@ object GitHubUpdater {
             UiTheme.dialogBuilder(activity, prefs.theme)
                 .setTitle(if (en) "Update Available" else "Доступне оновлення")
                 .setMessage(msg)
-                .setPositiveButton(if (en) "Update" else "Оновити") { _, _ ->
-                    downloadAndInstall(activity, prefs, release)
+                .setPositiveButton(if (en) "Update" else "Оновити") { dialog, _ ->
+                    if ((dialog as AlertDialog).window?.decorView?.hasWindowFocus() == true) {
+                        downloadAndInstall(activity, prefs, release)
+                    }
                 }
                 .setNegativeButton(if (en) "Later" else "Пізніше") { _, _ ->
                     prefs.dismissedUpdateTag = release.tagName
@@ -222,94 +223,68 @@ object GitHubUpdater {
     }
 
     private fun downloadAndInstall(activity: Activity, prefs: ReaderPreferences, release: ReleaseInfo) {
-        val en = AppStrings.isEnglish(activity)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(
-                activity,
-                if (en) "Allow app installs for HolosReader, then tap Update again"
-                else "Дозвольте встановлення оновлень для HolosReader",
-                Toast.LENGTH_LONG,
-            ).show()
+        if (handoffActive || activity.isFinishing || activity.isDestroyed) return
+        if (!canInstall(activity)) return
+
+        // Capture only transfer inputs. The original window can disappear long before verification.
+        val outFile = File(File(activity.cacheDir, ApkFileProvider.UPDATES_DIR), ApkFileProvider.APK_FILE_NAME)
+        val concurrency = prefs.downloadConcurrency
+        backgroundCheck.set(CheckState.COMPLETE)
+        val handoff = UpdateHandoff(
+            release, worker,
+            prepare = { progress ->
+                prepareApk(release, outFile, ::fetchTextWithRedirects) { tmpFile ->
+                    VerifiedHttpDownloader.download(
+                        urlStr = release.apkUrl,
+                        target = tmpFile,
+                        userAgent = "HolosReader-Android",
+                        expectedBytes = release.apkSizeBytes,
+                        concurrency = concurrency,
+                        onProgress = progress,
+                    )
+                }
+            },
+            launch = ::launchInstaller,
+            onClose = { handoffActive = false },
+        )
+        handoffActive = true
+        handoff.start(activity)
+    }
+
+    private fun canInstall(activity: Activity): Boolean {
+        if (activity.packageManager.canRequestPackageInstalls()) return true
+        Toast.makeText(
+            activity,
+            AppStrings.t(activity, "Дозвольте встановлення застосунків для HolosReader і повторіть спробу",
+                "Allow app installs for HolosReader, then try again"),
+            Toast.LENGTH_LONG,
+        ).show()
+        try {
             activity.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
             )
-            return
+        } catch (_: ActivityNotFoundException) {
+            // The device has no per-app settings panel; the user must grant access in Settings.
         }
+        return false
+    }
 
-        val dp = activity.resources.displayMetrics.density
-        val pad = (20 * dp).toInt()
-        val p = UiTheme.palette(prefs.theme)
-        val statusTv = TextView(activity).apply {
-            text = if (en) "Downloading ${release.tagName}…" else "Завантаження ${release.tagName}…"
-            textSize = 14f
-            setTextColor(p.primaryText)
-        }
-        val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-        }
-        val box = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            addView(statusTv)
-            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (12 * dp).toInt() })
-        }
-        val dlg: AlertDialog = UiTheme.showThemedDialog(
-            UiTheme.dialogBuilder(activity, prefs.theme)
-                .setTitle(if (en) "Downloading Update" else "Завантаження оновлення")
-                .setView(box)
-                .setCancelable(false),
-            prefs.theme,
-        )
-
-        worker.execute {
-            val updatesDir = File(activity.cacheDir, ApkFileProvider.UPDATES_DIR).apply { mkdirs() }
-            val outFile = File(updatesDir, ApkFileProvider.APK_FILE_NAME)
-            val tmpFile = File(updatesDir, ApkFileProvider.APK_FILE_NAME + ".part")
-            try {
-                com.holos.reader.tts.VerifiedHttpDownloader.download(
-                    urlStr = release.apkUrl,
-                    target = tmpFile,
-                    userAgent = "HolosReader-Android",
-                    expectedBytes = release.apkSizeBytes,
-                    concurrency = prefs.downloadConcurrency,
-                    onProgress = { prog ->
-                        val pct = if (prog.totalBytes > 0L) ((prog.downloadedBytes * 100L) / prog.totalBytes).toInt().coerceIn(0, 100) else 0
-                        val summary = com.holos.reader.tts.VerifiedHttpDownloader.formatProgressSummary(release.tagName, prog, en)
-                        activity.runOnUiThread {
-                            if (!activity.isFinishing && !activity.isDestroyed) {
-                                bar.progress = pct
-                                statusTv.text = "$summary · $pct%"
-                            }
-                        }
-                    },
-                )
-                verifyAndStageApk(
-                    tmpFile = tmpFile,
-                    outFile = outFile,
-                    expectedBytes = release.apkSizeBytes,
-                    apkFileName = release.apkFileName,
-                    sha256SumsUrl = release.sha256SumsUrl,
-                    fetchManifest = { url -> fetchTextWithRedirects(url) },
-                )
-                activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    val canLaunch = dlg.window?.decorView?.hasWindowFocus() == true
-                    if (dlg.isShowing) dlg.dismiss()
-                    if (canLaunch) launchInstaller(activity)
-                }
-            } catch (e: Exception) {
-                tmpFile.delete()
-                activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    if (dlg.isShowing) dlg.dismiss()
-                    Toast.makeText(
-                        activity,
-                        if (en) "Download failed: ${e.message}" else "Помилка завантаження: ${e.message}",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
+    internal fun prepareApk(
+        release: ReleaseInfo,
+        outFile: File,
+        fetchManifest: (String) -> String,
+        download: (File) -> Unit,
+    ): VerifiedApk {
+        outFile.parentFile?.mkdirs()
+        val tmpFile = File(outFile.path + ".part")
+        try {
+            val digest = verifyAndStageApk(
+                tmpFile, outFile, release.apkSizeBytes, release.apkFileName, release.sha256SumsUrl,
+                fetchManifest, downloadIfNeeded = download,
+            )
+            return VerifiedApk(release, outFile, digest)
+        } finally {
+            tmpFile.delete()
         }
     }
 
@@ -336,13 +311,8 @@ object GitHubUpdater {
                 )
             }
         },
-    ) {
-        if (!tmpFile.isFile || tmpFile.length() <= 0L) {
-            throw IllegalStateException("Downloaded APK is missing or empty")
-        }
-        if (expectedBytes > 0L && tmpFile.length() != expectedBytes) {
-            throw IllegalStateException("APK size mismatch: got ${tmpFile.length()}, expected $expectedBytes")
-        }
+        downloadIfNeeded: ((File) -> Unit)? = null,
+    ): String {
         if (sha256SumsUrl.isNullOrBlank()) {
             throw IllegalStateException("Release is missing SHA256SUMS checksum manifest; refusing unverified APK")
         }
@@ -352,11 +322,23 @@ object GitHubUpdater {
         val manifestText = fetchManifest(sha256SumsUrl)
         val expectedSha = parseSha256ForAsset(manifestText, apkFileName)
             ?: throw IllegalStateException("Missing SHA-256 entry for $apkFileName in SHA256SUMS")
-        val actualSha = com.holos.reader.tts.VerifiedHttpDownloader.sha256Hex(tmpFile)
+        if (downloadIfNeeded != null) {
+            // A fresh request (including after Later or process death) trusts only its own manifest.
+            if (VerifiedApk.matchesFile(outFile, expectedBytes, expectedSha)) return expectedSha
+            downloadIfNeeded(tmpFile)
+        }
+        if (!tmpFile.isFile || tmpFile.length() <= 0L) {
+            throw IllegalStateException("Downloaded APK is missing or empty")
+        }
+        if (expectedBytes > 0L && tmpFile.length() != expectedBytes) {
+            throw IllegalStateException("APK size mismatch: got ${tmpFile.length()}, expected $expectedBytes")
+        }
+        val actualSha = VerifiedHttpDownloader.sha256Hex(tmpFile)
         if (!actualSha.equals(expectedSha, ignoreCase = true)) {
             throw IllegalStateException("APK SHA-256 mismatch: got $actualSha, expected $expectedSha")
         }
         mover(tmpFile, outFile)
+        return expectedSha
     }
 
     internal fun parseSha256ForAsset(manifestText: String, fileName: String): String? {
@@ -463,12 +445,14 @@ object GitHubUpdater {
         throw IllegalStateException("Too many redirects")
     }
 
-    private fun launchInstaller(activity: Activity) {
+    private fun launchInstaller(activity: Activity): Boolean {
+        if (!canInstall(activity)) return false
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(ApkFileProvider.contentUri(activity), "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         activity.startActivity(intent)
+        return true
     }
 
     fun installedVersionName(activity: Activity): String = try {

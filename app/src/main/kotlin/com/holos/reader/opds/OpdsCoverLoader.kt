@@ -15,6 +15,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal data class OpdsCoverBinding(
+    val url: URI?,
+    val revision: String,
+    val memoryKey: String?,
+    val diskKey: String?,
+)
+
+internal fun opdsArtworkRevision(entry: OpdsEntry, undatedRefreshToken: String? = null): String {
+    val updated = entry.updated?.trim()?.takeIf { it.isNotEmpty() }
+    return if (updated != null) {
+        "updated:$updated"
+    } else {
+        "undated:${undatedRefreshToken.orEmpty()}"
+    }
+}
+
 internal class OpdsCoverLoader(
     context: Context,
 ) {
@@ -33,6 +49,37 @@ internal class OpdsCoverLoader(
 
     fun clearFailedCache() {
         failedUrls.clear()
+    }
+
+    fun loadEntryCover(
+        imageView: ImageView,
+        entry: OpdsEntry,
+        detail: Boolean,
+        client: OpdsClient,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        undatedRefreshToken: String? = null,
+        onBitmap: (ImageView, Bitmap) -> Unit,
+        onPlaceholder: (ImageView) -> Unit,
+    ) {
+        val binding = resolveCoverBinding(
+            entry = entry,
+            detail = detail,
+            client = client,
+            targetWidthPx = targetWidthPx,
+            targetHeightPx = targetHeightPx,
+            undatedRefreshToken = undatedRefreshToken,
+        )
+        loadInto(
+            imageView = imageView,
+            url = binding.url,
+            client = client,
+            targetWidthPx = targetWidthPx,
+            targetHeightPx = targetHeightPx,
+            onBitmap = onBitmap,
+            onPlaceholder = onPlaceholder,
+            revision = binding.revision,
+        )
     }
 
     fun loadInto(
@@ -71,7 +118,7 @@ internal class OpdsCoverLoader(
                     if (bitmap != null && !shutdownFlag.get()) {
                         memoryCache.put(key, bitmap)
                         mainHandler.post {
-                            if (!shutdownFlag.get() && imageView.tag == tagValue && !bitmap.isRecycled) {
+                            if (shouldApplyBitmap(imageView.tag, tagValue, shutdownFlag.get(), bitmap.isRecycled)) {
                                 onBitmap(imageView, bitmap)
                             }
                         }
@@ -107,9 +154,7 @@ internal class OpdsCoverLoader(
         targetHeightPx: Int,
         revision: String? = null,
     ): Bitmap? {
-        val diskFile = if (client.privateArtworkScope == null) {
-            File(diskDir, sha256Hex(diskCacheKey(url, revision)) + ".img")
-        } else null
+        val diskFile = publicDiskCacheFile(diskDir, url, client, revision)
         if (diskFile != null && diskFile.isFile && diskFile.length() in 1L..MAX_COVER_BYTES) {
             val bytes = runCatching { diskFile.readBytes() }.getOrNull()
             if (bytes != null && bytes.isNotEmpty()) {
@@ -172,6 +217,75 @@ internal class OpdsCoverLoader(
 
         internal fun diskCacheKey(url: URI, revision: String? = null): String =
             "public-v3|${url.toASCIIString()}|${revision.orEmpty()}"
+
+        internal fun resolveCoverBinding(
+            entry: OpdsEntry,
+            detail: Boolean,
+            client: OpdsClient,
+            targetWidthPx: Int,
+            targetHeightPx: Int,
+            undatedRefreshToken: String? = null,
+        ): OpdsCoverBinding {
+            val url = if (detail) entry.detailCover else entry.cover
+            val revision = opdsArtworkRevision(entry, undatedRefreshToken)
+            val memoryKey = url?.let { cacheKey(it, targetWidthPx, targetHeightPx, client.privateArtworkScope, revision) }
+            val diskKey = if (url != null && client.privateArtworkScope == null) diskCacheKey(url, revision) else null
+            return OpdsCoverBinding(url = url, revision = revision, memoryKey = memoryKey, diskKey = diskKey)
+        }
+
+        internal fun shouldApplyBitmap(
+            currentTag: Any?,
+            requestTag: String?,
+            isShutdown: Boolean,
+            isRecycled: Boolean,
+        ): Boolean = !isShutdown && requestTag != null && currentTag == requestTag && !isRecycled
+
+        internal fun publicDiskCacheFile(diskDir: File, url: URI, client: OpdsClient, revision: String? = null): File? =
+            if (client.privateArtworkScope == null) {
+                File(diskDir, sha256Hex(diskCacheKey(url, revision)) + ".img")
+            } else {
+                null
+            }
+
+        internal fun readOrFetchBytes(
+            diskDir: File,
+            url: URI,
+            client: OpdsClient,
+            request: OpdsRequest,
+            revision: String? = null,
+        ): ByteArray? {
+            val diskFile = publicDiskCacheFile(diskDir, url, client, revision)
+            if (diskFile != null && diskFile.isFile && diskFile.length() in 1L..MAX_COVER_BYTES) {
+                val cached = runCatching { diskFile.readBytes() }.getOrNull()
+                if (cached != null && cached.isNotEmpty()) {
+                    runCatching { diskFile.setLastModified(System.currentTimeMillis()) }
+                    return cached
+                }
+            }
+            return fetchAndCachePublicBytes(diskDir, url, client, request, revision) { target, bytes ->
+                runCatching {
+                    if (!diskDir.exists()) diskDir.mkdirs()
+                    target.writeBytes(bytes)
+                }
+            }
+        }
+
+        private fun fetchAndCachePublicBytes(
+            diskDir: File,
+            url: URI,
+            client: OpdsClient,
+            request: OpdsRequest,
+            revision: String? = null,
+            writeDisk: (File, ByteArray) -> Unit,
+        ): ByteArray? {
+            // OpdsClient.fetchImageBytes enforces HTTPS, redirect limits, timeouts, byte cap,
+            // and same-origin Basic Auth (never leaks credentials to cross-origin URLs).
+            val bytes = client.fetchImageBytes(url, request, MAX_COVER_BYTES)
+            if (bytes.isEmpty()) return null
+            val diskFile = publicDiskCacheFile(diskDir, url, client, revision)
+            if (diskFile != null) writeDisk(diskFile, bytes)
+            return bytes
+        }
 
         private fun sha256Hex(value: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))

@@ -514,4 +514,149 @@ class VersionedTimingContractTest {
         assertEquals(TimingSource.ESTIMATED_FALLBACK, TimingSource.forTrack(null, hasEstimatedTimeline = true))
         assertEquals(TimingSource.BLOCK_ONLY, TimingSource.forTrack(null, hasEstimatedTimeline = false))
     }
+
+    @Test
+    fun spokenSymbolsSuperscriptsAndFullwidthDigitsPreserveSentenceHighlightsAfterOfflineReopen() {
+        val dir = java.nio.file.Files.createTempDirectory("holos-r630-symbols").toFile()
+        try {
+            val cases = listOf(
+                Triple(0, "Площа x². Далі тихо.", "Площа x²." to "Далі тихо."),
+                Triple(1, "Він зачинив двері. № 7 не відповідає.", "Він зачинив двері." to "№ 7 не відповідає."),
+                Triple(2, "Це зміна. ✓ Виконано.", "Це зміна." to "✓ Виконано."),
+                Triple(3, "Площа квадрата. Далі тихо.", "Площа квадрата." to "Далі тихо."),
+                Triple(4, "Було \uFF11\uFF12 яблук. Далі тихо.", "Було \uFF11\uFF12 яблук." to "Далі тихо."),
+            )
+            // Block 5 tests honest BLOCK downgrade when a server span splits a single mapped token ambiguously
+            val ambiguousOrig = "Площа x². Далі тихо."
+            val ambiguousPrep = UkrainianTextNormalizer.normalize(ambiguousOrig, ensureTerminalPunctuation = true)
+
+            val blocks = cases.map { (id, text, _) -> ReaderBlock(id, BlockType.PARAGRAPH, text) } + ReaderBlock(5, BlockType.PARAGRAPH, ambiguousOrig)
+            val preparedMap = LinkedHashMap<Int, String>()
+            val entryLengths = LongArray(6) { 48_000L }
+            val wavFile = File(dir, "book_ch0_${"a".repeat(40)}${"b".repeat(40)}.wav")
+            val totalSamples = entryLengths.sum()
+            val dataBytes = totalSamples * 2L
+            wavFile.outputStream().use { out ->
+                val header = ByteArray(44)
+                val bb = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+                bb.putInt(4, (36L + dataBytes).toInt())
+                header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+                header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+                bb.putInt(16, 16)
+                bb.putShort(20, 1)
+                bb.putShort(22, 1)
+                bb.putInt(24, 24000)
+                bb.putInt(28, 48000)
+                bb.putShort(32, 2)
+                bb.putShort(34, 16)
+                header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+                bb.putInt(40, dataBytes.toInt())
+                out.write(header)
+                out.write(ByteArray(dataBytes.toInt()))
+            }
+
+            val entries = mutableListOf<OfflineAudioCache.BlockEntry>()
+            val jsonBlocks = mutableListOf<String>()
+            var frameCursor = 0L
+            for ((id, orig, _) in cases) {
+                val prep = UkrainianTextNormalizer.normalize(orig, ensureTerminalPunctuation = true)
+                preparedMap[id] = prep
+                val dotIdx = prep.indexOf(". ")
+                assertTrue("Expected two prepared sentences for '$orig' -> '$prep'", dotIdx > 0)
+                val s0End = dotIdx + 1
+                val s1Start = dotIdx + 2
+                entries.add(OfflineAudioCache.BlockEntry(id, frameCursor, 48_000L))
+                jsonBlocks.add(
+                    """
+                    {
+                      "blockId": $id,
+                      "granularity": "sentence",
+                      "startFrame": $frameCursor,
+                      "speechFrames": 48000,
+                      "spans": [
+                        {"utf16Start": 0, "utf16End": $s0End, "startFrame": 0, "endFrame": 22000},
+                        {"utf16Start": $s1Start, "utf16End": ${prep.length}, "startFrame": 24000, "endFrame": 48000}
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                frameCursor += 48_000L
+            }
+
+            // Block 5: deliberately cut right through "в квадраті" so span 0 and span 1 split token `²`
+            preparedMap[5] = ambiguousPrep
+            val splitInsideSquare = ambiguousPrep.indexOf("квадраті")
+            entries.add(OfflineAudioCache.BlockEntry(5, frameCursor, 48_000L))
+            jsonBlocks.add(
+                """
+                {
+                  "blockId": 5,
+                  "granularity": "sentence",
+                  "startFrame": $frameCursor,
+                  "speechFrames": 48000,
+                  "spans": [
+                    {"utf16Start": 0, "utf16End": $splitInsideSquare, "startFrame": 0, "endFrame": 22000},
+                    {"utf16Start": $splitInsideSquare, "utf16End": ${ambiguousPrep.length}, "startFrame": 24000, "endFrame": 48000}
+                  ]
+                }
+                """.trimIndent(),
+            )
+
+            val genHex = "b".repeat(40)
+            val validated = OfflineAudioCache.ValidatedChapter(
+                wavFile = wavFile,
+                sampleRate = 24000,
+                totalSamples = totalSamples,
+                entries = entries,
+            )
+            val serverSidecarJson = """
+                {
+                  "version": 1,
+                  "generation": "$genHex",
+                  "sampleRate": 24000,
+                  "dataBytes": $dataBytes,
+                  "blockCount": 6,
+                  "textUnits": "utf16_prepared",
+                  "blocks": [${jsonBlocks.joinToString(",")}]
+                }
+            """.trimIndent()
+
+            val projected = OfflineTimingSidecar.parseAndProjectForSave(
+                rawJson = serverSidecarJson,
+                validated = validated,
+                blocks = blocks,
+                preparedBlockTexts = preparedMap,
+                expectedGeneration = genHex,
+            )
+            assertNotNull(projected)
+            assertEquals(TimingCapability.TEXT_UNITS_UTF16_ORIGINAL, projected!!.textUnits)
+
+            // Serialize and reopen cold offline
+            val sidecarFile = OfflineAudioCache.timingSidecarFileFor(wavFile)
+            sidecarFile.writeText(OfflineTimingSidecar.serialize(projected), Charsets.UTF_8)
+            val reopened = OfflineTimingSidecar.loadForValidatedChapter(validated, blocks, genHex)
+            assertNotNull(reopened)
+
+            for ((id, orig, expectedPair) in cases) {
+                val baseFrame = id * 48_000L
+                val h0 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, baseFrame + 10_000L)!!
+                assertEquals("Block $id sentence 0 granularity", TimingGranularity.SENTENCE, h0.granularity)
+                assertEquals("Block $id sentence 0 highlight", expectedPair.first, orig.substring(h0.wordStart!!, h0.wordEnd!!))
+
+                val h1 = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, baseFrame + 30_000L)!!
+                assertEquals("Block $id sentence 1 granularity", TimingGranularity.SENTENCE, h1.granularity)
+                assertEquals("Block $id sentence 1 highlight", expectedPair.second, orig.substring(h1.wordStart!!, h1.wordEnd!!))
+            }
+
+            // Block 5 must honestly fall back to BLOCK granularity rather than emitting overlapping/crossed sentence spans
+            val ambiguousHighlight = PlaybackTimingResolver.resolveAtChapterFrame(validated, reopened, 5 * 48_000L + 10_000L)!!
+            assertEquals(5, ambiguousHighlight.blockId)
+            assertEquals(TimingGranularity.BLOCK, ambiguousHighlight.granularity)
+            assertNull(ambiguousHighlight.wordStart)
+            assertNull(ambiguousHighlight.wordEnd)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

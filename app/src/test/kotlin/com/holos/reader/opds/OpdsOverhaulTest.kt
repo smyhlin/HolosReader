@@ -548,6 +548,105 @@ class OpdsOverhaulTest {
     }
 
     @Test
+    fun r651_clientSideFilterMatchesCanonicalNfcAndNfdEquivalentsWithoutConflatingDistinctLetters() {
+        val nfdTitle = "Украі\u0308нські казки" // NFD і + U+0308
+        val nfcTitle = "Київські легенди"     // NFC ї
+        val plainITitle = "Книга про місто"   // plain і without diaeresis
+        val nfdAuthor = "Іван Франко-Киі\u0308в"
+        val nfcAuthor = "Олена Їжак"
+        val epub1 = URI("https://catalog.test/nfd.epub")
+        val epub2 = URI("https://catalog.test/nfc.epub")
+        val epub3 = URI("https://catalog.test/plain-i.epub")
+
+        val entries = listOf(
+            OpdsEntry(title = nfdTitle, authors = listOf(nfdAuthor), summary = null, catalog = null, epub = epub1),
+            OpdsEntry(title = nfcTitle, authors = listOf(nfcAuthor), summary = null, catalog = null, epub = epub2),
+            OpdsEntry(title = plainITitle, authors = listOf("Автор"), summary = null, catalog = null, epub = epub3),
+        )
+        val unsupported = listOf(
+            OpdsUnsupportedEntry(title = "Аудіо Украі\u0308на", authors = listOf(nfcAuthor), reason = OpdsUnsupportedReason.PROTECTED_OR_INDIRECT),
+            OpdsUnsupportedEntry(title = "Київський архів", authors = listOf(nfdAuthor), reason = OpdsUnsupportedReason.PURCHASE),
+        )
+
+        // NFC query matches NFD title and preserves original display text & link identity
+        val nfcHits = filterOpdsEntries(entries, "українські")
+        assertEquals(1, nfcHits.size)
+        assertEquals(nfdTitle, nfcHits[0].title)
+        assertEquals(epub1, nfcHits[0].epub)
+
+        // NFD query matches NFC title
+        val nfdHits = filterOpdsEntries(entries, "Киі\u0308вські")
+        assertEquals(1, nfdHits.size)
+        assertEquals(nfcTitle, nfdHits[0].title)
+        assertEquals(epub2, nfdHits[0].epub)
+
+        // Multi-token cross-field query across NFD title + NFC query + NFD author
+        val crossHits = filterOpdsEntries(entries, "українські київ")
+        assertEquals(1, crossHits.size)
+        assertEquals(epub1, crossHits[0].epub)
+
+        // Unsupported entries match in both NFC <-> NFD directions
+        assertEquals(1, filterOpdsUnsupportedEntries(unsupported, "україна").size)
+        assertEquals(1, filterOpdsUnsupportedEntries(unsupported, "Киі\u0308вський").size)
+
+        // Distinct letters: ї must NOT match plain і, and plain і must NOT match ї
+        assertEquals(0, filterOpdsEntries(listOf(entries[2]), "ї").size)
+        assertEquals(0, filterOpdsEntries(listOf(entries[0]), "украінські").size)
+    }
+
+    @Test
+    fun r657_holosOpdsMountPrefixRecognizesTerminalRouteAcrossOverlappingMounts() {
+        val bookId = "a".repeat(32)
+        val sha = "b".repeat(64)
+        val cases = listOf(
+            "https://lib.example/v1/opds/catalog.xml" to "",
+            "https://lib.example/shelf/v1/opds/catalog.xml" to "/shelf",
+            "https://lib.example/tenant/v1/opds-archive/v1/opds/catalog.xml" to "/tenant/v1/opds-archive",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds/catalog.xml" to "/tenant/v1/opds/archive",
+            "https://lib.example/v1/opds/shelf/v1/opds/catalog.xml" to "/v1/opds/shelf",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds" to "/tenant/v1/opds/archive",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds/" to "/tenant/v1/opds/archive",
+        )
+        for ((catalogUrlStr, expectedPrefix) in cases) {
+            val catalogUrl = URI(catalogUrlStr)
+            assertEquals("mount for $catalogUrlStr", expectedPrefix, holosOpdsMountPrefix(catalogUrl))
+
+            val acqUrl = URI("https://lib.example$expectedPrefix/v1/opds/books/$bookId/download?sha256=$sha")
+            val entry = OpdsEntry(
+                title = "Original Title",
+                authors = listOf("Author"),
+                summary = null,
+                catalog = null,
+                epub = acqUrl,
+                id = "urn:holos:opds:book:$bookId",
+            )
+            assertEquals(sha, entry.selectedHolosEditionDigest(catalogUrl, catalogUrl))
+
+            // Explicit Refresh on page 2 drops `rev` while keeping `page` and `page_size`
+            val page2 = URI("https://lib.example$expectedPrefix/v1/opds/catalog.xml?page=2&page_size=20&rev=abc123")
+            val feed = OpdsFeed(
+                title = "Holos Library",
+                entries = listOf(entry),
+                next = null,
+                search = null,
+                start = URI("https://lib.example$expectedPrefix/v1/opds/catalog.xml"),
+            )
+            val refreshed = resolveHolosRefreshUrl(catalogUrl, page2, feed)
+            assertEquals("https://lib.example$expectedPrefix/v1/opds/catalog.xml?page=2&page_size=20", refreshed.toASCIIString())
+
+            // History lookup survives a display-title-only change when edition SHA matches
+            val renamed = entry.copy(title = "Updated Display Title")
+            assertEquals(sha, renamed.selectedHolosEditionDigest(catalogUrl, catalogUrl))
+        }
+
+        // Third-party feed Refresh remains unchanged
+        val thirdPartyOrigin = URI("https://third.example/opds/catalog.xml")
+        val thirdPartyPage = URI("https://third.example/opds/catalog.xml?page=2&rev=keepme")
+        val thirdPartyFeed = OpdsFeed(title = "Other", entries = emptyList(), next = null, search = null)
+        assertEquals(thirdPartyPage, resolveHolosRefreshUrl(thirdPartyOrigin, thirdPartyPage, thirdPartyFeed))
+    }
+
+    @Test
     fun coverInSampleSizeDownsamplesLargeImagesSafely() {
         assertEquals(1, OpdsCoverLoader.computeInSampleSize(120, 180, 144, 210))
         assertEquals(8, OpdsCoverLoader.computeInSampleSize(1600, 2400, 144, 210))

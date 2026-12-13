@@ -109,6 +109,124 @@ class EpubMediaOverlayTest {
         }
     }
 
+    @Test
+    fun smilParserResolvesXmlEscapedAudioAndTextHrefsWithoutDoubleDecoding() {
+        val smilXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <smil xmlns="http://www.w3.org/ns/SMIL" version="3.0">
+              <body>
+                <seq>
+                  <par id="par1">
+                    <text src="Text/Ch&amp;1.xhtml#p1"/>
+                    <audio src="Audio/A&amp;B.mp3" clipBegin="0s" clipEnd="2s"/>
+                  </par>
+                  <par id="par2">
+                    <text src="Text/Ch&#38;1.xhtml#p2"/>
+                    <audio src="Audio/A&#38;B.mp3" clipBegin="2s" clipEnd="4s"/>
+                  </par>
+                  <par id="par3">
+                    <text src="Text/Ch%261.xhtml#p3"/>
+                    <audio src="Audio/A%26B.mp3" clipBegin="4s" clipEnd="6s"/>
+                  </par>
+                  <par id="par4">
+                    <text src="Text/A+B%231.xhtml#frag%234"/>
+                    <audio src="Audio/A+B%231.mp3" clipBegin="0s" clipEnd="1s"/>
+                  </par>
+                  <par id="par5">
+                    <text src="Text/Literal.xhtml#p5"/>
+                    <audio src="Audio/A&amp;amp;B.mp3" clipBegin="0s" clipEnd="1s"/>
+                  </par>
+                </seq>
+              </body>
+            </smil>
+        """.trimIndent()
+
+        val doc = EpubMediaOverlayParser.parseSmil(
+            smilXml = smilXml,
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "Text/Ch&1.xhtml",
+        )
+        assertEquals(5, doc.clips.size)
+
+        // Named entity, numeric entity, and percent-encoding all resolve to the same ZIP entry.
+        assertEquals("Audio/A&B.mp3", doc.clips[0].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[0].textPath)
+        assertEquals("p1", doc.clips[0].textFragment)
+
+        assertEquals("Audio/A&B.mp3", doc.clips[1].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[1].textPath)
+        assertEquals("p2", doc.clips[1].textFragment)
+
+        assertEquals("Audio/A&B.mp3", doc.clips[2].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[2].textPath)
+        assertEquals("p3", doc.clips[2].textFragment)
+
+        // Literal '+' and percent-encoded '#' are preserved in both path and fragment.
+        assertEquals("Audio/A+B#1.mp3", doc.clips[3].audioPath)
+        assertEquals("Text/A+B#1.xhtml", doc.clips[3].textPath)
+        assertEquals("frag#4", doc.clips[3].textFragment)
+
+        // Once-escaped literal entity string is decoded only once (no double decoding).
+        assertEquals("Audio/A&amp;B.mp3", doc.clips[4].audioPath)
+        assertEquals("p5", doc.clips[4].textFragment)
+    }
+
+    @Test
+    fun playableTimelineAndSeeksAreMonotonicWithSkippedFootnotes() {
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/ch1.mp3", "audio/ch1.mp3", 1_000L, 11_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/ch1.mp3", "audio/ch1.mp3", 11_000L, 21_000L, epubTypes = setOf("footnote"), isSkippable = true),
+            MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "audio/ch1.mp3", "audio/ch1.mp3", 21_000L, 31_000L),
+        )
+        val doc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = clips,
+            declaredDurationMs = 30_000L,
+        )
+
+        // 20s playable duration when skipping middle footnote; 30s when including it.
+        assertEquals(20_000L, EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotes = true))
+        assertEquals(30_000L, EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotes = false))
+
+        // Forward seeks across 0%, 50%, 95%, 100%, and out-of-range never move backwards.
+        val targetsSkip = listOf(0L, 10_000L, 19_000L, 20_000L, 25_000L, 30_000L)
+        var prevResolved = -1L
+        for (t in targetsSkip) {
+            val (clip, within) = EpubMediaOverlayParser.findClipAtChapterPositionMs(clips, t, skipNotes = true)!!
+            assertFalse("Skipped footnote must not be selected", clip.isSkippable)
+            val resolvedChapterPos = EpubMediaOverlayParser.computeChapterPositionMs(
+                clips,
+                clip.index,
+                clip.clipBeginMs + within,
+                skipNotes = true,
+            )
+            assertTrue("Seek to $t moved backwards ($resolvedChapterPos < $prevResolved)", resolvedChapterPos >= prevResolved)
+            prevResolved = resolvedChapterPos
+        }
+        assertEquals(20_000L, prevResolved)
+
+        // Without skipping, exact 30s maps to end of clip 2 (30_000ms), not start of clip 2 (20_000ms).
+        val (endClip, endWithin) = EpubMediaOverlayParser.findClipAtChapterPositionMs(clips, 30_000L, skipNotes = false)!!
+        assertEquals(2, endClip.index)
+        assertEquals(10_000L, endWithin)
+        assertEquals(
+            30_000L,
+            EpubMediaOverlayParser.computeChapterPositionMs(clips, endClip.index, endClip.clipBeginMs + endWithin, skipNotes = false),
+        )
+
+        // Trailing skipped footnote: 100% clamps to end of last non-skipped clip (clip 0).
+        val trailingNoteClips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/ch1.mp3", "audio/ch1.mp3", 0L, 10_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/ch1.mp3", "audio/ch1.mp3", 10_000L, 20_000L, epubTypes = setOf("footnote"), isSkippable = true),
+        )
+        val (lastClip, lastWithin) = EpubMediaOverlayParser.findClipAtChapterPositionMs(trailingNoteClips, 15_000L, skipNotes = true)!!
+        assertEquals(0, lastClip.index)
+        assertEquals(10_000L, lastWithin)
+    }
+
     companion object {
         fun synthPcmWav(durationMs: Int, freqHz: Double = 440.0, sampleRate: Int = 16000): ByteArray {
             val numSamples = (sampleRate * durationMs) / 1000

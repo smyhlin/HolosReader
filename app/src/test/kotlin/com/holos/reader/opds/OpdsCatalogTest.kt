@@ -6,6 +6,7 @@ import java.security.cert.Certificate
 import javax.net.ssl.HttpsURLConnection
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -125,6 +126,69 @@ class OpdsCatalogTest {
         val epub = Response(source, 200, body = bytes)
         assertArrayEquals(bytes, OpdsClient(source) { epub }.acquire(source) { it.readBytes() })
         assertTrue(epub.disconnected)
+    }
+
+    @Test
+    fun r589_localFilterMatchesInformationalAndAcquisitionRowsAcrossAtomAndOpds2() {
+        val atomLoanOnly = parse("""
+            <title>Library</title>
+            <entry>
+              <title>Blue Lake</title>
+              <author><name>Nat</name></author>
+              <link rel="http://opds-spec.org/acquisition/borrow" type="text/html" href="/loan"/>
+            </entry>
+        """.trimIndent())
+        assertEquals(0, atomLoanOnly.entries.size)
+        assertEquals(1, opdsVisibleListingCount(atomLoanOnly))
+
+        for (query in listOf("", "Blue Lake", "Nat", "lake NAT", "  bLuE  ")) {
+            val page = filterOpdsFeedPage(atomLoanOnly, query)
+            assertFalse("Expected match for '$query'", page.isEmpty)
+            assertTrue(page.entries.isEmpty())
+            val item = page.unsupported.single()
+            assertEquals("Blue Lake", item.title)
+            assertEquals(listOf("Nat"), item.authors)
+            assertEquals(OpdsUnsupportedReason.LOAN, item.reason)
+        }
+        assertTrue(filterOpdsFeedPage(atomLoanOnly, "Red River").isEmpty)
+        assertEquals(1, filterOpdsFeedPage(atomLoanOnly, "").visibleCount)
+
+        val opds2Mixed = OpdsCatalog.feed(
+            """
+            {
+              "metadata": {"title": "Mixed"},
+              "publications": [
+                {
+                  "metadata": {"title": "Blue Lake Guide", "author": "Ava"},
+                  "links": [{"rel": "http://opds-spec.org/acquisition/open-access", "type": "application/epub+zip", "href": "/guide.epub"}]
+                },
+                {
+                  "metadata": {"title": "Blue Lake", "author": "Nat"},
+                  "links": [{"rel": "http://opds-spec.org/acquisition/borrow", "type": "text/html", "href": "/loan"}]
+                },
+                {
+                  "metadata": {"title": "Silver Ridge", "author": "Nat"},
+                  "links": [{"rel": "http://opds-spec.org/acquisition/buy", "type": "text/html", "href": "/buy"}]
+                }
+              ]
+            }
+            """.trimIndent().byteInputStream(),
+            source,
+        )
+        assertEquals(3, opdsVisibleListingCount(opds2Mixed))
+
+        val byTitle = filterOpdsFeedPage(opds2Mixed, "BLUE lake")
+        assertEquals(listOf("Blue Lake Guide"), byTitle.entries.map { it.title })
+        assertEquals(listOf("Blue Lake"), byTitle.unsupported.map { it.title })
+        assertEquals(OpdsUnsupportedReason.LOAN, byTitle.unsupported.single().reason)
+
+        val byAuthorAndTitle = filterOpdsFeedPage(opds2Mixed, "nat ridge")
+        assertTrue(byAuthorAndTitle.entries.isEmpty())
+        assertEquals(listOf("Silver Ridge"), byAuthorAndTitle.unsupported.map { it.title })
+        assertEquals(OpdsUnsupportedReason.PURCHASE, byAuthorAndTitle.unsupported.single().reason)
+
+        assertTrue(filterOpdsFeedPage(opds2Mixed, "nonexistent token").isEmpty)
+        assertEquals(3, filterOpdsFeedPage(opds2Mixed, "").visibleCount)
     }
 
     private fun atom(body: String) = """<feed xmlns="http://www.w3.org/2005/Atom">$body</feed>"""

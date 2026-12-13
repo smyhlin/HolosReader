@@ -6,6 +6,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -426,10 +427,12 @@ object LocalAudiobookImporter {
 
                 parsedW3c.coverHref?.let { href ->
                     val resolved = resolveRelativeZipPath(manifestDir, href)
-                    allEntries[resolved]?.let { ce ->
-                        if (ce.size in 1L..(8L * 1024L * 1024L)) {
-                            coverBytes = zip.getInputStream(ce).use { it.readBytes() }
-                            coverMime = mimeFromImagePath(resolved)
+                    if (resolved.isNotEmpty()) {
+                        allEntries[resolved]?.let { ce ->
+                            if (ce.size in 1L..(8L * 1024L * 1024L)) {
+                                coverBytes = zip.getInputStream(ce).use { it.readBytes() }
+                                coverMime = mimeFromImagePath(resolved)
+                            }
                         }
                     }
                 }
@@ -437,18 +440,23 @@ object LocalAudiobookImporter {
                 if (parsedW3c.readingOrder.isEmpty()) {
                     throw AudiobookImportException("W3C audiobook manifest has empty readingOrder.")
                 }
+                if (parsedW3c.readingOrder.size > MAX_TRACKS) {
+                    throw AudiobookImportException(
+                        "Audiobook archive contains ${parsedW3c.readingOrder.size} tracks, which exceeds the maximum supported limit of $MAX_TRACKS tracks. Split the archive into smaller parts and try again.",
+                    )
+                }
 
                 val hrefToTrackIndex = LinkedHashMap<String, Int>()
                 var totalAudioBytes = 0L
                 var playableCount = 0
 
-                parsedW3c.readingOrder.take(MAX_TRACKS).forEachIndexed { idx, ref ->
+                parsedW3c.readingOrder.forEachIndexed { idx, ref ->
                     val resolved = resolveRelativeZipPath(manifestDir, ref.url)
-                    val zipEntry = allEntries[resolved]
-                    val ext = resolved.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
+                    val zipEntry = if (resolved.isNotEmpty()) allEntries[resolved] else null
+                    val ext = resolved.ifEmpty { ref.url }.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
                     val targetEntryPath = String.format(Locale.US, "OEBPS/media/track_%03d.%s", idx, ext)
                     val mediaType = ref.encodingFormat?.takeIf { it.isNotBlank() } ?: mimeFromAudioExt(ext)
-                    hrefToTrackIndex[resolved] = idx
+                    if (resolved.isNotEmpty()) hrefToTrackIndex[resolved] = idx
                     hrefToTrackIndex[ref.url] = idx
 
                     if (zipEntry == null || zipEntry.size <= 0L) {
@@ -470,13 +478,15 @@ object LocalAudiobookImporter {
                             throw AudiobookImportException("Audiobook archive exceeds maximum total audio size.")
                         }
                         playableCount++
+                        val probedDurationMs = (ref.durationMs ?: 0L).takeIf { it > 0L }
+                            ?: probeAudioStreamDurationMs(zip, zipEntry, ext)
                         tracks.add(
                             AudiobookTrack(
                                 index = idx,
                                 zipEntryPath = targetEntryPath,
                                 fileName = ref.url.substringAfterLast('/'),
                                 mediaType = mediaType,
-                                durationMs = ref.durationMs ?: 0L,
+                                durationMs = probedDurationMs,
                                 missing = false,
                                 title = ref.title ?: stripAudioExtension(ref.url.substringAfterLast('/')),
                             ),
@@ -494,7 +504,8 @@ object LocalAudiobookImporter {
                     hasEmbeddedChapters = true
                     parsedW3c.toc.forEach { tocItem ->
                         val resolved = resolveRelativeZipPath(manifestDir, tocItem.href)
-                        val tIdx = hrefToTrackIndex[resolved] ?: hrefToTrackIndex[tocItem.href]
+                        val tIdx = (if (resolved.isNotEmpty()) hrefToTrackIndex[resolved] else null)
+                            ?: hrefToTrackIndex[tocItem.href]
                         if (tIdx == null) {
                             warnings.add("missing_toc_target:${tocItem.href}")
                             return@forEach
@@ -543,9 +554,13 @@ object LocalAudiobookImporter {
                 val audioNames = allEntries.keys
                     .filter(::isSupportedAudioEntryName)
                     .sortedWith(NaturalOrderComparator::compare)
-                    .take(MAX_TRACKS)
                 if (audioNames.isEmpty()) {
                     throw AudiobookImportException("ZIP archive contains no supported audio tracks.")
+                }
+                if (audioNames.size > MAX_TRACKS) {
+                    throw AudiobookImportException(
+                        "Audiobook archive contains ${audioNames.size} tracks, which exceeds the maximum supported limit of $MAX_TRACKS tracks. Split the archive into smaller parts and try again.",
+                    )
                 }
 
                 detectTrackNumberGaps(audioNames).forEach { warnings.add("multi_file_sequence_gap:$it") }
@@ -560,13 +575,14 @@ object LocalAudiobookImporter {
                     val ext = name.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
                     val targetEntryPath = String.format(Locale.US, "OEBPS/media/track_%03d.%s", idx, ext)
                     val trackTitle = stripAudioExtension(name.substringAfterLast('/')).ifBlank { "Track ${idx + 1}" }
+                    val probedDurationMs = probeAudioStreamDurationMs(zip, entry, ext)
                     tracks.add(
                         AudiobookTrack(
                             index = idx,
                             zipEntryPath = targetEntryPath,
                             fileName = name.substringAfterLast('/'),
                             mediaType = mimeFromAudioExt(ext),
-                            durationMs = 0L,
+                            durationMs = probedDurationMs,
                             missing = false,
                             title = trackTitle,
                         ),
@@ -610,6 +626,153 @@ object LocalAudiobookImporter {
             writePackagedEpub(outputEpubFile, manifest, trackPayloads, coverBytes, coverMime)
             return PackagedAudiobookResult(outputEpubFile, sourceSha256, manifest)
         }
+    }
+
+    /**
+     * Rebuilds missing track durations for legacy packaged audiobooks already stored in the
+     * library without requiring the original source archive.
+     */
+    fun probeMissingTrackDurations(bookFile: File, manifest: AudiobookManifest): AudiobookManifest {
+        if (!bookFile.isFile || manifest.tracks.none { !it.missing && it.durationMs <= 0L }) {
+            return manifest
+        }
+        return try {
+            ZipFile(bookFile).use { zip ->
+                var changed = false
+                val updatedTracks = manifest.tracks.map { track ->
+                    if (track.missing || track.durationMs > 0L) {
+                        track
+                    } else {
+                        val entry = zip.getEntry(track.zipEntryPath)
+                        val ext = track.zipEntryPath.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
+                        val probed = if (entry != null && entry.size > 0L) {
+                            probeAudioStreamDurationMs(zip, entry, ext)
+                        } else {
+                            0L
+                        }
+                        if (probed > 0L) {
+                            changed = true
+                            track.copy(durationMs = probed)
+                        } else {
+                            track
+                        }
+                    }
+                }
+                if (!changed) return manifest
+                val starts = AudiobookTimeline.trackGlobalStarts(updatedTracks)
+                val total = updatedTracks.sumOf { it.durationMs.coerceAtLeast(0L) }
+                val updatedChapters = manifest.chapters.map { ch ->
+                    val t = updatedTracks.getOrNull(ch.trackIndex)
+                    val tStart = starts.getOrElse(ch.trackIndex) { 0L }
+                    val endLocal = if (ch.endMs > ch.startMs) ch.endMs else (t?.durationMs ?: ch.startMs)
+                    ch.copy(
+                        endMs = endLocal,
+                        globalStartMs = tStart + ch.startMs,
+                        globalEndMs = tStart + endLocal,
+                    )
+                }
+                manifest.copy(
+                    totalDurationMs = maxOf(manifest.totalDurationMs, total),
+                    tracks = updatedTracks,
+                    chapters = updatedChapters,
+                )
+            }
+        } catch (_: Exception) {
+            manifest
+        }
+    }
+
+    internal fun probeAudioStreamDurationMs(zip: ZipFile, entry: ZipEntry, ext: String): Long {
+        if (entry.size <= 0L) return 0L
+        return try {
+            when (ext.lowercase(Locale.ROOT)) {
+                "mp3" -> zip.getInputStream(entry).use { input ->
+                    Mp3Id3Metadata.estimateDurationFromStream(input, entry.size)
+                }
+                "wav" -> zip.getInputStream(entry).use { input ->
+                    estimateWavDurationMs(input)
+                }
+                else -> 0L
+            }
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun estimateWavDurationMs(input: InputStream): Long {
+        val header = ByteArray(12)
+        if (!readFully(input, header, 0, 12)) return 0L
+        if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+            String(header, 8, 4, Charsets.US_ASCII) != "WAVE"
+        ) {
+            return 0L
+        }
+        var byteRate = 0L
+        var dataSize = -1L
+        val chunkHeader = ByteArray(8)
+        var chunksScanned = 0
+        while (chunksScanned < 64 && readFully(input, chunkHeader, 0, 8)) {
+            chunksScanned++
+            val chunkId = String(chunkHeader, 0, 4, Charsets.US_ASCII)
+            val chunkSize = ((chunkHeader[4].toLong() and 0xFFL)) or
+                ((chunkHeader[5].toLong() and 0xFFL) shl 8) or
+                ((chunkHeader[6].toLong() and 0xFFL) shl 16) or
+                ((chunkHeader[7].toLong() and 0xFFL) shl 24)
+            if (chunkSize < 0L) break
+            when (chunkId) {
+                "fmt " -> {
+                    val toRead = chunkSize.coerceAtMost(64L).toInt()
+                    val fmtBuf = ByteArray(toRead)
+                    if (!readFully(input, fmtBuf, 0, toRead)) return 0L
+                    if (toRead >= 12) {
+                        byteRate = ((fmtBuf[8].toLong() and 0xFFL)) or
+                            ((fmtBuf[9].toLong() and 0xFFL) shl 8) or
+                            ((fmtBuf[10].toLong() and 0xFFL) shl 16) or
+                            ((fmtBuf[11].toLong() and 0xFFL) shl 24)
+                    }
+                    val remaining = chunkSize - toRead + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) return 0L
+                }
+                "data" -> {
+                    dataSize = chunkSize
+                    if (byteRate > 0L) break
+                    val remaining = chunkSize + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) break
+                }
+                else -> {
+                    val remaining = chunkSize + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) break
+                }
+            }
+        }
+        if (byteRate <= 0L || dataSize <= 0L) return 0L
+        return (dataSize * 1000L) / byteRate
+    }
+
+    private fun readFully(input: InputStream, buf: ByteArray, offset: Int, len: Int): Boolean {
+        var done = 0
+        while (done < len) {
+            val n = input.read(buf, offset + done, len - done)
+            if (n <= 0) return false
+            done += n
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, bytes: Long): Boolean {
+        var remaining = bytes
+        val scratch = ByteArray(4096)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (n <= 0) return false
+                remaining -= n
+            }
+        }
+        return true
     }
 
     private sealed class TrackPayload(val entryPath: String) {
@@ -829,18 +992,56 @@ $navPoints  </navMap>
         return segments.any { it.startsWith("__MACOSX") || it.startsWith(".") || it == ".." }
     }
 
-    private fun resolveRelativeZipPath(baseDir: String, href: String): String {
-        val clean = href.substringBefore('#').substringBefore('?').replace('\\', '/').trimStart('/')
-        val combined = if (baseDir.isEmpty()) clean else "$baseDir/$clean"
+    internal fun resolveRelativeZipPath(baseDir: String, href: String): String {
+        val rawPath = href.substringBefore('#').substringBefore('?')
+        if (rawPath.isBlank()) return ""
+        val normalizedRaw = rawPath.replace('\\', '/').trimStart('/')
         val out = ArrayList<String>()
-        for (seg in combined.split('/')) {
+        if (baseDir.isNotEmpty()) {
+            for (seg in baseDir.replace('\\', '/').trim('/').split('/')) {
+                if (seg.isNotEmpty() && seg != ".") out.add(seg)
+            }
+        }
+        for (rawSeg in normalizedRaw.split('/')) {
+            if (rawSeg.isEmpty()) continue
+            val seg = percentDecodeUtf8Once(rawSeg)
+            if (seg.indexOf('/') >= 0 || seg.indexOf('\\') >= 0 || seg.indexOf('\u0000') >= 0) {
+                return ""
+            }
             when {
                 seg.isEmpty() || seg == "." -> Unit
-                seg == ".." -> if (out.isNotEmpty()) out.removeAt(out.lastIndex)
+                seg == ".." -> {
+                    if (out.isEmpty()) return ""
+                    out.removeAt(out.lastIndex)
+                }
                 else -> out.add(seg)
             }
         }
-        return out.joinToString("/")
+        val joined = out.joinToString("/")
+        if (joined.isEmpty() || isUnsafePath(joined)) return ""
+        return joined
+    }
+
+    internal fun percentDecodeUtf8Once(raw: String): String {
+        if ('%' !in raw) return raw
+        val out = java.io.ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < raw.length) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
+        }
+        return out.toByteArray().toString(Charsets.UTF_8)
     }
 
     private fun detectTrackNumberGaps(sortedNames: List<String>): List<String> {

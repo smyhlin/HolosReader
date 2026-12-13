@@ -362,7 +362,7 @@ object BookDatabaseInstrumentedTests {
         }
         sqlite.version = 13
         f.reopenDatabase()
-        equal(15, f.db.readableDatabase.version, "v13 database must upgrade to v15")
+        equal(19, f.db.readableDatabase.version, "v13 database must upgrade to current schema (v19)")
 
         // Verify all v13 user data survived the v13 -> v15 upgrade
         val afterV13 = checkNotNull(f.db.getBook(book.id))
@@ -398,7 +398,7 @@ object BookDatabaseInstrumentedTests {
         }
         db14.version = 14
         f.reopenDatabase()
-        equal(15, f.db.readableDatabase.version, "v14 database must upgrade to v15")
+        equal(19, f.db.readableDatabase.version, "v14 database must upgrade to current schema (v19)")
         equal(1L, f.count("vocabulary_entries"), "v14->v15 vocabulary entry survived")
         equal(1L, f.count("glossary_entries"), "v14->v15 glossary entry survived")
         equal(0L, f.count("sync_outbox"), "v15 sync_outbox table created")
@@ -454,7 +454,7 @@ object BookDatabaseInstrumentedTests {
             v1.version = 1
         }
         FeedStore(f.testContext, "reader_feeds_v1_upgrade.db").use { upgradedFeed ->
-            equal(2, upgradedFeed.readableDatabase.version, "FeedStore v1 must upgrade to v2")
+            equal(3, upgradedFeed.readableDatabase.version, "FeedStore v1 must upgrade to current schema (v3)")
             val source = upgradedFeed.sources().single()
             equal("Legacy Serial", source.title, "FeedStore v1->v2 source title")
             val entries = upgradedFeed.entries(source)

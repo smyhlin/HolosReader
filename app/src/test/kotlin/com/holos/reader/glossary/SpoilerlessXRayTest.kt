@@ -571,4 +571,129 @@ class SpoilerlessXRayTest {
         )
         assertTrue(result.cards.isEmpty())
     }
+
+    @Test
+    fun r614_dictionaryLookupEvidenceStaysBoundToOriginChapterAcrossAutoAdvance() {
+        val book = com.holos.reader.epub.BookRecord(
+            id = "book-r614",
+            title = "Chronicle",
+            author = "Author",
+            fileName = "chronicle.epub",
+            contentSha256 = "sha-r614",
+            chapterCount = 2,
+        )
+        val spine = listOf(
+            com.holos.reader.epub.SpineItem(0, "s0", "Text/chA.xhtml", "application/xhtml+xml"),
+            com.holos.reader.epub.SpineItem(1, "s1", "Text/chB.xhtml", "application/xhtml+xml"),
+        )
+        val chapterABlocks = listOf(
+            com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Пролог розділу А."),
+            com.holos.reader.epub.ReaderBlock(1, com.holos.reader.epub.BlockType.PARAGRAPH, "Другий абзац розділу А."),
+            com.holos.reader.epub.ReaderBlock(2, com.holos.reader.epub.BlockType.PARAGRAPH, "Аркадіон — давній маг із північної вежі."),
+        )
+        val chapterBBlocksShort = listOf(
+            com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Короткий розділ Б без третього абзацу."),
+        )
+
+        var mutableChapterIndex = 0
+        val mutableBlocks = chapterABlocks.toMutableList()
+
+        // Capture immutable lookup evidence when dictionary opens at Chapter A, block 2.
+        val evidence = com.holos.reader.ui.DictionaryLookupGuard.captureLookupEvidence(
+            book = book,
+            spine = spine,
+            spineIndex = mutableChapterIndex,
+            blocks = mutableBlocks.toList(),
+            block = chapterABlocks[2],
+        )
+
+        // Simulate TTS/Media Overlay auto-advancing to shorter Chapter B (lacking block index 2).
+        mutableChapterIndex = 1
+        mutableBlocks.clear()
+        mutableBlocks.addAll(chapterBBlocksShort)
+
+        val bundle = com.holos.reader.ui.GlossaryDialog.buildCreateEntryBundle(
+            bookId = evidence.book.id,
+            editionKey = evidence.book.contentSha256!!,
+            canonicalName = "Аркадіон",
+            disambiguator = "маг північної вежі",
+            aliases = listOf("Арк"),
+            factText = "Давній маг із північної вежі.",
+            evidenceLocation = evidence.location,
+            evidenceLocatorJson = evidence.locatorJson,
+        )
+
+        // Entry, fact, alias, and disambiguator all reuse the single Chapter A evidence pair.
+        assertEquals(BookLocation(0, 2), bundle.entry.firstLocation)
+        assertEquals(evidence.locatorJson, bundle.entry.firstLocatorJson)
+        assertEquals(BookLocation(0, 2), bundle.initialFact!!.location)
+        assertEquals(evidence.locatorJson, bundle.initialFact!!.locatorJson)
+        assertEquals("Давній маг із північної вежі.", bundle.initialFact!!.factText)
+        assertEquals(BookLocation(0, 2), bundle.aliasEvidences.single().evidenceLocation)
+        assertEquals(evidence.locatorJson, bundle.aliasEvidences.single().evidenceLocatorJson)
+        assertEquals(BookLocation(0, 2), bundle.metadataEvidences.single().evidenceLocation)
+        assertEquals(evidence.locatorJson, bundle.metadataEvidences.single().evidenceLocatorJson)
+
+        val entry = bundle.entry.copy(id = 101L)
+        val fact = bundle.initialFact!!.copy(id = 201L, entryId = 101L)
+        val alias = bundle.aliasEvidences.single().copy(id = 301L, entryId = 101L)
+        val meta = bundle.metadataEvidences.single().copy(id = 401L, entryId = 101L)
+
+        // At Chapter A, block 3 (after evidence A/2): entry is visible with original definition.
+        val atChapterAAfter = SafeXRayEngine.project(
+            entries = listOf(entry),
+            factsByEntryId = mapOf(101L to listOf(fact)),
+            aliasEvidenceByEntryId = mapOf(101L to listOf(alias)),
+            metadataEvidenceByEntryId = mapOf(101L to listOf(meta)),
+            mentions = emptyList(),
+            cutoff = XRayCutoff.blockStart(0, 3),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "",
+            isUkrainian = true,
+        )
+        assertEquals(1, atChapterAAfter.cards.size)
+        assertEquals("Аркадіон", atChapterAAfter.cards.single().displayTitle)
+        assertTrue(atChapterAAfter.cards.single().recapItems.any { it.text.contains("Давній маг") })
+
+        // At Chapter B, block 1: exact citation check succeeds and links back to Chapter A (0, 2).
+        val atChapterB = SafeXRayEngine.project(
+            entries = listOf(entry),
+            factsByEntryId = mapOf(101L to listOf(fact)),
+            aliasEvidenceByEntryId = mapOf(101L to listOf(alias)),
+            metadataEvidenceByEntryId = mapOf(101L to listOf(meta)),
+            mentions = emptyList(),
+            cutoff = XRayCutoff.blockStart(1, 1),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "",
+            isUkrainian = true,
+        )
+        assertEquals(1, atChapterB.cards.size)
+        val recap = atChapterB.cards.single().recapItems.single()
+        assertEquals(0, recap.location.spineIndex)
+        assertEquals(2, recap.location.blockIndex)
+        assertTrue(
+            isExactXRayCitation(
+                location = recap.location,
+                locatorJson = recap.locatorJson,
+                bookId = book.id,
+                contentSha256 = book.contentSha256!!,
+                spineHrefs = spine.map { it.href },
+                blockText = chapterABlocks[2].text,
+            ),
+        )
+
+        // Moving back before evidence (Chapter A, block 1): entry is hidden (spoiler-safe).
+        val beforeEvidence = SafeXRayEngine.project(
+            entries = listOf(entry),
+            factsByEntryId = mapOf(101L to listOf(fact)),
+            aliasEvidenceByEntryId = mapOf(101L to listOf(alias)),
+            metadataEvidenceByEntryId = mapOf(101L to listOf(meta)),
+            mentions = emptyList(),
+            cutoff = XRayCutoff.blockStart(0, 1),
+            scope = XRayScope.BOOK_SO_FAR,
+            query = "",
+            isUkrainian = true,
+        )
+        assertTrue("Entry must remain hidden before its evidence location", beforeEvidence.cards.isEmpty())
+    }
 }

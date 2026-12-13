@@ -490,6 +490,25 @@ object SyncLocalStore {
                     }
                 }
             }
+            // R660: Also schedule restoration for scopes with pending annotation/bookmark outbox
+            // writes for this exact SHA even before the first positive sync checkpoint exists.
+            db.rawQuery(
+                """SELECT DISTINCT destination_scope FROM sync_outbox
+                   WHERE LOWER(TRIM(COALESCE(book_sha256, ''))) = ?
+                     AND entity_type IN (?, ?)
+                     AND parked_for_recovery = 0""",
+                arrayOf(sha, SyncEntityType.ANNOTATION.wire, SyncEntityType.BOOKMARK.wire),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val scope = c.getString(0)?.trim().orEmpty()
+                    if (scope.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
+                            arrayOf<Any>(scope, sha),
+                        )
+                    }
+                }
+            }
             db.delete("sync_removed_books", "book_sha256 = ?", arrayOf(sha))
         }
     }
@@ -835,6 +854,23 @@ object SyncLocalStore {
             bindingArgs(syncId, scope),
         ).use { it.moveToFirst() }
 
+    internal fun findBookIdBySyncId(
+        db: SQLiteDatabase,
+        type: SyncEntityType,
+        syncId: String,
+        scope: String,
+    ): String? {
+        val table = when (type) {
+            SyncEntityType.ANNOTATION -> "annotations"
+            SyncEntityType.BOOKMARK -> "bookmarks"
+            SyncEntityType.POSITION -> return null
+        }
+        return db.rawQuery(
+            "SELECT book_id FROM $table WHERE ${bindingFilter(scope)} LIMIT 1",
+            bindingArgs(syncId, scope),
+        ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+    }
+
     fun ensureAnnotationSyncId(db: SQLiteDatabase, annotationId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM annotations WHERE id = ? LIMIT 1",
@@ -880,6 +916,7 @@ object SyncLocalStore {
         revision: Long,
         updatedAtMs: Long,
         ownerScope: String? = null,
+        createdAtMs: Long = updatedAtMs,
     ): Long {
         db.rawQuery("SELECT id FROM annotations WHERE ${bindingFilter(ownerScope)} LIMIT 1", bindingArgs(syncId, ownerScope)).use { c ->
             if (c.moveToFirst()) {
@@ -914,7 +951,7 @@ object SyncLocalStore {
             put("start_offset", startOffset)
             put("end_offset", endOffset)
             put("locator_json", locatorJson)
-            put("created_at", updatedAtMs)
+            put("created_at", createdAtMs.takeIf { it > 0L } ?: updatedAtMs)
             put("updated_at", updatedAtMs)
             put("sync_id", syncId)
             put("sync_revision", revision)

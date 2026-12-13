@@ -811,5 +811,149 @@ class ReaderChapterRenderTest {
         }
     }
 
+    @Test
+    fun r663_saveAudioUpgradesSingleVoiceSupertonicToMixed48kOpusOnMeteredDataSaver() {
+        val nativeSupertonicLive = ReaderVoice(
+            voice = "supertonic-3-f1",
+            recipe = "supertonic-44k-r1",
+            backend = "ort-cpu",
+            sampleRate = 44100,
+            acceptsPreparedText = true,
+            model = "supertonic-3",
+            supportsOggOpus = false,
+        )
+        val nativeSupertonicOffline = ReaderOfflineVoice(
+            voice = nativeSupertonicLive,
+            cacheVersion = 1,
+            pauseMs = 300,
+            maxRequestBytes = 2_000_000,
+            maxChapters = 8,
+            maxBlocksPerChapter = 500,
+            maxSegmentsPerBlock = 32,
+        )
+        val mixedSupertonic48k = ReaderVoice(
+            voice = "supertonic-3-f1",
+            recipe = "supertonic-48k-r1",
+            backend = "ort-cpu",
+            sampleRate = 48000,
+            acceptsPreparedText = true,
+            model = "supertonic-3",
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 48000),
+        )
+        val adaptiveCat = ReaderAdaptiveCatalog(
+            offlineRecipe = "adaptive-44k-r1",
+            live = mapOf("supertonic-3-f1" to nativeSupertonicLive),
+            offline = mapOf("supertonic-3-f1" to nativeSupertonicLive),
+        )
+        val mixedCat = ReaderAdaptiveCatalog(
+            offlineRecipe = "mixed-48k-r1",
+            live = mapOf("supertonic-3-f1" to mixedSupertonic48k),
+            offline = mapOf("supertonic-3-f1" to mixedSupertonic48k),
+        )
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = nativeSupertonicLive,
+            offline = nativeSupertonicOffline,
+            adaptive = adaptiveCat,
+            mixedVoices = mixedCat,
+        )
+        val nativePlan = adaptiveCat.choices()!!.plan(List(3) { "supertonic-3-f1" })!!
+
+        // 1. Metered Data Saver + Opus decoder + 48 kHz mixed offline profile -> upgrades to 48 kHz Opus mixed plan
+        val upgraded = resolveOfflineAdaptivePlanForTransport(
+            capabilities = caps,
+            offline = nativeSupertonicOffline,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = true,
+        )
+        assertNotNull(upgraded)
+        assertEquals(48000, upgraded!!.offlineRate)
+        assertEquals("mixed-48k-r1", upgraded.offlineRecipe)
+        assertEquals("supertonic-48k-r1", upgraded.offlineRecipes.first())
+
+        // 2. Unmetered Wi-Fi keeps native 44.1 kHz plan unchanged
+        val wifiPlan = resolveOfflineAdaptivePlanForTransport(
+            capabilities = caps,
+            offline = nativeSupertonicOffline,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.UNMETERED_WIFI,
+            deviceHasOpusDecoder = true,
+        )
+        assertEquals(nativePlan, wifiPlan)
+
+        // 3. Missing Opus decoder keeps native plan (so caller blocks with OPUS_DATA_SAVER_BLOCKED)
+        val noDecoder = resolveOfflineAdaptivePlanForTransport(
+            capabilities = caps,
+            offline = nativeSupertonicOffline,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = false,
+        )
+        assertEquals(nativePlan, noDecoder)
+
+        // 4. Server without mixed offline Opus profile keeps native plan
+        val noMixedCaps = caps.copy(mixedVoices = null)
+        val noMixed = resolveOfflineAdaptivePlanForTransport(
+            capabilities = noMixedCaps,
+            offline = nativeSupertonicOffline,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = true,
+        )
+        assertEquals(nativePlan, noMixed)
+
+        // 5. Default adaptive narration voice mapping (narrator=Богдан 84, system=Дарина 78, dialogue=Лада 3)
+        val remoteDefaults = com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(
+            narrator = null,
+            group = listOf("holos-uk-speaker0", "holos-uk", "holos-uk-speaker3", "holos-uk-speaker78"),
+        )
+        assertEquals(listOf("holos-uk", "holos-uk-speaker78", "holos-uk-speaker3"), remoteDefaults)
+
+        val localVoices = listOf("Speaker_0", "Speaker_3", "Speaker_78", "Speaker_84")
+        assertEquals(
+            "Speaker_84",
+            com.holos.reader.tts.AdaptiveVoiceRouter.resolveVoice(
+                role = com.holos.reader.tts.VoiceRole.NARRATOR,
+                selectedVoice = null,
+                adaptiveVoicesEnabled = true,
+                systemVoice = null,
+                dialogueVoice = null,
+                availableVoices = localVoices,
+            ),
+        )
+        assertEquals(
+            "Speaker_78",
+            com.holos.reader.tts.AdaptiveVoiceRouter.resolveVoice(
+                role = com.holos.reader.tts.VoiceRole.SYSTEM,
+                selectedVoice = null,
+                adaptiveVoicesEnabled = true,
+                systemVoice = null,
+                dialogueVoice = null,
+                availableVoices = localVoices,
+            ),
+        )
+        assertEquals(
+            "Speaker_3",
+            com.holos.reader.tts.AdaptiveVoiceRouter.resolveVoice(
+                role = com.holos.reader.tts.VoiceRole.DIALOGUE,
+                selectedVoice = null,
+                adaptiveVoicesEnabled = true,
+                systemVoice = null,
+                dialogueVoice = null,
+                availableVoices = localVoices,
+            ),
+        )
+    }
+
     private fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).readerHex()
 }

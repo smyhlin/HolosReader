@@ -20,6 +20,33 @@ class ReaderSyncTest {
         const val POSITION_SCOPE = "position-owner"
     }
 
+    @Test
+    fun unicodeDeviceLabelsFitServerByteLimitWithoutChangingPendingEvents() {
+        val event = SyncOutboxEvent(
+            "ev-label", SyncEntityType.ANNOTATION, "ann-label", "book", "a".repeat(64),
+            "work:book|author", 7, SyncOp.UPSERT, """{"noteText":"Тест"}""", 1234L,
+        )
+        val exact = "К".repeat(59) + "A (API 35)"
+        val supplementary = "\uD801\uDC00"
+        for ((input, expected) in listOf(
+            "Test phone (API 35)" to "Test phone (API 35)",
+            "a".repeat(129) to "a".repeat(128),
+            exact to exact,
+            "К".repeat(60) + " (API 35)" to "К".repeat(60) + " (API 35",
+            "a".repeat(124) + supplementary + "x" to "a".repeat(124) + supplementary,
+            "a".repeat(125) + supplementary to "a".repeat(125),
+            "Test\nphone\u007f" to "Test phone ",
+        )) {
+            val batch = SyncWireCodec.encodePushBatch("test-device", input, listOf(event))
+            val root = checkNotNull(SyncWireCodec.parseJsonObject(batch))
+            assertEquals(expected, root["deviceLabel"])
+            val sent = (root["events"] as List<*>).single() as Map<*, *>
+            assertEquals(event.eventId, sent["eventId"])
+            assertEquals(event.baseRevision, (sent["baseRevision"] as Number).toLong())
+            assertEquals(SyncWireCodec.parseJsonObject(event.payloadJson), sent["payload"])
+        }
+    }
+
     /** In-memory reference server mirroring HolosReaderServer /v1/sync endpoints. */
     private class InMemorySyncServer {
         val requestCount = AtomicInteger(0)

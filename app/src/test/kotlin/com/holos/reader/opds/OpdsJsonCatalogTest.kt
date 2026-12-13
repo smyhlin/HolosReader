@@ -137,5 +137,77 @@ class OpdsJsonCatalogTest {
         assertEquals(URI("https://catalog.test/opds/book.epub"), entry.epub)
     }
 
+    @Test
+    fun r588_standaloneUnsupportedOpds2PublicationsKeepSpecificReasonWithoutSelfLink() {
+        val catalogUrl = URI("https://catalog.example/catalog")
+        val pubUrl = URI("https://catalog.example/p")
+        val pubObject = """
+            {
+              "metadata": {"title": "Blue Lake", "author": "Nat"},
+              "links": [
+                {"rel":"self","type":"application/opds-publication+json","href":"/p"},
+                {"rel":"http://opds-spec.org/acquisition/borrow","type":"text/html","href":"/loan"}
+              ]
+            }
+        """.trimIndent()
+
+        // 1. At catalog URL, publication navigates to its self link /p.
+        val catalogFeed = OpdsCatalog.feed(
+            """{"metadata":{"title":"Library"},"publications":[$pubObject]}""".byteInputStream(),
+            catalogUrl,
+        )
+        val navEntry = catalogFeed.entries.single()
+        assertEquals("Blue Lake", navEntry.title)
+        assertEquals(pubUrl, navEntry.catalog)
+        assertNull(navEntry.epub)
+
+        // 2. At /p, standalone borrow publication renders as informational LOAN row with no self-link or download.
+        val loanFeed = OpdsCatalog.feed(pubObject.byteInputStream(), pubUrl)
+        assertTrue(loanFeed.entries.isEmpty())
+        val loanItem = loanFeed.unsupported.single()
+        assertEquals("Blue Lake", loanItem.title)
+        assertEquals(listOf("Nat"), loanItem.authors)
+        assertEquals(OpdsUnsupportedReason.LOAN, loanItem.reason)
+
+        // 3. Purchase, subscription, and indirect-only standalone publications keep their specific reasons.
+        val cases = listOf(
+            """{"rel":"http://opds-spec.org/acquisition/buy","type":"text/html","href":"/buy"}""" to OpdsUnsupportedReason.PURCHASE,
+            """{"rel":"http://opds-spec.org/acquisition/subscribe","type":"text/html","href":"/sub"}""" to OpdsUnsupportedReason.PURCHASE,
+            """{"rel":"http://opds-spec.org/acquisition","type":"text/html","href":"/drm","properties":{"indirectAcquisition":[{"type":"application/epub+zip"}]}}""" to OpdsUnsupportedReason.PROTECTED_OR_INDIRECT,
+        )
+        for ((linkJson, expectedReason) in cases) {
+            val doc = """
+                {
+                  "metadata": {"title": "Blue Lake", "author": "Nat"},
+                  "links": [
+                    {"rel":"self","type":"application/opds-publication+json","href":"/p"},
+                    $linkJson
+                  ]
+                }
+            """.trimIndent()
+            val feed = OpdsCatalog.feed(doc.byteInputStream(), pubUrl)
+            assertTrue(feed.entries.isEmpty())
+            assertEquals(expectedReason, feed.unsupported.single().reason)
+        }
+
+        // 4. Standalone direct EPUB still resolves normally, and unrelated JSON is still rejected.
+        val directDoc = """
+            {
+              "metadata": {"title": "Blue Lake", "author": "Nat"},
+              "links": [
+                {"rel":"self","type":"application/opds-publication+json","href":"/p"},
+                {"rel":"http://opds-spec.org/acquisition/open-access","type":"application/epub+zip","href":"/book.epub"}
+              ]
+            }
+        """.trimIndent()
+        val directFeed = OpdsCatalog.feed(directDoc.byteInputStream(), pubUrl)
+        assertEquals(URI("https://catalog.example/book.epub"), directFeed.entries.single().epub)
+        assertTrue(directFeed.unsupported.isEmpty())
+
+        assertThrows(IllegalArgumentException::class.java) {
+            OpdsCatalog.feed("""{"metadata":{"title":"Not a pub"},"links":[{"rel":"self","type":"text/html","href":"/x"}]}""".byteInputStream(), pubUrl)
+        }
+    }
+
     private fun parse(json: String) = OpdsCatalog.feed(json.trimIndent().byteInputStream(), source)
 }

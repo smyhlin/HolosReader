@@ -24,6 +24,8 @@ object OfflineAudioCache {
         val sampleRate: Int,
         val totalSamples: Long,
         val entries: List<BlockEntry>,
+        val contentDigest: String? = null,
+        val baseRecipeHex: String? = null,
     )
 
     fun indexFileFor(wavFile: File): File = File(wavFile.path + ".idx")
@@ -31,9 +33,10 @@ object OfflineAudioCache {
     fun timingSidecarFileFor(wavFile: File): File = OfflineTimingSidecar.sidecarFileFor(wavFile)
 
     /**
-     * Atomically commits a rendered generation: promotes `.wav.part` and `.idx.part` and writes
-     * the `.ready` manifest marker LAST via atomic rename. If any step fails, removes the `.ready`
-     * marker and partial files so no half-published generation is ever exposed.
+     * Atomically commits a rendered generation: stages `.idx.part` and `.ready.part`, backs up any
+     * existing valid generation, promotes `.wav.part`, `.idx.part`, and `.ready.part` (manifest LAST),
+     * and rolls back to the prior generation on any failure so a previously valid local chapter
+     * remains playable.
      */
     fun publishAtomically(
         tmpWav: File,
@@ -41,53 +44,151 @@ object OfflineAudioCache {
         sampleRate: Int,
         dataBytes: Long,
         targetWav: File,
-    ) {
+        contentDigest: String? = null,
+        baseRecipeHex: String? = null,
+        publishEligibility: () -> Boolean = { true },
+    ): Boolean = publishAtomicallyInternal(
+        tmpWav = tmpWav,
+        entries = entries,
+        sampleRate = sampleRate,
+        dataBytes = dataBytes,
+        targetWav = targetWav,
+        contentDigest = contentDigest,
+        baseRecipeHex = baseRecipeHex,
+        publishEligibility = publishEligibility,
+    )
+
+    internal fun publishAtomicallyInternal(
+        tmpWav: File,
+        entries: List<BlockEntry>,
+        sampleRate: Int,
+        dataBytes: Long,
+        targetWav: File,
+        contentDigest: String? = null,
+        baseRecipeHex: String? = null,
+        publishEligibility: () -> Boolean = { true },
+        writeTextFile: (File, String) -> Unit = { f, text -> f.writeText(text, Charsets.UTF_8) },
+        moveFile: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+    ): Boolean {
         val targetIdx = indexFileFor(targetWav)
         val targetReady = readyFileFor(targetWav)
         val tmpIdx = File(targetWav.path + ".idx.part")
         val tmpReady = File(targetWav.path + ".ready.part")
 
-        // Remove any prior ready marker first so readers never mix old/new generations
-        if (targetReady.exists()) targetReady.delete()
-
-        val sb = StringBuilder(entries.size * 24)
-        for (e in entries) {
-            sb.append(e.blockIndex).append('\t')
-                .append(e.startSample).append('\t')
-                .append(e.speechSamples).append('\n')
-        }
-        tmpIdx.writeText(sb.toString(), Charsets.UTF_8)
-
-        val manifest = buildString {
-            append("version=2\n")
-            append("sampleRate=").append(sampleRate).append('\n')
-            append("dataBytes=").append(dataBytes).append('\n')
-            append("blockCount=").append(entries.size).append('\n')
-        }
-        tmpReady.writeText(manifest, Charsets.UTF_8)
-
-        if (targetWav.exists()) targetWav.delete()
-        if (targetIdx.exists()) targetIdx.delete()
-        val wavOk = tmpWav.renameTo(targetWav)
-        val idxOk = wavOk && tmpIdx.renameTo(targetIdx)
-        val readyOk = idxOk && tmpReady.renameTo(targetReady)
-        if (!readyOk) {
+        fun cleanupTemps() {
             tmpWav.delete()
             tmpIdx.delete()
             tmpReady.delete()
-            targetReady.delete()
+        }
+
+        if (!publishEligibility()) {
+            cleanupTemps()
+            return false
+        }
+
+        try {
+            val sb = StringBuilder(entries.size * 24)
+            for (e in entries) {
+                sb.append(e.blockIndex).append('\t')
+                    .append(e.startSample).append('\t')
+                    .append(e.speechSamples).append('\n')
+            }
+            writeTextFile(tmpIdx, sb.toString())
+
+            val manifest = buildString {
+                append("version=2\n")
+                append("sampleRate=").append(sampleRate).append('\n')
+                append("dataBytes=").append(dataBytes).append('\n')
+                append("blockCount=").append(entries.size).append('\n')
+                if (!contentDigest.isNullOrBlank()) {
+                    append("contentDigest=").append(contentDigest).append('\n')
+                }
+                if (!baseRecipeHex.isNullOrBlank()) {
+                    append("baseRecipeHex=").append(baseRecipeHex.lowercase()).append('\n')
+                }
+            }
+            writeTextFile(tmpReady, manifest)
+        } catch (t: Throwable) {
+            cleanupTemps()
+            throw t
+        }
+
+        if (!publishEligibility()) {
+            cleanupTemps()
+            return false
+        }
+
+        val bakReady = File(targetWav.path + ".ready.bak")
+        val bakWav = File(targetWav.path + ".bak")
+        val bakIdx = File(targetWav.path + ".idx.bak")
+        bakReady.delete()
+        bakWav.delete()
+        bakIdx.delete()
+
+        var backedUpReady = false
+        var backedUpWav = false
+        var backedUpIdx = false
+        var promotedWav = false
+        var promotedIdx = false
+        var promotedReady = false
+
+        fun rollback() {
+            if (promotedReady) targetReady.delete()
+            if (promotedIdx) targetIdx.delete()
+            if (promotedWav) targetWav.delete()
+            if (backedUpWav && bakWav.exists()) bakWav.renameTo(targetWav)
+            if (backedUpIdx && bakIdx.exists()) bakIdx.renameTo(targetIdx)
+            if (backedUpReady && bakReady.exists()) bakReady.renameTo(targetReady)
+            cleanupTemps()
+        }
+
+        // Move prior ready marker aside first so readers never observe a half-swapped generation.
+        if (targetReady.exists()) {
+            if (!moveFile(targetReady, bakReady)) {
+                cleanupTemps()
+                throw IllegalStateException("Atomic offline WAV/index/manifest publish failed")
+            }
+            backedUpReady = true
+        }
+        if (targetWav.exists()) {
+            if (!moveFile(targetWav, bakWav)) {
+                rollback()
+                throw IllegalStateException("Atomic offline WAV/index/manifest publish failed")
+            }
+            backedUpWav = true
+        }
+        if (targetIdx.exists()) {
+            if (!moveFile(targetIdx, bakIdx)) {
+                rollback()
+                throw IllegalStateException("Atomic offline WAV/index/manifest publish failed")
+            }
+            backedUpIdx = true
+        }
+
+        promotedWav = moveFile(tmpWav, targetWav)
+        promotedIdx = promotedWav && moveFile(tmpIdx, targetIdx)
+        promotedReady = promotedIdx && moveFile(tmpReady, targetReady)
+        if (!promotedReady) {
+            rollback()
             throw IllegalStateException("Atomic offline WAV/index/manifest publish failed")
         }
+
+        bakReady.delete()
+        bakWav.delete()
+        bakIdx.delete()
+        return true
     }
 
     /**
      * Strictly validates WAV RIFF/PCM16 header, data byte length, `.idx` syntax/ordering/bounds,
-     * `.ready` manifest match, and optional expected speakable block coverage.
+     * `.ready` manifest match, optional expected speakable block coverage, and optional chapter
+     * content digest (#643).
      * Returns `null` on ANY inconsistency (never silently drops malformed rows).
      */
     fun validate(
         wavFile: File,
         expectedSpeakableBlockIds: List<Int>? = null,
+        expectedContentDigest: String? = null,
     ): ValidatedChapter? {
         val idxFile = indexFileFor(wavFile)
         val readyFile = readyFileFor(wavFile)
@@ -96,6 +197,9 @@ object OfflineAudioCache {
         if (fileLen <= 44L) return null
 
         val manifest = parseManifest(readyFile) ?: return null
+        if (!expectedContentDigest.isNullOrBlank() && manifest.contentDigest != expectedContentDigest) {
+            return null
+        }
         val header = parseWavHeader(wavFile, fileLen) ?: return null
         if (header.sampleRate != manifest.sampleRate || header.dataBytes != manifest.dataBytes) return null
 
@@ -118,11 +222,19 @@ object OfflineAudioCache {
             sampleRate = header.sampleRate,
             totalSamples = totalSamples,
             entries = entries,
+            contentDigest = manifest.contentDigest,
+            baseRecipeHex = manifest.baseRecipeHex,
         )
     }
 
     private data class WavHeader(val sampleRate: Int, val dataBytes: Long)
-    private data class ReadyManifest(val sampleRate: Int, val dataBytes: Long, val blockCount: Int)
+    private data class ReadyManifest(
+        val sampleRate: Int,
+        val dataBytes: Long,
+        val blockCount: Int,
+        val contentDigest: String? = null,
+        val baseRecipeHex: String? = null,
+    )
 
     private fun parseManifest(file: File): ReadyManifest? {
         return try {
@@ -136,7 +248,13 @@ object OfflineAudioCache {
             val db = map["dataBytes"]?.toLongOrNull() ?: return null
             val bc = map["blockCount"]?.toIntOrNull() ?: return null
             if (sr !in 8000..96000 || db <= 0L || bc <= 0) return null
-            ReadyManifest(sr, db, bc)
+            ReadyManifest(
+                sampleRate = sr,
+                dataBytes = db,
+                blockCount = bc,
+                contentDigest = map["contentDigest"]?.takeIf { it.isNotBlank() },
+                baseRecipeHex = map["baseRecipeHex"]?.takeIf { it.isNotBlank() },
+            )
         } catch (_: Exception) {
             null
         }

@@ -554,6 +554,44 @@ class ServerDictionaryIntegrationTest {
     }
 
     @Test
+    fun turkishDottedITranslationsHaveIndependentCacheEntriesInEitherOrder() {
+        val engine = loadBundledEngine()
+        val translations = mapOf("KIR" to "зламай", "KİR" to "бруд")
+        val caps = """{"dictionary":{"sourceId":"tr-uk","sourceVersion":"v1","modes":["translate"],
+            "languagePairs":[{"source":"tr","target":"uk","modes":["translate"]}]}}"""
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to caps },
+            lookupHandler = { request ->
+                val query = BoundedJson(request.body).read()["text"] as String
+                val translation = translations.getValue(query)
+                200 to """{"status":"found","translation":"$translation",
+                    "entries":[{"headword":"$query","translation":"$translation"}]}"""
+            },
+        ).use { srv ->
+            val config = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val words = translations.keys.toList()
+            for (order in listOf(words, words.reversed())) {
+                val cache = ServerDictionaryCache()
+                val before = srv.requests.size
+                for (repeat in listOf(false, true)) {
+                    for (query in order) {
+                        val outcome = OptionalServerDictionaryClient.lookupWithFallback(
+                            config, DictionaryLookupRequest(query, "tr", "uk"), engine, true,
+                            mode = DictionaryLookupMode.TRANSLATE, cache = cache,
+                        ) as ServerLookupOutcome.Success
+                        assertEquals(repeat, outcome.fromCache)
+                        assertEquals(translations.getValue(query), outcome.translationText)
+                        assertEquals(translations.getValue(query), outcome.result.entries.single().translation)
+                        assertTrue(DictionaryLookupGuard.isSnapshotCoherent(outcome.result, query, "uk"))
+                    }
+                }
+                val posts = srv.requests.drop(before).filter { it.method == "POST" }
+                assertEquals(order, posts.map { BoundedJson(it.body).read()["text"] })
+            }
+        }
+    }
+
+    @Test
     fun serverCacheMatchesCanonicallyEquivalentUnicodeWhilePreservingRawQueryAndStress() {
         val engine = loadBundledEngine()
         val postCount = AtomicInteger(0)
@@ -737,6 +775,165 @@ class ServerDictionaryIntegrationTest {
             assertEquals(DictionaryLookupStatus.NOT_FOUND, quayTranslate.result.status)
             assertTrue(quayTranslate.result.entries.isEmpty())
             assertEquals("", quayTranslate.translationText)
+        }
+    }
+
+    @Test
+    fun r583_serverPaginationLoads101stSenseFromFreshAndCachedPagesAndGuardsEdgeCases() {
+        val engine = loadBundledEngine()
+        val allEntries = (1..101).map { i ->
+            val num = String.format("%03d", i)
+            """{"headword":"open","stressed":"open","lemma":"open","pos":"verb","definition":"Sense $num","translation":"переклад $num"}"""
+        }
+        val versionRef = AtomicReference("sha256:v1")
+        val observedOffsets = CopyOnWriteArrayList<Int>()
+
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson(sourceVersion = versionRef.get()) },
+            lookupHandler = { req ->
+                val payload = BoundedJson(req.body).read()
+                val offset = (payload["offset"] as? Number)?.toInt() ?: 0
+                observedOffsets.add(offset)
+                val slice = allEntries.drop(offset).take(100)
+                val truncated = offset + slice.size < allEntries.size
+                200 to """{
+                    "mode":"lookup",
+                    "status":"${if (slice.isEmpty()) "not_found" else "ambiguous"}",
+                    "source_id":"holos-server-uk-en-cc0",
+                    "source_version":"${versionRef.get()}",
+                    "total_matches":${allEntries.size},
+                    "returned_matches":${slice.size},
+                    "truncated":$truncated,
+                    "entries":[${slice.joinToString(",")}]
+                }"""
+            },
+        ).use { srv ->
+            val cache = ServerDictionaryCache()
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val req = DictionaryLookupRequest("open", sourceLang = "en", targetLang = "uk")
+
+            // 1. Initial lookup returns 100 of 101 with continuation at offset 100
+            val page1 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, req, engine, userConfirmedDisclosure = true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertFalse(page1.fromCache)
+            assertEquals(100, page1.result.entries.size)
+            assertEquals("Sense 100", page1.result.entries.last().definition)
+            assertTrue(page1.result.truncated)
+            assertEquals(101, page1.result.totalMatches)
+            assertEquals(100, page1.continuation?.nextOffset)
+
+            // 2. Repeat lookup from cache still offers continuation to reach the 101st sense
+            val cachedPage1 = OptionalServerDictionaryClient.lookupWithFallback(
+                cfg, req, engine, userConfirmedDisclosure = true, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertTrue(cachedPage1.fromCache)
+            assertEquals(100, cachedPage1.result.entries.size)
+            assertTrue(cachedPage1.result.truncated)
+            val cont = checkNotNull(cachedPage1.continuation)
+            assertEquals(100, cont.nextOffset)
+            assertTrue(DictionaryLookupGuard.isContinuationCoherent(cont, cachedPage1.result, "open", "uk", srv.origin))
+
+            // 3. Stale selection / direction / origin guards reject mismatched continuations
+            assertFalse(DictionaryLookupGuard.isContinuationCoherent(cont, cachedPage1.result, "close", "uk", srv.origin))
+            assertFalse(DictionaryLookupGuard.isContinuationCoherent(cont, cachedPage1.result, "open", "en", srv.origin))
+            assertFalse(DictionaryLookupGuard.isContinuationCoherent(cont, cachedPage1.result, "open", "uk", "http://127.0.0.1:1"))
+            val wrongOrigin = OptionalServerDictionaryClient.loadNextPage(
+                cfg.copy(baseOrigin = "http://127.0.0.1:1"), cachedPage1.result, cont, cache = cache,
+            )
+            assertTrue(wrongOrigin is ServerLookupOutcome.Unsupported)
+            val wrongSelection = OptionalServerDictionaryClient.loadNextPage(
+                cfg, cachedPage1.result.copy(query = "close"), cont, cache = cache,
+            )
+            assertTrue(wrongSelection is ServerLookupOutcome.Unsupported)
+            val oversizedText = OptionalServerDictionaryClient.loadNextPage(
+                cfg, cachedPage1.result, cont.copy(maxTextCodePoints = 2), cache = cache,
+            )
+            assertTrue(oversizedText is ServerLookupOutcome.Unsupported)
+
+            // 4. Source-version drift mid-pagination is rejected
+            versionRef.set("sha256:v2")
+            val drifted = OptionalServerDictionaryClient.loadNextPage(cfg, cachedPage1.result, cont, cache = cache)
+            assertTrue(drifted is ServerLookupOutcome.Unsupported)
+            versionRef.set("sha256:v1")
+
+            // 5. Load next page from cached continuation reaches Sense 101 and keeps entries 1..100
+            val page2 = OptionalServerDictionaryClient.loadNextPage(
+                cfg, cachedPage1.result, cont, cache = cache,
+            ) as ServerLookupOutcome.Success
+            assertEquals(101, page2.result.entries.size)
+            assertEquals("Sense 001", page2.result.entries.first().definition)
+            assertEquals("Sense 101", page2.result.entries.last().definition)
+            assertFalse(page2.result.truncated)
+            assertNull(page2.continuation)
+            assertTrue("Expected offset 100 to be requested", 100 in observedOffsets)
+        }
+    }
+
+    @Test
+    fun r583_advancesByReturnedMatchesOnByteBoundedPagesAndStopsOnZeroProgress() {
+        val engine = loadBundledEngine()
+        val entries = (1..7).map { i ->
+            """{"headword":"set","stressed":"set","lemma":"set","pos":"verb","definition":"Def $i","translation":"tr $i"}"""
+        }
+        val requestedOffsets = CopyOnWriteArrayList<Int>()
+        val zeroProgressMode = AtomicBoolean(false)
+
+        MiniDictionaryServer(
+            capabilitiesProvider = { 200 to standardCapsJson() },
+            lookupHandler = { req ->
+                val payload = BoundedJson(req.body).read()
+                val offset = (payload["offset"] as? Number)?.toInt() ?: 0
+                requestedOffsets.add(offset)
+                if (zeroProgressMode.get()) {
+                    200 to """{
+                        "mode":"lookup","status":"ambiguous","source_id":"holos-server-uk-en-cc0",
+                        "source_version":"sha256:v1","total_matches":7,"returned_matches":0,"truncated":true,"entries":[]
+                    }"""
+                } else {
+                    // Simulate a byte budget capping each page to 3 entries even if limit=50 was requested
+                    val slice = entries.drop(offset).take(3)
+                    val truncated = offset + slice.size < entries.size
+                    200 to """{
+                        "mode":"lookup","status":"ambiguous","source_id":"holos-server-uk-en-cc0",
+                        "source_version":"sha256:v1","total_matches":7,"returned_matches":${slice.size},
+                        "truncated":$truncated,"entries":[${slice.joinToString(",")}]
+                    }"""
+                }
+            },
+        ).use { srv ->
+            val cfg = OptionalServerLookupConfig(enabled = true, baseOrigin = srv.origin)
+            val req = DictionaryLookupRequest("set", sourceLang = "en", targetLang = "uk")
+
+            val p1 = OptionalServerDictionaryClient.lookupWithFallback(cfg, req, engine, true, cache = null) as ServerLookupOutcome.Success
+            assertEquals(3, p1.result.entries.size)
+            assertEquals(3, p1.continuation?.nextOffset)
+
+            // Request limit=50; server byte budget returns only 3, so next offset must be 6 (not 53)
+            val p2 = OptionalServerDictionaryClient.loadNextPage(
+                cfg, p1.result, checkNotNull(p1.continuation), limit = 50, cache = null,
+            ) as ServerLookupOutcome.Success
+            assertEquals(6, p2.result.entries.size)
+            assertEquals(6, p2.continuation?.nextOffset)
+
+            // Final page returns remaining 1 entry
+            val p3 = OptionalServerDictionaryClient.loadNextPage(
+                cfg, p2.result, checkNotNull(p2.continuation), limit = 50, cache = null,
+            ) as ServerLookupOutcome.Success
+            assertEquals(7, p3.result.entries.size)
+            assertEquals("Def 7", p3.result.entries.last().definition)
+            assertFalse(p3.result.truncated)
+            assertNull(p3.continuation)
+            assertEquals(listOf(0, 3, 6), requestedOffsets.toList())
+
+            // Zero-progress guard: if server replies returned_matches=0 with truncated=true, stop cleanly
+            zeroProgressMode.set(true)
+            val zeroRes = OptionalServerDictionaryClient.loadNextPage(
+                cfg, p1.result, checkNotNull(p1.continuation), cache = null,
+            ) as ServerLookupOutcome.Success
+            assertEquals(3, zeroRes.result.entries.size)
+            assertFalse(zeroRes.result.truncated)
+            assertNull(zeroRes.continuation)
         }
     }
 }

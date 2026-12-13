@@ -268,6 +268,46 @@ class ReaderAdaptiveVoiceTest {
     }
 
     @Test
+    fun `a private voice used for every role keeps downloads across catalog growth but not a precision change`() {
+        val dir = kotlin.io.path.createTempDirectory("private-precision-").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://127.0.0.1:8443")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Перевірка голосу."))
+            val id = "private-narrator"
+            val base = "holos-custom-" + "a".repeat(64)
+            fun voices(precision: String): ReaderAdaptiveCatalog {
+                val voice = ReaderVoice(id, "$base-$precision-r4", "ort-cpu", 24000, true)
+                return ReaderAdaptiveCatalog(
+                    mapOf(id to voice), mapOf(id to voice.copy(recipe = "${voice.recipe}-vt135")), "adaptive-$precision",
+                )
+            }
+            fun plan(voices: ReaderAdaptiveCatalog) = checkNotNull(voices.choices()?.plan(List(3) { id }))
+            fun cache(voices: ReaderAdaptiveCatalog) =
+                ReaderChapterCache(dir, "private", 0, origin, 1f, blocks, adaptivePlan = plan(voices))
+
+            val fp32 = voices("fp32")
+            val job = ReaderChapterJob(0, blocks, 1f, caps.copy(adaptive = fp32), offline, plan(fp32)) { it }
+            val temp = java.io.File(dir, "private.wav.part")
+            val wav = java.io.File(dir, "private.wav")
+            writeMinimalWav(temp, 24000, 2400, offline.pauseMs)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = temp, entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0, 2400)),
+                sampleRate = 24000, dataBytes = (2400 + 24 * offline.pauseMs) * 2L, targetWav = wav,
+            )
+            val published = cache(fp32).publish(wav, job, checkActive = {})
+            val expanded = fp32.copy(
+                live = fp32.live + ("b" to other), offline = fp32.offline + ("b" to saveOther),
+                offlineRecipe = "adaptive-expanded",
+            )
+            assertEquals(published, cache(expanded).find())
+            assertNull(cache(voices("int8")).find())
+            assertTrue(published.isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `pre-upgrade legacy WAV written under Catalog A stays playable after refresh to Catalog B`() {
         val dir = kotlin.io.path.createTempDirectory("holos-r230-legacy-").toFile()
         try {
@@ -318,6 +358,86 @@ class ReaderAdaptiveVoiceTest {
                 legacyAdaptiveFingerprint = approvedLegacyFp,
             )
             assertNull(cacheOtherOrigin.find())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun r552_combinedFlashSrCacheKeyIgnoresAggregateCatalogChurnAndSupportsLegacyLookup() {
+        val dir = kotlin.io.path.createTempDirectory("r552-flashsr-cache").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://reader.example")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе."))
+            val planA = ReaderAdaptivePlan(
+                voiceIds = listOf("holos-uk", "holos-uk-speaker43", "holos-uk"),
+                liveRecipes = listOf("r4-84-fsr", "r4-43-fsr", "r4-84-fsr"),
+                offlineRecipes = listOf("r4-84-fsr-vt135", "r4-43-fsr-vt135", "r4-84-fsr-vt135"),
+                offlineRecipe = "catalog-digest-A",
+                liveRate = READER_FLASH_SR_RATE,
+                offlineRate = READER_FLASH_SR_RATE,
+            )
+            val planB = planA.copy(offlineRecipe = "catalog-digest-B")
+            val planChangedVoiceRecipe = planA.copy(
+                offlineRecipes = listOf("r5-84-fsr-vt135", "r4-43-fsr-vt135", "r5-84-fsr-vt135"),
+                offlineRecipe = "catalog-digest-C",
+            )
+            val flashA = ReaderFlashSrProfile.fromCombined(planA)
+            val flashB = ReaderFlashSrProfile.fromCombined(planB)
+            val flashChanged = ReaderFlashSrProfile.fromCombined(planChangedVoiceRecipe)
+
+            // New versioned cacheKey is identical across aggregate-only catalog churn, but changes on role recipe change.
+            assertEquals(flashA.cacheKey, flashB.cacheKey)
+            assertNotEquals(flashA.cacheKey, flashChanged.cacheKey)
+            assertNotEquals(flashA.encode(), flashB.encode())
+
+            // 1. Pre-R552 legacy WAV saved under flashA.encode() is found under flashB when approved legacy key is provided.
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+            fun add(v: String) {
+                val b = v.toByteArray(Charsets.UTF_8)
+                hash.update(java.nio.ByteBuffer.allocate(4).putInt(b.size).array())
+                hash.update(b)
+            }
+            add("reader-api-v1")
+            add(READER_PREPARED_TEXT_MODE)
+            add(READER_PREPARATION_REVISION)
+            add("flashsr-v1")
+            add(flashA.encode())
+            add(origin.address)
+            add("1.0")
+            add("0")
+            add("Привіт світе.")
+            val legacyPrefix = "book_r552_ch0_${hash.digest().readerHex().take(40)}"
+            val legacyStem = "${legacyPrefix}${"a".repeat(40)}"
+            val legacyWav = java.io.File(dir, "$legacyStem.wav")
+            val tmpWav = java.io.File(dir, "$legacyStem.wav.part")
+            val frames = 4800
+            writeMinimalWav(tmpWav, sampleRate = READER_FLASH_SR_RATE, speechFrames = frames, pauseMs = 0)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = tmpWav,
+                entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0L, frames.toLong())),
+                sampleRate = READER_FLASH_SR_RATE,
+                dataBytes = frames * 2L,
+                targetWav = legacyWav,
+            )
+
+            val approvedLegacyKey = ReaderServerSettings.legacyFlashSrCacheKeyFor(approved = flashA, current = flashB)
+            assertEquals(flashA.legacyCacheKey, approvedLegacyKey)
+            assertNull(ReaderServerSettings.legacyFlashSrCacheKeyFor(approved = flashA, current = flashChanged))
+
+            assertEquals(
+                legacyWav,
+                ReaderChapterCache(
+                    dir, "book_r552", 0, origin, 1.0f, blocks,
+                    flashSr = flashB,
+                    legacyFlashSrCacheKey = approvedLegacyKey,
+                ).find(),
+            )
+            assertNull(
+                ReaderChapterCache(
+                    dir, "book_r552", 0, origin, 1.0f, blocks,
+                    flashSr = flashChanged,
+                ).find(),
+            )
         } finally {
             dir.deleteRecursively()
         }

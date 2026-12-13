@@ -57,9 +57,11 @@ import com.holos.reader.opds.OpdsTask
 import com.holos.reader.opds.OpdsUnsupportedEntry
 import com.holos.reader.opds.OpdsUnsupportedReason
 import com.holos.reader.opds.computeOpdsAcquisitionKey
-import com.holos.reader.opds.filterOpdsEntries
+import com.holos.reader.opds.filterOpdsFeedPage
 import com.holos.reader.opds.formatOpdsUpdatedDate
+import com.holos.reader.opds.opdsVisibleListingCount
 import com.holos.reader.opds.requireHttps
+import com.holos.reader.opds.resolveHolosRefreshUrl
 import com.holos.reader.opds.selectedHolosEditionDigest
 import com.holos.reader.tts.ReaderTheme
 import java.io.InputStream
@@ -82,6 +84,7 @@ internal data class OpdsRetainedPage(
     var filter: String = "",
     var index: Int = 0,
     var offset: Int = 0,
+    val isSearch: Boolean = false,
 )
 
 /**
@@ -126,10 +129,19 @@ internal class OpdsRetainedSession {
     var activeCatalog: OpdsSavedCatalog? = null
     var activeClient: OpdsClient? = null
     var currentUsername: String = ""
+    var coverRefreshEpoch: Long = 0L
+    var undatedCoverRefreshToken: String? = null
     val history: ArrayDeque<OpdsRetainedPage> = ArrayDeque()
     val downloadRequests: ConcurrentHashMap<String, OpdsRequest> = ConcurrentHashMap()
     val generation = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile var closed: Boolean = false
+
+    fun advanceUndatedCoverRefreshToken(): String {
+        val nextEpoch = ++coverRefreshEpoch
+        val token = "r$nextEpoch-${java.util.UUID.randomUUID()}"
+        undatedCoverRefreshToken = token
+        return token
+    }
 
     private val outcomeLock = Any()
     private val pendingOutcomes = ArrayDeque<OpdsDownloadOutcome>()
@@ -228,7 +240,6 @@ internal class OpdsLibraryDialog(
     private var activeClient: OpdsClient?
         get() = retainedSession.activeClient
         set(value) { retainedSession.activeClient = value }
-    private var coverRefreshEpoch: Long = 0L
     private var currentUsername: String
         get() = retainedSession.currentUsername
         set(value) { retainedSession.currentUsername = value }
@@ -818,7 +829,7 @@ internal class OpdsLibraryDialog(
             activeCatalog?.name?.takeIf { it.isNotBlank() && it != displayTitle }?.let {
                 append(it).append(" · ")
             }
-            val count = feed.entries.size
+            val count = opdsVisibleListingCount(feed)
             append(
                 if (feed.total != null && feed.total > count) {
                     tr("$count із ${feed.total}", "$count of ${feed.total}")
@@ -838,15 +849,38 @@ internal class OpdsLibraryDialog(
 
         topBar.addView(iconButton(R.drawable.ic_redo, tr("Оновити", "Refresh")) {
             coverLoader.clearFailedCache()
+            val refreshTarget = if (!page.isSearch) {
+                resolveHolosRefreshUrl(client.origin, page.url, feed)
+            } else {
+                page.url
+            }
+            val unpinnedRefresh = refreshTarget != page.url
+            val refreshAction: (OpdsClient, OpdsRequest) -> OpdsFeed = if (unpinnedRefresh) {
+                { c, req -> c.feed(refreshTarget, req) }
+            } else {
+                page.reload
+            }
             loadGeneric(
                 client = client,
                 title = tr("Оновлення каталогу…", "Refreshing catalog…"),
-                action = page.reload,
+                action = refreshAction,
                 onBack = { renderFeedScreen(client, page) },
                 recoverExpiredPageFrom = feed,
-            ) { refreshedClient, feed ->
+                recoverMissingPageFromStart = unpinnedRefresh,
+            ) { refreshedClient, nextFeed ->
                 activeClient = refreshedClient
-                val refreshed = page.copy(feed = feed)
+                retainedSession.advanceUndatedCoverRefreshToken()
+                val nextUrl = if (page.isSearch) {
+                    nextFeed.self ?: page.url
+                } else {
+                    nextFeed.self ?: nextFeed.sourceUrl ?: refreshTarget
+                }
+                val nextReload: (OpdsClient, OpdsRequest) -> OpdsFeed = if (page.isSearch) {
+                    page.reload
+                } else {
+                    { c, req -> c.feed(nextUrl, req) }
+                }
+                val refreshed = page.copy(url = nextUrl, feed = nextFeed, reload = nextReload)
                 if (history.lastOrNull() === page) {
                     history.removeLast()
                     history.addLast(refreshed)
@@ -1088,7 +1122,7 @@ internal class OpdsLibraryDialog(
             onBack = { renderFeedScreen(client, currentPage) },
         ) { activeClient, nextFeed ->
             this.activeClient = activeClient
-            val nextPage = Page(nextFeed.self ?: currentPage.url, nextFeed, searchRequest)
+            val nextPage = Page(nextFeed.self ?: currentPage.url, nextFeed, searchRequest, isSearch = true)
             history.addLast(nextPage)
             while (history.size > 12) history.removeFirst()
             renderFeedScreen(activeClient, nextPage)
@@ -1117,13 +1151,11 @@ internal class OpdsLibraryDialog(
 
         fun applyFilter(query: String) {
             val trimmed = query.trim()
-            val matchedEntries = filterOpdsEntries(feed.entries, trimmed)
+            val filtered = filterOpdsFeedPage(feed, trimmed)
             val list = mutableListOf<RowItem>()
-            matchedEntries.forEach { list += RowItem.Entry(it) }
-            if (trimmed.isEmpty()) {
-                feed.unsupported.forEach { list += RowItem.Unsupported(it) }
-            }
-            if (list.isEmpty()) {
+            filtered.entries.forEach { list += RowItem.Entry(it) }
+            filtered.unsupported.forEach { list += RowItem.Unsupported(it) }
+            if (filtered.isEmpty) {
                 list += RowItem.Empty(filtered = trimmed.isNotEmpty())
             }
             rows = list
@@ -1217,13 +1249,14 @@ internal class OpdsLibraryDialog(
             val isBook = entry.epub != null
             val coverW = dp(48)
             val coverH = dp(70)
-            coverLoader.loadInto(
+            coverLoader.loadEntryCover(
                 imageView = holder.coverIv,
-                url = entry.cover,
+                entry = entry,
+                detail = false,
                 client = client,
                 targetWidthPx = coverW,
                 targetHeightPx = coverH,
-                revision = "${entry.updated.orEmpty()}|${entry.title.trim()}|$coverRefreshEpoch",
+                undatedRefreshToken = retainedSession.undatedCoverRefreshToken,
                 onBitmap = { iv, bmp ->
                     iv.clearColorFilter()
                     iv.setPadding(0, 0, 0, 0)
@@ -1433,12 +1466,14 @@ internal class OpdsLibraryDialog(
         coverFrame.addView(coverIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         header.addView(coverFrame, LinearLayout.LayoutParams(dp(88), dp(128)).apply { marginEnd = dp(14) })
 
-        coverLoader.loadInto(
+        coverLoader.loadEntryCover(
             imageView = coverIv,
-            url = entry.detailCover,
+            entry = entry,
+            detail = true,
             client = client,
             targetWidthPx = dp(88),
             targetHeightPx = dp(128),
+            undatedRefreshToken = retainedSession.undatedCoverRefreshToken,
             onBitmap = { iv, bmp ->
                 iv.clearColorFilter()
                 iv.setPadding(0, 0, 0, 0)
@@ -1832,6 +1867,7 @@ internal class OpdsLibraryDialog(
         action: (OpdsClient, OpdsRequest) -> T,
         onBack: () -> Unit,
         recoverExpiredPageFrom: OpdsFeed? = null,
+        recoverMissingPageFromStart: Boolean = false,
         onSuccess: (OpdsClient, T) -> Unit,
     ) {
         if (!available()) return
@@ -1888,18 +1924,33 @@ internal class OpdsLibraryDialog(
                                 error.responseUrl?.let { isSameOrigin(client.origin, it) } == true &&
                                 (error.authDocument == null || error.authDocument.supportsBasic)
                         } == true
-                        val expiredPage = authError?.takeIf { it.status == 410 }?.responseUrl
-                            ?.takeIf { isSameOrigin(client.origin, it) }
+                        val expiredPage = authError?.takeIf {
+                            it.status == 410 || (recoverMissingPageFromStart && it.status == 404)
+                        }?.responseUrl?.takeIf { isSameOrigin(client.origin, it) }
                         val freshStart = if (expiredPage != null && recoverExpiredPageFrom != null) {
                             resolveExpiredOpdsStartUrl(client.origin, recoverExpiredPageFrom.start, activeCatalog?.url, expiredPage)
                         } else null
                         if (freshStart != null) {
-                            dialogBuilder(tr("Сторінка каталогу застаріла", "Catalog page expired"))
+                            val isMissingPosition = authError?.status == 404
+                            dialogBuilder(
+                                if (isMissingPosition) {
+                                    tr("Сторінку не знайдено", "Catalog page unavailable")
+                                } else {
+                                    tr("Сторінка каталогу застаріла", "Catalog page expired")
+                                },
+                            )
                                 .setMessage(
-                                    tr(
-                                        "Знімок каталогу застарів або сервер перезапустився. Оновити каталог із початку?",
-                                        "This catalog snapshot has expired or the server restarted. Refresh the catalog from the start?",
-                                    ),
+                                    if (isMissingPosition) {
+                                        tr(
+                                            "Цієї сторінки більше немає в оновленому каталозі. Оновити каталог із початку?",
+                                            "This page no longer exists in the latest catalog. Refresh the catalog from the start?",
+                                        )
+                                    } else {
+                                        tr(
+                                            "Знімок каталогу застарів або сервер перезапустився. Оновити каталог із початку?",
+                                            "This catalog snapshot has expired or the server restarted. Refresh the catalog from the start?",
+                                        )
+                                    },
                                 )
                                 .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
                                     // Use the client that received 410, including any renewed session.
@@ -1917,15 +1968,15 @@ internal class OpdsLibraryDialog(
                                 if (canSignIn) {
                                     setPositiveButton(tr("Увійти", "Sign in")) { _, _ ->
                                         promptSignInAndRetry(client, authError?.authDocument) { updatedClient ->
-                                            loadGeneric(updatedClient, title, action, onBack, recoverExpiredPageFrom, onSuccess)
+                                            loadGeneric(updatedClient, title, action, onBack, recoverExpiredPageFrom, recoverMissingPageFromStart, onSuccess)
                                         }
                                     }
                                     setNeutralButton(tr("Повторити", "Retry")) { _, _ ->
-                                        loadGeneric(client, title, action, onBack, recoverExpiredPageFrom, onSuccess)
+                                        loadGeneric(client, title, action, onBack, recoverExpiredPageFrom, recoverMissingPageFromStart, onSuccess)
                                     }
                                 } else {
                                     setPositiveButton(tr("Повторити", "Retry")) { _, _ ->
-                                        loadGeneric(client, title, action, onBack, recoverExpiredPageFrom, onSuccess)
+                                        loadGeneric(client, title, action, onBack, recoverExpiredPageFrom, recoverMissingPageFromStart, onSuccess)
                                     }
                                 }
                             }

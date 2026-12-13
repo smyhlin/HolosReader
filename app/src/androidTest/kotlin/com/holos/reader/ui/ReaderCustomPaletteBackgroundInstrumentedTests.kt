@@ -86,6 +86,7 @@ object ReaderCustomPaletteBackgroundInstrumentedTests {
                     "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" +
                     "<dc:identifier id=\"uid\">b08-img</dc:identifier>" +
                     "<dc:title>B08 Illustration Book</dc:title>" +
+                    "<dc:description>Library contrast fixture</dc:description>" +
                     "<dc:creator>Holos</dc:creator><dc:language>uk</dc:language></metadata>" +
                     "<manifest><item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>" +
                     "<item id=\"img1\" href=\"images/fig1.png\" media-type=\"image/png\"/></manifest>" +
@@ -117,6 +118,63 @@ object ReaderCustomPaletteBackgroundInstrumentedTests {
                 zos.write(content)
                 zos.closeEntry()
             }
+        }
+    }
+
+    fun librarySearchAndDescriptionsRemainReadable(instrumentation: Instrumentation) {
+        val ctx = instrumentation.targetContext
+        val prefs = ReaderPreferences(ctx)
+        val oldTheme = prefs.theme
+        val oldLanguage = prefs.appLanguage
+        val wasGrid = prefs.isGridView
+        val db = BookDatabase(ctx)
+        val file = File.createTempFile("library-contrast", ".epub", ctx.cacheDir)
+        var bookId: String? = null
+        try {
+            writeSyntheticEpubWithIllustration(file, pngBytes(0xff697855.toInt()))
+            bookId = db.importFromUri(android.net.Uri.fromFile(file), file.name).id
+            prefs.isGridView = false
+            for (theme in ReaderTheme.entries) {
+                prefs.theme = theme
+                prefs.appLanguage = if (theme.ordinal % 2 == 0) AppStrings.LANG_EN else AppStrings.LANG_UK
+                val palette = UiTheme.palette(theme)
+                val intent = Intent(ctx, LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val library = instrumentation.startActivitySync(intent) as LibraryActivity
+                try {
+                    fun texts() = descendants(library.window.decorView).filterIsInstance<TextView>()
+                    waitUntil(diag = { "Library description not visible for $theme" }) {
+                        var ready = false
+                        onMain(instrumentation) {
+                            ready = texts().any { it.isShown && it.text.toString() == "Library contrast fixture" }
+                        }
+                        ready
+                    }
+                    onMain(instrumentation) {
+                        val search = texts().filterIsInstance<android.widget.EditText>().first { it.isShown }
+                        val description = texts().first { it.text.toString() == "Library contrast fixture" }
+                        check(!search.hint.isNullOrEmpty() && search.text.isEmpty())
+                        check(ReaderCustomPalettePolicy.contrastRatio(search.currentHintTextColor, palette.cardBg) >= 4.5)
+                        check(ReaderCustomPalettePolicy.contrastRatio(description.currentTextColor, palette.canvasBg) >= 4.5)
+                        search.setText("B08")
+                        check(ReaderCustomPalettePolicy.contrastRatio(search.currentTextColor, palette.cardBg) >= 4.5)
+                        search.setText("")
+                    }
+                    instrumentation.waitForIdleSync()
+                    if (theme == ReaderTheme.LIGHT || theme == ReaderTheme.DARK) {
+                        instrumentation.uiAutomation.waitForIdle(300, 5_000)
+                        saveShot(instrumentation, "library_$theme")
+                    }
+                } finally {
+                    onMain(instrumentation) { library.finish() }
+                    instrumentation.waitForIdleSync()
+                }
+            }
+        } finally {
+            prefs.theme = oldTheme
+            prefs.appLanguage = oldLanguage
+            prefs.isGridView = wasGrid
+            bookId?.let { db.deleteBooks(listOf(it)) }
+            file.delete()
         }
     }
 

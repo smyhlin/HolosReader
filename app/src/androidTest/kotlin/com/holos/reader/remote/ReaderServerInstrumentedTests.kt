@@ -130,7 +130,8 @@ object ReaderServerInstrumentedTests {
             check(settings.setFlashSr(endpoint, approved))
             val refreshed = wet.copy(offlineRecipe = "flash-aggregate-refreshed")
             check(settings.saveTested(endpoint, withFlash.copy(adaptiveFlashSr = refreshed), endpoint))
-            check(settings.needsFlashSrChoice(endpoint) && settings.flashSrFor(endpoint) == null)
+            // R365/R552: aggregate-only offlineRecipe refresh preserves FlashSR approval when selected roles are unchanged
+            check(!settings.needsFlashSrChoice(endpoint) && open().flashSrFor(endpoint)?.offlineRecipe == refreshed.offlineRecipe)
             check(settings.compatibleRoleGroups(endpoint).single().toSet() == setOf("narrator", "alternate"))
             check(!settings.chooseRemoteVoicePlan(ReaderServerSettings.Endpoint(origin, "another-token"), roles))
             check(settings.chooseRemoteVoicePlan(endpoint, roles))

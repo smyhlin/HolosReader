@@ -8,6 +8,7 @@ import com.holos.reader.g2p.StressVariant
 import com.holos.reader.g2p.UkrainianStressifier
 import com.holos.reader.g2p.UserStressOverrides
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -89,6 +90,34 @@ class ContextualStressHookTest {
         assertEquals(raw, UkrainianStressifier(dictionary).stressify(normalized))
         val overrides = UserStressOverrides().apply { loadFromText("великого=велико́го\nпригоди=приго́ди") }
         assertEquals("велико́го приго́ди.", UkrainianStressifier(dictionary, overrides).stressify(normalized))
+    }
+
+    @Test
+    fun draftReplacesRatherThanOverlaysRulesAndStaysIndependentOfSaves() {
+        val saved = UserStressOverrides().apply { loadFromText("замок=двері+\nстарий сад=па+рк") }
+        val narrator = UkrainianStressifier(homographDict, saved)
+        val draft = narrator.withDraftOverrides("замо+к\nстарий сад=лі+с")
+        val cleared = narrator.withDraftOverrides("")
+        cleared.contextualResolver = ContextualHomographResolver { _, _, _, _ -> 0 }
+        val line = "замок. старий сад."
+        assertEquals("замо́к. лі́с.", draft.stressify(line))
+        assertEquals("за́мок", cleared.stressify("замок"))
+        assertEquals("двері́. па́рк.", narrator.stressify(line))
+
+        saved.loadFromText("замок=ключі+")
+        assertEquals("ключі́", narrator.stressify("замок"))
+        assertEquals("замо́к. лі́с.", draft.stressify(line))
+        assertEquals("за́мок", cleared.stressify("замок"))
+    }
+
+    @Test
+    fun failedPreviewCannotPublishAReplacementOrClearTheNarratorsRules() {
+        val saved = UserStressOverrides().apply { loadFromText("за+мок") }
+        val narrator = UkrainianStressifier(StressDictionaryLookup { error("dictionary failure") }, saved)
+        val preview = narrator.withDraftOverrides("замо+к")
+        assertThrows(IllegalStateException::class.java) { preview.stressify("замок фортеця") }
+        assertEquals("за́мок", narrator.stressify("замок"))
+        assertEquals("за+мок", saved.getRawText())
     }
 
     @Test

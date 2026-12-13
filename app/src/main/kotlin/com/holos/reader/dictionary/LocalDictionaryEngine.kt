@@ -79,6 +79,8 @@ data class DictionaryLookupResult(
     val isOfflineLocal: Boolean = true,
     val truncated: Boolean = false,
     val totalMatches: Int? = null,
+    val returnedMatches: Int = entries.size,
+    val nextOffset: Int = returnedMatches,
 )
 
 interface DictionaryPackSource {
@@ -402,8 +404,8 @@ class LocalDictionaryEngine(
 
         val candidates = UkrainianMorphology.candidateLemmas(raw)
         val matchedEntries = ArrayList<DictionaryEntry>()
-        // R445: Use a structured key that includes translation so distinct translations from
-        // the same pack survive deduplication while exact duplicates remain collapsed.
+        // R445/R565: Use a structured key that includes translation and trimmed example so distinct
+        // translations and distinct usage examples survive deduplication while exact duplicates collapse.
         data class EntryDedupKey(
             val packId: String,
             val lemma: String,
@@ -411,14 +413,29 @@ class LocalDictionaryEngine(
             val partOfSpeech: String,
             val definition: String,
             val translation: String,
+            val example: String,
         )
         val seenKeys = HashSet<EntryDedupKey>()
 
-        fun collectMatches(targetPacks: List<DictionaryPackSource>) {
+        // R396/R483/R564: Strip surrounding quotes/punctuation while keeping combining acute accent
+        // (U+0301) and normalizing canonically equivalent Unicode BEFORE deciding same-language
+        // fallback so a conflicting explicit stress in a monolingual pack does not hide a valid
+        // stress-matching sense in a compatible bilingual pack.
+        val stressedNormalizedInput = UkrainianMorphology.normalizeForStressedComparison(raw)
+        val hasExplicitStress = UkrainianMorphology.COMBINING_ACUTE in stressedNormalizedInput
+
+        fun matchesExplicitStress(entry: DictionaryEntry): Boolean =
+            UkrainianMorphology.normalizeForStressedComparison(entry.stressedHeadword) == stressedNormalizedInput
+
+        fun collectMatches(
+            targetPacks: List<DictionaryPackSource>,
+            requireExplicitStress: Boolean = false,
+        ) {
             for (cand in candidates) {
                 for (pack in targetPacks) {
                     val hits = pack.lookupExact(cand.lemma)
                     for (hit in hits) {
+                        if (requireExplicitStress && !matchesExplicitStress(hit)) continue
                         val dedupKey = EntryDedupKey(
                             packId = hit.packId,
                             lemma = hit.lemma,
@@ -426,6 +443,7 @@ class LocalDictionaryEngine(
                             partOfSpeech = hit.partOfSpeech,
                             definition = hit.definition,
                             translation = hit.translation,
+                            example = hit.example.trim(),
                         )
                         if (seenKeys.add(dedupKey)) {
                             matchedEntries.add(hit.copy(matchKind = cand.matchKind))
@@ -436,24 +454,25 @@ class LocalDictionaryEngine(
         }
 
         collectMatches(matchingPacks)
-        // R464: When same-language lookup (e.g. UK -> UK) misses across all exact-direction packs,
-        // fall back to compatible same-source packs (such as bundled UK -> EN) while keeping each
-        // returned entry's own language pair intact.
-        if (matchedEntries.isEmpty() && resolvedSource == targetLang) {
-            val primarySet = matchingPacks.toHashSet()
-            val fallbackPacks = packs.filter { it.metadata.sourceLang == resolvedSource && it !in primarySet }
-            if (fallbackPacks.isNotEmpty()) {
-                collectMatches(fallbackPacks)
+        // R464 / R564: When same-language lookup (e.g. UK -> UK) misses across all exact-direction
+        // packs — or when an explicit stress mark has no stress-matching sense in the primary
+        // same-language packs — fall back to compatible same-source packs (such as bundled UK -> EN)
+        // while keeping each returned entry's own language pair intact.
+        if (resolvedSource == targetLang) {
+            val primaryMissed = matchedEntries.isEmpty()
+            val primaryMissedExplicitStress = !primaryMissed && hasExplicitStress &&
+                matchedEntries.none(::matchesExplicitStress)
+            if (primaryMissed || primaryMissedExplicitStress) {
+                val primarySet = matchingPacks.toHashSet()
+                val fallbackPacks = packs.filter { it.metadata.sourceLang == resolvedSource && it !in primarySet }
+                if (fallbackPacks.isNotEmpty()) {
+                    collectMatches(fallbackPacks, requireExplicitStress = primaryMissedExplicitStress)
+                }
             }
         }
 
-        // R396/R483: Strip surrounding quotes/punctuation while keeping combining acute accent (U+0301)
-        // and normalizing canonically equivalent Unicode for stressed homograph ranking.
-        val stressedNormalizedInput = UkrainianMorphology.normalizeForStressedComparison(raw)
-        val orderedEntries = if (UkrainianMorphology.COMBINING_ACUTE in stressedNormalizedInput) {
-            matchedEntries.sortedByDescending { entry ->
-                UkrainianMorphology.normalizeForStressedComparison(entry.stressedHeadword) == stressedNormalizedInput
-            }
+        val orderedEntries = if (hasExplicitStress) {
+            matchedEntries.sortedByDescending(::matchesExplicitStress)
         } else {
             matchedEntries
         }

@@ -27,4 +27,20 @@ class ReaderPreparedStressBoundaryTest {
         assertFalse(split.joinToString(" ").any(Char::isDigit))
         assertEquals(one, split.joinToString(" "))
     }
+
+    @Test
+    fun supplementaryDecimalDigitsPrepareCleanlyAndRejectUnpreparedDigits() {
+        val control = readerNarrationSegments("Відстань до станції 12 км.", 2000) { it }.single()
+        val adlam = readerNarrationSegments("Відстань до станції \uD83A\uDD51\uD83A\uDD52 км.", 2000) { it }.single()
+        val osmanya = readerNarrationSegments("Відстань до станції \uD801\uDCA1\uD801\uDCA2 км.", 2000) { it }.single()
+        assertEquals(control, adlam)
+        assertEquals(control, osmanya)
+        assertFalse(adlam.codePoints().anyMatch(Character::isDigit))
+        assertFalse(osmanya.codePoints().anyMatch(Character::isDigit))
+
+        // Prepared-text validation still rejects genuinely unprepared supplementary digits from stressify
+        assertEquals(ReaderApiProblem.PREPARATION_FAILED, assertThrows(ReaderApiException::class.java) {
+            readerNarrationSegments("Тест.", 2000) { "$it \uD83A\uDD51" }
+        }.problem)
+    }
 }

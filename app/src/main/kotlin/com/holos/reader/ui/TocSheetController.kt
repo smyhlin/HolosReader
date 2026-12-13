@@ -1,6 +1,7 @@
 package com.holos.reader.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Typeface
@@ -35,6 +36,7 @@ import com.holos.reader.epub.LandmarkEntry
 import com.holos.reader.epub.PrintPageEntry
 import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.TocEntry
+import com.holos.reader.remote.ReaderSyncCoordinator
 import com.holos.reader.tts.ReaderPreferences
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -56,6 +58,7 @@ class TocSheetController(
     private val prefs: ReaderPreferences,
     private val onSelectChapter: (TocEntry) -> Unit,
     private val onSelectBookmark: (BookmarkRecord) -> Unit,
+    private val onDeleteBookmark: ((BookmarkRecord) -> Unit)? = null,
     private val onOpenBookSearch: (() -> Unit)? = null,
     private val onOpenAnnotations: (() -> Unit)? = null,
     private val onOpenVocabulary: (() -> Unit)? = null,
@@ -70,6 +73,31 @@ class TocSheetController(
         const val TAB_BOOKMARKS = 1
         const val TAB_PAGES = 2
         const val TAB_LANDMARKS = 3
+
+        internal fun isUnplacedBookmark(bookmark: BookmarkRecord): Boolean =
+            bookmark.chapterIndex < 0 || bookmark.blockIndex < 0
+
+        internal fun bookmarkDeleteConfirmationMessage(
+            english: Boolean,
+            syncEnabled: Boolean,
+            excerpt: String,
+        ): String {
+            val preview = excerpt.trim().take(80)
+            val scope = if (syncEnabled) {
+                if (english) {
+                    "Reading Sync is enabled. Removing this unplaced bookmark will also remove it from your other synced devices."
+                } else {
+                    "Синхронізацію читання увімкнено. Видалення цієї нерозміщеної закладки також прибере її на інших синхронізованих пристроях."
+                }
+            } else {
+                if (english) {
+                    "Reading Sync is off. This will remove the unplaced bookmark only on this device."
+                } else {
+                    "Синхронізацію читання вимкнено. Нерозміщену закладку буде видалено лише на цьому пристрої."
+                }
+            }
+            return if (preview.isNotEmpty()) "$scope\n\n«$preview»" else scope
+        }
     }
 
     val root: FrameLayout
@@ -158,9 +186,29 @@ class TocSheetController(
                     textSize = 12f
                     setPadding(d(12), 0, 0, 0)
                 })
+                addView(ImageView(activity).apply {
+                    tag = "delete_btn"
+                    setImageResource(R.drawable.ic_delete)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    minimumWidth = d(48)
+                    minimumHeight = d(48)
+                    setPadding(d(12), d(12), d(12), d(12))
+                    visibility = View.GONE
+                }, LinearLayout.LayoutParams(d(48), d(48)).apply {
+                    marginStart = d(4)
+                })
             }
             val left = row.findViewWithTag<TextView>("left")
             val right = row.findViewWithTag<TextView>("right")
+            val deleteBtn = row.findViewWithTag<ImageView>("delete_btn")
+            deleteBtn.visibility = View.GONE
+            deleteBtn.setOnClickListener(null)
+            deleteBtn.isFocusable = false
+            deleteBtn.isClickable = false
+            deleteBtn.contentDescription = null
+            row.setOnClickListener(null)
+            row.isClickable = false
+            row.isFocusable = false
             val chapterCount = book?.chapterCount ?: 0
 
             when (activeTab) {
@@ -206,7 +254,7 @@ class TocSheetController(
                     row.tag = "toc_bookmark_row"
                     val bm = bookmarks[position]
                     left.text = bm.excerpt
-                    val unplaced = bm.chapterIndex < 0 || bm.blockIndex < 0
+                    val unplaced = isUnplacedBookmark(bm)
                     left.setTextColor(if (unplaced) p.secondaryText else p.primaryText)
                     left.setTypeface(null, Typeface.NORMAL)
                     right.text = if (unplaced) {
@@ -215,7 +263,27 @@ class TocSheetController(
                         tr("Розд. ${bm.chapterIndex + 1}", "Ch. ${bm.chapterIndex + 1}")
                     }
                     right.setTextColor(if (unplaced) p.mutedText else p.secondaryText)
-                    row.contentDescription = null
+                    if (unplaced && onDeleteBookmark != null) {
+                        deleteBtn.visibility = View.VISIBLE
+                        deleteBtn.setColorFilter(p.secondaryText)
+                        deleteBtn.isFocusable = true
+                        deleteBtn.isClickable = true
+                        deleteBtn.contentDescription = if (bm.excerpt.isNotBlank()) {
+                            tr("Видалити нерозміщену закладку: ${bm.excerpt}", "Remove unplaced bookmark: ${bm.excerpt}")
+                        } else {
+                            tr("Видалити нерозміщену закладку", "Remove unplaced bookmark")
+                        }
+                        deleteBtn.setOnClickListener { confirmDeleteUnplacedBookmark(bm) }
+                        row.isClickable = true
+                        row.isFocusable = true
+                        row.setOnClickListener {
+                            hide()
+                            onSelectBookmark(bm)
+                        }
+                        row.contentDescription = "${bm.excerpt}, ${tr("Не розміщено", "Unplaced")}"
+                    } else {
+                        row.contentDescription = null
+                    }
                 }
                 TAB_PAGES -> {
                     row.tag = "toc_page_row"
@@ -401,6 +469,7 @@ class TocSheetController(
             tag = "toc_list_view"
             adapter = this@TocSheetController.adapter
             dividerHeight = 1
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             setOnItemClickListener { _, _, position, _ ->
                 when (activeTab) {
                     TAB_CONTENTS -> {
@@ -668,10 +737,7 @@ class TocSheetController(
             TAB_BOOKMARKS -> {
                 sectionBannerTv.visibility = View.GONE
                 hideKeyboard()
-                bookmarks = db.listBookmarks(b.id)
-                listView.isEnabled = true
-                adapter.notifyDataSetChanged()
-                showListMessage(tr("Закладок ще немає", "No bookmarks yet").takeIf { bookmarks.isEmpty() })
+                refreshBookmarks()
             }
             TAB_PAGES -> {
                 sectionBannerTv.text = tr(
@@ -708,6 +774,30 @@ class TocSheetController(
         } else {
             listView.setSelection(0)
         }
+    }
+
+    fun refreshBookmarks() {
+        val b = book ?: return
+        bookmarks = db.listBookmarks(b.id)
+        if (activeTab == TAB_BOOKMARKS) {
+            listView.isEnabled = true
+            adapter.notifyDataSetChanged()
+            showListMessage(tr("Закладок ще немає", "No bookmarks yet").takeIf { bookmarks.isEmpty() })
+        }
+    }
+
+    private fun confirmDeleteUnplacedBookmark(bookmark: BookmarkRecord) {
+        val syncEnabled = ReaderSyncCoordinator.verifiedDestination(activity) != null
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(tr("Видалити закладку?", "Remove bookmark?"))
+            .setMessage(bookmarkDeleteConfirmationMessage(isEn(), syncEnabled, bookmark.excerpt))
+            .setPositiveButton(tr("Видалити", "Remove")) { _, _ ->
+                onDeleteBookmark?.invoke(bookmark)
+                refreshBookmarks()
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .create()
+        UiTheme.showThemedDialog(dialog, UiTheme.readerPalette(prefs))
     }
 
     private fun reloadLandmarks() {

@@ -4,13 +4,25 @@ import com.holos.reader.epub.ReaderBlock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Pure-Kotlin monotonic reading session state machine (#19, #46).
+ * Split session time delta accumulated by [ReadingSessionTracker] across visual reading
+ * and active audio narration without double counting.
+ */
+data class SessionTimeDelta(
+    val readingSeconds: Long = 0L,
+    val listeningSeconds: Long = 0L,
+) {
+    val totalSeconds: Long get() = readingSeconds + listeningSeconds
+    val isEmpty: Boolean get() = readingSeconds <= 0L && listeningSeconds <= 0L
+}
+
+/**
+ * Pure-Kotlin monotonic reading session state machine (#19, #46, #617).
  * Counts time ONLY while the reader is in the foreground OR audio is actively playing (unpaused).
- * Accumulates elapsed time internally across repeated identical callbacks and state transitions
- * so no seconds are ever discarded before persistence drains them via [flushSeconds].
+ * Accumulates visual reading and audio listening elapsed time separately at every state transition
+ * so no seconds are ever discarded or misclassified before persistence drains them via [flushDelta] / [flushSeconds].
  */
 class ReadingSessionTracker(
     private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
@@ -23,19 +35,23 @@ class ReadingSessionTracker(
     private var audioBuffering: Boolean = false
     private var activeSinceMs: Long = -1L
     private var lastActivityMs: Long = -1L
-    private var accruedMs: Long = 0L
+    private var accruedReadingMs: Long = 0L
+    private var accruedListeningMs: Long = 0L
 
     val isAccountingActive: Boolean
         get() = trackingEnabled && (foreground || (audioPlaying && !audioBuffering))
 
     @Synchronized
-    fun setTrackingEnabled(enabled: Boolean): Long {
-        if (trackingEnabled == enabled) return 0L
+    fun setTrackingEnabled(enabled: Boolean): Long = setTrackingEnabledDelta(enabled).totalSeconds
+
+    @Synchronized
+    fun setTrackingEnabledDelta(enabled: Boolean): SessionTimeDelta {
+        if (trackingEnabled == enabled) return SessionTimeDelta()
         val now = clockMs()
         accrueLocked(now)
         trackingEnabled = enabled
         updateAnchorLocked(now)
-        return if (!enabled) drainAccruedLocked() else 0L
+        return if (!enabled) drainAccruedDeltaLocked() else SessionTimeDelta()
     }
 
     @Synchronized
@@ -107,10 +123,13 @@ class ReadingSessionTracker(
     }
 
     @Synchronized
-    fun flushSeconds(): Long {
+    fun flushSeconds(): Long = flushDelta().totalSeconds
+
+    @Synchronized
+    fun flushDelta(): SessionTimeDelta {
         val now = clockMs()
         accrueLocked(now)
-        return drainAccruedLocked()
+        return drainAccruedDeltaLocked()
     }
 
     private fun accrueLocked(nowMs: Long) {
@@ -120,25 +139,53 @@ class ReadingSessionTracker(
             if (lastActivityMs < 0L) lastActivityMs = nowMs
             return
         }
-        val effectiveEnd = if (!(audioPlaying && !audioBuffering) && inactivityTimeoutMs > 0L && lastActivityMs >= 0L) {
+        val isListeningNow = audioPlaying && !audioBuffering
+        val effectiveEnd = if (!isListeningNow && inactivityTimeoutMs > 0L && lastActivityMs >= 0L) {
             minOf(nowMs, lastActivityMs + inactivityTimeoutMs)
         } else {
             nowMs
         }
         val deltaMs = (effectiveEnd - activeSinceMs).coerceAtLeast(0L)
         activeSinceMs = nowMs
-        accruedMs += deltaMs
+        if (isListeningNow) {
+            accruedListeningMs += deltaMs
+        } else {
+            accruedReadingMs += deltaMs
+        }
     }
 
-    private fun drainAccruedLocked(): Long {
-        val rawSec = accruedMs / 1000L
-        if (rawSec <= 0L) return 0L
-        return if (rawSec > maxSingleFlushSec) {
-            accruedMs = 0L
-            maxSingleFlushSec
+    private fun drainAccruedLocked(): Long = drainAccruedDeltaLocked().totalSeconds
+
+    private fun drainAccruedDeltaLocked(): SessionTimeDelta {
+        var rawReadSec = accruedReadingMs / 1000L
+        var rawListenSec = accruedListeningMs / 1000L
+        var readRem = accruedReadingMs % 1000L
+        var listenRem = accruedListeningMs % 1000L
+        val combinedRem = readRem + listenRem
+        if (combinedRem >= 1000L) {
+            val carry = combinedRem - 1000L
+            if (listenRem >= readRem) {
+                rawListenSec += 1L
+                listenRem = carry
+                readRem = 0L
+            } else {
+                rawReadSec += 1L
+                readRem = carry
+                listenRem = 0L
+            }
+        }
+        val totalRawSec = rawReadSec + rawListenSec
+        if (totalRawSec <= 0L) return SessionTimeDelta()
+        return if (totalRawSec > maxSingleFlushSec) {
+            accruedReadingMs = 0L
+            accruedListeningMs = 0L
+            val cappedListen = rawListenSec.coerceAtMost(maxSingleFlushSec)
+            val cappedRead = rawReadSec.coerceAtMost((maxSingleFlushSec - cappedListen).coerceAtLeast(0L))
+            SessionTimeDelta(readingSeconds = cappedRead, listeningSeconds = cappedListen)
         } else {
-            accruedMs %= 1000L
-            rawSec
+            accruedReadingMs = readRem
+            accruedListeningMs = listenRem
+            SessionTimeDelta(readingSeconds = rawReadSec, listeningSeconds = rawListenSec)
         }
     }
 
@@ -229,30 +276,37 @@ object ReadingProgressPolicy {
 class SleepDeadlineTracker(
     private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
-    private val deadlineMs = AtomicLong(0L)
-
-    fun setMinutes(minutes: Int) {
-        if (minutes <= 0) {
-            deadlineMs.set(0L)
-        } else {
-            deadlineMs.set(clockMs() + minutes * 60_000L)
-        }
+    companion object {
+        const val END_OF_CHAPTER = -1
     }
 
+    // Publish the original preset and its deadline together. Re-arming, even with
+    // the same preset, must not let an old consumer clear the new timer.
+    private class Arm(val preset: Int, val deadlineMs: Long)
+    private val armed = AtomicReference<Arm?>(null)
+    val selectedPreset: Int get() = armed.get()?.preset ?: 0
+
+    fun setMinutes(minutes: Int) = setDelayMs(minutes * 60_000L)
+
     fun setDelayMs(delayMs: Long) {
-        if (delayMs <= 0L) {
-            deadlineMs.set(0L)
-        } else {
-            deadlineMs.set(clockMs() + delayMs)
-        }
+        armed.set(if (delayMs > 0L) Arm(((delayMs - 1) / 60_000L + 1).toInt(), clockMs() + delayMs) else null)
+    }
+
+    fun setChapterEnd(enabled: Boolean) {
+        armed.set(if (enabled) Arm(END_OF_CHAPTER, 0L) else null)
+    }
+
+    fun consumeChapterEnd(): Boolean {
+        val timer = armed.get() ?: return false
+        return timer.preset == END_OF_CHAPTER && armed.compareAndSet(timer, null)
     }
 
     fun clear() {
-        deadlineMs.set(0L)
+        armed.set(null)
     }
 
     fun remainingMs(): Long {
-        val d = deadlineMs.get()
+        val d = armed.get()?.deadlineMs ?: return 0L
         if (d <= 0L) return 0L
         return (d - clockMs()).coerceAtLeast(0L)
     }
@@ -265,17 +319,17 @@ class SleepDeadlineTracker(
 
     /** Returns `true` exactly ONCE when the deadline has elapsed, clearing it atomically. */
     fun consumeIfExpired(): Boolean {
-        val d = deadlineMs.get()
-        if (d <= 0L || clockMs() < d) return false
-        return deadlineMs.compareAndSet(d, 0L)
+        val timer = armed.get() ?: return false
+        if (timer.deadlineMs <= 0L || clockMs() < timer.deadlineMs) return false
+        return armed.compareAndSet(timer, null)
     }
 
     fun isExpired(): Boolean {
-        val d = deadlineMs.get()
+        val d = armed.get()?.deadlineMs ?: return false
         return d > 0L && clockMs() >= d
     }
 
-    fun hasActiveDeadline(): Boolean = deadlineMs.get() > 0L
+    fun hasActiveDeadline(): Boolean = (armed.get()?.deadlineMs ?: 0L) > 0L
 }
 
 /**

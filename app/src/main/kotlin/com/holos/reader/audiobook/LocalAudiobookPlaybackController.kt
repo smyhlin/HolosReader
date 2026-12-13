@@ -9,12 +9,252 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.BookDatabase
+import com.holos.reader.tts.ActivityModality
 import com.holos.reader.tts.MediaPlaybackController
+import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.tts.ReaderAudioService
+import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.ReadingSessionTracker
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+internal interface AudiobookPlayerBackend {
+    val isPlaying: Boolean
+    val currentPositionMs: Long
+    val durationMs: Long
+    fun seekTo(ms: Long)
+    fun setSpeed(speed: Float)
+    fun start()
+    fun pause()
+    fun stop()
+    fun release()
+    fun setOnCompletionListener(listener: () -> Unit)
+    fun setOnErrorListener(listener: (what: Int, extra: Int) -> Boolean)
+}
+
+internal interface AudiobookPlayerFactory {
+    fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend
+}
+
+internal interface AudiobookScheduler {
+    fun post(action: Runnable)
+    fun postDelayed(action: Runnable, delayMs: Long)
+    fun removeCallbacks(action: Runnable)
+}
+
+internal interface AudiobookServiceBridge {
+    fun bind(
+        controller: LocalAudiobookPlaybackController,
+        onSkipNext: () -> Unit,
+        onSkipPrev: () -> Unit,
+        onSeekFraction: (Float) -> Unit,
+    )
+    fun start(
+        title: String,
+        subtitle: String,
+        bookId: String,
+        album: String,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+        sessionGen: Long,
+    )
+    fun refresh(
+        title: String,
+        subtitle: String,
+        album: String,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+    )
+    fun requestResume()
+    fun releaseIfOwner(controller: LocalAudiobookPlaybackController, stopService: Boolean)
+}
+
+internal interface AudiobookStatePersistence {
+    fun load(bookId: String): AudiobookPlaybackState?
+    fun save(state: AudiobookPlaybackState, syncCommit: Boolean)
+}
+
+internal fun interface AudiobookProgressRecorder {
+    fun record(
+        bookId: String,
+        chapterIndex: Int,
+        seconds: Int,
+        addSeconds: Long,
+        reachedEnd: Boolean,
+        event: ProgressEvent,
+        modality: ActivityModality,
+    )
+}
+
+private class AndroidMediaPlayerBackend(private val mp: MediaPlayer) : AudiobookPlayerBackend {
+    override val isPlaying: Boolean get() = mp.isPlaying
+    override val currentPositionMs: Long get() = mp.currentPosition.toLong().coerceAtLeast(0L)
+    override val durationMs: Long get() = mp.duration.toLong().coerceAtLeast(0L)
+
+    override fun seekTo(ms: Long) {
+        val clamped = ms.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mp.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+        } else {
+            mp.seekTo(clamped)
+        }
+    }
+
+    override fun setSpeed(speed: Float) {
+        val params = mp.playbackParams
+        if (params.speed != speed) {
+            params.speed = speed
+            mp.playbackParams = params
+        }
+    }
+
+    override fun start() {
+        mp.start()
+    }
+
+    override fun pause() {
+        mp.pause()
+    }
+
+    override fun stop() {
+        mp.stop()
+    }
+
+    override fun release() {
+        mp.release()
+    }
+
+    override fun setOnCompletionListener(listener: () -> Unit) {
+        mp.setOnCompletionListener { listener() }
+    }
+
+    override fun setOnErrorListener(listener: (what: Int, extra: Int) -> Boolean) {
+        mp.setOnErrorListener { _, what, extra -> listener(what, extra) }
+    }
+}
+
+private object AndroidAudiobookPlayerFactory : AudiobookPlayerFactory {
+    override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+        val span = LocalAudiobookImporter.findStoredZipEntrySpan(bookFile, track.zipEntryPath)
+            ?: throw IllegalStateException("Unable to locate audio stream '${track.zipEntryPath}' inside audiobook.")
+        val mp = MediaPlayer()
+        try {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            FileInputStream(bookFile).use { fis ->
+                mp.setDataSource(fis.fd, span.offset, span.length)
+            }
+            mp.prepare()
+            return AndroidMediaPlayerBackend(mp)
+        } catch (e: Exception) {
+            try { mp.release() } catch (_: Exception) {}
+            throw e
+        }
+    }
+}
+
+private class AndroidAudiobookScheduler : AudiobookScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+    override fun post(action: Runnable) {
+        handler.post(action)
+    }
+
+    override fun postDelayed(action: Runnable, delayMs: Long) {
+        handler.postDelayed(action, delayMs)
+    }
+
+    override fun removeCallbacks(action: Runnable) {
+        handler.removeCallbacks(action)
+    }
+}
+
+private class AndroidAudiobookServiceBridge(private val appCtx: Context) : AudiobookServiceBridge {
+    override fun bind(
+        controller: LocalAudiobookPlaybackController,
+        onSkipNext: () -> Unit,
+        onSkipPrev: () -> Unit,
+        onSeekFraction: (Float) -> Unit,
+    ) {
+        val previous = ReaderAudioService.activeController
+        if (previous != null && previous !== controller) {
+            if (previous is LocalAudiobookPlaybackController) {
+                previous.retireAsSuperseded()
+            } else {
+                previous.stop()
+            }
+        }
+        ReaderAudioService.activeController = controller
+        ReaderAudioService.activeNotificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java
+        ReaderAudioService.onSkipNextAction = onSkipNext
+        ReaderAudioService.onSkipPrevAction = onSkipPrev
+        ReaderAudioService.onSeekFractionAction = onSeekFraction
+    }
+
+    override fun start(
+        title: String,
+        subtitle: String,
+        bookId: String,
+        album: String,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+        sessionGen: Long,
+    ) {
+        ReaderAudioService.start(
+            context = appCtx,
+            title = title,
+            subtitle = subtitle,
+            bookId = bookId,
+            album = album,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            speed = speed,
+            sessionGen = sessionGen,
+        )
+    }
+
+    override fun refresh(
+        title: String,
+        subtitle: String,
+        album: String,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+    ) {
+        ReaderAudioService.refresh(
+            context = appCtx,
+            title = title,
+            subtitle = subtitle,
+            album = album,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            speed = speed,
+        )
+    }
+
+    override fun requestResume() {
+        ReaderAudioService.requestResume(appCtx)
+    }
+
+    override fun releaseIfOwner(controller: LocalAudiobookPlaybackController, stopService: Boolean) {
+        if (stopService && ReaderAudioService.activeController === controller) {
+            ReaderAudioService.activeController = null
+            ReaderAudioService.onSkipNextAction = null
+            ReaderAudioService.onSkipPrevAction = null
+            ReaderAudioService.onSeekFractionAction = null
+            ReaderAudioService.activeNotificationTargetActivity = null
+            ReaderAudioService.stop(appCtx)
+        }
+    }
+}
 
 /**
  * Pure Android `MediaPlayer` playback controller for local authored audiobooks (#214).
@@ -24,14 +264,58 @@ import java.util.concurrent.atomic.AtomicLong
  * - Supports chapter seeking, speed control (0.5x..2.5x), sleep timer, background playback,
  *   `MediaSession` / notification controls, manifest-gap skipping, and offline cold resume
  */
-class LocalAudiobookPlaybackController(
-    context: Context,
+class LocalAudiobookPlaybackController internal constructor(
     private val bookId: String,
     private val bookFile: File,
     initialManifest: AudiobookManifest,
-    private val stateStore: LocalAudiobookStateStore = LocalAudiobookStateStore(context),
-    private val db: BookDatabase = BookDatabase(context),
+    private val statePersistence: AudiobookStatePersistence,
+    private val progressRecorder: AudiobookProgressRecorder,
+    private val playerFactory: AudiobookPlayerFactory,
+    private val scheduler: AudiobookScheduler,
+    private val serviceBridge: AudiobookServiceBridge,
+    private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val trackingEnabledProvider: () -> Boolean = { true },
 ) : MediaPlaybackController {
+
+    constructor(
+        context: Context,
+        bookId: String,
+        bookFile: File,
+        initialManifest: AudiobookManifest,
+        stateStore: LocalAudiobookStateStore = LocalAudiobookStateStore(context),
+        db: BookDatabase = BookDatabase(context),
+    ) : this(
+        bookId = bookId,
+        bookFile = bookFile,
+        initialManifest = initialManifest,
+        statePersistence = object : AudiobookStatePersistence {
+            override fun load(bookId: String): AudiobookPlaybackState? = stateStore.load(bookId)
+            override fun save(state: AudiobookPlaybackState, syncCommit: Boolean) =
+                stateStore.save(state, syncCommit = syncCommit)
+        },
+        progressRecorder = AudiobookProgressRecorder { id, ch, sec, addSec, reachedEnd, event, modality ->
+            db.updateProgress(
+                bookId = id,
+                chapterIndex = ch,
+                blockIndex = sec,
+                addSeconds = addSec,
+                reachedEnd = reachedEnd,
+                event = event,
+                modality = modality,
+            )
+        },
+        playerFactory = AndroidAudiobookPlayerFactory,
+        scheduler = AndroidAudiobookScheduler(),
+        serviceBridge = AndroidAudiobookServiceBridge(context.applicationContext),
+        trackingEnabledProvider = {
+            try {
+                ReaderPreferences(context.applicationContext).readingTimeTrackingEnabled
+            } catch (_: Throwable) {
+                true
+            }
+        },
+    )
 
     interface Listener {
         fun onStateChanged(snapshot: Snapshot)
@@ -50,25 +334,31 @@ class LocalAudiobookPlaybackController(
         val playbackSpeed: Float,
         val sleepRemainingMs: Long,
         val sleepEndOfChapter: Boolean,
+        val trackLocalMs: Long = 0L,
     )
 
-    private val appCtx = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
 
     @Volatile
     var manifest: AudiobookManifest = initialManifest
         private set
 
-    private var player: MediaPlayer? = null
+    private var player: AudiobookPlayerBackend? = null
     private var preparedTrackIndex: Int = -1
     private var isPrepared: Boolean = false
+    private var hasAudioFocus: Boolean = false
+    private var awaitingFocusGeneration: Long = 0L
+    private var commandSeq: Long = 0L
     private val playingFlag = AtomicBoolean(false)
     private val pausedFlag = AtomicBoolean(false)
     private val sessionCounter = AtomicLong(0L)
+    private val sessionTracker = ReadingSessionTracker(clockMs = elapsedRealtimeMs)
+    private var pendingTrackingSeconds: Long = 0L
 
     @Volatile
     private var currentTrackIndex: Int = 0
+    @Volatile
+    private var currentTrackLocalMs: Long = 0L
     @Volatile
     private var currentGlobalPositionMs: Long = 0L
     @Volatile
@@ -92,7 +382,9 @@ class LocalAudiobookPlaybackController(
         override fun run() {
             if (!playingFlag.get() || pausedFlag.get()) return
             pollPlaybackProgress()
-            mainHandler.postDelayed(this, 400L)
+            if (playingFlag.get() && !pausedFlag.get()) {
+                scheduler.postDelayed(this, 400L)
+            }
         }
     }
 
@@ -105,7 +397,8 @@ class LocalAudiobookPlaybackController(
             val mp = player
             if (mp != null && isPrepared && playingFlag.get() && !pausedFlag.get()) {
                 try {
-                    val localMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val localMs = mp.currentPositionMs.coerceAtLeast(0L)
+                    currentTrackLocalMs = localMs
                     currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
                 } catch (_: Exception) {}
             }
@@ -115,21 +408,39 @@ class LocalAudiobookPlaybackController(
     fun getCurrentChapterIndex(): Int = currentChapterIndex
 
     fun restoreSavedState(): AudiobookPlaybackState {
-        val saved = stateStore.load(bookId)
+        val saved = statePersistence.load(bookId)
         if (saved != null) {
             currentSpeed = saved.playbackSpeed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
-            val resolved = AudiobookTimeline.resolveTarget(manifest, saved.globalPositionMs)
+            val useTrackAnchor = saved.trackIndex in manifest.tracks.indices &&
+                (saved.trackLocalMs >= 0L || manifest.tracks[saved.trackIndex].durationMs <= 0L)
+            val resolved = if (useTrackAnchor) {
+                AudiobookTimeline.resolveTrackTarget(
+                    manifest = manifest,
+                    trackIndex = saved.trackIndex,
+                    trackLocalMs = saved.trackLocalMs.coerceAtLeast(0L),
+                    chapterIndexHint = saved.chapterIndex,
+                )
+            } else {
+                AudiobookTimeline.resolveTarget(manifest, saved.globalPositionMs)
+            }
             if (resolved != null) {
                 currentTrackIndex = resolved.trackIndex
+                currentTrackLocalMs = resolved.trackLocalMs
                 currentGlobalPositionMs = resolved.globalPositionMs
                 currentChapterIndex = resolved.chapterIndex
             }
         } else {
             val firstPlayable = manifest.tracks.indexOfFirst { !it.missing }.coerceAtLeast(0)
             currentTrackIndex = firstPlayable
+            currentTrackLocalMs = 0L
             val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
             currentGlobalPositionMs = starts.getOrElse(firstPlayable) { 0L }
-            currentChapterIndex = AudiobookTimeline.chapterIndexAtGlobalMs(manifest.chapters, currentGlobalPositionMs)
+            currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                manifest.chapters,
+                firstPlayable,
+                0L,
+                currentGlobalPositionMs,
+            )
             currentSpeed = 1.0f
         }
         notifyListener()
@@ -142,16 +453,22 @@ class LocalAudiobookPlaybackController(
         chapterIndex = currentChapterIndex,
         trackIndex = currentTrackIndex,
         playbackSpeed = currentSpeed,
-        updatedAtMs = System.currentTimeMillis(),
+        updatedAtMs = wallClockMs(),
+        trackLocalMs = currentTrackLocalMs,
     )
 
     fun startOrResume() {
         if (playingFlag.get() && !pausedFlag.get()) return
         if (playingFlag.get() && pausedFlag.get()) {
-            ReaderAudioService.requestResume(appCtx)
+            serviceBridge.requestResume()
             return
         }
-        val target = AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
+        val target = AudiobookTimeline.resolveTrackTarget(
+            manifest = manifest,
+            trackIndex = currentTrackIndex,
+            trackLocalMs = currentTrackLocalMs,
+            chapterIndexHint = currentChapterIndex,
+        ) ?: AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
         if (target == null) {
             listener?.onError("No playable audio tracks in audiobook.")
             return
@@ -167,7 +484,64 @@ class LocalAudiobookPlaybackController(
         if (ch.missingTrack) {
             listener?.onWarning("Chapter '${ch.title}' references a missing track; advancing to next playable track.")
         }
-        seekToGlobalMs(ch.globalStartMs, autoPlay = autoPlay)
+        val resolved = AudiobookTimeline.resolveChapterTarget(manifest, chapterIndex) ?: return
+        seekToResolvedTarget(resolved, autoPlay = autoPlay, warnIfSkipped = !ch.missingTrack)
+    }
+
+    fun seekToBookmark(locator: AudiobookBookmarkLocator, autoPlay: Boolean = false) {
+        val useTrackAnchor = locator.trackIndex in manifest.tracks.indices &&
+            (locator.trackLocalMs >= 0L || manifest.tracks[locator.trackIndex].durationMs <= 0L)
+        val resolved = if (useTrackAnchor) {
+            AudiobookTimeline.resolveTrackTarget(
+                manifest = manifest,
+                trackIndex = locator.trackIndex,
+                trackLocalMs = locator.trackLocalMs.coerceAtLeast(0L),
+                chapterIndexHint = locator.chapterIndex,
+            )
+        } else {
+            AudiobookTimeline.resolveTarget(manifest, locator.positionMs)
+        } ?: return
+        seekToResolvedTarget(resolved, autoPlay = autoPlay, warnIfSkipped = true)
+    }
+
+    fun applyProbedManifest(probed: AudiobookManifest) {
+        var changed = false
+        synchronized(lock) {
+            if (probed.tracks.size != manifest.tracks.size) return
+            val mergedTracks = manifest.tracks.mapIndexed { idx, cur ->
+                val candidate = probed.tracks[idx]
+                val bestDur = maxOf(cur.durationMs, candidate.durationMs)
+                if (bestDur != cur.durationMs) {
+                    changed = true
+                    cur.copy(durationMs = bestDur)
+                } else {
+                    cur
+                }
+            }
+            if (!changed) return
+            val starts = AudiobookTimeline.trackGlobalStarts(mergedTracks)
+            val total = mergedTracks.sumOf { it.durationMs.coerceAtLeast(0L) }
+            val updatedChapters = manifest.chapters.map { ch ->
+                val t = mergedTracks.getOrNull(ch.trackIndex)
+                val tStart = starts.getOrElse(ch.trackIndex) { 0L }
+                val endLocal = if (ch.endMs > ch.startMs) ch.endMs else (t?.durationMs ?: ch.startMs)
+                ch.copy(endMs = endLocal, globalStartMs = tStart + ch.startMs, globalEndMs = tStart + endLocal)
+            }
+            manifest = manifest.copy(
+                totalDurationMs = maxOf(manifest.totalDurationMs, total),
+                tracks = mergedTracks,
+                chapters = updatedChapters,
+            )
+            currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, currentTrackLocalMs)
+            currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                manifest.chapters,
+                currentTrackIndex,
+                currentTrackLocalMs,
+                currentGlobalPositionMs,
+            )
+        }
+        refreshMediaService()
+        notifyListener()
     }
 
     fun nextChapter() {
@@ -194,28 +568,48 @@ class LocalAudiobookPlaybackController(
 
     fun seekToGlobalMs(targetGlobalMs: Long, autoPlay: Boolean = false) {
         val resolved = AudiobookTimeline.resolveTarget(manifest, targetGlobalMs) ?: return
-        if (resolved.skippedMissingTrack) {
+        seekToResolvedTarget(resolved, autoPlay = autoPlay, warnIfSkipped = true)
+    }
+
+    private fun seekToResolvedTarget(
+        resolved: ResolvedPlaybackTarget,
+        autoPlay: Boolean,
+        warnIfSkipped: Boolean,
+    ) {
+        if (warnIfSkipped && resolved.skippedMissingTrack) {
             listener?.onWarning("Skipped missing track in audiobook manifest.")
         }
         val wasActivelyPlaying = playingFlag.get() && !pausedFlag.get()
         val shouldPlay = autoPlay || wasActivelyPlaying
 
         synchronized(lock) {
+            commandSeq++
             currentTrackIndex = resolved.trackIndex
+            currentTrackLocalMs = resolved.trackLocalMs
             currentGlobalPositionMs = resolved.globalPositionMs
             currentChapterIndex = resolved.chapterIndex
 
-            if (isPrepared && preparedTrackIndex == resolved.trackIndex && player != null) {
-                seekMediaPlayer(player!!, resolved.trackLocalMs)
-                if (shouldPlay && !player!!.isPlaying) {
-                    applySpeedLocked(player!!)
-                    player!!.start()
-                    playingFlag.set(true)
-                    pausedFlag.set(false)
-                    scheduleTick()
+            val mp = player
+            if (isPrepared && preparedTrackIndex == resolved.trackIndex && mp != null) {
+                seekMediaPlayer(mp, resolved.trackLocalMs)
+                bindPlayerCallbacksLocked(mp, commandSeq)
+                if (shouldPlay && !mp.isPlaying) {
+                    if (hasAudioFocus) {
+                        applySpeedLocked(mp)
+                        mp.start()
+                        playingFlag.set(true)
+                        pausedFlag.set(false)
+                        syncTrackingAndAudioStateLocked(true)
+                        scheduleTick()
+                    } else {
+                        playingFlag.set(true)
+                        pausedFlag.set(false)
+                        syncTrackingAndAudioStateLocked(false)
+                        requestForegroundAndFocusLocked()
+                    }
                 }
             } else if (shouldPlay) {
-                startAtTargetLocked(resolved, requestService = !playingFlag.get())
+                startAtTargetLocked(resolved, requestService = !hasAudioFocus || !playingFlag.get())
             } else {
                 // Prepare lazily or update position cleanly while paused/stopped
                 if (isPrepared && preparedTrackIndex != resolved.trackIndex) {
@@ -223,17 +617,18 @@ class LocalAudiobookPlaybackController(
                 }
             }
         }
-        persistState(syncCommit = true)
+        persistState(syncCommit = true, event = ProgressEvent.NAVIGATION, reachedEnd = false, flushTime = false)
         refreshMediaService()
         notifyListener()
     }
 
     fun setSpeed(speed: Float) {
-        val clamped = speed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
-        currentSpeed = clamped
         synchronized(lock) {
+            currentSpeed = speed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
             val mp = player
-            if (mp != null && isPrepared) {
+            // Nonzero playbackParams starts a prepared MediaPlayer. While paused or awaiting focus,
+            // only save the request; onAudioFocusGranted/resumeIfPaused applies it after focus is granted.
+            if (mp != null && isPrepared && hasAudioFocus && playingFlag.get() && !pausedFlag.get() && mp.isPlaying) {
                 applySpeedLocked(mp)
             }
         }
@@ -246,7 +641,7 @@ class LocalAudiobookPlaybackController(
         sleepEndOfChapter = false
         sleepAnchorChapterIndex = -1
         sleepDeadlineElapsedMs = if (minutes > 0) {
-            SystemClock.elapsedRealtime() + minutes.toLong() * 60_000L
+            elapsedRealtimeMs() + minutes.toLong() * 60_000L
         } else {
             0L
         }
@@ -269,23 +664,34 @@ class LocalAudiobookPlaybackController(
 
     override fun pauseIfPlaying(immediate: Boolean) {
         synchronized(lock) {
+            commandSeq++
+            sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             val mp = player
             if (mp != null && isPrepared) {
                 try {
                     if (mp.isPlaying) {
-                        val localMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                        val localMs = mp.currentPositionMs.coerceAtLeast(0L)
+                        currentTrackLocalMs = localMs
                         currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
-                        currentChapterIndex = AudiobookTimeline.chapterIndexAtGlobalMs(manifest.chapters, currentGlobalPositionMs)
+                        currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                            manifest.chapters,
+                            currentTrackIndex,
+                            localMs,
+                            currentGlobalPositionMs,
+                        )
                         mp.pause()
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "pauseIfPlaying failed", e)
+                    logWarn("pauseIfPlaying failed", e)
                 }
             }
             if (playingFlag.get()) pausedFlag.set(true)
+            syncTrackingAndAudioStateLocked(false)
         }
-        mainHandler.removeCallbacks(tickRunnable)
-        persistState(syncCommit = true)
+        scheduler.removeCallbacks(tickRunnable)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         refreshMediaService()
         notifyListener()
     }
@@ -293,19 +699,32 @@ class LocalAudiobookPlaybackController(
     override fun resumeIfPaused(): Boolean {
         val resumed = synchronized(lock) {
             if (!playingFlag.get() || !pausedFlag.get()) return@synchronized false
+            hasAudioFocus = true
+            awaitingFocusGeneration = 0L
             val mp = player
             if (mp != null && isPrepared) {
                 try {
+                    commandSeq++
+                    bindPlayerCallbacksLocked(mp, commandSeq)
                     applySpeedLocked(mp)
                     mp.start()
                     pausedFlag.set(false)
+                    syncTrackingAndAudioStateLocked(true)
                     true
                 } catch (e: Exception) {
-                    Log.w(TAG, "resumeIfPaused failed", e)
+                    hasAudioFocus = false
+                    syncTrackingAndAudioStateLocked(false)
+                    logWarn("resumeIfPaused failed", e)
                     false
                 }
             } else {
-                val target = AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs) ?: return@synchronized false
+                val target = AudiobookTimeline.resolveTrackTarget(
+                    manifest = manifest,
+                    trackIndex = currentTrackIndex,
+                    trackLocalMs = currentTrackLocalMs,
+                    chapterIndexHint = currentChapterIndex,
+                ) ?: AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
+                    ?: return@synchronized false
                 startAtTargetLocked(target, requestService = false)
                 true
             }
@@ -323,7 +742,7 @@ class LocalAudiobookPlaybackController(
             startOrResume()
             true
         } else if (pausedFlag.get()) {
-            ReaderAudioService.requestResume(appCtx)
+            serviceBridge.requestResume()
             true
         } else {
             pauseIfPlaying(immediate)
@@ -333,68 +752,141 @@ class LocalAudiobookPlaybackController(
 
     override fun stop() {
         synchronized(lock) {
+            commandSeq++
+            sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             val mp = player
-            if (mp != null && isPrepared) {
+            // An asynchronous seek while paused may not have reached the decoder yet.
+            if (mp != null && isPrepared && !pausedFlag.get()) {
                 try {
-                    val localMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val localMs = mp.currentPositionMs.coerceAtLeast(0L)
+                    currentTrackLocalMs = localMs
                     currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
-                    currentChapterIndex = AudiobookTimeline.chapterIndexAtGlobalMs(manifest.chapters, currentGlobalPositionMs)
+                    currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                        manifest.chapters,
+                        currentTrackIndex,
+                        localMs,
+                        currentGlobalPositionMs,
+                    )
                 } catch (_: Exception) {}
             }
             releasePlayerLocked()
             playingFlag.set(false)
             pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
         }
-        mainHandler.removeCallbacks(tickRunnable)
-        persistState(syncCommit = true)
+        scheduler.removeCallbacks(tickRunnable)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         notifyListener()
     }
 
     override fun onAudioFocusGranted(generation: Long) {
-        if (generation != sessionCounter.get()) return
-        synchronized(lock) {
+        val started = synchronized(lock) {
+            if (generation <= 0L || generation != sessionCounter.get() || generation != awaitingFocusGeneration) {
+                return@synchronized false
+            }
             val mp = player
-            if (mp != null && isPrepared && playingFlag.get() && !pausedFlag.get() && !mp.isPlaying) {
-                try {
+            if (mp == null || !isPrepared || !playingFlag.get() || pausedFlag.get()) {
+                awaitingFocusGeneration = 0L
+                return@synchronized false
+            }
+            awaitingFocusGeneration = 0L
+            hasAudioFocus = true
+            try {
+                if (!mp.isPlaying) {
                     applySpeedLocked(mp)
                     mp.start()
-                } catch (e: Exception) {
-                    Log.w(TAG, "start on focus grant failed", e)
                 }
+                syncTrackingAndAudioStateLocked(true)
+                true
+            } catch (e: Exception) {
+                hasAudioFocus = false
+                syncTrackingAndAudioStateLocked(false)
+                logWarn("start on focus grant failed", e)
+                false
             }
         }
-        scheduleTick()
-        notifyListener()
+        if (started) {
+            scheduleTick()
+            refreshMediaService()
+            notifyListener()
+        }
     }
 
     override fun onAudioFocusDenied(generation: Long) {
-        if (generation != sessionCounter.get()) return
+        val matches = synchronized(lock) {
+            generation > 0L && generation == sessionCounter.get() && generation == awaitingFocusGeneration
+        }
+        if (!matches) return
         pauseIfPlaying(immediate = true)
     }
 
-    fun release(stopService: Boolean) {
-        stop()
-        if (stopService && ReaderAudioService.activeController === this) {
-            ReaderAudioService.activeController = null
-            ReaderAudioService.onSkipNextAction = null
-            ReaderAudioService.onSkipPrevAction = null
-            ReaderAudioService.onSeekFractionAction = null
-            ReaderAudioService.activeNotificationTargetActivity = null
-            ReaderAudioService.stop(appCtx)
+    fun detachListener(expected: Listener) {
+        synchronized(lock) {
+            if (listener === expected) {
+                listener = null
+            }
         }
     }
 
-    fun bindToMediaService() {
-        ReaderAudioService.activeController = this
-        ReaderAudioService.activeNotificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java
-        ReaderAudioService.onSkipNextAction = { mainHandler.post { nextChapter() } }
-        ReaderAudioService.onSkipPrevAction = { mainHandler.post { prevChapter() } }
-        ReaderAudioService.onSeekFractionAction = { frac ->
-            mainHandler.post {
-                val total = effectiveTotalDurationMs()
-                if (total > 0L) seekToGlobalMs((total * frac.coerceIn(0f, 1f)).toLong())
+    /**
+     * Retires this controller when another controller takes ownership of playback/service:
+     * stops and releases the active player, invalidates pending callbacks/focus tokens,
+     * detaches UI callbacks, and persists state without stopping the foreground service.
+     */
+    fun retireAsSuperseded() {
+        synchronized(lock) {
+            commandSeq++
+            sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
+            val mp = player
+            if (mp != null && isPrepared && !pausedFlag.get()) {
+                try {
+                    val localMs = mp.currentPositionMs.coerceAtLeast(0L)
+                    currentTrackLocalMs = localMs
+                    currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
+                    currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                        manifest.chapters,
+                        currentTrackIndex,
+                        localMs,
+                        currentGlobalPositionMs,
+                    )
+                } catch (_: Exception) {}
             }
+            releasePlayerLocked()
+            playingFlag.set(false)
+            pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
+            listener = null
         }
+        clearRetainedIfSame(this)
+        scheduler.removeCallbacks(tickRunnable)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+    }
+
+    fun release(stopService: Boolean) {
+        synchronized(lock) {
+            listener = null
+        }
+        clearRetainedIfSame(this)
+        stop()
+        serviceBridge.releaseIfOwner(this, stopService)
+    }
+
+    fun bindToMediaService() {
+        serviceBridge.bind(
+            controller = this,
+            onSkipNext = { scheduler.post { nextChapter() } },
+            onSkipPrev = { scheduler.post { prevChapter() } },
+            onSeekFraction = { frac ->
+                scheduler.post {
+                    val total = effectiveTotalDurationMs()
+                    if (total > 0L) seekToGlobalMs((total * frac.coerceIn(0f, 1f)).toLong())
+                }
+            },
+        )
     }
 
     private fun startAtTarget(target: ResolvedPlaybackTarget, requestService: Boolean) {
@@ -404,113 +896,188 @@ class LocalAudiobookPlaybackController(
         notifyListener()
     }
 
+    private fun bindPlayerCallbacksLocked(mp: AudiobookPlayerBackend, expectedSeq: Long) {
+        mp.setOnCompletionListener {
+            scheduler.post { onTrackCompleted(mp, expectedSeq) }
+        }
+        mp.setOnErrorListener { what, extra ->
+            logWarn("MediaPlayer error what=$what extra=$extra")
+            scheduler.post { onPlayerError(mp, expectedSeq, what, extra) }
+            true
+        }
+    }
+
     private fun startAtTargetLocked(target: ResolvedPlaybackTarget, requestService: Boolean) {
         val track = manifest.tracks.getOrNull(target.trackIndex)
         if (track == null || track.missing) {
             listener?.onError("Track ${target.trackIndex} is unavailable.")
             return
         }
-        val span = LocalAudiobookImporter.findStoredZipEntrySpan(bookFile, track.zipEntryPath)
-        if (span == null) {
-            listener?.onError("Unable to locate audio stream '${track.zipEntryPath}' inside audiobook.")
-            return
-        }
 
         releasePlayerLocked()
-        val mp = MediaPlayer()
+        var mp: AudiobookPlayerBackend? = null
         try {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            FileInputStream(bookFile).use { fis ->
-                mp.setDataSource(fis.fd, span.offset, span.length)
-            }
-            mp.prepare()
-            val measuredDur = mp.duration.toLong().coerceAtLeast(0L)
+            mp = playerFactory.createPrepared(bookFile, track)
+            val measuredDur = mp.durationMs.coerceAtLeast(0L)
             if (measuredDur > 0L && track.durationMs <= 0L) {
                 updateTrackDurationInManifest(target.trackIndex, measuredDur)
             }
 
+            commandSeq++
+            val activeSeq = commandSeq
             player = mp
             preparedTrackIndex = target.trackIndex
             isPrepared = true
             currentTrackIndex = target.trackIndex
+            currentTrackLocalMs = target.trackLocalMs
             currentGlobalPositionMs = target.globalPositionMs
             currentChapterIndex = target.chapterIndex
 
             if (target.trackLocalMs > 0L) seekMediaPlayer(mp, target.trackLocalMs)
-            applySpeedLocked(mp)
-
-            mp.setOnCompletionListener { mainHandler.post { onTrackCompleted() } }
-            mp.setOnErrorListener { _, what, extra ->
-                Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
-                mainHandler.post {
-                    pauseIfPlaying(immediate = true)
-                    listener?.onError("Playback error ($what/$extra)")
-                }
-                true
-            }
+            bindPlayerCallbacksLocked(mp, activeSeq)
 
             playingFlag.set(true)
             pausedFlag.set(false)
-            mp.start()
-            scheduleTick()
 
-            bindToMediaService()
-            val gen = sessionCounter.incrementAndGet()
-            val chTitle = currentChapterTitle()
-            if (requestService) {
-                ReaderAudioService.start(
-                    context = appCtx,
-                    title = manifest.title,
-                    subtitle = chTitle,
-                    bookId = bookId,
-                    album = manifest.author,
-                    positionMs = currentGlobalPositionMs,
-                    durationMs = effectiveTotalDurationMs(),
-                    speed = currentSpeed,
-                    sessionGen = gen,
-                )
+            val needFocus = requestService || !hasAudioFocus
+            if (needFocus) {
+                // Defer playbackParams/speed and start() until foreground promotion + audio focus grant.
+                syncTrackingAndAudioStateLocked(false)
+                requestForegroundAndFocusLocked()
             } else {
+                awaitingFocusGeneration = 0L
+                applySpeedLocked(mp)
+                mp.start()
+                syncTrackingAndAudioStateLocked(true)
+                scheduleTick()
+                bindToMediaService()
                 refreshMediaService()
             }
-            persistState(syncCommit = false)
+            persistState(syncCommit = false, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to prepare/start MediaPlayer for track ${track.index}", e)
-            try { mp.release() } catch (_: Exception) {}
+            logError("Failed to prepare/start MediaPlayer for track ${track.index}", e)
+            try { mp?.release() } catch (_: Exception) {}
             player = null
             isPrepared = false
+            preparedTrackIndex = -1
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
             playingFlag.set(false)
             pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
             listener?.onError("Unable to play audio track: ${e.message}")
         }
     }
 
-    private fun onTrackCompleted() {
-        val nextTrack = AudiobookTimeline.nextPlayableTrackIndex(manifest.tracks, currentTrackIndex)
-        if (nextTrack != null) {
-            val skippedGap = nextTrack > currentTrackIndex + 1
+    private fun requestForegroundAndFocusLocked() {
+        hasAudioFocus = false
+        bindToMediaService()
+        val gen = sessionCounter.incrementAndGet()
+        awaitingFocusGeneration = gen
+        serviceBridge.start(
+            title = manifest.title,
+            subtitle = currentChapterTitle(),
+            bookId = bookId,
+            album = manifest.author,
+            positionMs = currentGlobalPositionMs,
+            durationMs = effectiveTotalDurationMs(),
+            speed = currentSpeed,
+            sessionGen = gen,
+        )
+    }
+
+    private fun onTrackCompleted(originPlayer: AudiobookPlayerBackend, expectedSeq: Long) {
+        val nextTrack: Int?
+        val skippedGap: Boolean
+        val target: ResolvedPlaybackTarget?
+        var stoppedForSleep = false
+        synchronized(lock) {
+            if (player !== originPlayer || !isPrepared || !playingFlag.get() || pausedFlag.get() || commandSeq != expectedSeq) {
+                return
+            }
+            commandSeq++
+            nextTrack = AudiobookTimeline.nextPlayableTrackIndex(manifest.tracks, currentTrackIndex)
+            if (nextTrack != null) {
+                skippedGap = nextTrack > currentTrackIndex + 1
+                val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
+                val nextGlobal = starts[nextTrack]
+                val candidate = ResolvedPlaybackTarget(
+                    trackIndex = nextTrack,
+                    trackLocalMs = 0L,
+                    globalPositionMs = nextGlobal,
+                    chapterIndex = AudiobookTimeline.chapterIndexAtPosition(manifest.chapters, nextTrack, 0L, nextGlobal),
+                    skippedMissingTrack = skippedGap,
+                )
+                val sleepBoundaryHit =
+                    (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && candidate.chapterIndex != sleepAnchorChapterIndex) ||
+                        (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs)
+                if (sleepBoundaryHit) {
+                    stoppedForSleep = true
+                    target = null
+                    releasePlayerLocked()
+                    currentTrackIndex = candidate.trackIndex
+                    currentTrackLocalMs = candidate.trackLocalMs
+                    currentGlobalPositionMs = candidate.globalPositionMs
+                    currentChapterIndex = candidate.chapterIndex
+                    hasAudioFocus = false
+                    awaitingFocusGeneration = 0L
+                    sessionCounter.incrementAndGet()
+                    playingFlag.set(true)
+                    pausedFlag.set(true)
+                    sleepDeadlineElapsedMs = 0L
+                    sleepEndOfChapter = false
+                    sleepAnchorChapterIndex = -1
+                    syncTrackingAndAudioStateLocked(false)
+                } else {
+                    target = candidate
+                }
+            } else {
+                skippedGap = false
+                target = null
+                val endMs = effectiveTotalDurationMs()
+                currentGlobalPositionMs = endMs
+                currentTrackLocalMs = manifest.tracks.getOrNull(currentTrackIndex)?.durationMs?.coerceAtLeast(0L) ?: currentTrackLocalMs
+                releasePlayerLocked()
+                hasAudioFocus = false
+                awaitingFocusGeneration = 0L
+                sessionCounter.incrementAndGet()
+                playingFlag.set(true)
+                pausedFlag.set(true)
+                sleepDeadlineElapsedMs = 0L
+                sleepEndOfChapter = false
+                sleepAnchorChapterIndex = -1
+                syncTrackingAndAudioStateLocked(false)
+            }
+        }
+        if (stoppedForSleep) {
+            scheduler.removeCallbacks(tickRunnable)
+            persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+            refreshMediaService()
+            listener?.onWarning("Sleep timer paused playback.")
+            notifyListener()
+        } else if (target != null) {
             if (skippedGap) listener?.onWarning("Skipped missing track in audiobook manifest.")
-            val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
-            val nextGlobal = starts[nextTrack]
-            val target = ResolvedPlaybackTarget(
-                trackIndex = nextTrack,
-                trackLocalMs = 0L,
-                globalPositionMs = nextGlobal,
-                chapterIndex = AudiobookTimeline.chapterIndexAtGlobalMs(manifest.chapters, nextGlobal),
-                skippedMissingTrack = skippedGap,
-            )
             startAtTarget(target, requestService = false)
         } else {
-            currentGlobalPositionMs = effectiveTotalDurationMs()
-            pauseIfPlaying(immediate = true)
-            clearSleepTimer()
-            persistState(syncCommit = true)
+            scheduler.removeCallbacks(tickRunnable)
+            persistState(
+                syncCommit = true,
+                event = ProgressEvent.AUDIO_CHAPTER_COMPLETE,
+                reachedEnd = true,
+                flushTime = true,
+            )
+            refreshMediaService()
             notifyListener()
         }
+    }
+
+    private fun onPlayerError(originPlayer: AudiobookPlayerBackend, expectedSeq: Long, what: Int, extra: Int) {
+        val isCurrent = synchronized(lock) {
+            player === originPlayer && commandSeq == expectedSeq
+        }
+        if (!isCurrent) return
+        pauseIfPlaying(immediate = true)
+        listener?.onError("Playback error ($what/$extra)")
     }
 
     private fun pollPlaybackProgress() {
@@ -518,10 +1085,11 @@ class LocalAudiobookPlaybackController(
             val mp = player
             if (mp == null || !isPrepared || !playingFlag.get() || pausedFlag.get()) return@synchronized false
             try {
-                val localMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                val localMs = mp.currentPositionMs.coerceAtLeast(0L)
                 val newGlobal = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
-                val newChapter = AudiobookTimeline.chapterIndexAtGlobalMs(manifest.chapters, newGlobal)
+                val newChapter = AudiobookTimeline.chapterIndexAtPosition(manifest.chapters, currentTrackIndex, localMs, newGlobal)
                 val chapterChanged = newChapter != currentChapterIndex
+                currentTrackLocalMs = localMs
                 currentGlobalPositionMs = newGlobal
                 currentChapterIndex = newChapter
                 if (chapterChanged) refreshMediaService()
@@ -529,7 +1097,7 @@ class LocalAudiobookPlaybackController(
                 if (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && newChapter != sleepAnchorChapterIndex) {
                     return@synchronized true
                 }
-                if (sleepDeadlineElapsedMs > 0L && SystemClock.elapsedRealtime() >= sleepDeadlineElapsedMs) {
+                if (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs) {
                     return@synchronized true
                 }
             } catch (_: Exception) {}
@@ -571,28 +1139,19 @@ class LocalAudiobookPlaybackController(
     private fun currentChapterTitle(): String =
         manifest.chapters.getOrNull(currentChapterIndex)?.title ?: manifest.title
 
-    private fun seekMediaPlayer(mp: MediaPlayer, localMs: Long) {
-        val clamped = localMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    private fun seekMediaPlayer(mp: AudiobookPlayerBackend, localMs: Long) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                mp.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
-            } else {
-                mp.seekTo(clamped)
-            }
+            mp.seekTo(localMs.coerceAtLeast(0L))
         } catch (e: Exception) {
-            Log.w(TAG, "seekTo($clamped) failed", e)
+            logWarn("seekTo($localMs) failed", e)
         }
     }
 
-    private fun applySpeedLocked(mp: MediaPlayer) {
+    private fun applySpeedLocked(mp: AudiobookPlayerBackend) {
         try {
-            val params = mp.playbackParams
-            if (params.speed != currentSpeed) {
-                params.speed = currentSpeed
-                mp.playbackParams = params
-            }
+            mp.setSpeed(currentSpeed)
         } catch (e: Exception) {
-            Log.w(TAG, "setSpeed($currentSpeed) failed", e)
+            logWarn("setSpeed($currentSpeed) failed", e)
         }
     }
 
@@ -608,23 +1167,52 @@ class LocalAudiobookPlaybackController(
     }
 
     private fun scheduleTick() {
-        mainHandler.removeCallbacks(tickRunnable)
-        mainHandler.postDelayed(tickRunnable, 400L)
+        scheduler.removeCallbacks(tickRunnable)
+        scheduler.postDelayed(tickRunnable, 400L)
     }
 
-    private fun persistState(syncCommit: Boolean) {
+    private fun syncTrackingAndAudioStateLocked(isActivelyPlaying: Boolean) {
+        val enabled = trackingEnabledProvider()
+        val drained = sessionTracker.setTrackingEnabled(enabled)
+        if (drained > 0L) pendingTrackingSeconds += drained
+        sessionTracker.setAudioPlaying(isActivelyPlaying)
+    }
+
+    private fun flushListeningSeconds(): Long = synchronized(lock) {
+        val enabled = trackingEnabledProvider()
+        val fromToggle = sessionTracker.setTrackingEnabled(enabled)
+        val fromFlush = if (enabled) sessionTracker.flushSeconds() else 0L
+        val total = pendingTrackingSeconds + fromToggle + fromFlush
+        pendingTrackingSeconds = 0L
+        total.coerceAtLeast(0L)
+    }
+
+    private fun persistState(
+        syncCommit: Boolean,
+        event: ProgressEvent = ProgressEvent.CHECKPOINT,
+        reachedEnd: Boolean = false,
+        flushTime: Boolean = true,
+    ) {
+        val addSec = if (flushTime) flushListeningSeconds() else 0L
         lastPersistedMs = currentGlobalPositionMs
-        stateStore.save(currentState(), syncCommit = syncCommit)
+        statePersistence.save(currentState(), syncCommit = syncCommit)
         try {
             val sec = (currentGlobalPositionMs / 1000L).toInt().coerceAtLeast(0)
-            db.updateProgress(bookId, currentChapterIndex, sec, 0L, false)
+            progressRecorder.record(
+                bookId = bookId,
+                chapterIndex = currentChapterIndex,
+                seconds = sec,
+                addSeconds = addSec,
+                reachedEnd = reachedEnd,
+                event = event,
+                modality = ActivityModality.LISTENING,
+            )
         } catch (_: Exception) {}
     }
 
     private fun refreshMediaService() {
         if (!playingFlag.get()) return
-        ReaderAudioService.refresh(
-            context = appCtx,
+        serviceBridge.refresh(
             title = manifest.title,
             subtitle = currentChapterTitle(),
             album = manifest.author,
@@ -636,12 +1224,24 @@ class LocalAudiobookPlaybackController(
 
     private fun notifyListener() {
         val snap = snapshot()
-        mainHandler.post { listener?.onStateChanged(snap) }
+        scheduler.post { listener?.onStateChanged(snap) }
+    }
+
+    private fun logWarn(msg: String, e: Throwable? = null) {
+        try {
+            if (e != null) Log.w(TAG, msg, e) else Log.w(TAG, msg)
+        } catch (_: Throwable) {}
+    }
+
+    private fun logError(msg: String, e: Throwable? = null) {
+        try {
+            if (e != null) Log.e(TAG, msg, e) else Log.e(TAG, msg)
+        } catch (_: Throwable) {}
     }
 
     fun snapshot(): Snapshot {
         val sleepRem = if (sleepDeadlineElapsedMs > 0L) {
-            (sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            (sleepDeadlineElapsedMs - elapsedRealtimeMs()).coerceAtLeast(0L)
         } else {
             0L
         }
@@ -656,10 +1256,52 @@ class LocalAudiobookPlaybackController(
             playbackSpeed = currentSpeed,
             sleepRemainingMs = sleepRem,
             sleepEndOfChapter = sleepEndOfChapter,
+            trackLocalMs = currentTrackLocalMs,
         )
     }
 
     companion object {
         private const val TAG = "LocalAudiobookCtrl"
+        private val retentionLock = Any()
+
+        @Volatile
+        private var retainedController: LocalAudiobookPlaybackController? = null
+
+        /**
+         * Returns the active retained controller when recreating an Activity for the same book,
+         * or retires any controller owned by a different book and retains a newly created one.
+         */
+        fun acquireOrCreate(
+            bookId: String,
+            create: () -> LocalAudiobookPlaybackController,
+        ): Pair<LocalAudiobookPlaybackController, Boolean> {
+            synchronized(retentionLock) {
+                val existing = retainedController
+                if (existing != null && existing.bookId == bookId) {
+                    return existing to true
+                }
+                if (existing != null) {
+                    existing.retireAsSuperseded()
+                    retainedController = null
+                }
+                val created = create()
+                retainedController = created
+                return created to false
+            }
+        }
+
+        private fun clearRetainedIfSame(controller: LocalAudiobookPlaybackController) {
+            synchronized(retentionLock) {
+                if (retainedController === controller) {
+                    retainedController = null
+                }
+            }
+        }
+
+        internal fun clearRetainedForTest() {
+            synchronized(retentionLock) {
+                retainedController = null
+            }
+        }
     }
 }

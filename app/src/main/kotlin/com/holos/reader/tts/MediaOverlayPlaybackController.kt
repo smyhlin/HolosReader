@@ -15,6 +15,9 @@ import com.holos.reader.epub.ResolvedClipTarget
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -90,7 +93,64 @@ data class MediaOverlayFallbackEvent(
  * skippable/escapable structure support (note skip & return), playback speed control,
  * missing/invalid audio graceful fallback, and background seek/resume via [ReaderAudioService].
  */
-class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackController, AutoCloseable {
+internal interface OverlayAudioPlayer {
+    val isPlaying: Boolean
+    val currentPositionMs: Long
+    val durationMs: Long
+    fun seekToMs(positionMs: Long)
+    fun setSpeed(speed: Float, keepPaused: Boolean)
+    fun start()
+    fun pause()
+    fun setOnCompletionListener(listener: (() -> Unit)?)
+    fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?)
+    fun release()
+}
+
+internal interface OverlayMainPoster {
+    fun post(runnable: Runnable)
+    fun postDelayed(runnable: Runnable, delayMs: Long)
+    fun removeCallbacks(runnable: Runnable)
+}
+
+internal interface OverlayResumePersistence {
+    fun save(bookId: String, chapterIndex: Int, clipIndex: Int, audioPositionMs: Long)
+}
+
+class MediaOverlayPlaybackController internal constructor(
+    private val appContext: Context?,
+    private val resumePersistence: OverlayResumePersistence,
+    private val mainPoster: OverlayMainPoster,
+    private val playerFactory: ((File, String) -> OverlayAudioPlayer?)?,
+    private val audioExtractor: ((File, String) -> File?)?,
+    private val ioExecutor: Executor? = null,
+) : ReaderPlaybackController, AutoCloseable {
+
+    constructor(context: Context) : this(
+        appContext = context.applicationContext,
+        resumePersistence = object : OverlayResumePersistence {
+            private val store = MediaOverlayResumeStore(context.applicationContext)
+            override fun save(bookId: String, chapterIndex: Int, clipIndex: Int, audioPositionMs: Long) {
+                store.save(bookId, chapterIndex, clipIndex, audioPositionMs)
+            }
+        },
+        mainPoster = object : OverlayMainPoster {
+            private val handler = Handler(Looper.getMainLooper())
+            override fun post(runnable: Runnable) {
+                handler.post(runnable)
+            }
+            override fun postDelayed(runnable: Runnable, delayMs: Long) {
+                handler.postDelayed(runnable, delayMs)
+            }
+            override fun removeCallbacks(runnable: Runnable) {
+                handler.removeCallbacks(runnable)
+            }
+        },
+        playerFactory = null,
+        audioExtractor = null,
+        ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "HolosOverlayIO").apply { isDaemon = true }
+        },
+    )
 
     interface Listener {
         fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String)
@@ -105,13 +165,10 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         val audioPositionMs: Long,
     )
 
-    private val appContext = context.applicationContext
-    private val resumeStore = MediaOverlayResumeStore(appContext)
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val playerLock = Any()
 
-    private var mediaPlayer: MediaPlayer? = null
-    private var loadedAudioPath: String? = null
+    private var mediaPlayer: OverlayAudioPlayer? = null
+    private var loadedAudioFilePath: String? = null
     private var epubFile: File? = null
     private var bookId: String = ""
     private var overlayDoc: MediaOverlayDocument? = null
@@ -121,6 +178,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     private val pausedFlag = AtomicBoolean(false)
     private val waitingForFocus = AtomicBoolean(false)
     private val sessionGen = AtomicLong(0L)
+    private val playbackAttemptSeq = AtomicLong(0L)
     private val activeClipIdx = AtomicInteger(-1)
     private val noteReturnStack = ArrayDeque<NoteReturnPoint>()
     private val fallbackHistory = ArrayList<MediaOverlayFallbackEvent>()
@@ -138,24 +196,50 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     private var lastReportedAudioPosMs: Long = 0L
 
     @Volatile
+    private var activePollRunnable: Runnable? = null
+
+    @Volatile
     private var listener: Listener? = null
 
-    private val pollRunnable = object : Runnable {
-        override fun run() {
-            if (!playingFlag.get() || pausedFlag.get() || waitingForFocus.get()) return
-            val doc = overlayDoc ?: return
-            val idx = activeClipIdx.get()
-            val clip = doc.clips.getOrNull(idx) ?: return
-            val posMs = currentAudioPositionMs()
-            lastReportedAudioPosMs = posMs
-
-            val endMs = clip.clipEndMs
-            if (endMs != null && posMs >= endMs - CLIP_END_TOLERANCE_MS) {
-                advanceAfterClip(idx, clip)
-                return
-            }
-            mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+    private fun cancelActivePoll() {
+        val current = activePollRunnable
+        activePollRunnable = null
+        if (current != null) {
+            mainPoster.removeCallbacks(current)
         }
+    }
+
+    private fun schedulePoll(gen: Long, attempt: Long) {
+        cancelActivePoll()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (activePollRunnable !== this) return
+                if (sessionGen.get() != gen || playbackAttemptSeq.get() != attempt) return
+                if (!playingFlag.get() || pausedFlag.get() || waitingForFocus.get()) return
+                val doc = overlayDoc ?: return
+                val idx = activeClipIdx.get()
+                val clip = doc.clips.getOrNull(idx) ?: return
+                val posMs = currentAudioPositionMs()
+                lastReportedAudioPosMs = posMs
+
+                val endMs = clip.clipEndMs
+                if (endMs != null && posMs >= endMs - CLIP_END_TOLERANCE_MS) {
+                    advanceAfterClip(idx, clip, gen = gen, expectedAttempt = attempt)
+                    return
+                }
+                if (activePollRunnable === this &&
+                    sessionGen.get() == gen &&
+                    playbackAttemptSeq.get() == attempt &&
+                    playingFlag.get() &&
+                    !pausedFlag.get() &&
+                    !waitingForFocus.get()
+                ) {
+                    mainPoster.postDelayed(this, POLL_INTERVAL_MS)
+                }
+            }
+        }
+        activePollRunnable = runnable
+        mainPoster.postDelayed(runnable, POLL_INTERVAL_MS)
     }
 
     fun setListener(l: Listener?) {
@@ -179,18 +263,36 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         skipNotesEnabled = enabled
     }
 
-    fun setPlaybackSpeed(speed: Float) {
+    fun setPlaybackSpeed(speed: Float): Boolean {
         val clamped = speed.coerceIn(0.5f, 2.5f)
-        currentSpeed = clamped
+        val applied: Boolean
         synchronized(playerLock) {
-            applySpeedLocked(mediaPlayer, clamped)
+            val mp = mediaPlayer
+            if (mp == null) {
+                currentSpeed = clamped
+                applied = false
+            } else {
+                applied = applySpeedLocked(mp, clamped)
+                if (applied) {
+                    currentSpeed = clamped
+                }
+            }
         }
+        if (applied && playingFlag.get()) {
+            val paused = pausedFlag.get()
+            listener?.onPlaybackStateChanged(
+                isPlaying = true,
+                isPaused = paused,
+                statusText = if (paused) "Paused" else "Playing Media Overlay",
+            )
+        }
+        return applied
     }
 
     fun currentAudioPositionMs(): Long = synchronized(playerLock) {
         val mp = mediaPlayer ?: return lastReportedAudioPosMs
         try {
-            mp.currentPosition.toLong().coerceAtLeast(0L)
+            mp.currentPositionMs.coerceAtLeast(0L)
         } catch (_: Exception) {
             lastReportedAudioPosMs
         }
@@ -198,7 +300,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
 
     fun currentChapterTimingMs(): Pair<Long, Long> {
         val doc = overlayDoc ?: return 0L to 0L
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val idx = activeClipIdx.get().coerceAtLeast(0)
         val pos = EpubMediaOverlayParser.computeChapterPositionMs(
             clips = doc.clips,
@@ -240,7 +342,6 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
             startClipIndex
         } else {
             EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, startClipIndex, skipNotes)
-                ?: doc.clips.indices.firstOrNull()
                 ?: return 0L
         }
 
@@ -251,6 +352,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         activeClipIdx.set(resolvedStartIdx)
         val startClip = doc.clips[resolvedStartIdx]
         pendingStartOffsetMs = initialAudioPositionMs?.coerceAtLeast(startClip.clipBeginMs) ?: startClip.clipBeginMs
+        lastReportedAudioPosMs = pendingStartOffsetMs
 
         if (!requireFocusGrant) {
             playClipAt(resolvedStartIdx, explicitPositionMs = pendingStartOffsetMs, gen = gen)
@@ -263,8 +365,9 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     override fun onAudioFocusGranted(generation: Long) {
         if (sessionGen.get() != generation || !playingFlag.get()) return
         if (waitingForFocus.compareAndSet(true, false)) {
+            if (pausedFlag.get()) return
             val idx = activeClipIdx.get().coerceAtLeast(0)
-            playClipAt(idx, explicitPositionMs = pendingStartOffsetMs, gen = generation)
+            playClipAt(idx, explicitPositionMs = pendingStartOffsetMs, gen = generation, startPlaying = true)
         }
     }
 
@@ -277,11 +380,11 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     override fun pauseIfPlaying(immediate: Boolean) {
         if (!playingFlag.get() || pausedFlag.get()) return
         pausedFlag.set(true)
-        mainHandler.removeCallbacks(pollRunnable)
+        cancelActivePoll()
         val posMs = synchronized(playerLock) {
             val mp = mediaPlayer
             val p = try {
-                mp?.currentPosition?.toLong()?.coerceAtLeast(0L) ?: lastReportedAudioPosMs
+                mp?.currentPositionMs?.coerceAtLeast(0L) ?: lastReportedAudioPosMs
             } catch (_: Exception) {
                 lastReportedAudioPosMs
             }
@@ -299,10 +402,16 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     override fun resumeIfPaused(): Boolean {
         if (!playingFlag.get() || !pausedFlag.get()) return false
         pausedFlag.set(false)
+        waitingForFocus.set(false)
+        val gen = sessionGen.get()
+        val attempt = playbackAttemptSeq.incrementAndGet()
         val started = synchronized(playerLock) {
             val mp = mediaPlayer
             if (mp != null) {
                 try {
+                    val idx = activeClipIdx.get()
+                    val clipAudio = overlayDoc?.clips?.getOrNull(idx)?.audioPath
+                    bindPlaybackListenersLocked(mp, gen, attempt, idx, clipAudio)
                     applySpeedLocked(mp, currentSpeed)
                     mp.start()
                     true
@@ -315,12 +424,11 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
             }
         }
         if (started) {
-            mainHandler.removeCallbacks(pollRunnable)
-            mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+            schedulePoll(gen, attempt)
             listener?.onPlaybackStateChanged(isPlaying = true, isPaused = false, statusText = "Playing Media Overlay")
         } else {
             val idx = activeClipIdx.get().coerceAtLeast(0)
-            playClipAt(idx, explicitPositionMs = lastReportedAudioPosMs, gen = sessionGen.get())
+            playClipAt(idx, explicitPositionMs = lastReportedAudioPosMs, gen = gen)
         }
         return true
     }
@@ -351,8 +459,9 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         val clip = doc.clips[targetIdx]
         val posMs = audioPositionMs?.coerceAtLeast(clip.clipBeginMs) ?: clip.clipBeginMs
         val gen = sessionGen.get()
-        if (!playingFlag.get()) {
+        if (!playingFlag.get() || waitingForFocus.get()) {
             activeClipIdx.set(targetIdx)
+            pendingStartOffsetMs = posMs
             lastReportedAudioPosMs = posMs
             persistResumeCheckpoint(posMs)
             emitActiveClip(clip, posMs)
@@ -367,7 +476,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
      */
     fun seekToFraction(fraction: Float): Boolean {
         val doc = overlayDoc ?: return false
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val targetChapterMs = (total * fraction.coerceIn(0f, 1f)).toLong()
         return seekToChapterPositionMs(targetChapterMs)
     }
@@ -437,6 +546,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
 
     override fun close() {
         stopInternal(clearReturnStack = true, notifyState = false)
+        (ioExecutor as? ExecutorService)?.shutdownNow()
     }
 
     private fun stopInternal(clearReturnStack: Boolean, notifyState: Boolean) {
@@ -444,10 +554,11 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
             persistResumeCheckpoint(currentAudioPositionMs())
         }
         sessionGen.incrementAndGet()
+        playbackAttemptSeq.incrementAndGet()
         playingFlag.set(false)
         pausedFlag.set(false)
         waitingForFocus.set(false)
-        mainHandler.removeCallbacks(pollRunnable)
+        cancelActivePoll()
         if (clearReturnStack) noteReturnStack.clear()
         releasePlayerLocked()
         if (notifyState) {
@@ -455,9 +566,15 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         }
     }
 
-    private fun advanceAfterClip(finishedIdx: Int, finishedClip: MediaOverlayClip) {
+    private fun advanceAfterClip(
+        finishedIdx: Int,
+        finishedClip: MediaOverlayClip,
+        gen: Long,
+        expectedAttempt: Long,
+    ) {
+        if (sessionGen.get() != gen || !playingFlag.get() || pausedFlag.get() || waitingForFocus.get()) return
+        if (!playbackAttemptSeq.compareAndSet(expectedAttempt, expectedAttempt + 1L)) return
         val doc = overlayDoc ?: return
-        val gen = sessionGen.get()
         // If we explicitly jumped into a single skippable note while skipNotes is enabled,
         // auto-return to the saved pre-note clip if there is no next clip in the same note seq.
         if (skipNotesEnabled && finishedClip.isSkippable && noteReturnStack.isNotEmpty()) {
@@ -478,7 +595,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
             playClipAt(nextIdx, explicitPositionMs = null, gen = gen, previousClip = finishedClip)
         } else {
             // Reached end of chapter overlay
-            mainHandler.removeCallbacks(pollRunnable)
+            cancelActivePoll()
             playingFlag.set(false)
             pausedFlag.set(false)
             releasePlayerLocked()
@@ -523,87 +640,147 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
                 return
             }
 
-            val cachedAudio = extractAudioFromEpub(audioPath)
-            if (cachedAudio == null) {
-                val nextPlayable = EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, idx + 1, skipNotesEnabled)
-                recordFallback(
-                    MediaOverlayFallbackEvent(
-                        clipIndex = idx,
-                        audioPath = audioPath,
-                        reason = "Missing or unreadable audio entry: $audioPath",
-                        recoveredBySkipping = nextPlayable != null,
-                    )
-                )
-                if (nextPlayable != null) {
-                    idx = nextPlayable
-                    prev = null
-                    continue
-                }
-                stopWithFallbackError("Media Overlay audio missing ($audioPath); switch to synthesized TTS mode.")
-                return
-            }
-
+            val attempt = playbackAttemptSeq.incrementAndGet()
+            val expectedCacheFile = expectedCachedAudioFile(audioPath)
             val contiguousSameFile = prev != null &&
                 explicitPositionMs == null &&
-                prev.audioPath.equals(audioPath, ignoreCase = true) &&
-                loadedAudioPath.equals(audioPath, ignoreCase = true) &&
+                prev.audioPath == audioPath &&
                 prev.clipEndMs != null &&
                 kotlin.math.abs(clip.clipBeginMs - prev.clipEndMs) <= CONTIGUOUS_TOLERANCE_MS &&
-                synchronized(playerLock) { mediaPlayer != null }
-
-            val prepareOk = if (contiguousSameFile) {
                 synchronized(playerLock) {
+                    mediaPlayer != null &&
+                        expectedCacheFile != null &&
+                        loadedAudioFilePath == expectedCacheFile.absolutePath
+                }
+
+            if (contiguousSameFile) {
+                val ok = synchronized(playerLock) {
                     val mp = mediaPlayer
                     if (mp != null) {
                         try {
+                            bindPlaybackListenersLocked(mp, gen, attempt, idx, audioPath)
                             applySpeedLocked(mp, currentSpeed)
-                            if (startPlaying && !mp.isPlaying) mp.start()
+                            if (startPlaying && !pausedFlag.get() && !mp.isPlaying) mp.start()
                             true
                         } catch (_: Exception) {
                             false
                         }
                     } else false
                 }
-            } else {
-                prepareAndSeekAudio(cachedAudio, audioPath, targetPosMs, gen, startPlaying)
-            }
-
-            if (!prepareOk) {
-                val nextPlayable = EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, idx + 1, skipNotesEnabled)
-                recordFallback(
-                    MediaOverlayFallbackEvent(
-                        clipIndex = idx,
-                        audioPath = audioPath,
-                        reason = "Invalid or unplayable audio stream: $audioPath",
-                        recoveredBySkipping = nextPlayable != null,
-                    )
-                )
-                if (nextPlayable != null) {
-                    idx = nextPlayable
-                    prev = null
-                    continue
+                if (ok) {
+                    finalizeClipActivation(clip, idx, targetPosMs, gen, attempt, startPlaying)
+                    return
                 }
-                stopWithFallbackError("Media Overlay audio could not be decoded ($audioPath); switch to synthesized TTS mode.")
-                return
             }
 
-            activeClipIdx.set(idx)
-            lastReportedAudioPosMs = targetPosMs
-            persistResumeCheckpoint(targetPosMs)
-            emitActiveClip(clip, targetPosMs)
+            // Fast synchronous path when the exact resolved audio file is already loaded in mediaPlayer.
+            val canReuseLoadedPlayer = synchronized(playerLock) {
+                mediaPlayer != null &&
+                    expectedCacheFile != null &&
+                    loadedAudioFilePath == expectedCacheFile.absolutePath
+            }
+            if (canReuseLoadedPlayer) {
+                val ok = seekExistingPlayerLocked(audioPath, targetPosMs, gen, attempt, idx, startPlaying)
+                if (ok) {
+                    finalizeClipActivation(clip, idx, targetPosMs, gen, attempt, startPlaying)
+                    return
+                }
+            }
 
-            mainHandler.removeCallbacks(pollRunnable)
-            if (startPlaying && !pausedFlag.get()) {
-                mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
-                listener?.onPlaybackStateChanged(isPlaying = true, isPaused = false, statusText = "Playing Media Overlay")
+            // Offload uncached extraction and new MediaPlayer preparation off the main thread
+            // without holding playerLock across I/O.
+            cancelActivePoll()
+            val requestedIdx = idx
+            val requestedClip = clip
+            val isStale = {
+                sessionGen.get() != gen || playbackAttemptSeq.get() != attempt || !playingFlag.get()
+            }
+            val publishOnMain: (() -> Unit) -> Unit = if (ioExecutor != null) {
+                { block -> mainPoster.post(Runnable { block() }) }
             } else {
-                listener?.onPlaybackStateChanged(isPlaying = true, isPaused = true, statusText = "Paused")
+                { block -> block() }
+            }
+            val prepareTask = Runnable {
+                if (isStale()) return@Runnable
+                val extracted = extractAudioFromEpub(audioPath, isCancelled = isStale)
+                if (isStale()) return@Runnable
+                if (extracted == null) {
+                    publishOnMain {
+                        if (isStale()) return@publishOnMain
+                        handleClipLoadFailure(
+                            doc = doc,
+                            failedIdx = requestedIdx,
+                            audioPath = audioPath,
+                            reason = "Missing or unreadable audio entry: $audioPath",
+                            terminalMessage = "Media Overlay audio missing ($audioPath); switch to synthesized TTS mode.",
+                            gen = gen,
+                            startPlaying = startPlaying,
+                        )
+                    }
+                    return@Runnable
+                }
+                val prepared = try {
+                    createAudioPlayer(extracted, audioPath)
+                } catch (e: Exception) {
+                    runCatching { Log.w(TAG, "Failed to prepare Media Overlay audio: $audioPath", e) }
+                    null
+                }
+                if (isStale()) {
+                    runCatching { prepared?.release() }
+                    return@Runnable
+                }
+                publishOnMain {
+                    if (isStale()) {
+                        runCatching { prepared?.release() }
+                        return@publishOnMain
+                    }
+                    if (prepared == null) {
+                        handleClipLoadFailure(
+                            doc = doc,
+                            failedIdx = requestedIdx,
+                            audioPath = audioPath,
+                            reason = "Invalid or unplayable audio stream: $audioPath",
+                            terminalMessage = "Media Overlay audio could not be decoded ($audioPath); switch to synthesized TTS mode.",
+                            gen = gen,
+                            startPlaying = startPlaying,
+                        )
+                        return@publishOnMain
+                    }
+                    val installed = installPreparedPlayer(
+                        prepared = prepared,
+                        audioFile = extracted,
+                        audioEntryPath = audioPath,
+                        seekPosMs = targetPosMs,
+                        gen = gen,
+                        attempt = attempt,
+                        clipIndex = requestedIdx,
+                        startPlaying = startPlaying && !pausedFlag.get(),
+                    )
+                    if (!installed) {
+                        handleClipLoadFailure(
+                            doc = doc,
+                            failedIdx = requestedIdx,
+                            audioPath = audioPath,
+                            reason = "Invalid or unplayable audio stream: $audioPath",
+                            terminalMessage = "Media Overlay audio could not be decoded ($audioPath); switch to synthesized TTS mode.",
+                            gen = gen,
+                            startPlaying = startPlaying,
+                        )
+                        return@publishOnMain
+                    }
+                    finalizeClipActivation(requestedClip, requestedIdx, targetPosMs, gen, attempt, startPlaying)
+                }
+            }
+            if (ioExecutor != null) {
+                ioExecutor.execute(prepareTask)
+            } else {
+                prepareTask.run()
             }
             return
         }
 
         // No playable clips left in chapter
-        mainHandler.removeCallbacks(pollRunnable)
+        cancelActivePoll()
         playingFlag.set(false)
         pausedFlag.set(false)
         releasePlayerLocked()
@@ -611,145 +788,298 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         listener?.onChapterFinished()
     }
 
-    private fun prepareAndSeekAudio(
-        audioFile: File,
+    private fun bindPlaybackListenersLocked(
+        mp: OverlayAudioPlayer,
+        gen: Long,
+        attempt: Long,
+        clipIndex: Int,
+        audioEntryPath: String?,
+    ) {
+        mp.setOnCompletionListener {
+            if (sessionGen.get() == gen &&
+                playbackAttemptSeq.get() == attempt &&
+                playingFlag.get() &&
+                !pausedFlag.get() &&
+                !waitingForFocus.get()
+            ) {
+                val finishedIdx = activeClipIdx.get()
+                val finishedClip = overlayDoc?.clips?.getOrNull(finishedIdx)
+                if (finishedClip != null) {
+                    mainPoster.post {
+                        advanceAfterClip(finishedIdx, finishedClip, gen = gen, expectedAttempt = attempt)
+                    }
+                }
+            }
+        }
+        mp.setOnErrorListener { what, extra ->
+            runCatching { Log.w(TAG, "MediaPlayer error what=$what extra=$extra on $audioEntryPath") }
+            mainPoster.post {
+                handleAsyncPlayerError(mp, gen, attempt, clipIndex, audioEntryPath, what, extra)
+            }
+            true
+        }
+    }
+
+    private fun handleAsyncPlayerError(
+        failedPlayer: OverlayAudioPlayer,
+        gen: Long,
+        attempt: Long,
+        failedClipIdx: Int,
+        audioPath: String?,
+        what: Int,
+        extra: Int,
+    ) {
+        if (sessionGen.get() != gen || !playingFlag.get()) return
+        val isActivePlayer = synchronized(playerLock) { mediaPlayer === failedPlayer }
+        if (!isActivePlayer) return
+        if (!playbackAttemptSeq.compareAndSet(attempt, attempt + 1L)) return
+
+        cancelActivePoll()
+        releasePlayerLocked()
+
+        val doc = overlayDoc
+        val wasPaused = pausedFlag.get()
+        val nextPlayable = if (!wasPaused && doc != null) {
+            EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, failedClipIdx + 1, skipNotesEnabled)
+        } else {
+            null
+        }
+        recordFallback(
+            MediaOverlayFallbackEvent(
+                clipIndex = failedClipIdx,
+                audioPath = audioPath,
+                reason = "MediaPlayer decode error ($what/$extra): ${audioPath.orEmpty()}",
+                recoveredBySkipping = nextPlayable != null,
+            )
+        )
+        if (nextPlayable != null) {
+            playClipAt(nextPlayable, explicitPositionMs = null, gen = gen, previousClip = null, startPlaying = true)
+        } else {
+            stopWithFallbackError("Media Overlay audio playback error (${audioPath.orEmpty()}); switch to synthesized TTS mode.")
+        }
+    }
+
+    private fun finalizeClipActivation(
+        clip: MediaOverlayClip,
+        idx: Int,
+        targetPosMs: Long,
+        gen: Long,
+        attempt: Long,
+        startPlaying: Boolean,
+    ) {
+        activeClipIdx.set(idx)
+        lastReportedAudioPosMs = targetPosMs
+        persistResumeCheckpoint(targetPosMs)
+        emitActiveClip(clip, targetPosMs)
+
+        cancelActivePoll()
+        if (startPlaying && !pausedFlag.get()) {
+            schedulePoll(gen, attempt)
+            listener?.onPlaybackStateChanged(isPlaying = true, isPaused = false, statusText = "Playing Media Overlay")
+        } else {
+            listener?.onPlaybackStateChanged(isPlaying = true, isPaused = true, statusText = "Paused")
+        }
+    }
+
+    private fun handleClipLoadFailure(
+        doc: MediaOverlayDocument,
+        failedIdx: Int,
+        audioPath: String,
+        reason: String,
+        terminalMessage: String,
+        gen: Long,
+        startPlaying: Boolean,
+    ) {
+        val nextPlayable = EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, failedIdx + 1, skipNotesEnabled)
+        recordFallback(
+            MediaOverlayFallbackEvent(
+                clipIndex = failedIdx,
+                audioPath = audioPath,
+                reason = reason,
+                recoveredBySkipping = nextPlayable != null,
+            )
+        )
+        if (nextPlayable != null) {
+            playClipAt(nextPlayable, explicitPositionMs = null, gen = gen, previousClip = null, startPlaying = startPlaying)
+        } else {
+            stopWithFallbackError(terminalMessage)
+        }
+    }
+
+    private fun seekExistingPlayerLocked(
         audioEntryPath: String,
         seekPosMs: Long,
         gen: Long,
+        attempt: Long,
+        clipIndex: Int,
         startPlaying: Boolean,
     ): Boolean = synchronized(playerLock) {
+        val mp = mediaPlayer ?: return false
         try {
-            val reuseSame = loadedAudioPath.equals(audioEntryPath, ignoreCase = true) && mediaPlayer != null
-            val mp = if (reuseSame) {
-                mediaPlayer!!
-            } else {
-                releasePlayerLocked()
-                MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    setDataSource(audioFile.absolutePath)
-                    prepare()
-                    setOnCompletionListener {
-                        if (sessionGen.get() == gen && playingFlag.get() && !pausedFlag.get()) {
-                            val finishedIdx = activeClipIdx.get()
-                            val finishedClip = overlayDoc?.clips?.getOrNull(finishedIdx)
-                            if (finishedClip != null) {
-                                mainHandler.post {
-                                    if (sessionGen.get() == gen && playingFlag.get() && !pausedFlag.get()) {
-                                        advanceAfterClip(finishedIdx, finishedClip)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    setOnErrorListener { _, what, extra ->
-                        Log.w(TAG, "MediaPlayer error what=$what extra=$extra on $audioEntryPath")
-                        true
-                    }
-                }.also {
-                    mediaPlayer = it
-                    loadedAudioPath = audioEntryPath
-                }
-            }
-
-            val durMs = mp.duration.toLong().coerceAtLeast(0L)
+            bindPlaybackListenersLocked(mp, gen, attempt, clipIndex, audioEntryPath)
+            val durMs = mp.durationMs.coerceAtLeast(0L)
             val clampedSeek = if (durMs > 0L) seekPosMs.coerceIn(0L, (durMs - 1L).coerceAtLeast(0L)) else seekPosMs.coerceAtLeast(0L)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                mp.seekTo(clampedSeek, MediaPlayer.SEEK_CLOSEST)
-            } else {
-                mp.seekTo(clampedSeek.toInt())
-            }
+            mp.seekToMs(clampedSeek)
             applySpeedLocked(mp, currentSpeed)
-            if (startPlaying) {
+            if (startPlaying && !pausedFlag.get()) {
                 if (!mp.isPlaying) mp.start()
             } else {
                 if (mp.isPlaying) mp.pause()
             }
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to prepare Media Overlay audio: $audioEntryPath", e)
+            runCatching { Log.w(TAG, "Failed to seek Media Overlay audio: $audioEntryPath", e) }
             releasePlayerLocked()
             false
         }
     }
 
-    private fun applySpeedLocked(mp: MediaPlayer?, speed: Float) {
-        if (mp == null) return
+    private fun installPreparedPlayer(
+        prepared: OverlayAudioPlayer,
+        audioFile: File,
+        audioEntryPath: String,
+        seekPosMs: Long,
+        gen: Long,
+        attempt: Long,
+        clipIndex: Int,
+        startPlaying: Boolean,
+    ): Boolean = synchronized(playerLock) {
+        if (sessionGen.get() != gen || playbackAttemptSeq.get() != attempt || !playingFlag.get()) {
+            runCatching { prepared.release() }
+            return false
+        }
         try {
-            val wasPlaying = mp.isPlaying
-            val params = mp.playbackParams
-            params.speed = speed.coerceIn(0.5f, 2.5f)
-            mp.playbackParams = params
-            // On some Android builds, setting playbackParams while paused auto-starts playback.
-            if (!wasPlaying && pausedFlag.get() && mp.isPlaying) {
+            releasePlayerLocked()
+            mediaPlayer = prepared
+            loadedAudioFilePath = audioFile.absolutePath
+            bindPlaybackListenersLocked(prepared, gen, attempt, clipIndex, audioEntryPath)
+            val durMs = prepared.durationMs.coerceAtLeast(0L)
+            val clampedSeek = if (durMs > 0L) seekPosMs.coerceIn(0L, (durMs - 1L).coerceAtLeast(0L)) else seekPosMs.coerceAtLeast(0L)
+            prepared.seekToMs(clampedSeek)
+            applySpeedLocked(prepared, currentSpeed)
+            if (startPlaying && !pausedFlag.get()) {
+                if (!prepared.isPlaying) prepared.start()
+            } else {
+                if (prepared.isPlaying) prepared.pause()
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { Log.w(TAG, "Failed to install Media Overlay audio: $audioEntryPath", e) }
+            releasePlayerLocked()
+            false
+        }
+    }
+
+    private fun createAudioPlayer(audioFile: File, audioEntryPath: String): OverlayAudioPlayer? {
+        playerFactory?.let { return it(audioFile, audioEntryPath) }
+        val mp = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            setDataSource(audioFile.absolutePath)
+            prepare()
+            setOnErrorListener { _, what, extra ->
+                Log.w(TAG, "MediaPlayer error what=$what extra=$extra on $audioEntryPath")
+                true
+            }
+        }
+        return object : OverlayAudioPlayer {
+            override val isPlaying: Boolean get() = mp.isPlaying
+            override val currentPositionMs: Long get() = mp.currentPosition.toLong()
+            override val durationMs: Long get() = mp.duration.toLong()
+            override fun seekToMs(positionMs: Long) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    mp.seekTo(positionMs, MediaPlayer.SEEK_CLOSEST)
+                } else {
+                    mp.seekTo(positionMs.toInt())
+                }
+            }
+            override fun setSpeed(speed: Float, keepPaused: Boolean) {
+                val wasPlaying = mp.isPlaying
+                val params = mp.playbackParams
+                params.speed = speed.coerceIn(0.5f, 2.5f)
+                mp.playbackParams = params
+                if (!wasPlaying && keepPaused && mp.isPlaying) {
+                    mp.pause()
+                }
+            }
+            override fun start() {
+                mp.start()
+            }
+            override fun pause() {
                 mp.pause()
             }
+            override fun setOnCompletionListener(listener: (() -> Unit)?) {
+                if (listener == null) {
+                    mp.setOnCompletionListener(null)
+                } else {
+                    mp.setOnCompletionListener { listener() }
+                }
+            }
+            override fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?) {
+                if (listener == null) {
+                    mp.setOnErrorListener(null)
+                } else {
+                    mp.setOnErrorListener { _, what, extra -> listener(what, extra) }
+                }
+            }
+            override fun release() {
+                try {
+                    mp.reset()
+                    mp.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun applySpeedLocked(mp: OverlayAudioPlayer?, speed: Float): Boolean {
+        if (mp == null) return false
+        return try {
+            mp.setSpeed(speed.coerceIn(0.5f, 2.5f), keepPaused = pausedFlag.get())
+            true
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to apply MediaPlayer speed=$speed", e)
+            try {
+                Log.w(TAG, "Failed to apply MediaPlayer speed=$speed", e)
+            } catch (_: RuntimeException) {
+            }
+            false
         }
     }
 
     private fun releasePlayerLocked() {
         synchronized(playerLock) {
             try {
-                mediaPlayer?.reset()
+                mediaPlayer?.setOnCompletionListener(null)
+                mediaPlayer?.setOnErrorListener(null)
                 mediaPlayer?.release()
             } catch (_: Exception) {
             }
             mediaPlayer = null
-            loadedAudioPath = null
+            loadedAudioFilePath = null
         }
     }
 
-    private fun extractAudioFromEpub(audioEntryPath: String): File? {
+    private fun expectedCachedAudioFile(audioEntryPath: String): File? {
         val file = epubFile ?: return null
+        audioExtractor?.let { return it(file, audioEntryPath) }
         if (!file.exists()) return null
         val norm = audioEntryPath.replace('\\', '/').trimStart('/')
-        if (norm.isEmpty() || norm.contains("..")) return null
-        val cacheDir = File(appContext.cacheDir, "media_overlay_audio/${sanitizePathSegment(bookId)}")
-        cacheDir.mkdirs()
+        if (!isSafeEpubAudioEntryPath(norm)) return null
+        val cacheDir = File(requireNotNull(appContext).cacheDir, "media_overlay_audio/${sanitizePathSegment(bookId)}")
         val ext = norm.substringAfterLast('.', "").lowercase().filter { it.isLetterOrDigit() }.take(8)
-        val digest = sha256Hex("$norm:${file.lastModified()}:${file.length()}").take(20)
-        val outFile = File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
-        if (outFile.exists() && outFile.length() > 0L) return outFile
+        val digest = sha256HexStatic("$norm:${file.lastModified()}:${file.length()}").take(20)
+        return File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
+    }
 
-        return try {
-            ZipFile(file).use { zip ->
-                val entry = zip.getEntry(norm)
-                    ?: zip.entries().asSequence().firstOrNull { it.name.equals(norm, ignoreCase = true) }
-                    ?: return null
-                if (entry.isDirectory) return null
-                val tmp = File(cacheDir, "${outFile.name}.tmp")
-                var totalBytes = 0L
-                zip.getInputStream(entry).use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            totalBytes += n
-                        }
-                    }
-                }
-                if (totalBytes <= 0L) {
-                    tmp.delete()
-                    return null
-                }
-                if (!tmp.renameTo(outFile)) {
-                    tmp.copyTo(outFile, overwrite = true)
-                    tmp.delete()
-                }
-                outFile
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to extract Media Overlay audio $norm", e)
-            null
-        }
+    private fun extractAudioFromEpub(audioEntryPath: String, isCancelled: () -> Boolean = { false }): File? {
+        val file = epubFile ?: return null
+        audioExtractor?.let { return it(file, audioEntryPath) }
+        val cacheDir = File(requireNotNull(appContext).cacheDir, "media_overlay_audio/${sanitizePathSegment(bookId)}")
+        return extractAudioEntryFromZip(file, audioEntryPath, cacheDir, isCancelled = isCancelled)
     }
 
     private fun emitActiveClip(clip: MediaOverlayClip, audioPosMs: Long) {
@@ -763,7 +1093,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
                 currentSpineHref = doc.spineHref,
             )
         }
-        val total = doc.estimatedTotalDurationMs.coerceAtLeast(1L)
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val chapterPos = EpubMediaOverlayParser.computeChapterPositionMs(
             clips = doc.clips,
             clipIndex = clip.index,
@@ -777,7 +1107,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         val doc = overlayDoc ?: return
         val idx = activeClipIdx.get()
         if (bookId.isNotBlank() && idx in doc.clips.indices) {
-            resumeStore.save(bookId, doc.spineIndex, idx, audioPosMs)
+            resumePersistence.save(bookId, doc.spineIndex, idx, audioPosMs)
         }
     }
 
@@ -787,7 +1117,7 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
     }
 
     private fun stopWithFallbackError(message: String) {
-        mainHandler.removeCallbacks(pollRunnable)
+        cancelActivePoll()
         playingFlag.set(false)
         pausedFlag.set(false)
         releasePlayerLocked()
@@ -810,5 +1140,77 @@ class MediaOverlayPlaybackController(context: Context) : ReaderPlaybackControlle
         private const val POLL_INTERVAL_MS = 30L
         private const val CLIP_END_TOLERANCE_MS = 25L
         private const val CONTIGUOUS_TOLERANCE_MS = 60L
+
+        internal fun isSafeEpubAudioEntryPath(rawPath: String): Boolean {
+            val norm = rawPath.replace('\\', '/').trimStart('/')
+            if (norm.isEmpty()) return false
+            val segments = norm.split('/')
+            return segments.none { it.isEmpty() || it == "." || it == ".." }
+        }
+
+        internal fun extractAudioEntryFromZip(
+            epubFile: File,
+            audioEntryPath: String,
+            cacheDir: File,
+            isCancelled: () -> Boolean = { false },
+        ): File? {
+            if (!epubFile.exists() || isCancelled()) return null
+            val norm = audioEntryPath.replace('\\', '/').trimStart('/')
+            if (!isSafeEpubAudioEntryPath(norm)) return null
+            cacheDir.mkdirs()
+            val ext = norm.substringAfterLast('.', "").lowercase().filter { it.isLetterOrDigit() }.take(8)
+            val digest = sha256HexStatic("$norm:${epubFile.lastModified()}:${epubFile.length()}").take(20)
+            val outFile = File(cacheDir, if (ext.isNotEmpty()) "$digest.$ext" else digest)
+            if (outFile.exists() && outFile.length() > 0L) return outFile
+
+            return try {
+                ZipFile(epubFile).use { zip ->
+                    val entry = zip.getEntry(norm) ?: run {
+                        val caseMatches = zip.entries().asSequence()
+                            .filter { !it.isDirectory && it.name.equals(norm, ignoreCase = true) }
+                            .take(2)
+                            .toList()
+                        if (caseMatches.size == 1) caseMatches.first() else null
+                    } ?: return null
+                    if (entry.isDirectory) return null
+                    val tmp = File(cacheDir, "${outFile.name}.${Thread.currentThread().id}.tmp")
+                    var totalBytes = 0L
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                if (isCancelled()) {
+                                    tmp.delete()
+                                    return null
+                                }
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                totalBytes += n
+                            }
+                        }
+                    }
+                    if (isCancelled() || totalBytes <= 0L) {
+                        tmp.delete()
+                        return null
+                    }
+                    if (!tmp.renameTo(outFile)) {
+                        tmp.copyTo(outFile, overwrite = true)
+                        tmp.delete()
+                    }
+                    outFile
+                }
+            } catch (e: Exception) {
+                runCatching { Log.w(TAG, "Failed to extract Media Overlay audio $norm", e) }
+                null
+            }
+        }
+
+        private fun sha256HexStatic(input: String): String {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(bytes.size * 2)
+            for (b in bytes) sb.append(String.format("%02x", b))
+            return sb.toString()
+        }
     }
 }

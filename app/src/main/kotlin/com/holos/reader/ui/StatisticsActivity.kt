@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -90,31 +91,12 @@ class StatisticsActivity : Activity() {
             setPadding(0, d(4), 0, d(12))
             addView(handle, LinearLayout.LayoutParams(d(42), d(4)))
         }
-        var dragStartY = 0f
-        handleWrap.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { dragStartY = ev.rawY; true }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = (ev.rawY - dragStartY).coerceAtLeast(0f)
-                    root.translationY = dy
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (ev.rawY - dragStartY > d(85)) {
-                        root.animate().translationY(resources.displayMetrics.heightPixels.toFloat())
-                            .setDuration(180L).withEndAction { finish() }.start()
-                    } else {
-                        root.animate().translationY(0f).setDuration(150L).start()
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
+        bindSheetHandle(handleWrap, root, prefs, dismissDp = 85)
         root.addView(handleWrap, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // Top Header: <   Статистика читання
         val backBtn = UiTheme.iconView(this, R.drawable.ic_chevron_left, padDp = 6) { finish() }.apply {
+            contentDescription = tr("Закрити", "Close")
             setColorFilter(palette.primaryText)
         }
         val titleTv = TextView(this).apply {
@@ -228,6 +210,8 @@ class StatisticsActivity : Activity() {
             text = label
             textSize = 14f
             gravity = Gravity.CENTER
+            isFocusable = true
+            minimumHeight = d(48)
             setPadding(d(8), d(8), d(8), d(8))
             setOnClickListener {
                 selectedPeriod = period
@@ -245,16 +229,19 @@ class StatisticsActivity : Activity() {
             setTextColor(palette.primaryText)
         }
         periodAvgTv = TextView(this).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textSize = 13f
             setTextColor(palette.secondaryText)
         }
 
-        barChart = ReadingBarChartView(this, palette) { label, sec ->
-            if (label != null) {
-                periodAvgTv.text = "$label · ${formatDuration(sec)}"
-            } else {
-                updatePeriodSummaryOnly()
-            }
+        barChart = ReadingBarChartView(this, palette) { entry ->
+            periodAvgTv.text = if (entry == null) dailyAverage() else describe(entry)
+        }
+        val breakdown = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = tr("Час за датами", "Time by date")
+            isAllCaps = false
+            setTextColor(palette.primaryText)
+            setOnClickListener { showBreakdown(text.toString()) }
         }
 
         return LinearLayout(this).apply {
@@ -265,6 +252,7 @@ class StatisticsActivity : Activity() {
             addView(periodTotalTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(16) })
             addView(periodAvgTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(2); bottomMargin = d(14) })
             addView(barChart, LinearLayout.LayoutParams(MATCH_PARENT, d(168)))
+            addView(breakdown, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
     }
 
@@ -386,15 +374,36 @@ class StatisticsActivity : Activity() {
     private var currentPeriodTotalSec = 0L
     private var currentPeriodDays = 7
 
-    private fun updatePeriodSummaryOnly() {
-        periodTotalTv.text = formatDuration(currentPeriodTotalSec)
-        val avgSec = if (currentPeriodDays > 0) currentPeriodTotalSec / currentPeriodDays else 0L
-        periodAvgTv.text = tr("Середнє за день ${formatDuration(avgSec)}", "Daily avg ${formatDuration(avgSec)}")
+    private fun dailyAverage(): String {
+        val avg = formatDuration(currentPeriodTotalSec / currentPeriodDays)
+        return tr("Середнє за день $avg", "Daily avg $avg")
+    }
+
+    private fun describe(entry: BarEntry) = "${entry.tooltip} · ${formatDuration(entry.valueSec)}"
+
+    private fun showBreakdown(title: String) {
+        val items = buildList {
+            add(IconMenuItem(
+                iconRes = R.drawable.ic_stats,
+                title = tr("Підсумок", "Summary"),
+                subtitle = dailyAverage(),
+                checked = barChart.selectedIdx == -1,
+            ) { barChart.select(-1) })
+            barChart.entries.forEachIndexed { index, entry ->
+                add(IconMenuItem(
+                    iconRes = R.drawable.ic_timer,
+                    title = describe(entry),
+                    checked = barChart.selectedIdx == index,
+                ) { barChart.select(index) })
+            }
+        }
+        UiTheme.showIconMenuDialog(this, palette, title, items, tr("Скасувати", "Cancel"), singleChoice = true)
     }
 
     private fun updatePeriodChart() {
         for ((p, tv) in periodTabs) {
             val active = p == selectedPeriod
+            tv.isSelected = active
             tv.background = if (active) UiTheme.rounded(palette.inlineHighlightBg, d(10).toFloat()) else null
             tv.setTextColor(if (active) palette.primaryText else palette.secondaryText)
             tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
@@ -470,7 +479,7 @@ class StatisticsActivity : Activity() {
             }
         }
 
-        updatePeriodSummaryOnly()
+        periodTotalTv.text = formatDuration(currentPeriodTotalSec)
         barChart.setData(entries)
     }
 
@@ -565,11 +574,13 @@ class StatisticsActivity : Activity() {
     private class ReadingBarChartView(
         context: Context,
         private val p: UiPalette,
-        private val onBarSelected: (String?, Long) -> Unit,
+        private val onBarSelected: (BarEntry?) -> Unit,
     ) : View(context) {
         private val dp = resources.displayMetrics.density
-        private var entries: List<BarEntry> = emptyList()
-        private var selectedIdx: Int = -1
+        var entries: List<BarEntry> = emptyList()
+            private set
+        var selectedIdx: Int = -1
+            private set
 
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = p.secondaryText
@@ -593,22 +604,19 @@ class StatisticsActivity : Activity() {
 
         fun setData(data: List<BarEntry>) {
             entries = data
-            selectedIdx = -1
+            select(-1)
+        }
+
+        fun select(index: Int) {
+            selectedIdx = index
+            onBarSelected(entries.getOrNull(index))
             invalidate()
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.action == MotionEvent.ACTION_DOWN && entries.isNotEmpty() && width > 0) {
                 val idx = ((event.x / width) * entries.size).toInt().coerceIn(0, entries.lastIndex)
-                if (selectedIdx == idx) {
-                    selectedIdx = -1
-                    onBarSelected(null, 0L)
-                } else {
-                    selectedIdx = idx
-                    val e = entries[idx]
-                    onBarSelected(e.tooltip, e.valueSec)
-                }
-                invalidate()
+                select(if (selectedIdx == idx) -1 else idx)
                 return true
             }
             return super.onTouchEvent(event)

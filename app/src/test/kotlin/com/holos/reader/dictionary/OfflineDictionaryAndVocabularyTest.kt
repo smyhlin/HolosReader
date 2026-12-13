@@ -350,4 +350,291 @@ class OfflineDictionaryAndVocabularyTest {
         val extracted = UkrainianMorphology.extractWords("Він бачив $nfdTrain на вокзалі.")
         assertTrue(extracted.any { it.raw == nfdTrain })
     }
+
+    @Test
+    fun r597_singleLetterHeadwordsResolveOfflineWhilePreservingTwoCharStemFloor() {
+        val ukEnText = listOf(
+            "# id: r597-uk-en",
+            "# source_lang: uk",
+            "# target_lang: en",
+            "я\tя\tpron\tfirst person\tI",
+            "і\tі\tconj\tconjunction\tand",
+            "ми\tми\tpron\tfirst plural\twe",
+        ).joinToString("\n")
+        val enUkText = listOf(
+            "# id: r597-en-uk",
+            "# source_lang: en",
+            "# target_lang: uk",
+            "I\tI\tpron\tfirst person\tя",
+            "a\ta\tart\tindefinite article\tодин",
+            "we\twe\tpron\tfirst plural\tми",
+        ).joinToString("\n")
+
+        val engine = LocalDictionaryEngine(
+            listOf(
+                HdictPack.parse(ByteArrayInputStream(ukEnText.toByteArray(StandardCharsets.UTF_8)), "r597-uk-en"),
+                HdictPack.parse(ByteArrayInputStream(enUkText.toByteArray(StandardCharsets.UTF_8)), "r597-en-uk"),
+            ),
+        )
+
+        // UK -> EN: single-letter exact, uppercase, surrounding punctuation, and two-letter control
+        val yaUpper = engine.lookup(DictionaryLookupRequest("Я", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, yaUpper.status)
+        assertEquals("I", yaUpper.entries.single().translation)
+        assertEquals(UkrainianMorphology.MatchKind.EXACT, yaUpper.entries.single().matchKind)
+
+        val yaPunct = engine.lookup(DictionaryLookupRequest("«Я»", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, yaPunct.status)
+        assertEquals("I", yaPunct.entries.single().translation)
+        assertEquals(UkrainianMorphology.MatchKind.NORMALIZED, yaPunct.entries.single().matchKind)
+
+        val conjI = engine.lookup(DictionaryLookupRequest("і,", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, conjI.status)
+        assertEquals("and", conjI.entries.single().translation)
+
+        val myCtrl = engine.lookup(DictionaryLookupRequest("ми.", sourceLang = "uk", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, myCtrl.status)
+        assertEquals("we", myCtrl.entries.single().translation)
+
+        // EN -> UK: single-letter I, a, and two-letter control we
+        val enI = engine.lookup(DictionaryLookupRequest("I", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enI.status)
+        assertEquals("я", enI.entries.single().translation)
+
+        val enA = engine.lookup(DictionaryLookupRequest("(A)", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enA.status)
+        assertEquals("один", enA.entries.single().translation)
+
+        val enWe = engine.lookup(DictionaryLookupRequest("we", sourceLang = "en", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, enWe.status)
+        assertEquals("ми", enWe.entries.single().translation)
+
+        // Empty and punctuation-only queries yield no matches
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("", sourceLang = "uk", targetLang = "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, engine.lookup(DictionaryLookupRequest("...«»!", sourceLang = "uk", targetLang = "en")).status)
+        assertTrue(UkrainianMorphology.candidateLemmas("...").isEmpty())
+
+        // Longer words must NOT acquire spurious one-letter stems
+        val longerUkCandidates = UkrainianMorphology.candidateLemmas("ми")
+        assertTrue(longerUkCandidates.all { it.lemma.length >= 2 })
+        val longerEnCandidates = UkrainianMorphology.candidateLemmas("as")
+        assertTrue(longerEnCandidates.all { it.lemma.length >= 2 })
+
+        // Word extraction on "Я і ми." preserves single-letter chips
+        val extracted = UkrainianMorphology.extractWords("Я і ми.").map { it.raw }
+        assertEquals(listOf("Я", "і", "ми"), extracted)
+    }
+
+    @Test
+    fun r641_preservesTrailingDevanagariVowelSignsInHdictStarDictAndOfflineFallback() {
+        val fullHdict = listOf(
+            "# id: r641-hi-en",
+            "# source_lang: hi",
+            "# target_lang: en",
+            "कल\tकल\tadv\tTime word.\ttomorrow",
+            "कला\tकला\tnoun\tCreative work.\tart",
+            "कली\tकली\tnoun\tUnopened flower.\tbud",
+            "कमल\tकमल\tnoun\tWater flower.\tlotus",
+        ).joinToString("\n")
+        val fullEngine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(fullHdict.toByteArray(StandardCharsets.UTF_8)), "r641-hi-en")),
+        )
+
+        // 1. Exact lookups keep unmarked and vowel-signed headwords distinct
+        val art = fullEngine.lookup(DictionaryLookupRequest("कला", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, art.status)
+        assertEquals("कला", art.entries.single().headword)
+        assertEquals("art", art.entries.single().translation)
+
+        val bud = fullEngine.lookup(DictionaryLookupRequest("कली", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, bud.status)
+        assertEquals("कली", bud.entries.single().headword)
+        assertEquals("bud", bud.entries.single().translation)
+
+        val tomorrow = fullEngine.lookup(DictionaryLookupRequest("कल", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, tomorrow.status)
+        assertEquals("कल", tomorrow.entries.single().headword)
+        assertEquals("tomorrow", tomorrow.entries.single().translation)
+
+        val lotus = fullEngine.lookup(DictionaryLookupRequest("कमल", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, lotus.status)
+        assertEquals("lotus", lotus.entries.single().translation)
+
+        // 2. Outer punctuation (including Devanagari danda) is trimmed without stripping vowel signs
+        val punctArt = fullEngine.lookup(DictionaryLookupRequest("«कला»।", sourceLang = "hi", targetLang = "en"))
+        assertEquals(DictionaryLookupStatus.FOUND, punctArt.status)
+        assertEquals("art", punctArt.entries.single().translation)
+        assertEquals("कला", punctArt.normalizedQuery)
+
+        // Lone orphan combining/spacing mark normalizes to empty
+        assertEquals("", UkrainianMorphology.normalizeForLookup("\u093E"))
+
+        // 3. Absent marked variants remain NOT_FOUND instead of colliding with unmarked कल
+        val unmarkedOnlyHdict = listOf(
+            "# id: r641-hi-en-unmarked",
+            "# source_lang: hi",
+            "# target_lang: en",
+            "कल\tकल\tadv\tTime word.\ttomorrow",
+            "कमल\tकमल\tnoun\tWater flower.\tlotus",
+        ).joinToString("\n")
+        val unmarkedEngine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(unmarkedOnlyHdict.toByteArray(StandardCharsets.UTF_8)), "r641-hi-en-unmarked")),
+        )
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, unmarkedEngine.lookup(DictionaryLookupRequest("कला", "hi", "en")).status)
+        assertEquals(DictionaryLookupStatus.NOT_FOUND, unmarkedEngine.lookup(DictionaryLookupRequest("कली", "hi", "en")).status)
+        assertEquals("tomorrow", unmarkedEngine.lookup(DictionaryLookupRequest("कल", "hi", "en")).entries.single().translation)
+
+        // 4. StarDict directory reload preserves vowel-signed headwords identically
+        val d1 = "tomorrow".toByteArray(StandardCharsets.UTF_8)
+        val d2 = "art".toByteArray(StandardCharsets.UTF_8)
+        val d3 = "bud".toByteArray(StandardCharsets.UTF_8)
+        val dictBytes = d1 + d2 + d3
+        val idxOut = ByteArrayOutputStream()
+        DataOutputStream(idxOut).use { dos ->
+            dos.write("कल".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(0); dos.writeInt(d1.size)
+            dos.write("कला".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(d1.size); dos.writeInt(d2.size)
+            dos.write("कली".toByteArray(StandardCharsets.UTF_8)); dos.writeByte(0); dos.writeInt(d1.size + d2.size); dos.writeInt(d3.size)
+        }
+        val ifo = """
+            StarDict's dict ifo file
+            version=2.4.2
+            bookname=Hindi-English StarDict Test
+            sourcelang=hi
+            targetlang=en
+            wordcount=3
+            idxfilesize=${idxOut.size()}
+            sametypesequence=m
+        """.trimIndent()
+        val tmpDir = java.nio.file.Files.createTempDirectory("r641_stardict").toFile()
+        try {
+            File(tmpDir, "hi_en.ifo").writeText(ifo, StandardCharsets.UTF_8)
+            File(tmpDir, "hi_en.idx").writeBytes(idxOut.toByteArray())
+            File(tmpDir, "hi_en.dict").writeBytes(dictBytes)
+            val sdEngine = LocalDictionaryEngine(StarDictPack.loadFromDirectory(tmpDir))
+            assertEquals("art", sdEngine.lookup(DictionaryLookupRequest("कला", "hi", "en")).entries.single().definition)
+            assertEquals("bud", sdEngine.lookup(DictionaryLookupRequest("कली", "hi", "en")).entries.single().definition)
+            assertEquals("tomorrow", sdEngine.lookup(DictionaryLookupRequest("कल", "hi", "en")).entries.single().definition)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        // 5. Offline fallback path from OptionalServerDictionaryClient reuses the corrected matcher
+        val fallbackOutcome = OptionalServerDictionaryClient.lookupWithFallback(
+            config = OptionalServerLookupConfig(enabled = false),
+            request = DictionaryLookupRequest("कली", sourceLang = "hi", targetLang = "en"),
+            localEngine = fullEngine,
+            userConfirmedDisclosure = false,
+        ) as ServerLookupOutcome.Disabled
+        assertEquals(DictionaryLookupStatus.FOUND, fallbackOutcome.fallback.status)
+        assertEquals("bud", fallbackOutcome.fallback.entries.single().translation)
+
+        // 6. Paragraph word extraction keeps Devanagari vowel signs attached
+        val extracted = UkrainianMorphology.extractWords("यह कला और कली है।").map { it.raw }
+        assertTrue("Expected कला in $extracted", "कला" in extracted)
+        assertTrue("Expected कली in $extracted", "कली" in extracted)
+
+        // 7. Existing Ukrainian stress, apostrophe, and NFC normalization remain intact
+        assertEquals("м'яч", UkrainianMorphology.normalizeForLookup("«м’я\u0301ч»"))
+        assertEquals("поїзд", UkrainianMorphology.normalizeForLookup("по\u0456\u0308зд"))
+        assertEquals("за\u0301мок", UkrainianMorphology.normalizeForStressedComparison("«за\u0301мок»"))
+    }
+
+    @Test
+    fun r642_vocabularyPersistsExampleIndependentlyOfDefinitionAndBookContextInReviewAndExports() {
+        val hdict = listOf(
+            "# id: quay-example-only",
+            "# name: Quay Pack",
+            "# source_lang: en",
+            "# target_lang: en",
+            "quay\tquay\tnoun\t\t\tThe ferry is at the quay.",
+            "wharf\twharf\tnoun\tA platform built along the water.\t\tThe ship is by the wharf.",
+        ).joinToString("\n")
+        val engine = LocalDictionaryEngine(
+            listOf(HdictPack.parse(ByteArrayInputStream(hdict.toByteArray(StandardCharsets.UTF_8)), "quay-example-only")),
+        )
+
+        val quayHit = engine.lookup(DictionaryLookupRequest("quay", sourceLang = "en", targetLang = "en")).entries.single()
+        val exampleOnlyCard = VocabularyEntry(
+            id = 10L,
+            bookId = "book-quay",
+            editionKey = "ed-1",
+            surfaceForm = "quay",
+            lemma = quayHit.lemma,
+            stressedForm = quayHit.stressedHeadword,
+            definition = quayHit.definition,
+            translation = quayHit.translation,
+            example = quayHit.example,
+            sourceLang = quayHit.sourceLang,
+            targetLang = quayHit.targetLang,
+            dictionaryName = quayHit.packName,
+            contextSnippet = "I saw the quay at noon.",
+            spineIndex = 1,
+            blockIndex = 3,
+            reviewCount = 2,
+            mastered = true,
+        )
+
+        // 1. Example-only review card shows labeled dictionary example AND book context separately
+        val exOnlyReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = exampleOnlyCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals(null, exOnlyReview.definitionText)
+        assertEquals("Example: The ferry is at the quay.", exOnlyReview.exampleText)
+        assertEquals("Context: I saw the quay at noon.", exOnlyReview.contextText)
+
+        // 2. Definition + example card keeps all three fields distinct
+        val wharfHit = engine.lookup(DictionaryLookupRequest("wharf", sourceLang = "en", targetLang = "en")).entries.single()
+        val defPlusExCard = exampleOnlyCard.copy(
+            id = 11L,
+            surfaceForm = "wharf",
+            lemma = wharfHit.lemma,
+            stressedForm = wharfHit.stressedHeadword,
+            definition = wharfHit.definition,
+            example = wharfHit.example,
+            contextSnippet = "We walked past the wharf.",
+        )
+        val defPlusExReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = defPlusExCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals("A platform built along the water.", defPlusExReview.definitionText)
+        assertEquals("Example: The ship is by the wharf.", defPlusExReview.exampleText)
+        assertEquals("Context: We walked past the wharf.", defPlusExReview.contextText)
+
+        // 3. Ordinary card without example leaves NO empty example label in review or Markdown
+        val noExCard = exampleOnlyCard.copy(
+            id = 12L,
+            definition = "A landing place.",
+            translation = "причал",
+            example = "",
+        )
+        val noExReview = com.holos.reader.ui.VocabularyReviewDialog.formatReviewCardText(
+            item = noExCard,
+            exampleLabel = "Example",
+            contextLabel = "Context",
+        )
+        assertEquals("A landing place.", noExReview.definitionText)
+        assertEquals(null, noExReview.exampleText)
+        assertFalse(VocabularyExporter.toMarkdown("Harbor", listOf(noExCard)).contains("**Example:**"))
+
+        // 4. Markdown and CSV exports preserve both dictionary example and book context in distinct roles
+        val md = VocabularyExporter.toMarkdown("Harbor", listOf(exampleOnlyCard))
+        assertTrue("Markdown should contain labeled example", md.contains("- **Example:** The ferry is at the quay."))
+        assertTrue("Markdown should preserve book context quote", md.contains("> I saw the quay at noon."))
+        assertFalse("Empty definition should not emit empty Definition bullet", md.contains("**Definition:**"))
+
+        val csv = VocabularyExporter.toCsv(listOf(exampleOnlyCard))
+        val csvLines = csv.trim().lines()
+        assertTrue("CSV header should include example column", csvLines[0].contains(",definition,example,context_snippet,"))
+        assertTrue("CSV row should place example and context in separate columns", csvLines[1].contains(",,The ferry is at the quay.,I saw the quay at noon.,"))
+
+        // 5. Sense key preserves re-save identity (mastery/review count) while distinguishing different examples
+        val resavedSame = exampleOnlyCard.copy(contextSnippet = "Another paragraph with quay.", blockIndex = 9)
+        val differentExample = exampleOnlyCard.copy(example = "We walked along the quay.")
+        assertEquals(VocabularyStore.senseKey(exampleOnlyCard), VocabularyStore.senseKey(resavedSame))
+        assertFalse(VocabularyStore.senseKey(exampleOnlyCard) == VocabularyStore.senseKey(differentExample))
+    }
 }

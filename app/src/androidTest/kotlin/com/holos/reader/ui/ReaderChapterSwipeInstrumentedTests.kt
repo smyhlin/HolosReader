@@ -185,7 +185,7 @@ object ReaderChapterSwipeInstrumentedTests {
      * `ReaderServerInstrumentedTests` (or any remote server test) without `pm clear`
      * never leaks a stale remote endpoint into offline chapter playback.
      */
-    private fun withIsolatedReaderServerPrefs(context: Context, block: () -> Unit) {
+    internal fun withIsolatedReaderServerPrefs(context: Context, block: () -> Unit) {
         val rawPrefs = context.applicationContext.getSharedPreferences("reader_server", Context.MODE_PRIVATE)
         val savedSnapshot = HashMap<String, Any?>(rawPrefs.all)
         check(rawPrefs.edit().clear().commit()) { "Failed to clear reader_server SharedPreferences for isolation" }
@@ -731,7 +731,7 @@ object ReaderChapterSwipeInstrumentedTests {
         0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
     )
 
-    private fun seedOfflineChapterWav(
+    internal fun seedOfflineChapterWav(
         context: Context,
         db: BookDatabase,
         book: BookRecord,
@@ -750,7 +750,7 @@ object ReaderChapterSwipeInstrumentedTests {
         val speakableIds = NarrationPlan.spokenBlockIds(parsed.blocks)
         check(speakableIds.size >= 3) { "Need >=3 speakable blocks for queued narration verification; got ${speakableIds.size}" }
 
-        val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, chapterIndex, prefs)
+        val targetWav = TtsPlaybackController.offlineChapterFile(context, book.id, chapterIndex, prefs, parsed.blocks)
         targetWav.parentFile?.mkdirs()
         val tmpWav = File(targetWav.path + ".part")
         val totalSamples = speakableIds.size.toLong() * samplesPerBlock.toLong()
@@ -794,6 +794,7 @@ object ReaderChapterSwipeInstrumentedTests {
             sampleRate = sampleRate,
             dataBytes = dataBytes,
             targetWav = targetWav,
+            contentDigest = com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(parsed.blocks).takeIf { it.isNotEmpty() },
         )
         check(OfflineAudioCache.validate(targetWav, speakableIds) != null) {
             "Seeded offline WAV failed validation for chapter $chapterIndex"
@@ -801,7 +802,7 @@ object ReaderChapterSwipeInstrumentedTests {
         return targetWav
     }
 
-    private fun deleteOfflineCacheFiles(wavFile: File) {
+    internal fun deleteOfflineCacheFiles(wavFile: File) {
         wavFile.delete()
         OfflineAudioCache.indexFileFor(wavFile).delete()
         OfflineAudioCache.readyFileFor(wavFile).delete()

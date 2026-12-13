@@ -260,6 +260,34 @@ object FixedLayoutAndPdfEvaluationInstrumentedTests {
                 ok
             }
 
+            // Book Position must step between fixed spreads, not individual spine items.
+            lateinit var buttons: BookPositionButtons
+            onMain(instrumentation) {
+                val reader = activity1!!
+                reader.fixedLayoutController.setLandscapeForTesting(true)
+                buttons = BookPositionButtons(reader)
+                buttons.previous.performClick()
+            }
+            waitUntil(8_000L, { "Book Position previous should open the first spine of [1,2]" }) {
+                var ok = false
+                onMain(instrumentation) {
+                    val reader = activity1!!
+                    ok = reader.fixedLayoutController.currentSpreadSlot?.isTwoPage == true &&
+                        reader.getCurrentReadingPositionForTest().first == 1
+                }
+                ok
+            }
+            onMain(instrumentation) { buttons.next.performClick() }
+            waitUntil(8_000L, { "Book Position next should skip both pages of [1,2]" }) {
+                var ok = false
+                onMain(instrumentation) {
+                    val reader = activity1!!
+                    ok = reader.getCurrentReadingPositionForTest().first == 3 &&
+                        reader.fixedLayoutController.pageView.displayedLeftPage?.spineIndex == 3
+                }
+                ok
+            }
+
             // 5. Finish and cold reopen -> returns to exact fixed page 3
             onMain(instrumentation) { activity1!!.finish() }
             Thread.sleep(300)

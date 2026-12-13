@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -68,6 +69,8 @@ class SqliteLibraryBackupStore internal constructor(
                 addedAtMs = b.addedAtMs,
                 lastReadAtMs = b.lastReadAtMs,
                 spineHrefs = bookDb.getAllSpineHrefs(b.id),
+                sourceSha256 = b.sourceSha256,
+                sourceCharset = b.sourceCharset?.let { TxtImporter.resolveCanonicalCharset(it) ?: it },
             )
         }
     }
@@ -132,16 +135,41 @@ class SqliteLibraryBackupStore internal constructor(
     }
 
     override fun snapshotReadingActivity(): List<BackupActivityEntry> {
-        val out = ArrayList<BackupActivityEntry>()
-        bookDb.readableDatabase.rawQuery(
+        val db = bookDb.readableDatabase
+        val totals = LinkedHashMap<String, Pair<Long, Long>>()
+        db.rawQuery(
             "SELECT day_key, seconds, pages FROM reading_activity ORDER BY day_key ASC",
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(BackupActivityEntry(c.getString(0), c.getLong(1), c.getLong(2)))
+                totals[c.getString(0)] = c.getLong(1).coerceAtLeast(0L) to c.getLong(2).coerceAtLeast(0L)
             }
         }
-        return out
+        val modality = LibraryOrganizationStore.listModalityActivity(db)
+        val allDays = (totals.keys + modality.keys).sorted()
+        return allDays.map { dayKey ->
+            val (totalSec, pages) = totals[dayKey] ?: (0L to 0L)
+            val mod = modality[dayKey]
+            if (mod != null) {
+                val listenSec = mod.second.coerceAtLeast(0L)
+                val readSec = maxOf(mod.first.coerceAtLeast(0L), (totalSec - listenSec).coerceAtLeast(0L))
+                BackupActivityEntry(
+                    dayKey = dayKey,
+                    seconds = readSec + listenSec,
+                    pages = pages,
+                    readingSeconds = readSec,
+                    listeningSeconds = listenSec,
+                )
+            } else {
+                BackupActivityEntry(
+                    dayKey = dayKey,
+                    seconds = totalSec,
+                    pages = pages,
+                    readingSeconds = totalSec,
+                    listeningSeconds = 0L,
+                )
+            }
+        }
     }
 
     override fun snapshotSafePreferences(): Map<String, Any> = prefs.exportSafePreferences()
@@ -292,9 +320,9 @@ class SqliteLibraryBackupStore internal constructor(
 
         override fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry? {
             if (!contentSha256.isNullOrBlank()) {
-                queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE LOWER(content_sha256)=LOWER(?) LIMIT 1", arrayOf(contentSha256))?.let { return it }
+                queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at, source_sha256, source_charset FROM books WHERE LOWER(content_sha256)=LOWER(?) LIMIT 1", arrayOf(contentSha256))?.let { return it }
             }
-            return queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE id=? LIMIT 1", arrayOf(id))
+            return queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at, source_sha256, source_charset FROM books WHERE id=? LIMIT 1", arrayOf(id))
         }
 
         override fun insertBook(entry: BackupBookEntry) {
@@ -321,6 +349,10 @@ class SqliteLibraryBackupStore internal constructor(
                 put("reading_time_sec", entry.readingTimeSec)
                 put("last_read_at", entry.lastReadAtMs)
                 if (!entry.contentSha256.isNullOrBlank()) put("content_sha256", entry.contentSha256)
+                if (!entry.sourceSha256.isNullOrBlank()) put("source_sha256", entry.sourceSha256)
+                entry.sourceCharset?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    put("source_charset", TxtImporter.resolveCanonicalCharset(raw) ?: raw)
+                }
             }, "id=?", arrayOf(entry.id))
         }
 
@@ -385,9 +417,14 @@ class SqliteLibraryBackupStore internal constructor(
             createdGenFiles.add(dest)
             faultHook.afterStagePublication(idx, bookId, dest)
 
+            val existingContentSha = db.rawQuery(
+                "SELECT content_sha256 FROM books WHERE id=?",
+                arrayOf(bookId),
+            ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+
             db.update("books", ContentValues().apply {
                 put("file_name", immutableName)
-                put("content_sha256", streamSha)
+                put("content_sha256", resolveInstalledContentSha256(existingContentSha, streamSha))
             }, "id=?", arrayOf(bookId))
 
             // Keep the archived spine if the EPUB package cannot be parsed. Database
@@ -487,21 +524,68 @@ class SqliteLibraryBackupStore internal constructor(
         }
 
         override fun upsertReadingActivity(dayKey: String, seconds: Long, pages: Long, replace: Boolean) {
+            upsertReadingActivity(BackupActivityEntry(dayKey, seconds, pages), replace)
+        }
+
+        override fun upsertReadingActivity(entry: BackupActivityEntry, replace: Boolean) {
+            val existing = if (replace) null else queryActivityEntry(entry.dayKey)
+            val merged = PortableLibraryBackup.mergeDailyActivity(existing, entry, replace)
             db.execSQL(
                 "INSERT OR IGNORE INTO reading_activity(day_key, seconds, pages) VALUES(?, 0, 0)",
-                arrayOf<Any>(dayKey),
+                arrayOf<Any>(merged.dayKey),
             )
-            if (replace) {
+            db.execSQL(
+                "UPDATE reading_activity SET seconds = ?, pages = ? WHERE day_key = ?",
+                arrayOf<Any>(merged.seconds, merged.pages, merged.dayKey),
+            )
+            if (merged.readingSeconds != null || merged.listeningSeconds != null) {
                 db.execSQL(
-                    "UPDATE reading_activity SET seconds = ?, pages = ? WHERE day_key = ?",
-                    arrayOf<Any>(seconds, pages, dayKey),
+                    "INSERT OR IGNORE INTO reading_activity_modality(day_key, reading_sec, listening_sec) VALUES(?, 0, 0)",
+                    arrayOf<Any>(merged.dayKey),
                 )
-            } else {
                 db.execSQL(
-                    "UPDATE reading_activity SET seconds = MAX(seconds, ?), pages = MAX(pages, ?) WHERE day_key = ?",
-                    arrayOf<Any>(seconds, pages, dayKey),
+                    "UPDATE reading_activity_modality SET reading_sec = ?, listening_sec = ? WHERE day_key = ?",
+                    arrayOf<Any>(merged.readingSeconds ?: 0L, merged.listeningSeconds ?: 0L, merged.dayKey),
                 )
+            } else if (replace) {
+                db.delete("reading_activity_modality", "day_key = ?", arrayOf(merged.dayKey))
             }
+        }
+
+        private fun queryActivityEntry(dayKey: String): BackupActivityEntry? {
+            var totalSec: Long? = null
+            var pages = 0L
+            db.rawQuery(
+                "SELECT seconds, pages FROM reading_activity WHERE day_key = ? LIMIT 1",
+                arrayOf(dayKey),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    totalSec = c.getLong(0).coerceAtLeast(0L)
+                    pages = c.getLong(1).coerceAtLeast(0L)
+                }
+            }
+            var readSec: Long? = null
+            var listenSec: Long? = null
+            runCatching {
+                db.rawQuery(
+                    "SELECT reading_sec, listening_sec FROM reading_activity_modality WHERE day_key = ? LIMIT 1",
+                    arrayOf(dayKey),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        readSec = c.getLong(0).coerceAtLeast(0L)
+                        listenSec = c.getLong(1).coerceAtLeast(0L)
+                    }
+                }
+            }
+            if (totalSec == null && readSec == null && listenSec == null) return null
+            val resolvedTotal = totalSec ?: ((readSec ?: 0L) + (listenSec ?: 0L))
+            return BackupActivityEntry(
+                dayKey = dayKey,
+                seconds = resolvedTotal,
+                pages = pages,
+                readingSeconds = readSec,
+                listeningSeconds = listenSec,
+            )
         }
 
         override fun listCollections(): List<LibraryCollection> =
@@ -551,6 +635,8 @@ class SqliteLibraryBackupStore internal constructor(
                     addedAtMs = c.getLong(13),
                     lastReadAtMs = c.getLong(14),
                     spineHrefs = spine,
+                    sourceSha256 = if (c.isNull(15)) null else c.getString(15),
+                    sourceCharset = if (c.isNull(16)) null else c.getString(16),
                 )
             }
         }
@@ -571,6 +657,10 @@ class SqliteLibraryBackupStore internal constructor(
             put("added_at", e.addedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis())
             put("last_read_at", e.lastReadAtMs)
             if (!e.contentSha256.isNullOrBlank()) put("content_sha256", e.contentSha256)
+            if (!e.sourceSha256.isNullOrBlank()) put("source_sha256", e.sourceSha256)
+            e.sourceCharset?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                put("source_charset", TxtImporter.resolveCanonicalCharset(raw) ?: raw)
+            }
         }
     }
 
@@ -724,6 +814,14 @@ class SqliteLibraryBackupStore internal constructor(
             } else {
                 cleanupOrphanedRestoreFiles(db, booksDir)
             }
+        }
+
+        internal fun resolveInstalledContentSha256(
+            existingContentSha: String?,
+            installedPublicationSha: String,
+        ): String {
+            val existing = existingContentSha?.trim()?.takeIf { it.isNotEmpty() }
+            return existing ?: installedPublicationSha.lowercase(Locale.US)
         }
     }
 }

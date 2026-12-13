@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object OfflineStorageManager {
 
-    private val CACHE_FILE_RE = Regex("""^(.+)_ch(\d+)_([0-9a-fA-F]+)\.wav(?:\.(?:idx|ready|part|idx\.part|ready\.part))?$""")
+    private val CACHE_FILE_RE = Regex("""^(.+)_ch(\d+)_([0-9a-fA-F]+)\.wav(?:\.(?:idx|ready|part|idx\.part|ready\.part|timing\.v1\.json|timing\.v1\.json\.part))?$""")
     private val REMOTE_STAGING_DIR_PREFIXES = listOf(".reader-audio-", ".reader-emotion-")
 
     private val lock = Any()
@@ -139,9 +139,34 @@ object OfflineStorageManager {
         val failedFiles: Int,
     )
 
+    internal fun isCurrentGeneration(
+        recipeHex: String,
+        validated: OfflineAudioCache.ValidatedChapter?,
+        currentRecipeHex: String?,
+        currentRecipe: AudioCacheRecipe? = null,
+    ): Boolean {
+        val baseHex = currentRecipeHex ?: currentRecipe?.cacheKeyHex()
+        if (baseHex == null) return true
+        if (recipeHex.equals(baseHex, ignoreCase = true)) return true
+        if (validated != null && isServerSavedGeneration(recipeHex)) return true
+        if (validated != null) {
+            val manifestBase = validated.baseRecipeHex
+            if (!manifestBase.isNullOrBlank()) {
+                return manifestBase.equals(baseHex, ignoreCase = true)
+            }
+            val contentDigest = validated.contentDigest
+            if (!contentDigest.isNullOrBlank() && currentRecipe != null) {
+                val expectedChapterHex = currentRecipe.copy(chapterContentDigest = contentDigest).cacheKeyHex()
+                if (recipeHex.equals(expectedChapterHex, ignoreCase = true)) return true
+            }
+        }
+        return false
+    }
+
     fun scan(
         directories: List<File>,
         currentRecipeHex: String? = null,
+        currentRecipe: AudioCacheRecipe? = null,
     ): List<BookStorageSummary> {
         val grouped = LinkedHashMap<String, MutableList<File>>()
         val orphans = ArrayList<File>()
@@ -167,11 +192,9 @@ object OfflineStorageManager {
             val bookId = m.groupValues[1]
             val chIdx = m.groupValues[2].toIntOrNull() ?: -1
             val recipeHex = m.groupValues[3].lowercase()
-            val valid = OfflineAudioCache.validate(wavFile) != null
-            // Preserve valid server-saved chapters independently of the local on-device recipe hash (#401)
-            val isCurrent = currentRecipeHex == null ||
-                recipeHex.equals(currentRecipeHex, ignoreCase = true) ||
-                (valid && isServerSavedGeneration(recipeHex))
+            val validated = OfflineAudioCache.validate(wavFile)
+            val valid = validated != null
+            val isCurrent = isCurrentGeneration(recipeHex, validated, currentRecipeHex, currentRecipe)
             val bytes = files.sumOf { it.length() }
             val mtime = files.maxOfOrNull { it.lastModified() } ?: 0L
             byBook.getOrPut(bookId) { ArrayList() }.add(
@@ -251,15 +274,21 @@ object OfflineStorageManager {
         maxStaleBytes: Long = 0L,
         protectedWavPaths: Set<String> = emptySet(),
         deleter: (File) -> Boolean = { it.delete() },
+        currentRecipe: AudioCacheRecipe? = null,
     ): DeletionResult {
-        val allStale = scan(directories, currentRecipeHex)
+        val allStale = scan(directories, currentRecipeHex, currentRecipe)
             .flatMap { it.generations }
             .filter { !it.isValid || !it.isCurrentRecipe }
             .sortedBy { it.lastModified }
 
         val stagingCleanup = reclaimAbandonedStaging(directories)
         if (maxStaleBytes <= 0L) {
-            val genRes = deleteGenerations(allStale, protectedWavPaths, deleter, preserveNewlyValid = true)
+            val genRes = deleteGenerations(
+                allStale, protectedWavPaths, deleter,
+                preserveNewlyValid = true,
+                currentRecipeHex = currentRecipeHex,
+                currentRecipe = currentRecipe,
+            )
             return DeletionResult(
                 freedBytes = genRes.freedBytes + stagingCleanup.freedBytes,
                 deletedFiles = genRes.deletedFiles + stagingCleanup.deletedFiles,
@@ -275,7 +304,12 @@ object OfflineStorageManager {
             toDelete.add(g)
             remainingStale -= g.totalBytes
         }
-        val genRes = deleteGenerations(toDelete, protectedWavPaths, deleter, preserveNewlyValid = true)
+        val genRes = deleteGenerations(
+            toDelete, protectedWavPaths, deleter,
+            preserveNewlyValid = true,
+            currentRecipeHex = currentRecipeHex,
+            currentRecipe = currentRecipe,
+        )
         return DeletionResult(
             freedBytes = genRes.freedBytes + stagingCleanup.freedBytes,
             deletedFiles = genRes.deletedFiles + stagingCleanup.deletedFiles,
@@ -298,6 +332,8 @@ object OfflineStorageManager {
         protectedWavPaths: Set<String>,
         deleter: (File) -> Boolean,
         preserveNewlyValid: Boolean = false,
+        currentRecipeHex: String? = null,
+        currentRecipe: AudioCacheRecipe? = null,
     ): DeletionResult {
         var freed = 0L
         var deleted = 0
@@ -310,8 +346,11 @@ object OfflineStorageManager {
                     skipped += g.files.size
                     return@synchronized
                 }
-                if (preserveNewlyValid && g.isCurrentRecipe && OfflineAudioCache.validate(g.wavFile) != null) {
-                    return@synchronized
+                if (preserveNewlyValid) {
+                    val fresh = OfflineAudioCache.validate(g.wavFile)
+                    if (fresh != null && (g.isCurrentRecipe || isCurrentGeneration(g.recipeHex, fresh, currentRecipeHex, currentRecipe))) {
+                        return@synchronized
+                    }
                 }
                 for (f in g.files) {
                     val len = f.length()

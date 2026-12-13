@@ -92,4 +92,410 @@ class EpubParserNavigationTest {
         assertEquals("Третій абзац у div.", blocks[3].text)
         assertEquals("p3", blocks[3].anchorId)
     }
+
+    @Test
+    fun r557_parsePackageDecodesOpfTitleAuthorAndDescriptionOnce() {
+        fun buildSyntheticEpub(rawTitle: String, rawAuthor: String, rawDesc: String = ""): java.io.File {
+            val tmp = java.io.File.createTempFile("r557-", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("META-INF/container.xml", """
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>
+                """.trimIndent())
+                put("OEBPS/content.opf", """
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>$rawTitle</dc:title>
+                        <dc:creator>$rawAuthor</dc:creator>
+                        <dc:description>$rawDesc</dc:description>
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                """.trimIndent())
+                put("OEBPS/ch1.xhtml", "<html><body><p>Hello</p></body></html>")
+            }
+            return tmp
+        }
+
+        val literalFile = buildSyntheticEpub("XML in &amp;lt;Tag&amp;gt;", "Example &amp;lt;Author&amp;gt;", "Desc &amp;amp; note")
+        val angleFile = buildSyntheticEpub("XML in &lt;Tag&gt;", "Example &lt;Author&gt;", "Desc &amp; note")
+        val ordinaryFile = buildSyntheticEpub("R&amp;D &lt;Guide&gt; &#x26; &#38;", "Example Author", "A &#60; B")
+        try {
+            val literalMeta = EpubStreamingParser.parsePackage(literalFile)
+            val angleMeta = EpubStreamingParser.parsePackage(angleFile)
+            val ordinaryMeta = EpubStreamingParser.parsePackage(ordinaryFile)
+
+            assertEquals("XML in &lt;Tag&gt;", literalMeta.title)
+            assertEquals("Example &lt;Author&gt;", literalMeta.author)
+            assertEquals("Desc &amp; note", literalMeta.description)
+
+            assertEquals("XML in <Tag>", angleMeta.title)
+            assertEquals("Example <Author>", angleMeta.author)
+            assertEquals("Desc & note", angleMeta.description)
+
+            assertEquals("R&D <Guide> & &", ordinaryMeta.title)
+            assertEquals("Example Author", ordinaryMeta.author)
+            assertEquals("A < B", ordinaryMeta.description)
+
+            val literalPosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(literalMeta.title, "Example Author"),
+            )
+            val anglePosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(angleMeta.title, "Example Author"),
+            )
+            assertTrue("Distinct titles must not collide in Reading Sync position ID", literalPosId != anglePosId)
+        } finally {
+            literalFile.delete()
+            angleFile.delete()
+            ordinaryFile.delete()
+        }
+    }
+
+    @Test
+    fun r659_importsEpubsWithBomlessUtf16LeAndBeContainerXmlAndRejectsTruncated() {
+        fun buildEpub(containerBytes: ByteArray): File {
+            val tmp = File.createTempFile("r659_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun putBytes(name: String, bytes: ByteArray) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+                putBytes("mimetype", "application/epub+zip".toByteArray(Charsets.US_ASCII))
+                putBytes("META-INF/container.xml", containerBytes)
+                putBytes(
+                    "book.opf",
+                    """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Їжак</dc:title>
+                        <dc:creator>Леся</dc:creator>
+                        <dc:language>uk</dc:language>
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                )
+                putBytes(
+                    "ch1.xhtml",
+                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Перший абзац.</p></body></html>".toByteArray(Charsets.UTF_8),
+                )
+            }
+            return tmp
+        }
+
+        val containerBody = "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">" +
+            "<rootfiles><rootfile full-path=\"book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        val utf8Bytes = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>$containerBody").toByteArray(Charsets.UTF_8)
+        val leNoBom = ("<?xml version=\"1.0\" encoding=\"UTF-16LE\"?>$containerBody").toByteArray(Charsets.UTF_16LE)
+        val beNoBom = ("<?xml version=\"1.0\" encoding=\"UTF-16BE\"?>$containerBody").toByteArray(Charsets.UTF_16BE)
+        val leWithBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + leNoBom
+        val beWithBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + beNoBom
+
+        for ((label, bytes) in listOf(
+            "utf8" to utf8Bytes,
+            "utf16le_bom" to leWithBom,
+            "utf16be_bom" to beWithBom,
+            "utf16le_nobom" to leNoBom,
+            "utf16be_nobom" to beNoBom,
+        )) {
+            val f = buildEpub(bytes)
+            try {
+                val pkg = EpubStreamingParser.parsePackage(f)
+                assertEquals("title for $label", "Їжак", pkg.title)
+                assertEquals("author for $label", "Леся", pkg.author)
+                assertEquals("spine for $label", 1, pkg.spine.size)
+            } finally {
+                f.delete()
+            }
+        }
+
+        // Truncated odd-byte UTF-16LE container fails cleanly
+        val truncated = buildEpub(leNoBom.copyOf(leNoBom.size - 1))
+        try {
+            var threw = false
+            try {
+                EpubStreamingParser.parsePackage(truncated)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Truncated BOM-less UTF-16LE container.xml must fail cleanly", threw)
+        } finally {
+            truncated.delete()
+        }
+    }
+
+    @Test
+    fun r661_excludesEpub3SetsFromSeriesAndPreservesMatchingCalibreVolumeNumber() {
+        fun buildEpub(metaEntries: String): File {
+            val tmp = File.createTempFile("r661_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("mimetype", "application/epub+zip")
+                put(
+                    "META-INF/container.xml",
+                    """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+                )
+                put(
+                    "book.opf",
+                    """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Moon</dc:title>
+                        <dc:creator>Author</dc:creator>
+                        $metaEntries
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                    """.trimIndent(),
+                )
+                put("ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Text</p></body></html>")
+            }
+            return tmp
+        }
+
+        // 1. Set only -> no series, no index; set remains in collections
+        val setOnly = buildEpub(
+            """
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta refines="#c1" property="collection-type">set</meta>
+            """.trimIndent(),
+        )
+        // 2. Set + Calibre series (including refinement BEFORE target) -> Tide Cycle #2
+        val setAndCalibre = buildEpub(
+            """
+            <meta refines="#c1" property="collection-type">set</meta>
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta name="calibre:series" content="Tide Cycle"/>
+            <meta name="calibre:series_index" content="2"/>
+            """.trimIndent(),
+        )
+        // 3. Set + explicit EPUB 3 series + unrelated Calibre number -> Tide Cycle, NO inherited 9
+        val setAndExplicitSeries = buildEpub(
+            """
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta refines="#c1" property="collection-type">set</meta>
+            <meta property="belongs-to-collection" id="c2">Tide Cycle</meta>
+            <meta refines="#c2" property="collection-type">series</meta>
+            <meta name="calibre:series" content="Other"/>
+            <meta name="calibre:series_index" content="9"/>
+            """.trimIndent(),
+        )
+        // 4. Unrefined collection only -> Blue Box
+        val unrefinedOnly = buildEpub(
+            """<meta property="belongs-to-collection" id="c1">Blue Box</meta>""",
+        )
+        // 5. Calibre only -> Tide Cycle #2
+        val calibreOnly = buildEpub(
+            """
+            <meta name="calibre:series" content="Tide Cycle"/>
+            <meta name="calibre:series_index" content="2"/>
+            """.trimIndent(),
+        )
+
+        try {
+            val m1 = EpubStreamingParser.parsePackage(setOnly)
+            assertEquals(null, m1.seriesName)
+            assertEquals(null, m1.seriesIndex)
+            assertTrue("Blue Box" in m1.collections)
+
+            val m2 = EpubStreamingParser.parsePackage(setAndCalibre)
+            assertEquals("Tide Cycle", m2.seriesName)
+            assertEquals(2.0, m2.seriesIndex!!, 0.0001)
+            assertTrue("Blue Box" in m2.collections)
+
+            val m3 = EpubStreamingParser.parsePackage(setAndExplicitSeries)
+            assertEquals("Tide Cycle", m3.seriesName)
+            assertEquals(null, m3.seriesIndex)
+
+            val m4 = EpubStreamingParser.parsePackage(unrefinedOnly)
+            assertEquals("Blue Box", m4.seriesName)
+            assertEquals(null, m4.seriesIndex)
+
+            val m5 = EpubStreamingParser.parsePackage(calibreOnly)
+            assertEquals("Tide Cycle", m5.seriesName)
+            assertEquals(2.0, m5.seriesIndex!!, 0.0001)
+
+            // Verify LibraryOrganization series filter matches Tide Cycle and NOT Blue Box for case 2
+            val book = BookRecord(
+                id = "b-r661",
+                title = m2.title,
+                author = m2.author,
+                fileName = setAndCalibre.name,
+                chapterCount = 1,
+                seriesName = m2.seriesName,
+                seriesIndex = m2.seriesIndex,
+            )
+            val tideFilter = LibrarySortAndFilter.filterAndSort(listOf(book), LibraryQuerySpec(seriesFilter = "Tide Cycle"))
+            val boxFilter = LibrarySortAndFilter.filterAndSort(listOf(book), LibraryQuerySpec(seriesFilter = "Blue Box"))
+            assertEquals(1, tideFilter.size)
+            assertEquals(0, boxFilter.size)
+        } finally {
+            listOf(setOnly, setAndCalibre, setAndExplicitSeries, unrefinedOnly, calibreOnly).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun r662_skipsTranslatorsAndIllustratorsWhenChoosingFallbackAuthor() {
+        fun buildEpub(metadataInner: String): File {
+            val tmp = File.createTempFile("r662_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("mimetype", "application/epub+zip")
+                put("META-INF/container.xml", """<?xml version="1.0"?>
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>""".trimIndent())
+                put("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+                    <package version="3.0" xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                      <metadata>
+                        <dc:title>Fallback Author Test</dc:title>
+                        <dc:language>uk</dc:language>
+                        $metadataInner
+                      </metadata>
+                      <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>""".trimIndent())
+                put("OEBPS/ch1.xhtml", "<html><body><p>Hello</p></body></html>")
+            }
+            return tmp
+        }
+
+        val trlFirst = buildEpub("""
+            <dc:creator opf:role="trl">Олена Перекладач</dc:creator>
+            <dc:creator>Іван Автор</dc:creator>
+        """.trimIndent())
+        val epub3RefinedIllBefore = buildEpub("""
+            <meta refines="#c1" property="role">ill</meta>
+            <dc:creator id="c1">Марія Ілюстратор</dc:creator>
+            <dc:creator id="c2">Петро Письменник</dc:creator>
+        """.trimIndent())
+        val epub3RefinedIllAfter = buildEpub("""
+            <dc:creator id="c1">Марія Ілюстратор</dc:creator>
+            <dc:creator id="c2">Петро Письменник</dc:creator>
+            <meta refines="#c1" property="role">ill</meta>
+        """.trimIndent())
+        val onlyNonAuthors = buildEpub("""
+            <dc:creator opf:role="trl">Олена Перекладач</dc:creator>
+            <dc:creator opf:role="ill">Марія Ілюстратор</dc:creator>
+        """.trimIndent())
+        val explicitAuthorSecond = buildEpub("""
+            <dc:creator>Редакційна Колегія</dc:creator>
+            <dc:creator opf:role="author">Тарас Головний</dc:creator>
+        """.trimIndent())
+        val unqualifiedSingle = buildEpub("""
+            <dc:creator>Леся Українка</dc:creator>
+        """.trimIndent())
+
+        try {
+            val m1 = EpubStreamingParser.parsePackage(trlFirst)
+            assertEquals("Іван Автор", m1.author)
+            assertEquals(listOf("Олена Перекладач", "Іван Автор"), m1.contributors.map { it.name })
+
+            assertEquals("Петро Письменник", EpubStreamingParser.parsePackage(epub3RefinedIllBefore).author)
+            assertEquals("Петро Письменник", EpubStreamingParser.parsePackage(epub3RefinedIllAfter).author)
+
+            val m4 = EpubStreamingParser.parsePackage(onlyNonAuthors)
+            assertEquals("Невідомий автор", m4.author)
+            assertEquals(listOf("Олена Перекладач", "Марія Ілюстратор"), m4.contributors.map { it.name })
+
+            assertEquals("Тарас Головний", EpubStreamingParser.parsePackage(explicitAuthorSecond).author)
+            assertEquals("Леся Українка", EpubStreamingParser.parsePackage(unqualifiedSingle).author)
+        } finally {
+            listOf(trlFirst, epub3RefinedIllBefore, epub3RefinedIllAfter, onlyNonAuthors, explicitAuthorSecond, unqualifiedSingle).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun r664_preservesEpubTitleAndAuthorWithCdataAndProcessingInstructions() {
+        fun buildEpub(titleXml: String, creatorXml: String): File {
+            val tmp = File.createTempFile("r664_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("mimetype", "application/epub+zip")
+                put("META-INF/container.xml", """<?xml version="1.0"?>
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>""".trimIndent())
+                put("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+                    <package version="3.0" xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                      <metadata>
+                        <dc:title>$titleXml</dc:title>
+                        <dc:creator>$creatorXml</dc:creator>
+                        <dc:language>uk</dc:language>
+                      </metadata>
+                      <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>""".trimIndent())
+                put("OEBPS/ch1.xhtml", "<html><body><p>Hello</p></body></html>")
+            }
+            return tmp
+        }
+
+        val escapedTitle = buildEpub("XML &amp;lt;Tag&amp;gt;", "Iryna &amp; Co")
+        val cdataTitle = buildEpub("<![CDATA[XML &lt;Tag&gt;]]>", "<![CDATA[Iryna & Co]]>")
+        val piTitle = buildEpub("""One<?revision number="2"?> Two""", "Author<?note x?> Name")
+        val cdataComment = buildEpub("Book <![CDATA[<!--note-->]]> &amp; Manual", "Writer")
+        val angleTitle = buildEpub("XML &lt;Tag&gt;", "Iryna &amp; Co")
+
+        try {
+            val mEscaped = EpubStreamingParser.parsePackage(escapedTitle)
+            val mCdata = EpubStreamingParser.parsePackage(cdataTitle)
+            val mPi = EpubStreamingParser.parsePackage(piTitle)
+            val mComment = EpubStreamingParser.parsePackage(cdataComment)
+            val mAngle = EpubStreamingParser.parsePackage(angleTitle)
+
+            assertEquals("XML &lt;Tag&gt;", mEscaped.title)
+            assertEquals("XML &lt;Tag&gt;", mCdata.title)
+            assertEquals("Iryna & Co", mEscaped.author)
+            assertEquals("Iryna & Co", mCdata.author)
+
+            val escapedPosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(mEscaped.title, mEscaped.author),
+            )
+            val cdataPosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(mCdata.title, mCdata.author),
+            )
+            val anglePosId = com.holos.reader.remote.SyncWireCodec.positionSyncId(
+                com.holos.reader.remote.SyncWireCodec.editionGroupId(mAngle.title, mAngle.author),
+            )
+            assertEquals(escapedPosId, cdataPosId)
+            assertTrue(escapedPosId != anglePosId)
+
+            assertEquals("One Two", mPi.title)
+            assertEquals("Author Name", mPi.author)
+            assertEquals("Book <!--note--> & Manual", mComment.title)
+        } finally {
+            listOf(escapedTitle, cdataTitle, piTitle, cdataComment, angleTitle).forEach { it.delete() }
+        }
+    }
 }

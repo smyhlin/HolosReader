@@ -2,6 +2,7 @@ package com.holos.reader.glossary
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import com.holos.reader.dictionary.UkrainianMorphology
 import com.holos.reader.util.BoundedJson
 
@@ -444,15 +445,19 @@ object GlossaryStore {
         db.beginTransaction()
         try {
             val entryId = insertEntry(db, entry)
-            require(entryId > 0L) { "Failed to insert glossary entry" }
+            if (entryId < 0L) throw SQLiteException("Failed to insert glossary entry")
             if (initialFact != null && initialFact.factText.isNotBlank()) {
-                insertFact(db, initialFact.copy(entryId = entryId))
+                if (insertFact(db, initialFact.copy(entryId = entryId)) < 0L) {
+                    throw SQLiteException("Failed to insert glossary fact")
+                }
             }
             for (ae in aliasEvidences) {
                 linkAliasEvidence(db, ae.copy(entryId = entryId))
             }
             for (me in metadataEvidences) {
-                insertMetadataEvidence(db, me.copy(entryId = entryId))
+                if (me.claimValue.isNotBlank() && insertMetadataEvidence(db, me.copy(entryId = entryId)) < 0L) {
+                    throw SQLiteException("Failed to insert glossary metadata")
+                }
             }
             db.setTransactionSuccessful()
             return entryId
