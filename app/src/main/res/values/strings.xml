@@ -15,4 +15,11 @@
     <string name="annotation_edit_remote_deleted_message">This note was deleted elsewhere while you were editing. Your draft was preserved so you can save it as a new note.</string>
     <string name="annotation_edit_stale_delete_message">This note was updated elsewhere while open. Review the newer version before deleting.</string>
     <string name="annotation_edit_save_as_new">Save draft as new note</string>
+    <string name="narration_export_checking_book">Checking full book readiness…</string>
+    <string name="narration_export_silent_omitted">Silent covers/dividers omitted: %1$d</string>
+    <string name="narration_export_all_silent">No spoken chapters to export (all chapters are silent covers or dividers).</string>
+    <string name="narration_export_chapter_silent">This chapter has no spoken text to export.</string>
+    <string name="narration_export_unreadable_chapters">Some chapters could not be read (%1$s). Re-import the EPUB before exporting the full book.</string>
+    <string name="narration_export_too_many_chapters">Full-book M4B supports at most %1$d spoken chapters (%2$d found). Export individual chapters instead.</string>
+    <string name="narration_export_request_expired">Export request expired or became unavailable. Please start the export again.</string>
 </resources>

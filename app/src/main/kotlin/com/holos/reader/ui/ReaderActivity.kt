@@ -625,6 +625,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
         }
 
+        pendingNarrationExportKey = savedInstanceState?.getString(STATE_PENDING_NARRATION_EXPORT_KEY)
         buildUi()
         savedInstanceState?.getString(STATE_PENDING_PRIVATE_VOICE_PICKER)?.let {
             if (::audioSheet.isInitialized) audioSheet.restorePendingPrivateVoicePickerState(it)
@@ -850,6 +851,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             audioSheet.savePendingPrivateVoicePickerState()?.let {
                 outState.putString(STATE_PENDING_PRIVATE_VOICE_PICKER, it)
             }
+        }
+        pendingNarrationExportKey?.let {
+            outState.putString(STATE_PENDING_NARRATION_EXPORT_KEY, it)
         }
     }
 
@@ -5021,7 +5025,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private var pendingNarrationExport: com.holos.reader.tts.NarrationExporter.ExportRequest? = null
+    private var pendingNarrationExportKey: String? = null
     private var activeNarrationExportCancel: java.util.concurrent.atomic.AtomicBoolean? = null
+
+    private fun pendingNarrationExportStore(): com.holos.reader.tts.NarrationExportCoordinator.PendingExportStore =
+        com.holos.reader.tts.NarrationExportCoordinator.PendingExportStore(
+            java.io.File(filesDir, "pending_narration_exports"),
+        )
 
     private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
         if (!settings.needsNarrationControlsChoice(endpoint)) return false
@@ -5063,15 +5073,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             } else {
                 tr("На пристрої (${baseProfile.engineMode})", "On-device (${baseProfile.engineMode})")
             }
-            val profile = if (remoteEndpoint != null) {
-                baseProfile.copy(
-                    engineMode = "remote-server",
-                    modelId = remoteEndpoint.origin.address,
-                    recipeSummary = "server:${remoteEndpoint.origin.address}",
-                )
-            } else {
-                baseProfile
-            }
             val remotePronRev = if (remoteEndpoint != null) {
                 runCatching { com.holos.reader.tts.HolosEngineHolder.getRemotePronunciations(this).revision }.getOrNull()
             } else null
@@ -5083,7 +5084,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remoteFlashSr = remotePrivateCache?.flash ?: remoteEndpoint?.let(remoteSettings::flashSrFor)
             val remoteEmotion = remotePrivateCache?.emotion ?: remoteEndpoint?.let(remoteSettings::emotionFor)
             val remoteStress = remotePrivateCache?.stress ?: remoteEndpoint?.let(remoteSettings::contextualStressFor)
-            val remotePrimaryVoice = if (remoteEmotion != null) remoteSettings.overview()?.voice?.name else null
+            val remoteOverviewVoiceName = remoteSettings.overview()?.voice?.name
+            val remotePrimaryVoice = if (remoteEmotion != null) remoteOverviewVoiceName else null
             val remoteSingleVoice = if (remoteEndpoint != null && remotePrivateCache == null &&
                 remoteAdaptivePlan == null && remoteFlashSr == null
             ) {
@@ -5092,24 +5094,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
             } else null
+            val profile = if (remoteEndpoint != null) {
+                com.holos.reader.tts.NarrationExportCoordinator.resolveRemoteProfile(
+                    speechSpeed = prefs.speechSpeed,
+                    adaptivePlan = remoteAdaptivePlan,
+                    singleVoice = remoteSingleVoice,
+                    overviewVoiceName = remoteOverviewVoiceName,
+                    flashSr = remoteFlashSr,
+                    emotion = remoteEmotion,
+                    contextualStress = remoteStress,
+                )
+            } else {
+                baseProfile
+            }
             val offlineDir = TtsPlaybackController.offlineDir(this)
 
             fun chapterTitle(idx: Int): String =
                 tocBySpine[idx]?.takeIf { it.isNotBlank() } ?: tr("Розділ ${idx + 1}", "Chapter ${idx + 1}")
 
-            val allSpecs = (0 until totalChapters).map { idx ->
-                val chBlocks = if (idx == currentChIdx) currentChBlocks else runCatching {
-                    val file = db.getBookFile(b)
-                    val href = db.getAllSpineHrefs(b.id).getOrNull(idx)
-                    if (href != null && file.exists()) {
-                        java.util.zip.ZipFile(file).use { z ->
-                            com.holos.reader.epub.EpubStreamingParser.parseChapterBlocks(
-                                z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
-                            )
-                        }
-                    } else emptyList()
-                }.getOrDefault(emptyList())
-                val wav = if (remoteEndpoint != null) {
+            fun resolveChapterWav(idx: Int, chBlocks: List<ReaderBlock>): java.io.File {
+                return if (remoteEndpoint != null) {
                     com.holos.reader.tts.resolveRemoteOfflineChapterFile(
                         offlineDir = offlineDir,
                         bookId = b.id,
@@ -5136,98 +5140,208 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                     TtsPlaybackController.offlineChapterFile(this, b.id, idx, chRecipe)
                 }
-                val expectedIds = if (chBlocks.isNotEmpty()) {
-                    com.holos.reader.tts.NarrationPlan.spokenBlockIds(chBlocks).takeIf { it.isNotEmpty() }
-                } else null
-                val expectedDigest = if (remoteEndpoint == null) {
-                    com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(chBlocks).takeIf { it.isNotEmpty() }
-                } else null
-                com.holos.reader.tts.NarrationExporter.ExportChapterSpec(
-                    chapterIndex = idx,
-                    title = chapterTitle(idx),
-                    wavFile = wav,
-                    expectedSpeakableBlockIds = expectedIds,
-                    expectedContentDigest = expectedDigest,
-                )
             }
-            val readyFlags = allSpecs.map { spec ->
-                com.holos.reader.tts.OfflineAudioCache.validate(
-                    spec.wavFile,
-                    spec.expectedSpeakableBlockIds,
-                    spec.expectedContentDigest,
-                ) != null
+
+            // Phase 1 (R563): Assess only the current chapter immediately so the dialog opens without scanning the full spine.
+            val currentAssessment = com.holos.reader.tts.NarrationExportCoordinator.assessChapter(
+                chapterIndex = currentChIdx,
+                title = chapterTitle(currentChIdx),
+                parsed = ParsedChapter(currentChBlocks, emptyMap(), missingResource = false),
+                parseFailed = false,
+                isRemote = remoteEndpoint != null,
+                resolveWav = { blocks -> resolveChapterWav(currentChIdx, blocks) },
+            )
+            val currentReady = currentAssessment.readiness ==
+                com.holos.reader.tts.NarrationExportCoordinator.ChapterExportReadiness.READY
+            val currentStatusLine = when (currentAssessment.readiness) {
+                com.holos.reader.tts.NarrationExportCoordinator.ChapterExportReadiness.READY -> tr("готовий", "ready")
+                com.holos.reader.tts.NarrationExportCoordinator.ChapterExportReadiness.SILENT -> tr("тихий (без озвучуваного тексту)", "silent (no spoken text)")
+                else -> tr("ще не збережений", "not saved yet")
             }
-            val currentReady = readyFlags.getOrNull(currentChIdx) == true
-            val readyCount = readyFlags.count { it }
-            val missingIndices = allSpecs.indices.filter { !readyFlags[it] }
+
+            fun formatExportMessage(bookStatusSection: String): String = buildString {
+                append(tr("Формат: M4B (AAC-LC) із мітками розділів, профілем і голосами (згенероване TTS).", "Format: M4B (AAC-LC) with chapter markers, profile, and effective voices (generated TTS)."))
+                append("\n")
+                append(tr("Джерело: ", "Source: "))
+                append(sourceDisplayLabel)
+                append("\n\n")
+                append(tr("Поточний розділ (${currentChIdx + 1}): ", "Current chapter (${currentChIdx + 1}): "))
+                append(currentStatusLine)
+                append("\n")
+                append(bookStatusSection)
+            }
+
+            var fullBookPlan: com.holos.reader.tts.NarrationExportCoordinator.FullBookExportPlan? = null
+            var activeDialog: android.app.AlertDialog? = null
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val info = buildString {
-                    append(tr("Формат: M4B (AAC-LC) із мітками розділів, профілем і голосами (згенероване TTS).", "Format: M4B (AAC-LC) with chapter markers, profile, and effective voices (generated TTS)."))
-                    append("\n")
-                    append(tr("Джерело: ", "Source: "))
-                    append(sourceDisplayLabel)
-                    append("\n\n")
-                    append(tr("Поточний розділ (${currentChIdx + 1}): ", "Current chapter (${currentChIdx + 1}): "))
-                    append(if (currentReady) tr("готовий", "ready") else tr("ще не збережений", "not saved yet"))
-                    append("\n")
-                    append(tr("Готові розділи книги: $readyCount з $totalChapters", "Ready book chapters: $readyCount of $totalChapters"))
-                    if (missingIndices.isNotEmpty() && missingIndices.size <= 5) {
-                        append("\n")
-                        append(tr("Відсутні: ", "Missing: "))
-                        append(missingIndices.joinToString(", ") { "#${it + 1}" })
-                    }
-                }
                 val builder = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                     .setTitle(tr("Експорт озвучення (M4B)", "Export Narration (M4B)"))
-                    .setMessage(info)
+                    .setMessage(formatExportMessage(getString(R.string.narration_export_checking_book)))
                     .setNegativeButton(tr("Скасувати", "Cancel"), null)
 
                 builder.setPositiveButton(tr("Експорт розділу", "Export Chapter")) { _, _ ->
-                    if (!currentReady) {
-                        Toast.makeText(this, tr("Спочатку збережіть офлайн-аудіо цього розділу", "Save offline audio for this chapter first"), Toast.LENGTH_LONG).show()
-                        return@setPositiveButton
+                    when (currentAssessment.readiness) {
+                        com.holos.reader.tts.NarrationExportCoordinator.ChapterExportReadiness.READY -> {
+                            val spec = currentAssessment.spec ?: return@setPositiveButton
+                            val req = com.holos.reader.tts.NarrationExporter.ExportRequest(
+                                bookId = b.id,
+                                bookTitle = b.title,
+                                bookAuthor = b.author,
+                                scope = com.holos.reader.tts.NarrationExporter.ExportScope.CHAPTER,
+                                chapters = listOf(spec),
+                                profile = profile,
+                            )
+                            launchNarrationExportPicker(req)
+                        }
+                        com.holos.reader.tts.NarrationExportCoordinator.ChapterExportReadiness.SILENT -> {
+                            Toast.makeText(this, getString(R.string.narration_export_chapter_silent), Toast.LENGTH_LONG).show()
+                        }
+                        else -> {
+                            Toast.makeText(this, tr("Спочатку збережіть офлайн-аудіо цього розділу", "Save offline audio for this chapter first"), Toast.LENGTH_LONG).show()
+                        }
                     }
-                    val spec = allSpecs[currentChIdx]
-                    val req = com.holos.reader.tts.NarrationExporter.ExportRequest(
-                        bookId = b.id,
-                        bookTitle = b.title,
-                        bookAuthor = b.author,
-                        scope = com.holos.reader.tts.NarrationExporter.ExportScope.CHAPTER,
-                        chapters = listOf(spec),
-                        profile = profile,
-                    )
-                    launchNarrationExportPicker(req)
                 }
 
-                builder.setNeutralButton(tr("Експорт книги", "Export Full Book")) { _, _ ->
-                    if (missingIndices.isNotEmpty()) {
+                builder.setNeutralButton(tr("Експорт книги", "Export Full Book"), null)
+                val dialog = builder.showThemed()
+                activeDialog = dialog
+                dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                    val plan = fullBookPlan
+                    if (plan == null) {
+                        Toast.makeText(this, getString(R.string.narration_export_checking_book), Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    if (plan.unreadableIndices.isNotEmpty()) {
+                        val list = plan.unreadableIndices.take(5).joinToString(", ") { "#${it + 1}" }
+                        Toast.makeText(this, getString(R.string.narration_export_unreadable_chapters, list), Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    if (plan.isAllSilent) {
+                        Toast.makeText(this, getString(R.string.narration_export_all_silent), Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    if (plan.exceedsChapterLimit) {
                         Toast.makeText(
                             this,
-                            tr("Не всі розділи готові ($readyCount/$totalChapters). Спочатку збережіть відсутні розділи.", "Not all chapters are ready ($readyCount/$totalChapters). Save missing chapters first."),
+                            getString(R.string.narration_export_too_many_chapters, com.holos.reader.tts.Mp4M4bMetadata.MAX_CHPL_CHAPTERS, plan.readySpecs.size),
                             Toast.LENGTH_LONG,
                         ).show()
-                        return@setNeutralButton
+                        return@setOnClickListener
                     }
+                    if (plan.missingAudioIndices.isNotEmpty()) {
+                        Toast.makeText(
+                            this,
+                            tr("Не всі розділи готові (${plan.readySpecs.size}/${plan.speakableCount}). Спочатку збережіть відсутні розділи.", "Not all chapters are ready (${plan.readySpecs.size}/${plan.speakableCount}). Save missing chapters first."),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    dialog.dismiss()
                     val req = com.holos.reader.tts.NarrationExporter.ExportRequest(
                         bookId = b.id,
                         bookTitle = b.title,
                         bookAuthor = b.author,
                         scope = com.holos.reader.tts.NarrationExporter.ExportScope.BOOK,
-                        chapters = allSpecs,
+                        chapters = plan.readySpecs,
                         profile = profile,
                     )
                     launchNarrationExportPicker(req)
                 }
 
-                builder.showThemed()
+                // Phase 2 (R558 + R563): Single-pass spine query and single ZIP handle for full-book readiness.
+                bgExecutor.execute {
+                    val session = epubSession
+                    val computedPlan = if (session != null) {
+                        session.borrowZip { z ->
+                            com.holos.reader.tts.NarrationExportCoordinator.planFullBook(
+                                totalChapters = totalChapters,
+                                currentChapterIndex = currentChIdx,
+                                currentChapterBlocks = currentChBlocks,
+                                spineHrefsProvider = { db.getAllSpineHrefs(b.id) },
+                                chapterParser = { idx, href ->
+                                    EpubStreamingParser.parseChapterWithAnchors(
+                                        z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
+                                    )
+                                },
+                                titleForChapter = ::chapterTitle,
+                                isRemote = remoteEndpoint != null,
+                                resolveWav = ::resolveChapterWav,
+                            )
+                        }
+                    } else {
+                        val file = db.getBookFile(b)
+                        if (file.exists()) {
+                            java.util.zip.ZipFile(file).use { z ->
+                                com.holos.reader.tts.NarrationExportCoordinator.planFullBook(
+                                    totalChapters = totalChapters,
+                                    currentChapterIndex = currentChIdx,
+                                    currentChapterBlocks = currentChBlocks,
+                                    spineHrefsProvider = { db.getAllSpineHrefs(b.id) },
+                                    chapterParser = { idx, href ->
+                                        EpubStreamingParser.parseChapterWithAnchors(
+                                            z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
+                                        )
+                                    },
+                                    titleForChapter = ::chapterTitle,
+                                    isRemote = remoteEndpoint != null,
+                                    resolveWav = ::resolveChapterWav,
+                                )
+                            }
+                        } else {
+                            com.holos.reader.tts.NarrationExportCoordinator.planFullBook(
+                                totalChapters = totalChapters,
+                                currentChapterIndex = currentChIdx,
+                                currentChapterBlocks = currentChBlocks,
+                                spineHrefsProvider = { db.getAllSpineHrefs(b.id) },
+                                chapterParser = { _, _ -> null },
+                                titleForChapter = ::chapterTitle,
+                                isRemote = remoteEndpoint != null,
+                                resolveWav = ::resolveChapterWav,
+                            )
+                        }
+                    }
+
+                    val plan = computedPlan ?: return@execute
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        fullBookPlan = plan
+                        val summary = buildString {
+                            if (plan.isAllSilent) {
+                                append(getString(R.string.narration_export_all_silent))
+                            } else {
+                                append(tr("Готові розділи книги: ${plan.readySpecs.size} з ${plan.speakableCount}", "Ready book chapters: ${plan.readySpecs.size} of ${plan.speakableCount}"))
+                                if (plan.silentIndices.isNotEmpty()) {
+                                    append("\n")
+                                    append(getString(R.string.narration_export_silent_omitted, plan.silentIndices.size))
+                                }
+                                if (plan.unreadableIndices.isNotEmpty()) {
+                                    append("\n")
+                                    append(getString(R.string.narration_export_unreadable_chapters, plan.unreadableIndices.take(5).joinToString(", ") { "#${it + 1}" }))
+                                } else if (plan.missingAudioIndices.isNotEmpty() && plan.missingAudioIndices.size <= 5) {
+                                    append("\n")
+                                    append(tr("Відсутні: ", "Missing: "))
+                                    append(plan.missingAudioIndices.joinToString(", ") { "#${it + 1}" })
+                                }
+                                if (plan.exceedsChapterLimit) {
+                                    append("\n")
+                                    append(getString(R.string.narration_export_too_many_chapters, com.holos.reader.tts.Mp4M4bMetadata.MAX_CHPL_CHAPTERS, plan.readySpecs.size))
+                                }
+                            }
+                        }
+                        if (activeDialog?.isShowing == true) {
+                            activeDialog?.setMessage(formatExportMessage(summary))
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun launchNarrationExportPicker(request: com.holos.reader.tts.NarrationExporter.ExportRequest) {
         pendingNarrationExport = request
+        pendingNarrationExportKey = runCatching { pendingNarrationExportStore().save(request) }.getOrNull()
         val first = request.chapters.firstOrNull()
         val fileName = com.holos.reader.tts.NarrationExporter.suggestedFileName(
             bookTitle = request.bookTitle,
@@ -5311,13 +5425,32 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_EXPORT_NARRATION_M4B) {
-            val req = pendingNarrationExport
+            val inMemReq = pendingNarrationExport
             pendingNarrationExport = null
+            val key = pendingNarrationExportKey
+            pendingNarrationExportKey = null
             val uri = data?.data
-            if (resultCode == RESULT_OK && uri != null && req != null) {
+            if (resultCode == RESULT_OK && uri != null) {
+                val store = pendingNarrationExportStore()
+                val req = inMemReq ?: store.consume(key)
+                if (inMemReq != null) store.discard(key)
+                if (req == null) {
+                    bgExecutor.execute {
+                        com.holos.reader.tts.NarrationExporter.SafExportDestination(this, uri).cleanupIncomplete()
+                    }
+                    Toast.makeText(this, getString(R.string.narration_export_request_expired), Toast.LENGTH_LONG).show()
+                    return
+                }
                 val settings = ReaderServerSettings(this)
-                if (!exportNarrationBlocked(settings, settings.forNarration())) executeNarrationExport(req, uri)
+                if (exportNarrationBlocked(settings, settings.forNarration())) {
+                    bgExecutor.execute {
+                        com.holos.reader.tts.NarrationExporter.SafExportDestination(this, uri).cleanupIncomplete()
+                    }
+                } else {
+                    executeNarrationExport(req, uri)
+                }
             } else {
+                pendingNarrationExportStore().discard(key)
                 Toast.makeText(this, tr("Експорт скасовано", "Export cancelled"), Toast.LENGTH_SHORT).show()
             }
             return
@@ -6866,6 +6999,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val STATE_NAV_BACK_BLOCKS = "state_nav_back_blocks"
         private const val STATE_SHOW_RETURN_CHIP = "state_show_return_chip"
         private const val STATE_PENDING_PRIVATE_VOICE_PICKER = "state_pending_private_voice_picker"
+        private const val STATE_PENDING_NARRATION_EXPORT_KEY = "state_pending_narration_export_key"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002
