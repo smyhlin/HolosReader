@@ -4456,7 +4456,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                     title = tr("Словник / Переклад", "Dictionary / Translate"),
                                     subtitle = tr("Значення або переклад слова", "Look up a word or translate"),
                                 ) {
-                                    openDictionaryForBlock(block, initialWord = "")
+                                    openDictionaryForBlock(
+                                        block = block,
+                                        initialWord = "",
+                                        preCapturedLocator = capturedNoteTarget.locator,
+                                    )
                                 },
                                 IconMenuItem(
                                     iconRes = R.drawable.ic_book,
@@ -6371,34 +6375,43 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     internal fun getBlocksListViewForTest(): ListView = blocksListView
 
-    private fun openDictionaryForBlock(block: ReaderBlock, initialWord: String): AlertDialog? {
+    private fun openDictionaryForBlock(
+        block: ReaderBlock,
+        initialWord: String,
+        preCapturedLocator: PublicationLocator? = null,
+    ): AlertDialog? {
         val b = book ?: return null
         val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-        val loc = PublicationLocatorResolver.capture(
-            b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, block.text.length.coerceAtMost(200),
+        val evidence = DictionaryLookupGuard.captureLookupEvidence(
+            book = b,
+            spine = spine,
+            spineIndex = chapterIndex,
+            blocks = currentBlocks.toList(),
+            block = block,
+            preCapturedLocator = preCapturedLocator,
         )
         return DictionaryLookupDialog.show(
             activity = this,
             db = db,
             prefs = prefs,
-            book = b,
+            book = evidence.book,
             engine = localDictionaryEngine,
             initialWord = initialWord,
             paragraphText = block.text,
-            spineIndex = chapterIndex,
-            blockIndex = block.index,
-            locatorJson = loc.toJson(),
+            spineIndex = evidence.location.spineIndex,
+            blockIndex = evidence.location.blockIndex,
+            locatorJson = evidence.locatorJson,
             onOpenVocabulary = { openVocabularyReviewDialog() },
             onAddToGlossary = { selectedWord, defHint ->
                 GlossaryDialog.showCreateEntryDialog(
                     activity = this,
                     db = db,
                     prefs = prefs,
-                    book = b,
+                    book = evidence.book,
                     initialName = selectedWord,
                     initialFact = defHint,
-                    currentLocation = com.holos.reader.glossary.BookLocation(chapterIndex, block.index),
-                    locatorJson = loc.toJson(),
+                    currentLocation = evidence.location,
+                    locatorJson = evidence.locatorJson,
                     onSaved = {},
                 )
             },

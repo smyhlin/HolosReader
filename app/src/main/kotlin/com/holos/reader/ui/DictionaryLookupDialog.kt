@@ -47,6 +47,44 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Pure-JVM state guards for [DictionaryLookupDialog] (#363, #378).
  */
 internal object DictionaryLookupGuard {
+    data class CapturedLookupEvidence(
+        val book: BookRecord,
+        val location: com.holos.reader.glossary.BookLocation,
+        val locator: com.holos.reader.epub.PublicationLocator,
+        val locatorJson: String,
+    )
+
+    /**
+     * Captures a single immutable evidence pair (BookLocation + PublicationLocator JSON) at
+     * dictionary lookup time so TTS or Media Overlay chapter auto-advance never mixes the
+     * newly active chapter with the lookup paragraph's locator when adding to the glossary.
+     */
+    fun captureLookupEvidence(
+        book: BookRecord,
+        spine: List<com.holos.reader.epub.SpineItem>,
+        spineIndex: Int,
+        blocks: List<com.holos.reader.epub.ReaderBlock>,
+        block: com.holos.reader.epub.ReaderBlock,
+        preCapturedLocator: com.holos.reader.epub.PublicationLocator? = null,
+    ): CapturedLookupEvidence {
+        val loc = preCapturedLocator ?: com.holos.reader.epub.PublicationLocatorResolver.capture(
+            publicationId = book.id,
+            contentSha256 = book.contentSha256,
+            spine = spine,
+            spineIndex = spineIndex,
+            blocks = blocks,
+            blockIndex = block.index,
+            startOffset = 0,
+            endOffset = block.text.length.coerceAtMost(200),
+        )
+        return CapturedLookupEvidence(
+            book = book,
+            location = com.holos.reader.glossary.BookLocation(loc.spineIndex, loc.blockIndex),
+            locator = loc,
+            locatorJson = loc.toJson(),
+        )
+    }
+
     fun isSnapshotCoherent(
         result: DictionaryLookupResult?,
         liveQuery: String,
