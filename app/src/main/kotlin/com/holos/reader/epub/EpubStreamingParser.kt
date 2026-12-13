@@ -130,12 +130,25 @@ object EpubStreamingParser {
             }
             val preferredSeriesEntry = collectionEntries.firstOrNull { (idAttr, _) ->
                 idAttr != null && refinesById[idAttr]?.get("collection-type").equals("series", ignoreCase = true)
-            } ?: collectionEntries.firstOrNull()
+            } ?: collectionEntries.firstOrNull { (idAttr, _) ->
+                val ctype = idAttr?.let { refinesById[it]?.get("collection-type")?.trim() }
+                ctype.isNullOrEmpty()
+            }
             val parsedSeriesName = preferredSeriesEntry?.second ?: calibreSeries
-            val parsedSeriesIndex = preferredSeriesEntry?.first
-                ?.let { refinesById[it]?.get("group-position") }
-                ?.let { SeriesIndexFormatter.parse(it) }
-                ?: SeriesIndexFormatter.parse(calibreSeriesIndex)
+            val parsedSeriesIndex = if (preferredSeriesEntry != null) {
+                preferredSeriesEntry.first
+                    ?.let { refinesById[it]?.get("group-position") }
+                    ?.let { SeriesIndexFormatter.parse(it) }
+                    ?: if (calibreSeries != null && calibreSeries.equals(preferredSeriesEntry.second, ignoreCase = true)) {
+                        SeriesIndexFormatter.parse(calibreSeriesIndex)
+                    } else {
+                        null
+                    }
+            } else if (calibreSeries != null) {
+                SeriesIndexFormatter.parse(calibreSeriesIndex)
+            } else {
+                null
+            }
             val publicationAccessibility = PublicationAccessibilityMetadata(
                 accessModes = accessModes,
                 accessModeSufficient = accessModeSufficient,

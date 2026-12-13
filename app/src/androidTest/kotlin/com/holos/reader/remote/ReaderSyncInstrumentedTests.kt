@@ -796,4 +796,79 @@ object ReaderSyncInstrumentedTests {
             db.close()
         }
     }
+
+    /**
+     * R660: Real SQLite BookDatabase + SyncLocalStore.onBookImportedCheckRehydrate must schedule
+     * pending rehydration for scopes with pending annotation/bookmark outbox writes even when no
+     * positive checkpoint exists (absent or explicit 0), without leaking to unrelated scopes/SHAs.
+     */
+    fun r660_sqliteImportHookQueuesRehydrationWithZeroOrAbsentCheckpoint(instrumentation: Instrumentation) {
+        val ctx = instrumentation.targetContext
+        val db = BookDatabase(ctx)
+        val wdb = db.writableDatabase
+        val shaTarget = "d".repeat(64)
+        val shaOther = "e".repeat(64)
+        val scopeTarget = "https://sync.example|r660-acct-1"
+        val scopeOther = "https://sync.example|r660-acct-2"
+        try {
+            fun seedPendingOutbox(scope: String, sha: String) {
+                SyncLocalStore.enqueueOutbox(
+                    wdb,
+                    SyncOutboxEvent(
+                        eventId = "ev-r660-${System.nanoTime()}",
+                        entityType = SyncEntityType.ANNOTATION,
+                        syncId = "ann-r660-${System.nanoTime()}",
+                        bookId = "book-r660",
+                        bookSha256 = sha,
+                        editionGroupId = "work:r660",
+                        baseRevision = 0L,
+                        op = SyncOp.UPSERT,
+                        payloadJson = """{"kind":"NOTE","noteText":"offline"}""",
+                        clientUpdatedAtMs = 100L,
+                        createdAtMs = 100L,
+                        destinationScope = scope,
+                    ),
+                )
+            }
+
+            // 1. Absent checkpoint + pending outbox -> schedules rehydration for scopeTarget only
+            seedPendingOutbox(scopeTarget, shaTarget)
+            SyncLocalStore.markBooksRemovedForSync(wdb, listOf(shaTarget))
+            SyncLocalStore.onBookImportedCheckRehydrate(wdb, shaTarget)
+            check(shaTarget in SyncLocalStore.listPendingBookRehydrationShas(wdb, scopeTarget)) {
+                "R660 absent checkpoint must schedule pending rehydration"
+            }
+            check(SyncLocalStore.listPendingBookRehydrationShas(wdb, scopeOther).isEmpty()) {
+                "R660 unrelated scope must not gain a rehydration marker"
+            }
+            check(shaOther !in SyncLocalStore.listPendingBookRehydrationShas(wdb, scopeTarget)) {
+                "R660 unrelated SHA must not gain a rehydration marker"
+            }
+            SyncLocalStore.clearPendingBookRehydration(wdb, scopeTarget, shaTarget)
+
+            // 2. Explicit zero checkpoint (last_server_seq = 0) + pending outbox -> schedules rehydration
+            SyncLocalStore.setLastServerSeq(wdb, 0L, scopeTarget)
+            SyncLocalStore.markBooksRemovedForSync(wdb, listOf(shaTarget))
+            SyncLocalStore.onBookImportedCheckRehydrate(wdb, shaTarget)
+            check(shaTarget in SyncLocalStore.listPendingBookRehydrationShas(wdb, scopeTarget)) {
+                "R660 explicit zero checkpoint must schedule pending rehydration"
+            }
+            SyncLocalStore.clearPendingBookRehydration(wdb, scopeTarget, shaTarget)
+
+            // 3. Positive checkpoint (last_server_seq = 1) with no outbox -> still schedules rehydration
+            wdb.delete("sync_outbox", "destination_scope IN (?, ?)", arrayOf(scopeTarget, scopeOther))
+            SyncLocalStore.setLastServerSeq(wdb, 1L, scopeTarget)
+            SyncLocalStore.markBooksRemovedForSync(wdb, listOf(shaTarget))
+            SyncLocalStore.onBookImportedCheckRehydrate(wdb, shaTarget)
+            check(shaTarget in SyncLocalStore.listPendingBookRehydrationShas(wdb, scopeTarget)) {
+                "R660 positive checkpoint must continue to schedule pending rehydration"
+            }
+        } finally {
+            SyncLocalStore.clearPendingBookRehydration(wdb, scopeTarget, shaTarget)
+            SyncLocalStore.clearPendingBookRehydration(wdb, scopeOther, shaTarget)
+            wdb.delete("sync_outbox", "destination_scope IN (?, ?)", arrayOf(scopeTarget, scopeOther))
+            wdb.delete("sync_state", "key IN (?, ?)", arrayOf("last_server_seq:$scopeTarget", "last_server_seq:$scopeOther"))
+            db.close()
+        }
+    }
 }

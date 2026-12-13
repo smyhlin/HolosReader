@@ -212,6 +212,9 @@ class RegressionInstrumentation : Instrumentation() {
             ReaderSyncInstrumentedTests::class.java.name,
             "scopedEntityDeletionQueuesOnlyCommittedTombstones",
         ) { ReaderSyncInstrumentedTests.scopedEntityDeletionQueuesOnlyCommittedTombstones(this) } + Case(
+            ReaderSyncInstrumentedTests::class.java.name,
+            "r660_sqliteImportHookQueuesRehydrationWithZeroOrAbsentCheckpoint",
+        ) { ReaderSyncInstrumentedTests.r660_sqliteImportHookQueuesRehydrationWithZeroOrAbsentCheckpoint(this) } + Case(
             PrivateVoiceUploadInstrumentedTests::class.java.name,
             "teardownCancelsBlockedProviderBeforeRelease",
         ) { PrivateVoiceUploadInstrumentedTests.teardownCancelsBlockedProviderBeforeRelease(this) } + Case(

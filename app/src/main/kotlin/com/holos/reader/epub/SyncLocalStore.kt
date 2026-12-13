@@ -490,6 +490,25 @@ object SyncLocalStore {
                     }
                 }
             }
+            // R660: Also schedule restoration for scopes with pending annotation/bookmark outbox
+            // writes for this exact SHA even before the first positive sync checkpoint exists.
+            db.rawQuery(
+                """SELECT DISTINCT destination_scope FROM sync_outbox
+                   WHERE LOWER(TRIM(COALESCE(book_sha256, ''))) = ?
+                     AND entity_type IN (?, ?)
+                     AND parked_for_recovery = 0""",
+                arrayOf(sha, SyncEntityType.ANNOTATION.wire, SyncEntityType.BOOKMARK.wire),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val scope = c.getString(0)?.trim().orEmpty()
+                    if (scope.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
+                            arrayOf<Any>(scope, sha),
+                        )
+                    }
+                }
+            }
             db.delete("sync_removed_books", "book_sha256 = ?", arrayOf(sha))
         }
     }

@@ -237,4 +237,122 @@ class EpubParserNavigationTest {
             truncated.delete()
         }
     }
+
+    @Test
+    fun r661_excludesEpub3SetsFromSeriesAndPreservesMatchingCalibreVolumeNumber() {
+        fun buildEpub(metaEntries: String): File {
+            val tmp = File.createTempFile("r661_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("mimetype", "application/epub+zip")
+                put(
+                    "META-INF/container.xml",
+                    """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+                )
+                put(
+                    "book.opf",
+                    """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Moon</dc:title>
+                        <dc:creator>Author</dc:creator>
+                        $metaEntries
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                    """.trimIndent(),
+                )
+                put("ch1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Text</p></body></html>")
+            }
+            return tmp
+        }
+
+        // 1. Set only -> no series, no index; set remains in collections
+        val setOnly = buildEpub(
+            """
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta refines="#c1" property="collection-type">set</meta>
+            """.trimIndent(),
+        )
+        // 2. Set + Calibre series (including refinement BEFORE target) -> Tide Cycle #2
+        val setAndCalibre = buildEpub(
+            """
+            <meta refines="#c1" property="collection-type">set</meta>
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta name="calibre:series" content="Tide Cycle"/>
+            <meta name="calibre:series_index" content="2"/>
+            """.trimIndent(),
+        )
+        // 3. Set + explicit EPUB 3 series + unrelated Calibre number -> Tide Cycle, NO inherited 9
+        val setAndExplicitSeries = buildEpub(
+            """
+            <meta property="belongs-to-collection" id="c1">Blue Box</meta>
+            <meta refines="#c1" property="collection-type">set</meta>
+            <meta property="belongs-to-collection" id="c2">Tide Cycle</meta>
+            <meta refines="#c2" property="collection-type">series</meta>
+            <meta name="calibre:series" content="Other"/>
+            <meta name="calibre:series_index" content="9"/>
+            """.trimIndent(),
+        )
+        // 4. Unrefined collection only -> Blue Box
+        val unrefinedOnly = buildEpub(
+            """<meta property="belongs-to-collection" id="c1">Blue Box</meta>""",
+        )
+        // 5. Calibre only -> Tide Cycle #2
+        val calibreOnly = buildEpub(
+            """
+            <meta name="calibre:series" content="Tide Cycle"/>
+            <meta name="calibre:series_index" content="2"/>
+            """.trimIndent(),
+        )
+
+        try {
+            val m1 = EpubStreamingParser.parsePackage(setOnly)
+            assertEquals(null, m1.seriesName)
+            assertEquals(null, m1.seriesIndex)
+            assertTrue("Blue Box" in m1.collections)
+
+            val m2 = EpubStreamingParser.parsePackage(setAndCalibre)
+            assertEquals("Tide Cycle", m2.seriesName)
+            assertEquals(2.0, m2.seriesIndex!!, 0.0001)
+            assertTrue("Blue Box" in m2.collections)
+
+            val m3 = EpubStreamingParser.parsePackage(setAndExplicitSeries)
+            assertEquals("Tide Cycle", m3.seriesName)
+            assertEquals(null, m3.seriesIndex)
+
+            val m4 = EpubStreamingParser.parsePackage(unrefinedOnly)
+            assertEquals("Blue Box", m4.seriesName)
+            assertEquals(null, m4.seriesIndex)
+
+            val m5 = EpubStreamingParser.parsePackage(calibreOnly)
+            assertEquals("Tide Cycle", m5.seriesName)
+            assertEquals(2.0, m5.seriesIndex!!, 0.0001)
+
+            // Verify LibraryOrganization series filter matches Tide Cycle and NOT Blue Box for case 2
+            val book = BookRecord(
+                id = "b-r661",
+                title = m2.title,
+                author = m2.author,
+                fileName = setAndCalibre.name,
+                chapterCount = 1,
+                seriesName = m2.seriesName,
+                seriesIndex = m2.seriesIndex,
+            )
+            val tideFilter = LibrarySortAndFilter.filterAndSort(listOf(book), LibraryQuerySpec(seriesFilter = "Tide Cycle"))
+            val boxFilter = LibrarySortAndFilter.filterAndSort(listOf(book), LibraryQuerySpec(seriesFilter = "Blue Box"))
+            assertEquals(1, tideFilter.size)
+            assertEquals(0, boxFilter.size)
+        } finally {
+            listOf(setOnly, setAndCalibre, setAndExplicitSeries, unrefinedOnly, calibreOnly).forEach { it.delete() }
+        }
+    }
 }
