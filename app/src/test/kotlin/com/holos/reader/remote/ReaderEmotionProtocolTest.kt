@@ -178,6 +178,47 @@ class ReaderEmotionProtocolTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun progressPreservesFailureCodeForFailedEmotionJobsAndClearsForCancelled() {
+        val origin = ReaderOrigin.parse("https://fixture.test")
+        var currentState = "failed"
+        var currentFailureCode: String? = "emotion_pacing_failed"
+        val client = ReaderEmotionClient(origin, "fixture-token", profile) { uri ->
+            when (uri.path) {
+                "/v1/experiments/emotion" -> Reply(
+                    uri,
+                    encode(receipt["negotiated"]).encodeToByteArray(),
+                    mapOf("Content-Type" to "application/json"),
+                )
+                job.path -> {
+                    val value = ready().apply {
+                        put("state", currentState)
+                        put("completedBlocks", 1.toBigDecimal())
+                        put("chapters", job.chapters.map { mapOf("id" to it.toBigDecimal(), "ready" to false) })
+                        if (currentFailureCode != null) put("failureCode", currentFailureCode) else remove("failureCode")
+                        for (key in listOf("emotionBlockDecisions", "emotionChapterReceipts", "pacingPlanSha256", "finalReceiptSha256")) remove(key)
+                    }
+                    Reply(uri, encode(value).encodeToByteArray(), mapOf("Content-Type" to "application/json"))
+                }
+                else -> error("Unexpected path ${uri.path}")
+            }
+        }
+        client.discover(ReaderRequestCancellation())
+        val cases = listOf(
+            Triple("failed", "emotion_pacing_failed", ReaderJobFailure.EMOTION_PACING_FAILED),
+            Triple("failed", "artifact_write_failed", ReaderJobFailure.ARTIFACT_WRITE_FAILED),
+            Triple("failed", "emotion_receipt_failed", ReaderJobFailure.EMOTION_RECEIPT_FAILED),
+            Triple("failed", "stage_unavailable", ReaderJobFailure.STAGE_UNAVAILABLE),
+            Triple("failed", "unknown_future_code", null),
+            Triple("cancelled", "emotion_pacing_failed", null),
+        )
+        for ((state, code, expectedFailure) in cases) {
+            currentState = state
+            currentFailureCode = code
+            val status = client.progress(job, ReaderRequestCancellation()) { true }
+            assertEquals(ReaderEmotionClient.Status.Stopped(state, expectedFailure), status)
+        }
+    }
+
     @Test fun ordinaryCapabilityDoesNotProbeLabAndRequiresExactBearerDryProfile() {
         val origin = ReaderOrigin.parse("https://fixture.test")
         val negotiated = (receipt["negotiated"] as Map<*, *>).filterKeys { it != "experimental" } +

@@ -82,4 +82,31 @@ class LaneE1ErrorFormattingTest {
         val pacingEn = formatRemotePlayErrorDetail(unknown422, emotionActive = true, tr = en)
         assertTrue(pacingEn.contains("short prepared blocks", ignoreCase = true))
     }
+
+    @Test
+    fun stageUnavailableAndEmotionReceiptFailedReportSpecificSaveAudioGuidance() {
+        val stageFailure = ReaderSaveException(
+            ReaderSaveStage.POLL,
+            ReaderSaveProblem.JOB_STOPPED,
+            jobFailure = ReaderJobFailure.STAGE_UNAVAILABLE,
+        )
+        val stageEn = formatRemoteSaveErrorMessage(english = true, failure = stageFailure)
+        assertTrue(stageEn.contains("temporary job storage", ignoreCase = true))
+        assertTrue(stageEn.contains("permissions", ignoreCase = true))
+        val stageUk = formatRemoteSaveErrorMessage(english = false, failure = stageFailure)
+        assertTrue(stageUk.contains("Тимчасове сховище", ignoreCase = true))
+        assertTrue(stageUk.contains("права", ignoreCase = true))
+
+        val receiptFailure = ReaderSaveException(
+            ReaderSaveStage.POLL,
+            ReaderSaveProblem.JOB_STOPPED,
+            jobFailure = ReaderJobFailure.EMOTION_RECEIPT_FAILED,
+        )
+        val receiptEn = formatRemoteSaveErrorMessage(english = true, failure = receiptFailure, emotion = true)
+        assertTrue(receiptEn.contains("Dynamic Emotions", ignoreCase = true))
+        assertTrue(receiptEn.contains("verify", ignoreCase = true))
+        val receiptUk = formatRemoteSaveErrorMessage(english = false, failure = receiptFailure, emotion = true)
+        assertTrue(receiptUk.contains("динамічних емоцій", ignoreCase = true))
+        assertTrue(receiptUk.contains("підтвердити", ignoreCase = true))
+    }
 }

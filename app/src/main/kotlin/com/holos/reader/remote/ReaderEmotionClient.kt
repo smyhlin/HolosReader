@@ -108,7 +108,7 @@ internal class ReaderEmotionClient(
 
     sealed interface Status {
         data class Processing(val completedBlocks: Int) : Status
-        data class Stopped(val state: String) : Status
+        data class Stopped(val state: String, val failure: ReaderJobFailure? = null) : Status
         class Finished internal constructor(
             internal val owner: ReaderEmotionClient, internal val job: ReaderEmotionJob, val receipt: ReaderEmotionReady,
         ) : Status
@@ -134,7 +134,17 @@ internal class ReaderEmotionClient(
                 Status.Finished(this, job, job.verifyReady(data))
             } else {
                 emotionRequire(terminalKeys.none(data::containsKey))
-                if (state == "failed" || state == "cancelled") Status.Stopped(state) else Status.Processing(completed)
+                if (state == "failed" || state == "cancelled") {
+                    val rawFailure = (data["failureCode"] as? String)?.trim()?.ifEmpty { null }
+                    val failure = if (state == "failed" && rawFailure != null) {
+                        ReaderJobFailure.entries.firstOrNull { it.wireValue == rawFailure }
+                    } else {
+                        null
+                    }
+                    Status.Stopped(state, failure)
+                } else {
+                    Status.Processing(completed)
+                }
             }
         }
     }

@@ -528,10 +528,20 @@ internal fun formatRemoteSaveErrorMessage(
         ReaderSaveProblem.TIMED_OUT ->
             tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
         ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.STAGE_UNAVAILABLE ->
+                tr(
+                    "Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.",
+                    "The server’s temporary job storage is unavailable. Check server storage and permissions.",
+                )
             ReaderJobFailure.EMOTION_PACING_FAILED ->
                 tr(
                     "Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
                     "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.",
+                )
+            ReaderJobFailure.EMOTION_RECEIPT_FAILED ->
+                tr(
+                    "Не вдалося підтвердити результат динамічних емоцій на сервері. Повторіть або вимкніть їх у налаштуваннях.",
+                    "The server could not verify the Dynamic Emotions output. Retry or turn it off in Settings.",
                 )
             ReaderJobFailure.NO_SPEECH ->
                 tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
