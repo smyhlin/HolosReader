@@ -31,19 +31,28 @@ internal fun formatServerModelInventory(caps: ReaderCapabilities, isEnglish: Boo
     val catalog = caps.adaptive
     val live = catalog?.live?.values?.takeIf { it.isNotEmpty() } ?: listOf(caps.live)
     val offline = catalog?.offline?.values?.takeIf { it.isNotEmpty() } ?: listOfNotNull(caps.offline?.voice)
+    fun voiceDisplayName(voice: ReaderVoice): String {
+        val model = voice.model ?: when {
+            voice.voice.startsWith("holos-uk") -> "holos-tts"
+            voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
+            else -> voice.backend
+        }
+        return when (model) {
+            "holos-tts" -> {
+                val recipe = voice.recipe.lowercase(java.util.Locale.ROOT)
+                when {
+                    recipe.startsWith("holos-int8-") || recipe.contains("-int8-") || recipe.endsWith("-int8") -> "Holos INT8"
+                    recipe.startsWith("holos-fp32-") || recipe.contains("-fp32-") || recipe.endsWith("-fp32") -> "Holos FP32"
+                    recipe.startsWith("holos-fp16-") || recipe.contains("-fp16-") || recipe.endsWith("-fp16") -> "Holos FP16"
+                    else -> "Holos"
+                }
+            }
+            "supertonic-3" -> "Supertonic 3"
+            else -> model
+        }
+    }
     fun describe(voices: Collection<ReaderVoice>): String =
-        voices.groupBy { voice ->
-            voice.model ?: when {
-                voice.voice.startsWith("holos-uk") -> "holos-tts"
-                voice.voice.startsWith("supertonic-3-") -> "supertonic-3"
-                else -> voice.backend
-            }
-        }.toSortedMap().entries.joinToString("\n\n") { (model, presets) ->
-            val name = when (model) {
-                "holos-tts" -> "Holos FP32"
-                "supertonic-3" -> "Supertonic 3"
-                else -> model
-            }
+        voices.groupBy { voiceDisplayName(it) }.toSortedMap().entries.joinToString("\n\n") { (name, presets) ->
             val rates = presets.map { it.sampleRate }.distinct().sorted().joinToString(", ")
             "$name · $rates Hz\n" + presets.joinToString(", ") { it.voice }
         }
