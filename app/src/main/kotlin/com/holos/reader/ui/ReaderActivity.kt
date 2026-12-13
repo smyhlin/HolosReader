@@ -2068,6 +2068,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (mediaOverlayController.isPaused) {
                 ReaderAudioService.requestResume(this)
             } else {
+                ReaderAudioService.clearPendingAutoResume()
                 mediaOverlayController.pauseIfPlaying()
             }
             return
@@ -2076,6 +2077,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (controller.isPaused) {
                 ReaderAudioService.requestResume(this)
             } else {
+                ReaderAudioService.clearPendingAutoResume()
                 controller.pauseIfPlaying()
             }
         } else {

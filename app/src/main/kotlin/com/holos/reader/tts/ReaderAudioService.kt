@@ -42,13 +42,13 @@ class ReaderAudioService : Service() {
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var pausedByFocusLoss: Boolean = false
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                pausedByFocusLoss = false
+                focusAutoResume.clear()
                 activeController?.pauseIfPlaying(immediate = true)
+                releaseWakeLock()
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
             }
@@ -56,35 +56,15 @@ class ReaderAudioService : Service() {
     }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                pausedByFocusLoss = false
-                activeController?.pauseIfPlaying(immediate = true)
-                releaseWakeLock()
-                updateMediaSessionState()
-                updateNotification(currentTitle, currentSubtitle)
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                val ctrl = activeController
-                if (ctrl != null && ctrl.isPlaying && !ctrl.isPaused) {
-                    pausedByFocusLoss = true
-                    ctrl.pauseIfPlaying(immediate = true)
-                    updateMediaSessionState()
-                    updateNotification(currentTitle, currentSubtitle)
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                val ctrl = activeController
-                if (pausedByFocusLoss && ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
-                    pausedByFocusLoss = false
-                    ctrl.togglePause()
-                    acquireWakeLock()
-                    updateMediaSessionState()
-                    updateNotification(currentTitle, currentSubtitle)
-                }
-            }
-        }
+        handleAudioFocusChange(
+            focusChange = focusChange,
+            controller = activeController,
+            autoResume = focusAutoResume,
+            onAcquireWakeLock = ::acquireWakeLock,
+            onReleaseWakeLock = ::releaseWakeLock,
+        )
+        updateMediaSessionState()
+        updateNotification(currentTitle, currentSubtitle)
     }
 
     private var isInForeground: Boolean = false
@@ -109,6 +89,7 @@ class ReaderAudioService : Service() {
             val session = MediaSession(this, "HolosReaderSession")
             session.setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
+                    focusAutoResume.clear()
                     val ctrl = activeController
                     if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
                         if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -124,6 +105,7 @@ class ReaderAudioService : Service() {
                 }
 
                 override fun onPause() {
+                    focusAutoResume.clear()
                     activeController?.pauseIfPlaying()
                     releaseWakeLock()
                     updateMediaSessionState()
@@ -131,6 +113,7 @@ class ReaderAudioService : Service() {
                 }
 
                 override fun onStop() {
+                    focusAutoResume.clear()
                     activeController?.stop()
                     abandonAudioFocus()
                     releaseWakeLock()
@@ -139,14 +122,17 @@ class ReaderAudioService : Service() {
                 }
 
                 override fun onSkipToNext() {
+                    focusAutoResume.clear()
                     onSkipNextAction?.invoke()
                 }
 
                 override fun onSkipToPrevious() {
+                    focusAutoResume.clear()
                     onSkipPrevAction?.invoke()
                 }
 
                 override fun onSeekTo(pos: Long) {
+                    focusAutoResume.clear()
                     val dur = currentDurationMs
                     if (dur > 0L) {
                         val frac = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
@@ -165,6 +151,7 @@ class ReaderAudioService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE_PAUSE -> {
+                focusAutoResume.clear()
                 val ctrl = activeController
                 if (ctrl != null && ctrl.isPlaying) {
                     if (ctrl.isPaused) {
@@ -183,9 +170,11 @@ class ReaderAudioService : Service() {
                 updateNotification(currentTitle, currentSubtitle)
             }
             ACTION_PREV -> {
+                focusAutoResume.clear()
                 onSkipPrevAction?.invoke()
             }
             ACTION_NEXT -> {
+                focusAutoResume.clear()
                 onSkipNextAction?.invoke()
             }
             ACTION_REFRESH -> {
@@ -201,6 +190,7 @@ class ReaderAudioService : Service() {
                 updateNotification(currentTitle, currentSubtitle)
             }
             ACTION_RESUME -> {
+                focusAutoResume.clear()
                 val ctrl = activeController
                 if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
                     if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -223,6 +213,7 @@ class ReaderAudioService : Service() {
                     (activeController as? TtsPlaybackController)?.currentSessionGeneration !=
                     intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
                 ) return START_NOT_STICKY
+                focusAutoResume.clear()
                 activeController?.stop()
                 abandonAudioFocus()
                 releaseWakeLock()
@@ -233,6 +224,7 @@ class ReaderAudioService : Service() {
                 stopSelf()
             }
             else -> {
+                focusAutoResume.clear()
                 currentTitle = intent?.getStringExtra(EXTRA_TITLE) ?: "HolosReader"
                 currentSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
                     ?: AppStrings.t(this, "Озвучення книги…", "Reading aloud…")
@@ -570,6 +562,11 @@ class ReaderAudioService : Service() {
         internal var isServiceRunning: Boolean = false
         @Volatile
         internal var pendingForegroundStart: Boolean = false
+        internal val focusAutoResume = AudioFocusAutoResumeState()
+
+        fun clearPendingAutoResume() {
+            focusAutoResume.clear()
+        }
 
         fun start(
             context: Context,
@@ -652,6 +649,56 @@ class ReaderAudioService : Service() {
             }
         }
 
+        internal fun handleAudioFocusChange(
+            focusChange: Int,
+            controller: MediaPlaybackController?,
+            autoResume: AudioFocusAutoResumeState,
+            onAcquireWakeLock: () -> Unit,
+            onReleaseWakeLock: () -> Unit,
+        ) {
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    autoResume.clear()
+                    controller?.pauseIfPlaying(immediate = true)
+                    onReleaseWakeLock()
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (autoResume.onTransientLoss(controller)) {
+                        controller?.pauseIfPlaying(immediate = true)
+                        onReleaseWakeLock()
+                    }
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    if (autoResume.consumeIfEligible(controller)) {
+                        if (controller?.resumeIfPaused() == true) {
+                            onAcquireWakeLock()
+                        }
+                    }
+                }
+            }
+        }
+
+        internal fun handleExplicitPause(
+            controller: MediaPlaybackController?,
+            autoResume: AudioFocusAutoResumeState,
+            onReleaseWakeLock: () -> Unit,
+        ) {
+            autoResume.clear()
+            controller?.pauseIfPlaying()
+            onReleaseWakeLock()
+        }
+
+        internal fun handleBecomingNoisy(
+            controller: MediaPlaybackController?,
+            autoResume: AudioFocusAutoResumeState,
+            onReleaseWakeLock: () -> Unit,
+        ) {
+            autoResume.clear()
+            controller?.pauseIfPlaying(immediate = true)
+            onReleaseWakeLock()
+        }
+
         internal fun shouldStopForOwner(owner: MediaPlaybackController?): Boolean {
             if (owner == null) return true
             val current = activeController
@@ -682,5 +729,44 @@ class ReaderAudioService : Service() {
                 Log.w(TAG, "Unable to stop foreground service", e)
             }
         }
+    }
+}
+
+internal class AudioFocusAutoResumeState {
+    private var pendingController: MediaPlaybackController? = null
+    private var pendingGeneration: Long? = null
+
+    val hasPendingAutoResume: Boolean
+        @Synchronized get() = pendingController != null
+
+    @Synchronized
+    fun onTransientLoss(controller: MediaPlaybackController?): Boolean {
+        if (controller == null || !controller.isPlaying || controller.isPaused) {
+            return false
+        }
+        pendingController = controller
+        pendingGeneration = (controller as? ReaderPlaybackController)?.currentSessionGeneration
+        return true
+    }
+
+    @Synchronized
+    fun consumeIfEligible(controller: MediaPlaybackController?): Boolean {
+        val expectedController = pendingController ?: return false
+        val expectedGen = pendingGeneration
+        pendingController = null
+        pendingGeneration = null
+        if (controller == null || controller !== expectedController) return false
+        if (!controller.isPlaying || !controller.isPaused) return false
+        if (expectedGen != null) {
+            val currentGen = (controller as? ReaderPlaybackController)?.currentSessionGeneration
+            if (currentGen != expectedGen) return false
+        }
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        pendingController = null
+        pendingGeneration = null
     }
 }
