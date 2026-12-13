@@ -105,7 +105,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     )
 
     private val appContext: Context = context.applicationContext
-    private val trackLock = Any()
+    private val trackOwner = TrackOwnershipCoordinator<AudioTrack>()
+    private val trackLock: Any get() = trackOwner.lock
 
     @Volatile
     private var activeCancel: AtomicBoolean? = null
@@ -131,8 +132,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     private data class ExplicitLocalSource(val generation: Long, val chapter: Pair<String, Int>, val wav: File)
-
+    private data class PendingPausedSeek(
+        val blocks: List<ReaderBlock>,
+        val startBlockIndex: Int,
+        val offlineWavFile: File?,
+        val remoteCacheBook: Pair<String, Int>?,
+        val bookLanguage: String?,
+        val allowMeteredPcmFallbackOnce: Boolean,
+        val offlineOnly: Boolean,
+    )
     @Volatile private var explicitLocalSource: ExplicitLocalSource? = null
+    @Volatile private var pendingPausedSeek: PendingPausedSeek? = null
 
     internal fun explicitLocalWavForChapter(bookId: String?, chapterIndex: Int): File? {
         val source = explicitLocalSource ?: return null
@@ -172,10 +182,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private var producerThread: Thread? = null
     @Volatile
     private var consumerThread: Thread? = null
-    @Volatile
-    private var syncThread: Thread? = null
-    @Volatile
-    private var currentTrack: AudioTrack? = null
+    private val currentTrack: AudioTrack? get() = trackOwner.currentTrack
 
     override val isPlaying: Boolean get() = playingFlag.get()
     override val isPaused: Boolean get() = pausedFlag.get()
@@ -351,6 +358,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 }
             }
         }
+        pendingPausedSeek = null
         internalPreviewAudio.bookPlaybackRequested()
         if (!replacedExplicitSource) stop()
         if (blocks.isEmpty()) return 0L
@@ -1452,8 +1460,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             } finally {
                 if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.TRACK_INIT, trackInitStarted)
             }
-            synchronized(trackLock) {
-                currentTrack = track
+            val published = trackOwner.publishTrack(
+                isCurrent = { isCurrent(gen, sessionCancel) },
+                track = track,
+            ) {
                 trackHasPlayed = false
                 trackWaitingForPcm = false
                 lastAppliedGain = -1f
@@ -1461,12 +1471,32 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 edgeFrom = 1f
                 edgeTo = 1f
             }
+            if (!published) {
+                try {
+                    track.release()
+                } catch (_: Exception) {
+                }
+                onConsumerStopped?.invoke()
+                if (sessionGen.get() == gen) {
+                    listener?.onAudioBufferingChanged(gen, false)
+                    playingFlag.set(false)
+                    pausedFlag.set(false)
+                    queuedNextBlockAtomic.set(-1)
+                    listener?.onPlaybackStateChanged(
+                        false,
+                        false,
+                        AppStrings.t(appContext, "Зупинено", "Stopped"),
+                    )
+                }
+                return@Thread
+            }
 
             val pendingMarkers = ConcurrentLinkedQueue<BlockMarker>()
             val syncRunning = AtomicBoolean(true)
             var lastEnqueuedBlock = -1
             var totalFramesWritten = 0L
             var drainResult = AudioDrainResult.STOPPED
+            var outputWriteFailed = false
             var legacyUnderruns = 0
             var lastLoggedUnderruns = 0
             var firstWrite = true
@@ -1615,8 +1645,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
                 }
             }, "HolosSync")
-            syncThread = sync
-            sync.start()
+            val syncStarted = trackOwner.publishSyncWorker(
+                isCurrent = { isCurrent(gen, sessionCancel) },
+                track = track,
+                worker = sync,
+            )
+            if (syncStarted) {
+                sync.start()
+            }
 
             val prebuffer = PlaybackPrefill<PlaybackPacket>(sampleRate, prebufferMs)
             var playbackStarted = false
@@ -1694,12 +1730,28 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         traceTts(TtsTraceStage.TRACK_WRITE) {
                             track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
                         }
+                    } catch (e: InterruptedException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "AudioTrack.write failed", e)
+                        if (isCurrent(gen, sessionCancel)) {
+                            drainResult = AudioDrainResult.OUTPUT_ERROR
+                            outputWriteFailed = true
+                            sessionCancel.set(true)
+                            queue.clear()
+                            producer.interrupt()
+                        }
                         return false
                     }
                     if (w < 0) {
                         Log.w(TAG, "AudioTrack.write returned error code $w")
+                        if (isCurrent(gen, sessionCancel)) {
+                            drainResult = AudioDrainResult.OUTPUT_ERROR
+                            outputWriteFailed = true
+                            sessionCancel.set(true)
+                            queue.clear()
+                            producer.interrupt()
+                        }
                         return false
                     }
                     if (w == 0) {
@@ -1733,10 +1785,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         is PlaybackPacket.Audio -> {
                             if (TtsDiagnostics.ENABLED) laterPrefillFrames -= packet.samples.size
                             if (!writeAudioPacket(packet, laterPrefillFrames)) {
-                                if (isCurrent(gen, sessionCancel)) {
-                                    listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
-                                    sessionCancel.set(true)
-                                }
                                 return false
                             }
                         }
@@ -1875,20 +1923,24 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     )
                 }
             } finally {
+                if (drainResult == AudioDrainResult.OUTPUT_ERROR) {
+                    sessionCancel.set(true)
+                    queue.clear()
+                    producer.interrupt()
+                }
                 onConsumerStopped?.invoke()
                 syncRunning.set(false)
-                sync.interrupt()
-                try { sync.join(120) } catch (_: Exception) {}
-                if (syncThread === sync) syncThread = null
-                synchronized(trackLock) {
-                    if (currentTrack === track) currentTrack = null
-                    try {
-                        track.pause()
-                        track.flush()
-                        track.stop()
-                        track.release()
-                    } catch (_: Exception) {
-                    }
+                if (syncStarted) {
+                    sync.interrupt()
+                    try { sync.join(120) } catch (_: Exception) {}
+                }
+                trackOwner.releaseOwnership(track, if (syncStarted) sync else null)
+                try {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                    track.release()
+                } catch (_: Exception) {
                 }
                 if (sessionGen.get() == gen) {
                     listener?.onAudioBufferingChanged(gen, false)
@@ -1896,7 +1948,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     pausedFlag.set(false)
                     queuedNextBlockAtomic.set(-1)
                     drainResult.dispatch(
-                        cancelled = !isCurrent(gen, sessionCancel),
+                        cancelled = !isCurrent(gen, sessionCancel) && !outputWriteFailed,
                         timer = sleepTracker,
                         onComplete = { finishChapter(gen, sessionCancel, it) },
                         onStopped = { outputError ->
@@ -1905,7 +1957,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 false,
                                 AppStrings.t(appContext, "Зупинено", "Stopped"),
                             )
-                            if (outputError && isCurrent(gen, sessionCancel)) {
+                            if (outputError && sessionGen.get() == gen) {
                                 listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
                             }
                         },
@@ -2011,6 +2063,23 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
             return true
         }
+        if (!nowPaused) {
+            val deferredSeek = pendingPausedSeek
+            if (deferredSeek != null) {
+                pendingPausedSeek = null
+                startFrom(
+                    blocks = deferredSeek.blocks,
+                    startBlockIndex = deferredSeek.startBlockIndex,
+                    offlineWavFile = deferredSeek.offlineWavFile,
+                    requireFocusGrant = false,
+                    remoteCacheBook = deferredSeek.remoteCacheBook,
+                    bookLanguage = deferredSeek.bookLanguage,
+                    allowMeteredPcmFallbackOnce = deferredSeek.allowMeteredPcmFallbackOnce,
+                    offlineOnly = deferredSeek.offlineOnly,
+                )
+                return false
+            }
+        }
         val rewindListener = listener
         if (!nowPaused && rewindListener != null && shouldSmartRewind()) {
             // Keep an explicit WAV available until the reader resolves this same-chapter restart.
@@ -2064,11 +2133,81 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         sleepScheduler.shutdownNow()
     }
 
+    /**
+     * Repositions a paused TTS or pinned-offline-WAV session without emitting an intermediate
+     * Playing state or starting audio synthesis/playback until explicit Resume.
+     */
+    fun seekWhilePaused(
+        blocks: List<ReaderBlock>,
+        startBlockIndex: Int,
+        offlineWavFile: File? = null,
+        remoteCacheBook: Pair<String, Int>? = null,
+        bookLanguage: String? = null,
+        allowMeteredPcmFallbackOnce: Boolean = false,
+        offlineOnly: Boolean = false,
+    ): Long {
+        if (!playingFlag.get() || !pausedFlag.get() || blocks.isEmpty()) return 0L
+        val prevGen = sessionGen.get()
+        val gen = sessionGen.incrementAndGet()
+        focusGate.cancel(prevGen)
+        scheduleSleepDeadline(gen, null)
+        activeCancel?.set(true)
+        activeCancel = null
+        activeRemote?.disconnect()
+        activeRemote = null
+        queuedNextBlockAtomic.set(-1)
+        activeFlashSrPipeline?.cancel()
+        activeFlashSrPipeline = null
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
+            diagnosticSystemSession = 0L
+        }
+        synchronized(trackLock) {
+            try {
+                currentTrack?.pause()
+                currentTrack?.flush()
+            } catch (_: Exception) {
+            }
+        }
+        initThread?.interrupt()
+        producerThread?.interrupt()
+        consumerThread?.interrupt()
+        trackOwner.interruptAndDetachSync()
+        initThread = null
+        producerThread = null
+        consumerThread = null
+        explicitLocalSource = if (offlineOnly && offlineWavFile != null && remoteCacheBook != null) {
+            ExplicitLocalSource(gen, remoteCacheBook, offlineWavFile)
+        } else {
+            null
+        }
+        val clampedIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
+        pendingPausedSeek = PendingPausedSeek(
+            blocks = blocks.toList(),
+            startBlockIndex = clampedIdx,
+            offlineWavFile = offlineWavFile,
+            remoteCacheBook = remoteCacheBook,
+            bookLanguage = bookLanguage,
+            allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
+            offlineOnly = offlineOnly,
+        )
+        playingFlag.set(true)
+        pausedFlag.set(true)
+        pausedAtElapsedMs = SystemClock.elapsedRealtime()
+        listener?.onPlaybackStateChanged(
+            isPlaying = true,
+            isPaused = true,
+            statusText = AppStrings.t(appContext, "Пауза", "Paused"),
+        )
+        return gen
+    }
+
     /** Non-blocking stop: signals cancellation and interrupts worker threads without stalling the UI thread. */
     override fun stop() {
         val prevGen = sessionGen.get()
         sessionGen.incrementAndGet()
         explicitLocalSource = null
+        pendingPausedSeek = null
         focusGate.cancel(prevGen)
         scheduleSleepDeadline(sessionGen.get(), null)
         activeCancel?.set(true)
@@ -2095,11 +2234,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         initThread?.interrupt()
         producerThread?.interrupt()
         consumerThread?.interrupt()
-        syncThread?.interrupt()
+        trackOwner.interruptAndDetachSync()
         initThread = null
         producerThread = null
         consumerThread = null
-        syncThread = null
         playingFlag.set(false)
         lastEffectiveTransport = null
         listener?.onEffectiveTransportChanged(null)
