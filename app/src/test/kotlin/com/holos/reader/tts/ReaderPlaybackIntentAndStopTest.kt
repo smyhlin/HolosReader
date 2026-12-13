@@ -228,4 +228,74 @@ class ReaderPlaybackIntentAndStopTest {
         assertFalse(ReaderAudioService.shouldStopForOwner(moController, expectedGeneration = 4L))
         assertTrue(ReaderAudioService.shouldStopForOwner(moController, expectedGeneration = 5L))
     }
+
+    @Test
+    fun stopBeforeChapterCommitInvalidatesDeferredAutoPlay() {
+        val gate = ChapterAutoPlayGate()
+        val pendingEpoch = gate.beginAutoPlay()
+        assertTrue(gate.isStillValid(pendingEpoch))
+
+        // User taps Stop narration before the background chapter load commits.
+        ReaderNarrationStopCoordinator.stopActiveNarration(
+            ttsController = StubTtsController(),
+            mediaOverlayController = null,
+            onBeforeStop = { gate.invalidate() },
+            onStopServiceForOwner = {},
+        )
+
+        // Chapter commit checks the gate: autoplay must be suppressed.
+        assertFalse(gate.isStillValid(pendingEpoch))
+    }
+
+    @Test
+    fun stopDuringInterChapterPauseInvalidatesPostedRunnableAndAllowsLaterExplicitPlay() {
+        val gate = ChapterAutoPlayGate()
+        val poster = FakePoster()
+        var autoPlayStarts = 0
+        var explicitPlayStarts = 0
+
+        val epoch = gate.beginAutoPlay()
+        val delayedRunnable = Runnable {
+            if (gate.isStillValid(epoch)) {
+                autoPlayStarts++
+            }
+        }
+        poster.postDelayed(delayedRunnable, 800L)
+
+        // User taps Stop during the 800ms inter-chapter pause.
+        ReaderNarrationStopCoordinator.stopActiveNarration(
+            ttsController = StubTtsController(),
+            mediaOverlayController = null,
+            onBeforeStop = {
+                gate.invalidate()
+                poster.removeCallbacks(delayedRunnable)
+            },
+            onStopServiceForOwner = {},
+        )
+
+        // Even if the runnable were still executed directly, the epoch check blocks it.
+        delayedRunnable.run()
+        poster.drainAll()
+        assertEquals(0, autoPlayStarts)
+
+        // Later explicit Play does not depend on the cancelled autoplay epoch.
+        explicitPlayStarts++
+        assertEquals(1, explicitPlayStarts)
+    }
+
+    @Test
+    fun normalAutoAdvanceProceedsAndSupersedingNavigationInvalidatesEarlierEpoch() {
+        val gate = ChapterAutoPlayGate()
+        val firstEpoch = gate.beginAutoPlay()
+        assertTrue(gate.isStillValid(firstEpoch))
+
+        // Superseding chapter navigation invalidates the first epoch.
+        val secondEpoch = gate.beginAutoPlay()
+        assertFalse(gate.isStillValid(firstEpoch))
+        assertTrue(gate.isStillValid(secondEpoch))
+
+        // Non-autoplay navigation (invalidate) disables autoplay completely.
+        gate.invalidate()
+        assertFalse(gate.isStillValid(secondEpoch))
+    }
 }

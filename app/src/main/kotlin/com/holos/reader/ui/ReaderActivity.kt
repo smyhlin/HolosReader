@@ -129,6 +129,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private val autoScrollHandler = Handler(Looper.getMainLooper())
     private val readerUiHandler = Handler(Looper.getMainLooper())
     private var quickTypographyWrite = false
+    private val chapterAutoPlayGate = com.holos.reader.tts.ChapterAutoPlayGate()
     private var delayedChapterPlayback: Runnable? = null
     private var chapterTone: android.media.ToneGenerator? = null
     private var remainingChapterChars = LongArray(0)
@@ -1761,6 +1762,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val spineItem = db.getSpineItem(b.id, targetChapter) ?: return
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
+        val autoPlayEpoch = if (autoPlay) chapterAutoPlayGate.beginAutoPlay() else 0L
         controller.stop()
         if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
         chapterLoadPending = true
@@ -1952,14 +1954,22 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (audioSheet.isVisible()) {
                     audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
                 }
-                if (autoPlay && blocks.isNotEmpty() && internalPreviewAudio.automaticPlaybackAllowed) {
+                if (autoPlay &&
+                    chapterAutoPlayGate.isStillValid(autoPlayEpoch) &&
+                    blocks.isNotEmpty() &&
+                    internalPreviewAudio.automaticPlaybackAllowed
+                ) {
                     val speakStart = (resolvedBlock until blocks.size).firstOrNull { blocks[it].isSpeakable } ?: resolvedBlock
                     val delay = (playbackNotBeforeMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                     if (delay > 0L) {
                         val resume = Runnable {
                             delayedChapterPlayback = null
-                            if (chapterLoadGen.get() == loadGen && !isFinishing && !isDestroyed &&
-                                !controller.isPlaying && internalPreviewAudio.automaticPlaybackAllowed
+                            if (chapterLoadGen.get() == loadGen &&
+                                chapterAutoPlayGate.isStillValid(autoPlayEpoch) &&
+                                !isFinishing && !isDestroyed &&
+                                !controller.isPlaying &&
+                                (!::mediaOverlayController.isInitialized || !mediaOverlayController.isPlaying) &&
+                                internalPreviewAudio.automaticPlaybackAllowed
                             ) {
                                 startPlaybackAt(speakStart)
                             }
@@ -5631,6 +5641,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun cancelDelayedChapterPlayback() {
+        chapterAutoPlayGate.invalidate()
         delayedChapterPlayback?.let { readerUiHandler.removeCallbacks(it) }
         delayedChapterPlayback = null
     }
