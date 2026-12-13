@@ -94,6 +94,7 @@ object BookSearchDialog {
         var ignoreAcute = true
         var debouncePending = false
         var lastFailedAppend = false
+        var lastFailedTailRefresh = false
         var lastIndexedChaptersReported = -1
 
         val indexStatusTv = TextView(activity).apply {
@@ -196,7 +197,7 @@ object BookSearchDialog {
         val spine = db.getAllSpineHrefs(book.id).mapIndexed { idx, href -> SpineItem(idx, "s$idx", href, "application/xhtml+xml") }
         val chapterTitles = db.queryToc(book.id).associate { it.spineIndex to it.title }
 
-        fun runQuery(query: String, append: Boolean) {
+        fun runQuery(query: String, append: Boolean, tailRefresh: Boolean = false) {
             val q = query.trim()
             retryBtn.visibility = View.GONE
             if (q.length < 2) {
@@ -209,11 +210,11 @@ object BookSearchDialog {
                 return
             }
             val queryIgnoreAcute = ignoreAcute
-            val gen = pagination.beginQuery(q, queryIgnoreAcute, append) ?: return
+            val gen = pagination.beginQuery(q, queryIgnoreAcute, append, tailRefresh = tailRefresh) ?: return
             if (!append) {
                 loadMoreBtn.visibility = View.GONE
                 loadMoreBtn.isEnabled = true
-            } else {
+            } else if (!tailRefresh) {
                 loadMoreBtn.isEnabled = false
             }
             val cursorRow = if (append) pagination.nextCursorRowId else 0L
@@ -242,6 +243,7 @@ object BookSearchDialog {
                     if (err != null) {
                         pagination.failQuery(gen)
                         lastFailedAppend = append
+                        lastFailedTailRefresh = tailRefresh
                         loadMoreBtn.isEnabled = true
                         statusTv.text = tr("Помилка пошуку: ${err.message ?: "SQLite"}", "Search error: ${err.message ?: "SQLite"}")
                         retryBtn.visibility = View.VISIBLE
@@ -261,10 +263,15 @@ object BookSearchDialog {
                         tr("Знайдено: ${hits.size}${if (pagination.hasMore) "+" else ""}", "Matches: ${hits.size}${if (pagination.hasMore) "+" else ""}")
                     }
                     adapter.notifyDataSetChanged()
+                    if (!debouncePending && currentQuery.trim() == q && ignoreAcute == queryIgnoreAcute &&
+                        pagination.needsTailRefresh(currentQuery, ignoreAcute)
+                    ) {
+                        runQuery(currentQuery, append = true, tailRefresh = true)
+                    }
                 }
             }
         }
-        retryBtn.setOnClickListener { runQuery(currentQuery, append = lastFailedAppend) }
+        retryBtn.setOnClickListener { runQuery(currentQuery, append = lastFailedAppend, tailRefresh = lastFailedTailRefresh) }
 
         val debounceRunnable = Runnable {
             debouncePending = false
@@ -370,10 +377,13 @@ object BookSearchDialog {
                                 }
                                 val advanced = prog.indexedChapters > lastIndexedChaptersReported
                                 lastIndexedChaptersReported = prog.indexedChapters
-                                if (!debouncePending && currentQuery.trim().length >= 2 &&
-                                    (hits.isEmpty() || (advanced && finishedAll && hits.size <= BookSearchIndex.DEFAULT_PAGE_SIZE))
-                                ) {
-                                    runQuery(currentQuery, append = false)
+                                pagination.onIndexProgress(prog.indexedChapters)
+                                if (!debouncePending && currentQuery.trim().length >= 2) {
+                                    if (hits.isEmpty() && (advanced || finishedAll)) {
+                                        runQuery(currentQuery, append = false)
+                                    } else if (pagination.needsTailRefresh(currentQuery, ignoreAcute)) {
+                                        runQuery(currentQuery, append = true, tailRefresh = true)
+                                    }
                                 }
                             }
                         }
