@@ -344,7 +344,9 @@ object UkrainianTextSpanMapper {
             """[$€₴£¥₩₿]\s*\p{Nd}+(?:[\u00A0\u202F ]\p{Nd}{3})*(?:[.,]\p{Nd}+)?|""" +
             """\p{Nd}{1,3}(?:[\u00A0\u202F ]\p{Nd}{3})+(?:[.,]\p{Nd}+)?|""" +
             """\p{Nd}+[.,]\p{Nd}+|""" +
-            """[A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+(?:['’ʼ`+\-][A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+)*[+-]?"""
+            """#\p{Nd}+|""" +
+            """[A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+(?:['’ʼ`+\-][A-Za-z\u00C0-\u024F\u1E00-\u1EFFА-ЩЬЮЯҐЄІЇа-щьюяґєії\p{Nd}\u0300\u0301]+)*[+-]?|""" +
+            """(?:[≠≈≤≥÷∞√²³№§©™↑↓←⇐↔→⇒✓✔☑✗✘☒☆✧★⭐✪✦⚔⚡❄❤♥⚠&=<>@]|🛡|🔥|💀|👑|💎)\uFE0F?"""
     )
 
     private val RE_NORMALIZED_WORD = Regex("""[\p{L}\p{N}\p{M}]+(?:['’ʼ`-][\p{L}\p{N}\p{M}]+)*""")
@@ -627,6 +629,7 @@ object UkrainianTextSpanMapper {
 
         val out = ArrayList<TimedTextSpan>(preparedSpans.size)
         var prevEndFrame = 0L
+        var prevOrigEnd = 0
         for (sp in preparedSpans) {
             if (sp.utf16Start < 0 || sp.utf16End <= sp.utf16Start || sp.utf16End > prepared.length) return null
             if (sp.endFrame <= sp.startFrame || sp.startFrame < prevEndFrame) return null
@@ -636,6 +639,8 @@ object UkrainianTextSpanMapper {
             for (i in aligned.indices) {
                 val r = aligned[i]
                 if (r.prepStart < sp.utf16End && r.prepEnd > sp.utf16Start) {
+                    // Reject ambiguous partial overlap where one mapped token straddles a span boundary.
+                    if (r.prepStart < sp.utf16Start || r.prepEnd > sp.utf16End) return null
                     if (firstIdx < 0) firstIdx = i
                     lastIdx = i
                 }
@@ -648,9 +653,10 @@ object UkrainianTextSpanMapper {
             while (origEnd < nextLimit && original[origEnd] in ".!?…,;:»”)]\"") {
                 origEnd++
             }
-            if (origStart < 0 || origEnd <= origStart || origEnd > original.length) return null
+            if (origStart < prevOrigEnd || origEnd <= origStart || origEnd > original.length) return null
             out.add(TimedTextSpan(origStart, origEnd, sp.startFrame, sp.endFrame))
             prevEndFrame = sp.endFrame
+            prevOrigEnd = origEnd
         }
         return out
     }
