@@ -9,6 +9,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.URI
+import java.security.cert.Certificate
+import javax.net.ssl.HttpsURLConnection
 
 class ReaderPrivateLanTest {
     @Test fun distinguishesAbsentAndUnresolvedAdvertisements() {
@@ -165,7 +168,156 @@ class ReaderPrivateLanTest {
         conn.disconnect()
     }
 
-    private class Fixed(wire: String) : Socket() {
+    @Test fun syncPullSerializesValidatedSinceAndLimitOnLanAndRejectsInvalidQueries() {
+        val origin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val requestLines = mutableListOf<String>()
+
+        fun syncEventJson(seq: Long): String =
+            """{"serverSeq":$seq,"eventId":"ev-$seq","deviceId":"dev-b","deviceLabel":"Peer","entityType":"bookmark","syncId":"bm-$seq","bookSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","editionGroupId":"eg-1","op":"upsert","revision":1,"clientUpdatedAtMs":1700000000000,"serverReceivedAtMs":1700000000100,"payload":{}}"""
+
+        fun pullBody(since: Long, limit: Int, total: Long): String {
+            val start = (since + 1L).coerceAtLeast(1L)
+            val end = minOf(total, since + limit.toLong())
+            val events = if (start <= end) (start..end).joinToString(",") { syncEventJson(it) } else ""
+            val hasMore = end < total
+            return """{"since":$since,"latestSeq":$total,"hasMore":$hasMore,"events":[$events]}"""
+        }
+
+        val responses = ArrayDeque<String>().apply {
+            add(httpResponse(200, pullBody(0L, 100, 105L)))
+            add(httpResponse(200, pullBody(100L, 100, 105L)))
+            add(httpResponse(200, pullBody(22L, 1, 105L)))
+        }
+        val lanApi = ReaderApiV1(
+            origin = origin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            lanSocketFactory = {
+                val wire = responses.removeFirst()
+                Fixed(wire) { raw -> requestLines += raw.substringBefore("\r\n") }
+            },
+        )
+
+        val page1 = lanApi.pullSyncEvents(sinceSeq = 0L, limit = 100) { true }
+        val page2 = lanApi.pullSyncEvents(sinceSeq = page1.events.last().serverSeq, limit = 100) { true }
+        val anchor = lanApi.pullSyncEvents(sinceSeq = 22L, limit = 1) { true }
+
+        assertEquals(
+            listOf(
+                "GET /v1/sync/events?since=0&limit=100 HTTP/1.1",
+                "GET /v1/sync/events?since=100&limit=100 HTTP/1.1",
+                "GET /v1/sync/events?since=22&limit=1 HTTP/1.1",
+            ),
+            requestLines,
+        )
+        assertEquals(100, page1.events.size)
+        assertTrue(page1.hasMore)
+        assertEquals(5, page2.events.size)
+        assertFalse(page2.hasMore)
+        assertEquals((101L..105L).toList(), page2.events.map { it.serverSeq })
+        assertEquals(listOf(23L), anchor.events.map { it.serverSeq })
+
+        // Verify matching multi-page pull behavior on HTTPS.
+        val httpsQueries = mutableListOf<String>()
+        val httpsResponses = ArrayDeque<String>().apply {
+            add(pullBody(0L, 100, 105L))
+            add(pullBody(100L, 100, 105L))
+        }
+        val httpsApi = ReaderApiV1(
+            origin = ReaderOrigin.parse("https://books.example:8443"),
+            token = "tls-token",
+            connect = { uri ->
+                httpsQueries += "${uri.rawPath}?${uri.rawQuery}"
+                StubHttpsConnection(uri, 200, httpsResponses.removeFirst().toByteArray(Charsets.UTF_8))
+            },
+        )
+        val tlsPage1 = httpsApi.pullSyncEvents(0L, 100) { true }
+        val tlsPage2 = httpsApi.pullSyncEvents(tlsPage1.events.last().serverSeq, 100) { true }
+        assertEquals(listOf("/v1/sync/events?since=0&limit=100", "/v1/sync/events?since=100&limit=100"), httpsQueries)
+        assertEquals(page2.events.map { it.serverSeq }, tlsPage2.events.map { it.serverSeq })
+
+        // Unrelated routes and malformed/out-of-range queries must be rejected before opening any socket.
+        var rejectedSockets = 0
+        val rejectedTargets = listOf(
+            "/v1/capabilities?since=0&limit=1",
+            "/v1/synthesize?since=0&limit=1",
+            "/v1/sync/status?since=0&limit=1",
+            "/v1/sync/events?",
+            "/v1/sync/events?since=-1&limit=10",
+            "/v1/sync/events?since=01&limit=10",
+            "/v1/sync/events?since=abc&limit=10",
+            "/v1/sync/events?since=9999999999999999999&limit=10",
+            "/v1/sync/events?since=0&limit=0",
+            "/v1/sync/events?since=0&limit=257",
+            "/v1/sync/events?since=0",
+            "/v1/sync/events?limit=10",
+            "/v1/sync/events?since=0&limit=10&extra=1",
+            "/v1/sync/events?since=0&since=1&limit=10",
+        )
+        for (target in rejectedTargets) {
+            assertThrows(target, IllegalArgumentException::class.java) {
+                LanReaderHttpConnection(origin.uri.resolve(target)) { rejectedSockets++; Fixed("") }
+            }
+        }
+        val postWithQuery = LanReaderHttpConnection(origin.uri.resolve("/v1/sync/events?since=0&limit=10")) {
+            rejectedSockets++
+            Fixed("")
+        }
+        postWithQuery.requestMethod = "POST"
+        postWithQuery.doOutput = true
+        postWithQuery.setFixedLengthStreamingMode(2)
+        postWithQuery.outputStream.use { it.write("{}".toByteArray()) }
+        assertThrows(IllegalArgumentException::class.java) { postWithQuery.responseCode }
+        postWithQuery.disconnect()
+        assertEquals(0, rejectedSockets)
+    }
+
+    private fun httpResponse(
+        status: Int,
+        body: String,
+        contentType: String = "application/json",
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        return buildString {
+            append("HTTP/1.1 ").append(status).append(" Test\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            for ((k, v) in extraHeaders) append(k).append(": ").append(v).append("\r\n")
+            append("Content-Length: ").append(bytes.size).append("\r\n\r\n")
+            append(body)
+        }
+    }
+
+    private class StubHttpsConnection(
+        uri: URI,
+        private val status: Int,
+        private val body: ByteArray,
+        private val headers: Map<String, String> = mapOf("Content-Type" to "application/json"),
+    ) : HttpsURLConnection(uri.toURL()) {
+        override fun getResponseCode(): Int = status
+        override fun getHeaderField(name: String?): String? {
+            if (name == null) return null
+            if (name.equals("Content-Length", ignoreCase = true)) {
+                return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value ?: body.size.toString()
+            }
+            return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+        }
+        override fun getContentLengthLong(): Long = getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+        override fun getInputStream() = if (status < 400) ByteArrayInputStream(body) else throw java.io.IOException("HTTP $status")
+        override fun getErrorStream() = if (status >= 400) ByteArrayInputStream(body) else null
+        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun connect() = Unit
+        override fun disconnect() = Unit
+        override fun usingProxy(): Boolean = false
+        override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate> = emptyArray()
+    }
+
+    private class Fixed(
+        wire: String,
+        private val onCloseRequest: ((String) -> Unit)? = null,
+    ) : Socket() {
         val request = ByteArrayOutputStream()
         var peer: SocketAddress? = null
         var closedForTest = false
@@ -174,6 +326,11 @@ class ReaderPrivateLanTest {
         override fun setSoTimeout(timeout: Int) {}
         override fun getInputStream() = response
         override fun getOutputStream() = request
-        override fun close() { closedForTest = true }
+        override fun close() {
+            if (!closedForTest) {
+                closedForTest = true
+                onCloseRequest?.invoke(request.toString(Charsets.US_ASCII.name()))
+            }
+        }
     }
 }
