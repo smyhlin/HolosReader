@@ -50,6 +50,7 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.LibrarySortAndFilter
 import com.holos.reader.epub.LibrarySortMode
+import com.holos.reader.epub.LibraryQuerySpec
 import com.holos.reader.epub.SavedLibraryView
 import com.holos.reader.epub.SeriesIndexFormatter
 import com.holos.reader.epub.PortableLibraryBackup
@@ -861,6 +862,24 @@ class LibraryActivity : Activity() {
             val resolvedColId = activeCol?.id
             if (colFilter != null && resolvedColId == null) {
                 prefs.collectionFilter = null
+            }
+            val persistedViewId = prefs.activeSavedViewId
+            if (!persistedViewId.isNullOrBlank()) {
+                val effectiveQuery = LibraryQuerySpec(
+                    searchQuery = q,
+                    sortBy = sort,
+                    statusFilter = filter,
+                    collectionId = resolvedColId,
+                    seriesFilter = serFilter,
+                )
+                val validatedViewId = SavedLibraryView.resolveActiveId(
+                    db.listSavedViews(),
+                    persistedViewId,
+                    effectiveQuery,
+                )
+                if (validatedViewId != persistedViewId) {
+                    prefs.activeSavedViewId = validatedViewId
+                }
             }
             val result = runCatching { db.listBooks(q, sort, filter, resolvedColId, serFilter) }
             val loaded = result.getOrNull()
@@ -1738,11 +1757,23 @@ class LibraryActivity : Activity() {
             .showThemed()
     }
 
+    private fun currentLibraryQuerySpec(): LibraryQuerySpec = LibraryQuerySpec(
+        searchQuery = searchQuery,
+        sortBy = prefs.sortBy,
+        statusFilter = prefs.statusFilter,
+        collectionId = prefs.collectionFilter,
+        seriesFilter = prefs.seriesFilter,
+    )
+
     private fun showSavedViewsDialog() {
         val views = db.listSavedViews()
+        val activeViewId = SavedLibraryView.resolveActiveId(views, prefs.activeSavedViewId, currentLibraryQuerySpec())
+        if (prefs.activeSavedViewId != activeViewId) {
+            prefs.activeSavedViewId = activeViewId
+        }
         val labels = ArrayList<String>()
         for (v in views) {
-            val mark = if (prefs.activeSavedViewId == v.id) "✓ " else ""
+            val mark = if (activeViewId == v.id) "✓ " else ""
             labels.add("$mark${v.name}")
         }
         labels.add(tr("+ Зберегти поточний вигляд", "+ Save current view"))

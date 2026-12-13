@@ -83,7 +83,26 @@ data class SavedLibraryView(
     val sortBy: String = LibrarySortMode.RECENT,
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
-)
+) {
+    fun matchesQuery(query: LibraryQuerySpec): Boolean =
+        searchQuery.trim() == query.searchQuery.trim() &&
+            statusFilter == query.statusFilter &&
+            collectionId == query.collectionId &&
+            seriesFilter == query.seriesFilter &&
+            sortBy == query.sortBy
+
+    companion object {
+        fun resolveActiveId(
+            views: List<SavedLibraryView>,
+            persistedActiveId: String?,
+            currentQuery: LibraryQuerySpec,
+        ): String? {
+            if (persistedActiveId.isNullOrBlank()) return null
+            val active = views.firstOrNull { it.id == persistedActiveId } ?: return null
+            return if (active.matchesQuery(currentQuery)) active.id else null
+        }
+    }
+}
 
 data class LibraryQuerySpec(
     val searchQuery: String = "",

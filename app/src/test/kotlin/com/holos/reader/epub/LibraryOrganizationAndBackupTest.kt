@@ -664,4 +664,44 @@ class LibraryOrganizationAndBackupTest {
         assertTrue(stored.seriesIndexCleared)
         assertEquals(1.0, stored.clearUserOverrides(300L).effectiveSeriesIndex()!!, 1e-6)
     }
+
+    @Test
+    fun savedViewActiveCheckmarkClearsWhenQueryOrFiltersDiverge() {
+        val alphaView = SavedLibraryView(
+            id = "v-alpha",
+            name = "Alpha titles",
+            searchQuery = "Alpha",
+            statusFilter = "READING",
+            collectionId = "col-1",
+            seriesFilter = "Saga",
+            sortBy = LibrarySortMode.TITLE,
+        )
+        val views = listOf(alphaView)
+        val exactQuery = LibraryQuerySpec(
+            searchQuery = "Alpha",
+            sortBy = LibrarySortMode.TITLE,
+            statusFilter = "READING",
+            collectionId = "col-1",
+            seriesFilter = "Saga",
+        )
+
+        // Exact match keeps checkmark active
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery))
+        // Whitespace-padded search text still matches
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = " Alpha ")))
+
+        // Clearing search (e.g. Back button or fresh launch) removes stale checkmark
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = "")))
+        // Changing search query, status, sort, collection, or series removes stale checkmark
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = "Beta")))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(statusFilter = "ALL")))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(sortBy = LibrarySortMode.RECENT)))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(collectionId = null)))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(seriesFilter = null)))
+
+        // Reapplying the saved view restores exact match and checkmark without modifying the saved view
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery))
+        assertEquals("Alpha", alphaView.searchQuery)
+        assertEquals("READING", alphaView.statusFilter)
+    }
 }
