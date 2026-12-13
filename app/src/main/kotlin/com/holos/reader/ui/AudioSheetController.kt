@@ -233,9 +233,9 @@ class AudioSheetController(
     private var abLoopStart: Int = -1
     private var abLoopEnd: Int = -1
     private var cachedTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
-    @Volatile private var cachedOfflineKey: String = ""
-    @Volatile private var cachedOfflineReady: Boolean = false
-    @Volatile private var cachedPriorOffline: PriorOfflineChapter? = null
+    private val offlineLookup = OfflineAvailabilityLookupState()
+    private val cachedOfflineReady: Boolean get() = offlineLookup.ready
+    private val cachedPriorOffline: PriorOfflineChapter? get() = offlineLookup.prior
     private data class PlaybackUiState(val block: Int, val playing: Boolean, val paused: Boolean)
     private var lastPlaybackUiState: PlaybackUiState? = null
     @Volatile internal var activeEffectiveTransport: EffectiveLiveTransport? = null
@@ -252,9 +252,7 @@ class AudioSheetController(
     fun onChapterCommitted(timeline: com.holos.reader.tts.ChapterTimeline) {
         cachedTimeline = timeline
         lyricBlockIndex = -1
-        cachedOfflineKey = ""
-        cachedOfflineReady = false
-        cachedPriorOffline = null
+        offlineLookup.invalidate()
         if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
     }
 
@@ -543,7 +541,7 @@ class AudioSheetController(
         }
 
         val tl = if (cachedTimeline.blocks === blocks) cachedTimeline else com.holos.reader.tts.ChapterTimeline(blocks).also { cachedTimeline = it }
-        val (elapsedSec, remainSec) = tl.estimateElapsedRemainingSec(idx, prefs.speechSpeed)
+        val (elapsedSec, remainSec) = tl.estimateElapsedRemainingSec(idx, effectiveDisplaySpeed)
         elapsedTv.text = formatTime(elapsedSec)
         remainingTv.text = "-${formatTime(remainSec)}"
 
@@ -566,9 +564,7 @@ class AudioSheetController(
             val preparedConflict = emotion?.paragraphPacing == false && requestedControl != null
             val narrationControlsBlocked = preparedConflict || requestedControl != narrationControl
             if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
-                cachedOfflineKey = ""
-                cachedOfflineReady = false
-                cachedPriorOffline = null
+                offlineLookup.invalidate()
                 applyPriorOfflineUi(null)
                 offlineSubTv.text = when {
                     contextualStressBlocked -> tr("Серверні контекстні наголоси недоступні.", "Server Contextual Stress is unavailable.")
@@ -595,10 +591,8 @@ class AudioSheetController(
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
             val legacyFlashSrKey = if (remote != null && flashSr?.combinedPlan != null) server.legacyFlashSrCacheKey(remote) else null
             val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
-            if (cacheKey != cachedOfflineKey) {
-                cachedOfflineKey = cacheKey
-                cachedOfflineReady = false
-                cachedPriorOffline = null
+            val lookupGen = offlineLookup.beginLookup(cacheKey)
+            if (lookupGen != null) {
                 applyPriorOfflineUi(null)
                 previewWorker.execute {
                     val spokenIds = com.holos.reader.tts.NarrationPlan.spokenBlockIds(blocks)
@@ -626,11 +620,9 @@ class AudioSheetController(
                     }.getOrDefault(false)
                     val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() &&
                         OfflineAudioCache.validate(wavFile, spokenIds, chapterDigest.takeIf { it.isNotEmpty() }) != null
-                    if (cachedOfflineKey == cacheKey) {
-                        cachedOfflineReady = ok
-                        cachedPriorOffline = priorOffline
+                    if (offlineLookup.completeLookup(lookupGen, cacheKey, ok, priorOffline)) {
                         activity.runOnUiThread {
-                            if (!offlineRendering.get() && !hasDisplayedRemoteSave() && cachedOfflineKey == cacheKey) {
+                            if (!offlineRendering.get() && !hasDisplayedRemoteSave() && offlineLookup.isCurrent(lookupGen, cacheKey)) {
                                 offlineSubTv.text = if (ok) tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)") else tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
                                 offlineBadgeTv.text = if (ok) tr("Готово", "Ready") else tr("Офлайн ›", "Offline ›")
                                 offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
@@ -1734,9 +1726,7 @@ class AudioSheetController(
     }
 
     internal fun refreshServerControls() {
-        cachedOfflineKey = ""
-        cachedOfflineReady = false
-        cachedPriorOffline = null
+        offlineLookup.invalidate()
         if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
         if (isVisible()) lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
     }
@@ -2729,7 +2719,7 @@ class AudioSheetController(
                 val finalOp = initialOp
                 activity.runOnUiThread {
                     if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                    cachedOfflineKey = ""
+                    offlineLookup.invalidate()
                     val visibleRemote = ReaderServerSettings(activity).forNarration() != null
                     val matchesVisible = shouldApplyLocalSaveCompletionToVisible(
                         op = finalOp,
@@ -2740,12 +2730,11 @@ class AudioSheetController(
                         visibleRemote = visibleRemote,
                     )
                     if (matchesVisible && completedPublished) {
-                        cachedOfflineReady = true
+                        offlineLookup.markLocalSaveReady()
                         offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
                         offlineBadgeTv.text = tr("Готово", "Ready")
                         offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
                     } else if (matchesVisible && (completedCancelled || completedError != null)) {
-                        cachedOfflineReady = false
                         offlineSubTv.text = completedError ?: tr("Генерацію зупинено", "Generation stopped")
                         offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
                         offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
@@ -2754,7 +2743,6 @@ class AudioSheetController(
                     } else {
                         // R595: Navigated to a different chapter/book/speed/source while A was saving:
                         // never mark the visible chapter Ready; refresh validated cache for the visible chapter.
-                        cachedOfflineReady = false
                         lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
                     }
                 }
@@ -2810,14 +2798,12 @@ class AudioSheetController(
         // cachedOfflineKey and resolve actual current cache availability (Ready / prior download / local)
         // instead of letting a stale failure/cancel status hide valid saved audio.
         if (!sameChapter || status.resultPresented || status.terminal == RemoteSaveTerminal.SUCCEEDED) {
-            cachedOfflineKey = ""
-            cachedPriorOffline = null
+            offlineLookup.invalidate()
             if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
             lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
             return
         }
-        cachedOfflineKey = ""
-        cachedOfflineReady = false
+        offlineLookup.invalidate()
         offlineBadgeTv.text = tr("Повторити ›", "Retry ›")
         offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
         offlineSubTv.text = status.message
@@ -2829,7 +2815,7 @@ class AudioSheetController(
         if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
             if (presentRemoteSaveTerminal(status)) {
                 RemoteSaveService.markResultPresented(status.operationId)
-                cachedOfflineKey = ""
+                offlineLookup.invalidate()
                 lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
             } else {
                 applyRemoteSaveStatus(status)
@@ -3200,4 +3186,51 @@ internal fun resolveRemotePreviewPlan(
         throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
     }
     return plan to null
+}
+
+internal class OfflineAvailabilityLookupState {
+    private var generation: Long = 0L
+    private var activeKey: String = ""
+    @Volatile var ready: Boolean = false
+        private set
+    @Volatile var prior: PriorOfflineChapter? = null
+        private set
+
+    @Synchronized
+    fun beginLookup(cacheKey: String): Long? {
+        if (cacheKey == activeKey) return null
+        generation += 1L
+        activeKey = cacheKey
+        ready = false
+        prior = null
+        return generation
+    }
+
+    @Synchronized
+    fun completeLookup(lookupGen: Long, cacheKey: String, isReady: Boolean, priorOffline: PriorOfflineChapter?): Boolean {
+        if (lookupGen != generation || cacheKey != activeKey) return false
+        ready = isReady
+        prior = priorOffline
+        return true
+    }
+
+    @Synchronized
+    fun isCurrent(lookupGen: Long, cacheKey: String): Boolean =
+        lookupGen == generation && cacheKey == activeKey
+
+    @Synchronized
+    fun invalidate() {
+        generation += 1L
+        activeKey = ""
+        ready = false
+        prior = null
+    }
+
+    @Synchronized
+    fun markLocalSaveReady() {
+        generation += 1L
+        activeKey = ""
+        ready = true
+        prior = null
+    }
 }

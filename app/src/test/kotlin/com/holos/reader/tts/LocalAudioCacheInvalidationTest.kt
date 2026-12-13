@@ -429,4 +429,50 @@ class LocalAudioCacheInvalidationTest {
             ),
         )
     }
+
+    @Test
+    fun r609_idleSpeedChangeClearsStaleReadyAndGuardsDelayedOldLookup() {
+        val state = com.holos.reader.ui.OfflineAvailabilityLookupState()
+
+        // Initial 1.0x lookup finds saved audio -> Ready = true.
+        val key1x = "book1:0:speed=1.0"
+        val gen1 = requireNotNull(state.beginLookup(key1x))
+        assertFalse(state.ready)
+        assertTrue(state.completeLookup(gen1, key1x, isReady = true, priorOffline = null))
+        assertTrue(state.ready)
+
+        // Cancelled drag / same-speed refresh keeps Ready intact without starting a new lookup.
+        assertEquals(null, state.beginLookup(key1x))
+        assertTrue(state.ready)
+
+        // Committing 2.0x while idle immediately clears stale Ready while 2.0x validation runs.
+        val key2x = "book1:0:speed=2.0"
+        val gen2 = requireNotNull(state.beginLookup(key2x))
+        assertFalse(state.ready)
+
+        // A delayed 1.0x lookup completing after the 2.0x switch is rejected and cannot set Ready.
+        assertFalse(state.completeLookup(gen1, key1x, isReady = true, priorOffline = null))
+        assertFalse(state.ready)
+
+        // 2.0x lookup completes with miss -> stays not Ready.
+        assertTrue(state.completeLookup(gen2, key2x, isReady = false, priorOffline = null))
+        assertFalse(state.ready)
+
+        // Switching back to 1.0x starts a fresh generation and restores Ready.
+        val gen3 = requireNotNull(state.beginLookup(key1x))
+        assertFalse(state.ready)
+        // Even an older generation for the same 1.0x key cannot apply to gen3.
+        assertFalse(state.completeLookup(gen1, key1x, isReady = false, priorOffline = null))
+        assertTrue(state.completeLookup(gen3, key1x, isReady = true, priorOffline = null))
+        assertTrue(state.ready)
+
+        // Time estimate recalculates strictly with the selected speed (2.0x halves remaining time vs 1.0x).
+        val blocks = listOf(
+            ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty."),
+        )
+        val timeline = ChapterTimeline(blocks)
+        val (_, rem1x) = timeline.estimateElapsedRemainingSec(0, 1.0f)
+        val (_, rem2x) = timeline.estimateElapsedRemainingSec(0, 2.0f)
+        assertTrue("Expected 2.0x remaining ($rem2x) < 1.0x remaining ($rem1x)", rem2x < rem1x)
+    }
 }
