@@ -44,6 +44,7 @@ import android.widget.Toast
 import android.widget.CheckBox
 import com.holos.reader.epub.BackupCancelledException
 import com.holos.reader.epub.BackupPreview
+import com.holos.reader.epub.PendingBackupExportState
 import android.widget.HorizontalScrollView
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
@@ -225,6 +226,11 @@ class LibraryActivity : Activity() {
         searchQuery = savedInstanceState?.getString("library.search").orEmpty()
         autoOpenedOnce = (savedInstanceState?.getBoolean("library.autoOpened") ?: false) || importSession.state.running
         pendingRelinkBookId = savedInstanceState?.getString("library.relink")
+        if (savedInstanceState?.getBoolean(PendingBackupExportState.STATE_PRESENT_KEY) == true) {
+            pendingBackupExport.start(
+                savedInstanceState.getBoolean(PendingBackupExportState.STATE_INCLUDE_PUBS_KEY),
+            )
+        }
         miniPlayerDismissed = savedInstanceState?.getBoolean("library.miniDismissed") ?: false
         restoredSelection = savedInstanceState?.getStringArrayList("library.selection")?.toSet()
         @Suppress("DEPRECATION")
@@ -278,6 +284,10 @@ class LibraryActivity : Activity() {
         outState.putString("library.search", searchQuery)
         outState.putBoolean("library.autoOpened", autoOpenedOnce)
         outState.putString("library.relink", pendingRelinkBookId)
+        pendingBackupExport.includePublications?.let { includePubs ->
+            outState.putBoolean(PendingBackupExportState.STATE_PRESENT_KEY, true)
+            outState.putBoolean(PendingBackupExportState.STATE_INCLUDE_PUBS_KEY, includePubs)
+        }
         outState.putBoolean("library.miniDismissed", miniPlayerDismissed)
         outState.putStringArrayList("library.selection", ArrayList(selectedIds))
         outState.putParcelable("library.scroll", if (prefs.isGridView) booksGridView.onSaveInstanceState() else booksListView.onSaveInstanceState())
@@ -2178,6 +2188,7 @@ class LibraryActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK || data == null) {
             if (requestCode == REQ_RELINK_EPUB) pendingRelinkBookId = null
+            if (requestCode == REQ_EXPORT_BACKUP) pendingBackupExport.consumeOnResult(resultOk = false)
             return
         }
         when (requestCode) {
@@ -2201,10 +2212,27 @@ class LibraryActivity : Activity() {
                 }
             }
             REQ_PICK_DIR -> data.data?.let { importDirectoryUri(it) }
-            REQ_EXPORT_BACKUP -> data.data?.let { uri ->
-                val includePubs = pendingBackupIncludePublications
-                pendingBackupIncludePublications = false
-                runPortableBackupExport(uri, includePubs)
+            REQ_EXPORT_BACKUP -> {
+                val uri = data.data
+                when (val result = pendingBackupExport.consumeOnResult(resultOk = uri != null)) {
+                    is PendingBackupExportState.Result.Proceed -> if (uri != null) {
+                        runPortableBackupExport(uri, result.includePublications)
+                    }
+                    PendingBackupExportState.Result.LostRequiresRetry -> {
+                        if (uri != null) {
+                            runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
+                        }
+                        Toast.makeText(
+                            this,
+                            tr(
+                                "Параметри експорту втрачено. Відкрийте «Портативна резервна копія» і повторіть експорт.",
+                                "Export options were lost. Open Portable Library Backup and restart the export.",
+                            ),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    PendingBackupExportState.Result.Cancelled -> Unit
+                }
             }
             REQ_IMPORT_BACKUP -> data.data?.let { uri ->
                 inspectAndConfirmPortableRestore(uri)
@@ -2212,7 +2240,7 @@ class LibraryActivity : Activity() {
         }
     }
 
-    private var pendingBackupIncludePublications: Boolean = false
+    private val pendingBackupExport = PendingBackupExportState()
 
     private fun showBackupRestoreDialog() {
         val p = UiTheme.palette(prefs.theme)
@@ -2242,7 +2270,7 @@ class LibraryActivity : Activity() {
             .setTitle(tr("Портативна резервна копія", "Portable Library Backup"))
             .setView(box)
             .setPositiveButton(tr("Експортувати", "Export Backup")) { _, _ ->
-                pendingBackupIncludePublications = includeEpubsCb.isChecked
+                pendingBackupExport.start(includeEpubsCb.isChecked)
                 @Suppress("DEPRECATION")
                 startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -2273,7 +2301,12 @@ class LibraryActivity : Activity() {
                 runOnUiThread {
                     Toast.makeText(
                         this,
-                        tr("Збережено: ${m.bookCount} книг, ${m.annotationCount} нотаток", "Backup saved: ${m.bookCount} books, ${m.annotationCount} annotations"),
+                        PendingBackupExportState.formatExportSummary(
+                            bookCount = m.bookCount,
+                            epubCount = m.publications.size,
+                            annotationCount = m.annotationCount,
+                            english = AppStrings.isEnglish(this),
+                        ),
                         Toast.LENGTH_LONG,
                     ).show()
                 }

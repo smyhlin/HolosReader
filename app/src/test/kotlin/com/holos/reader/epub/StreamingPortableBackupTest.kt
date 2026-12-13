@@ -473,6 +473,50 @@ class StreamingPortableBackupTest {
         }
     }
 
+    @Test
+    fun pendingBackupExportStatePreservesChoiceAcrossRecreationAndRequiresRetryWhenLost() {
+        // 1. Checked request survives simulated save/restore across Activity recreation
+        val originalChecked = PendingBackupExportState()
+        originalChecked.start(includePublications = true)
+        val savedChecked = originalChecked.includePublications
+        assertEquals(true, savedChecked)
+
+        val recreatedChecked = PendingBackupExportState(savedChecked)
+        val checkedResult = recreatedChecked.consumeOnResult(resultOk = true)
+        assertEquals(PendingBackupExportState.Result.Proceed(true), checkedResult)
+        // Consumed once: subsequent result without a new start requires explicit retry
+        assertEquals(PendingBackupExportState.Result.LostRequiresRetry, recreatedChecked.consumeOnResult(resultOk = true))
+
+        // 2. Unchecked request stays metadata-only through recreation
+        val originalUnchecked = PendingBackupExportState()
+        originalUnchecked.start(includePublications = false)
+        val recreatedUnchecked = PendingBackupExportState(originalUnchecked.includePublications)
+        assertEquals(PendingBackupExportState.Result.Proceed(false), recreatedUnchecked.consumeOnResult(resultOk = true))
+
+        // 3. Cancelling a checked request clears it and cannot leak into a later unchecked export
+        val cancelledChecked = PendingBackupExportState()
+        cancelledChecked.start(includePublications = true)
+        assertEquals(PendingBackupExportState.Result.Cancelled, cancelledChecked.consumeOnResult(resultOk = false))
+        assertEquals(null, cancelledChecked.includePublications)
+        assertEquals(PendingBackupExportState.Result.LostRequiresRetry, cancelledChecked.consumeOnResult(resultOk = true))
+        cancelledChecked.start(includePublications = false)
+        assertEquals(PendingBackupExportState.Result.Proceed(false), cancelledChecked.consumeOnResult(resultOk = true))
+
+        // 4. Lost session (fresh Activity with no saved pending flag) requires explicit retry, not silent false
+        val lostState = PendingBackupExportState()
+        assertEquals(PendingBackupExportState.Result.LostRequiresRetry, lostState.consumeOnResult(resultOk = true))
+
+        // 5. Summary reports actual embedded EPUB count in both EN and UK
+        assertEquals(
+            "Backup saved: 2 books (1 EPUBs), 3 annotations",
+            PendingBackupExportState.formatExportSummary(bookCount = 2, epubCount = 1, annotationCount = 3, english = true),
+        )
+        assertEquals(
+            "Збережено: 2 книг (EPUB: 1), 3 нотаток",
+            PendingBackupExportState.formatExportSummary(bookCount = 2, epubCount = 1, annotationCount = 3, english = false),
+        )
+    }
+
     private fun assertLocalLibraryIntact(root: File, dst: StreamingFileStore, local: BackupBookEntry, localFile: File) {
         assertEquals(mapOf(local.id to local), dst.books)
         assertEquals(mapOf(local.id to localFile), dst.files)

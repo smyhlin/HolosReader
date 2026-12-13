@@ -19,6 +19,50 @@ import java.util.zip.ZipOutputStream
 class BackupValidationException(message: String, cause: Throwable? = null) : IOException(message, cause)
 class BackupCancelledException(message: String = "Restore cancelled") : IOException(message)
 
+/**
+ * Tracks an in-flight SAF portable backup export request across Activity recreation (#616).
+ * Distinguishes an explicit unchecked request (`false`), an explicit checked request (`true`),
+ * and a lost/uninitialized request (`null`) so a recreated Activity never silently downgrades
+ * to metadata-only export.
+ */
+class PendingBackupExportState(initialIncludePublications: Boolean? = null) {
+    var includePublications: Boolean? = initialIncludePublications
+        private set
+
+    sealed class Result {
+        data class Proceed(val includePublications: Boolean) : Result()
+        object Cancelled : Result()
+        object LostRequiresRetry : Result()
+    }
+
+    fun start(includePublications: Boolean) {
+        this.includePublications = includePublications
+    }
+
+    fun clear() {
+        this.includePublications = null
+    }
+
+    fun consumeOnResult(resultOk: Boolean): Result {
+        val saved = includePublications
+        includePublications = null
+        if (!resultOk) return Result.Cancelled
+        return if (saved != null) Result.Proceed(saved) else Result.LostRequiresRetry
+    }
+
+    companion object {
+        const val STATE_PRESENT_KEY = "library.backupExport.pending"
+        const val STATE_INCLUDE_PUBS_KEY = "library.backupExport.includePublications"
+
+        fun formatExportSummary(bookCount: Int, epubCount: Int, annotationCount: Int, english: Boolean): String =
+            if (english) {
+                "Backup saved: $bookCount books ($epubCount EPUBs), $annotationCount annotations"
+            } else {
+                "Збережено: $bookCount книг (EPUB: $epubCount), $annotationCount нотаток"
+            }
+    }
+}
+
 enum class RestoreMode {
     MERGE,
     REPLACE,
