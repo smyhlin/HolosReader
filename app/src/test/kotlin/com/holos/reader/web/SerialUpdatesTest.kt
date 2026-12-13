@@ -494,4 +494,403 @@ class SerialUpdatesTest {
         assertFalse(SerialReconciler.extractChapterNumber("Standalone Preface") != null)
         assertEquals(42, SerialReconciler.extractChapterNumber("Chapter 042: Dawn"))
     }
+
+    @Test
+    fun r645GuidPriorityWhenFeedReusesLatestUrlPreservesSavedChapterInBothOrders() {
+        fun entry(url: String, guid: String, title: String, body: String): FeedEntry {
+            val uri = URI(url)
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${uri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            return FeedEntry(
+                key = key,
+                url = uri,
+                title = title,
+                summary = title,
+                body = body,
+                html = true,
+                language = "en",
+                externalId = guid,
+            )
+        }
+
+        val ch1Initial = entry("https://example.org/latest", "1", "Chapter 1", "<p>Body 1</p>")
+        val first = SerialReconciler.reconcile(emptyList(), listOf(ch1Initial), nowMs = 1_000L)
+        assertEquals(1, first.chapters.size)
+        val savedCh1 = first.chapters.single().copy(
+            saved = true,
+            seen = true,
+            savedBookId = "book-A",
+            savedEditionDigest = ch1Initial.editionDigest,
+            savedTitle = "Chapter 1",
+            savedTextSnapshot = "Body 1",
+            status = SerialChapterStatus.SAVED,
+        )
+
+        val ch1Moved = entry("https://example.org/chapter1", "1", "Chapter 1", "<p>Body 1</p>")
+        val ch2Latest = entry("https://example.org/latest", "2", "Chapter 2", "<p>Body 2</p>")
+
+        // Test both feed orderings: [Ch1, Ch2] and [Ch2, Ch1].
+        val orderA = SerialReconciler.reconcile(listOf(savedCh1), listOf(ch1Moved, ch2Latest), nowMs = 2_000L)
+        val orderB = SerialReconciler.reconcile(listOf(savedCh1), listOf(ch2Latest, ch1Moved), nowMs = 2_000L)
+
+        for (res in listOf(orderA, orderB)) {
+            assertEquals(2, res.chapters.size)
+            assertEquals(1, res.summary.newCount)
+            assertEquals(0, res.summary.revisedCount)
+            assertEquals(1, res.summary.preservedDownloadsCount)
+
+            val r1 = res.chapters.single { it.externalId == "1" }
+            val r2 = res.chapters.single { it.externalId == "2" }
+            assertEquals(savedCh1.entryKey, r1.entryKey)
+            assertEquals("book-A", r1.savedBookId)
+            assertTrue(r1.saved)
+            assertEquals(SerialChapterStatus.SAVED, r1.status)
+            assertEquals(URI("https://example.org/chapter1"), r1.canonicalUrl)
+
+            assertTrue(r2.entryKey != r1.entryKey)
+            assertNull(r2.savedBookId)
+            assertFalse(r2.saved)
+            assertEquals(SerialChapterStatus.NEW, r2.status)
+            assertEquals(URI("https://example.org/latest"), r2.canonicalUrl)
+
+            val plan = SerialAcquisitionPlanner.buildPlan(res.chapters)
+            assertEquals(listOf(r2.entryKey), plan.toQueue.map { it.entryKey })
+            assertEquals(listOf(r1.entryKey), plan.alreadySavedSkipped.map { it.entryKey })
+        }
+
+        // Keys must be deterministic across orders and across a second identical refresh.
+        val key2OrderA = orderA.chapters.single { it.externalId == "2" }.entryKey
+        val key2OrderB = orderB.chapters.single { it.externalId == "2" }.entryKey
+        assertEquals(key2OrderA, key2OrderB)
+
+        val secondRefresh = SerialReconciler.reconcile(orderA.chapters, listOf(ch2Latest, ch1Moved), nowMs = 3_000L)
+        assertEquals(2, secondRefresh.chapters.size)
+        assertEquals(0, secondRefresh.summary.newCount)
+        assertEquals(savedCh1.entryKey, secondRefresh.chapters.single { it.externalId == "1" }.entryKey)
+        assertEquals(key2OrderA, secondRefresh.chapters.single { it.externalId == "2" }.entryKey)
+        assertEquals("book-A", secondRefresh.chapters.single { it.externalId == "1" }.savedBookId)
+        assertNull(secondRefresh.chapters.single { it.externalId == "2" }.savedBookId)
+    }
+
+    @Test
+    fun r645PlainUrlMoveDuplicateGuidsAndDuplicateLinksHandledWithoutMerging() {
+        fun entry(url: String, guid: String?, title: String, body: String): FeedEntry {
+            val uri = URI(url)
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${uri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            return FeedEntry(key, uri, title, title, body, true, "en", externalId = guid)
+        }
+
+        // 1. Plain URL move retains saved binding and key.
+        val init = entry("https://example.org/old", "g-1", "Chapter 1", "<p>Text</p>")
+        val saved = SerialReconciler.reconcile(emptyList(), listOf(init), 1_000L).chapters.single().copy(
+            saved = true, seen = true, savedBookId = "book-1", savedEditionDigest = init.editionDigest,
+            savedTitle = "Chapter 1", status = SerialChapterStatus.SAVED,
+        )
+        val moved = SerialReconciler.reconcile(
+            listOf(saved),
+            listOf(entry("https://example.org/new", "g-1", "Chapter 1", "<p>Text</p>")),
+            2_000L,
+        )
+        assertEquals(1, moved.chapters.size)
+        assertEquals(saved.entryKey, moved.chapters.single().entryKey)
+        assertEquals("book-1", moved.chapters.single().savedBookId)
+        assertEquals(URI("https://example.org/new"), moved.chapters.single().canonicalUrl)
+
+        // 2. Duplicate GUIDs across distinct URLs never merge.
+        val dupA = entry("https://example.org/ch1", "dup-guid", "Chapter 1", "<p>One</p>")
+        val dupB = entry("https://example.org/ch2", "dup-guid", "Chapter 2", "<p>Two</p>")
+        val dupRes1 = SerialReconciler.reconcile(emptyList(), listOf(dupA, dupB), 1_000L)
+        assertEquals(2, dupRes1.chapters.size)
+        val dupRes2 = SerialReconciler.reconcile(dupRes1.chapters, listOf(dupB, dupA), 2_000L)
+        assertEquals(2, dupRes2.chapters.size)
+        assertEquals(dupRes1.chapters.map { it.entryKey }.toSet(), dupRes2.chapters.map { it.entryKey }.toSet())
+
+        // 3. Genuinely duplicate links collapse into one entry.
+        val sameLink1 = entry("https://example.org/same", "g-a", "Chapter 1", "<p>Same</p>")
+        val sameLink2 = entry("https://example.org/same", "g-b", "Chapter 1", "<p>Same</p>")
+        val collapsed = SerialReconciler.reconcile(emptyList(), listOf(sameLink1, sameLink2), 1_000L)
+        assertEquals(1, collapsed.chapters.size)
+        assertEquals(1, collapsed.summary.duplicateUrlsCollapsed)
+
+        // 4. Rolling window: Ch1 (GUID 1, /latest) evicted while Ch2 (GUID 2, /latest) arrives.
+        val rolling1 = entry("https://example.org/latest", "g-1", "Chapter 1", "<p>One</p>")
+        val savedRolling1 = SerialReconciler.reconcile(emptyList(), listOf(rolling1), 1_000L).chapters.single().copy(
+            saved = true, seen = true, savedBookId = "book-R1", savedEditionDigest = rolling1.editionDigest,
+            savedTitle = "Chapter 1", status = SerialChapterStatus.SAVED,
+        )
+        val rolling2 = entry("https://example.org/latest", "g-2", "Chapter 2", "<p>Two</p>")
+        val rollingRes = SerialReconciler.reconcile(listOf(savedRolling1), listOf(rolling2), 2_000L)
+        assertEquals(2, rollingRes.chapters.size)
+        val oldRow = rollingRes.chapters.single { it.externalId == "g-1" }
+        val newRow = rollingRes.chapters.single { it.externalId == "g-2" }
+        assertEquals("book-R1", oldRow.savedBookId)
+        assertEquals(SerialChapterStatus.REMOVED, oldRow.status)
+        assertNull(newRow.savedBookId)
+        assertEquals(SerialChapterStatus.NEW, newRow.status)
+        assertTrue(newRow.entryKey != oldRow.entryKey)
+    }
+
+    @Test
+    fun r639InlineToLinkOnlyTransitionDropsStaleBodyFetchesLinkedPageAndPreservesSavedOnCancel() {
+        val pageFetches = AtomicInteger(0)
+        val online = AtomicBoolean(true)
+        LocalHttpServer { path, _ ->
+            when {
+                path == "/ch1" && !online.get() -> LocalHttpServer.HttpReply(
+                    503, "Service Unavailable", "text/plain", ByteArray(0),
+                )
+                path == "/ch1" -> {
+                    pageFetches.incrementAndGet()
+                    val html = "<html><head><title>Chapter 1</title></head><body><article><p>Paragraph B from linked page. The lantern flared over the harbor wall as the updated chapter continued past the old inline summary.</p></article></body></html>"
+                    LocalHttpServer.HttpReply(200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+                else -> LocalHttpServer.HttpReply(404, "Not Found", "text/plain", ByteArray(0))
+            }
+        }.use { server ->
+            val linkUri = URI("http://127.0.0.1:${server.port}/ch1")
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${linkUri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+            // 1. Initial inline entry A saved offline.
+            val inlineA = FeedEntry(
+                key = key,
+                url = linkUri,
+                title = "Chapter 1",
+                summary = "Summary A",
+                body = "<p>Paragraph A inline.</p>",
+                html = true,
+                language = "en",
+                externalId = "guid-ch1",
+                updatedAt = 1_000L,
+            )
+            val initRec = SerialReconciler.reconcile(emptyList(), listOf(inlineA), nowMs = 1_000L).chapters.single()
+            val savedA = initRec.copy(
+                saved = true,
+                seen = true,
+                savedBookId = "book-A",
+                savedEditionDigest = inlineA.editionDigest,
+                savedTitle = "Chapter 1",
+                savedTextSnapshot = "Paragraph A inline.",
+                status = SerialChapterStatus.SAVED,
+            )
+
+            // 2. Publisher drops inline body and updates summary/updatedAt (link-only update B).
+            val linkOnlyB = FeedEntry(
+                key = key,
+                url = linkUri,
+                title = "Chapter 1",
+                summary = "Updated summary B",
+                body = null,
+                html = true,
+                language = "en",
+                externalId = "guid-ch1",
+                updatedAt = 2_000L,
+            )
+            val rev1 = SerialReconciler.reconcile(listOf(savedA), listOf(linkOnlyB), nowMs = 2_000L).chapters.single()
+            assertNull("Stale inline body must be cleared when linked update drops body", rev1.body)
+            assertEquals(SerialChapterStatus.REVISED, rev1.status)
+            assertEquals("Paragraph A inline.", rev1.savedTextSnapshot)
+            assertEquals(inlineA.editionDigest, rev1.savedEditionDigest)
+            assertEquals(linkOnlyB.editionDigest, rev1.remoteEditionDigest)
+            assertTrue(rev1.remoteEditionDigest != rev1.savedEditionDigest)
+
+            // 3. Offline failure / Cancel preserves A and keeps REVISED pending on next refresh.
+            online.set(false)
+            assertThrows(WebImportException::class.java) {
+                WebArticles.fetch(rev1.canonicalUrl!!, OpdsRequest(), allowLoopbackHttp = true)
+            }
+            val revAfterOffline = SerialReconciler.reconcile(listOf(rev1), listOf(linkOnlyB), nowMs = 3_000L).chapters.single()
+            assertEquals(SerialChapterStatus.REVISED, revAfterOffline.status)
+            assertEquals("Paragraph A inline.", revAfterOffline.savedTextSnapshot)
+            assertEquals(inlineA.editionDigest, revAfterOffline.savedEditionDigest)
+
+            // 4. Online retry fetches actual linked page B and diff shows Paragraph B.
+            online.set(true)
+            val fetchedB = WebArticles.fetch(revAfterOffline.canonicalUrl!!, OpdsRequest(), allowLoopbackHttp = true)
+            assertEquals(1, pageFetches.get())
+            val snapshotB = ChapterRevisionDiffer.snapshotFromArticle(fetchedB)
+            assertTrue(snapshotB.contains("Paragraph B from linked page."))
+            val diff = ChapterRevisionDiffer.diff(
+                oldTitle = revAfterOffline.savedTitle!!,
+                newTitle = fetchedB.title,
+                oldText = revAfterOffline.savedTextSnapshot!!,
+                newText = snapshotB,
+                oldDigest = revAfterOffline.savedEditionDigest,
+                newDigest = revAfterOffline.remoteEditionDigest,
+            )
+            assertTrue(diff.hasChanges)
+            assertTrue(diff.addedLines.any { it.contains("Paragraph B") })
+            assertTrue(diff.removedLines.any { it.contains("Paragraph A") })
+
+            // Confirming replacement stores B and the new digest; subsequent identical refresh stays SAVED.
+            val confirmedB = revAfterOffline.copy(
+                savedEditionDigest = revAfterOffline.remoteEditionDigest,
+                savedTextSnapshot = snapshotB,
+                status = SerialChapterStatus.SAVED,
+            )
+            val afterConfirm = SerialReconciler.reconcile(listOf(confirmedB), listOf(linkOnlyB), nowMs = 4_000L).chapters.single()
+            assertEquals(SerialChapterStatus.SAVED, afterConfirm.status)
+
+            // 5. Unsaved entry in the same transition estimates 1 HTTP fetch; inline->inline estimates 0.
+            val unsavedAfterLinkOnly = SerialReconciler.reconcile(listOf(initRec), listOf(linkOnlyB), nowMs = 2_000L).chapters.single()
+            assertNull(unsavedAfterLinkOnly.body)
+            val planLinkOnly = SerialAcquisitionPlanner.buildPlan(listOf(unsavedAfterLinkOnly))
+            assertEquals(1, planLinkOnly.estimatedHttpRequests)
+
+            val inlineB = inlineA.copy(
+                body = "<p>Paragraph B inline.</p>",
+                updatedAt = 2_500L,
+                editionDigest = computeEditionDigest("Chapter 1", "Summary A", "<p>Paragraph B inline.</p>", 2_500L),
+            )
+            val unsavedInlineUpdate = SerialReconciler.reconcile(listOf(initRec), listOf(inlineB), nowMs = 2_500L).chapters.single()
+            assertEquals("<p>Paragraph B inline.</p>", unsavedInlineUpdate.body)
+            val planInline = SerialAcquisitionPlanner.buildPlan(listOf(unsavedInlineUpdate))
+            assertEquals(0, planInline.estimatedHttpRequests)
+        }
+    }
+
+    @Test
+    fun r638OwnershipSeparatesDeduplicationFromInPlaceReplacePermission() {
+        // 1. Entry A imported Book X first (owned=true), Entry B deduplicated onto Book X (owned=false).
+        val bindingA = SerialBookBinding(sourceId = 1L, entryKey = "kA", savedBookId = "book-X", savedBookOwned = true)
+        val bindingB = SerialBookBinding(sourceId = 1L, entryKey = "kB", savedBookId = "book-X", savedBookOwned = false)
+        val sharedSameSource = listOf(bindingA, bindingB)
+
+        // Neither A nor B may mutate Book X in place while shared.
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kB", "book-X", sharedSameSource))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", sharedSameSource))
+
+        // 2. Cross-source sharing (Source 1 Entry A and Source 2 Entry B pointing at Book X).
+        val bindingCrossB = SerialBookBinding(sourceId = 2L, entryKey = "kB", savedBookId = "book-X", savedBookOwned = false)
+        val sharedCrossSource = listOf(bindingA, bindingCrossB)
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(2L, "kB", "book-X", sharedCrossSource))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", sharedCrossSource))
+
+        // 3. Feed entry deduplicated onto an independently imported URL article (only 1 feed row, but savedBookOwned=false).
+        val bindingOverManualImport = SerialBookBinding(sourceId = 1L, entryKey = "kManual", savedBookId = "book-manual", savedBookOwned = false)
+        assertFalse(
+            SerialChapterOwnership.canReplaceInPlace(
+                sourceId = 1L,
+                entryKey = "kManual",
+                targetBookId = "book-manual",
+                allBindingsForBook = listOf(bindingOverManualImport),
+            ),
+        )
+
+        // 4. After B is isolated into a new Book Y (owned=true), A is now sole owner of Book X and B is sole owner of Book Y.
+        val isolatedB = bindingB.copy(savedBookId = "book-Y", savedBookOwned = true)
+        val postIsolation = listOf(bindingA, isolatedB)
+        assertTrue(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "book-X", postIsolation))
+        assertTrue(SerialChapterOwnership.canReplaceInPlace(1L, "kB", "book-Y", postIsolation))
+
+        // 5. Missing/blank target book ID or unbound entry cannot replace in place.
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", null, postIsolation))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kA", "", postIsolation))
+        assertFalse(SerialChapterOwnership.canReplaceInPlace(1L, "kOther", "book-X", postIsolation))
+    }
+
+    @Test
+    fun r644DeletingBookClearsOrphanedSavedBindingsPreservesSeenAndRequeuesWithoutAutoDownload() {
+        val e1 = FeedEntry(
+            key = "k1",
+            url = URI.create("https://example.com/ch1"),
+            title = "Chapter 1",
+            summary = "Summary 1",
+            body = "<p>Body 1</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-1",
+            publishedAt = 1_000L,
+        )
+        val e2 = FeedEntry(
+            key = "k2",
+            url = URI.create("https://example.com/ch2"),
+            title = "Chapter 2",
+            summary = "Summary 2",
+            body = "<p>Body 2</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-2",
+            publishedAt = 2_000L,
+        )
+        val e1Mirror = FeedEntry(
+            key = "k1-mirror",
+            url = URI.create("https://mirror.example.com/ch1"),
+            title = "Chapter 1 (Mirror)",
+            summary = "Summary 1",
+            body = "<p>Body 1</p>",
+            html = true,
+            language = "en",
+            externalId = "guid-1-mirror",
+            publishedAt = 1_000L,
+        )
+
+        val initial = SerialReconciler.reconcile(emptyList(), listOf(e1, e2, e1Mirror), nowMs = 3_000L).chapters
+        val savedChapters = initial.map { rec ->
+            when (rec.entryKey) {
+                "k1", "k1-mirror" -> rec.copy(
+                    saved = true,
+                    seen = true,
+                    savedBookId = "book-1",
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTitle = rec.title,
+                    savedTextSnapshot = "Body 1",
+                    status = SerialChapterStatus.SAVED,
+                )
+                else -> rec.copy(
+                    saved = true,
+                    seen = true,
+                    savedBookId = "book-2",
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTitle = rec.title,
+                    savedTextSnapshot = "Body 2",
+                    status = SerialChapterStatus.SAVED,
+                )
+            }
+        }
+
+        // 1. Delete book-1 while book-2 remains installed.
+        val afterDelete = SerialReconciler.clearOrphanedBookBindings(savedChapters, installedBookIds = setOf("book-2"))
+        val ch1 = afterDelete.first { it.entryKey == "k1" }
+        val ch1Mirror = afterDelete.first { it.entryKey == "k1-mirror" }
+        val ch2 = afterDelete.first { it.entryKey == "k2" }
+
+        // Both feed entries referencing book-1 are cleared, preserving seen=true and source metadata.
+        for (cleared in listOf(ch1, ch1Mirror)) {
+            assertFalse(cleared.saved)
+            assertNull(cleared.savedBookId)
+            assertNull(cleared.savedEditionDigest)
+            assertNull(cleared.savedTitle)
+            assertNull(cleared.savedTextSnapshot)
+            assertTrue(cleared.seen)
+            assertEquals(SerialChapterStatus.SEEN, cleared.status)
+        }
+        // book-2 remains intact and SAVED.
+        assertTrue(ch2.saved)
+        assertEquals("book-2", ch2.savedBookId)
+        assertEquals(SerialChapterStatus.SAVED, ch2.status)
+
+        // 2. Unchanged feed refresh keeps deleted entries unsaved (no stale SAVED revival).
+        val afterRefresh = SerialReconciler.reconcile(afterDelete, listOf(e1, e2, e1Mirror), nowMs = 4_000L).chapters
+        assertFalse(afterRefresh.first { it.entryKey == "k1" }.saved)
+        assertEquals(SerialChapterStatus.SEEN, afterRefresh.first { it.entryKey == "k1" }.status)
+        assertTrue(afterRefresh.first { it.entryKey == "k2" }.saved)
+        assertEquals(SerialChapterStatus.SAVED, afterRefresh.first { it.entryKey == "k2" }.status)
+
+        // 3. Planner offers deleted chapters for explicit re-download while skipping book-2.
+        val plan = SerialAcquisitionPlanner.buildPlan(afterRefresh)
+        assertEquals(setOf("k1", "k1-mirror"), plan.toQueue.map { it.entryKey }.toSet())
+        assertEquals(listOf("k2"), plan.alreadySavedSkipped.map { it.entryKey })
+
+        // 4. Failed/cancelled delete (book-1 still installed) leaves all bindings untouched.
+        val afterCancelledDelete = SerialReconciler.clearOrphanedBookBindings(
+            savedChapters,
+            installedBookIds = setOf("book-1", "book-2"),
+        )
+        assertTrue(afterCancelledDelete.all { it.saved && it.status == SerialChapterStatus.SAVED })
+    }
 }

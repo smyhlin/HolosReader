@@ -41,14 +41,20 @@ object OfflineAudioCache {
         sampleRate: Int,
         dataBytes: Long,
         targetWav: File,
-    ) {
+        contentDigest: String? = null,
+        publishEligibility: () -> Boolean = { true },
+    ): Boolean {
         val targetIdx = indexFileFor(targetWav)
         val targetReady = readyFileFor(targetWav)
         val tmpIdx = File(targetWav.path + ".idx.part")
         val tmpReady = File(targetWav.path + ".ready.part")
 
-        // Remove any prior ready marker first so readers never mix old/new generations
-        if (targetReady.exists()) targetReady.delete()
+        if (!publishEligibility()) {
+            tmpWav.delete()
+            tmpIdx.delete()
+            tmpReady.delete()
+            return false
+        }
 
         val sb = StringBuilder(entries.size * 24)
         for (e in entries) {
@@ -63,8 +69,21 @@ object OfflineAudioCache {
             append("sampleRate=").append(sampleRate).append('\n')
             append("dataBytes=").append(dataBytes).append('\n')
             append("blockCount=").append(entries.size).append('\n')
+            if (!contentDigest.isNullOrBlank()) {
+                append("contentDigest=").append(contentDigest).append('\n')
+            }
         }
         tmpReady.writeText(manifest, Charsets.UTF_8)
+
+        if (!publishEligibility()) {
+            tmpWav.delete()
+            tmpIdx.delete()
+            tmpReady.delete()
+            return false
+        }
+
+        // Remove any prior ready marker first so readers never mix old/new generations
+        if (targetReady.exists()) targetReady.delete()
 
         if (targetWav.exists()) targetWav.delete()
         if (targetIdx.exists()) targetIdx.delete()
@@ -78,16 +97,19 @@ object OfflineAudioCache {
             targetReady.delete()
             throw IllegalStateException("Atomic offline WAV/index/manifest publish failed")
         }
+        return true
     }
 
     /**
      * Strictly validates WAV RIFF/PCM16 header, data byte length, `.idx` syntax/ordering/bounds,
-     * `.ready` manifest match, and optional expected speakable block coverage.
+     * `.ready` manifest match, optional expected speakable block coverage, and optional chapter
+     * content digest (#643).
      * Returns `null` on ANY inconsistency (never silently drops malformed rows).
      */
     fun validate(
         wavFile: File,
         expectedSpeakableBlockIds: List<Int>? = null,
+        expectedContentDigest: String? = null,
     ): ValidatedChapter? {
         val idxFile = indexFileFor(wavFile)
         val readyFile = readyFileFor(wavFile)
@@ -96,6 +118,9 @@ object OfflineAudioCache {
         if (fileLen <= 44L) return null
 
         val manifest = parseManifest(readyFile) ?: return null
+        if (!expectedContentDigest.isNullOrBlank() && manifest.contentDigest != expectedContentDigest) {
+            return null
+        }
         val header = parseWavHeader(wavFile, fileLen) ?: return null
         if (header.sampleRate != manifest.sampleRate || header.dataBytes != manifest.dataBytes) return null
 
@@ -122,7 +147,12 @@ object OfflineAudioCache {
     }
 
     private data class WavHeader(val sampleRate: Int, val dataBytes: Long)
-    private data class ReadyManifest(val sampleRate: Int, val dataBytes: Long, val blockCount: Int)
+    private data class ReadyManifest(
+        val sampleRate: Int,
+        val dataBytes: Long,
+        val blockCount: Int,
+        val contentDigest: String? = null,
+    )
 
     private fun parseManifest(file: File): ReadyManifest? {
         return try {
@@ -136,7 +166,7 @@ object OfflineAudioCache {
             val db = map["dataBytes"]?.toLongOrNull() ?: return null
             val bc = map["blockCount"]?.toIntOrNull() ?: return null
             if (sr !in 8000..96000 || db <= 0L || bc <= 0) return null
-            ReadyManifest(sr, db, bc)
+            ReadyManifest(sr, db, bc, map["contentDigest"]?.takeIf { it.isNotBlank() })
         } catch (_: Exception) {
             null
         }

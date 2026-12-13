@@ -69,11 +69,19 @@ internal class FeedLibraryDialog(
         dialog = null
     }
 
+    private fun reconcileOrphanedFeedBindings(store: FeedStore) {
+        val installedIds = runCatching {
+            BookDatabase(app).use { it.getInstalledBookIds() }
+        }.getOrNull() ?: return
+        store.reconcileOrphanedBookBindings(installedIds)
+    }
+
     private fun loadSources() = perform(
         tr("Відкриваємо підписки…", "Opening subscriptions…"), ::close,
         {
             FeedStore(app).use { store ->
                 store.recoverInterruptedQueue()
+                reconcileOrphanedFeedBindings(store)
                 store.sources()
             }
         }, ::showSources,
@@ -159,6 +167,7 @@ internal class FeedLibraryDialog(
         tr("Відкриваємо записи…", "Opening entries…"), ::loadSources,
         {
             FeedStore(app).use { store ->
+                reconcileOrphanedFeedBindings(store)
                 val current = store.sources().firstOrNull { it.id == source.id }
                 current?.let { Triple(it, store.entries(it), store.listItems(it.id)) }
             }
@@ -247,7 +256,12 @@ internal class FeedLibraryDialog(
         perform(
             tr("Готуємо план завантаження…", "Planning acquisition…"),
             { loadEntries(source) },
-            { FeedStore(app).use { it.planAcquisition(source) } },
+            {
+                FeedStore(app).use { store ->
+                    reconcileOrphanedFeedBindings(store)
+                    store.planAcquisition(source)
+                }
+            },
             { plan -> renderPlanDialog(source, plan) },
         )
     }
@@ -333,12 +347,14 @@ internal class FeedLibraryDialog(
                 val snapshot = ChapterRevisionDiffer.snapshotFromArticle(article)
                 val digest = cached.remoteEditionDigest
                     ?: computeEditionDigest(title, cached.summary, snapshot, cached.updatedAt)
-                val book = if (item.replaceExisting && !cached.savedBookId.isNullOrBlank()) {
-                    db.replaceReviewedArticle(cached.savedBookId, article, title, article.blocks)
+                val exclusive = item.replaceExisting && !cached.savedBookId.isNullOrBlank() &&
+                    store.isExclusiveBookOwner(cached.ref, cached.savedBookId)
+                val (book, duplicate) = if (exclusive) {
+                    db.replaceReviewedArticle(cached.savedBookId!!, article, title, article.blocks) to false
                 } else {
-                    db.importReviewedArticle(article, title, article.blocks).first
+                    db.importReviewedArticle(article, title, article.blocks, deduplicate = !item.replaceExisting)
                 }
-                store.savedWithBook(cached.ref, book.id, digest, title, snapshot)
+                store.savedWithBook(cached.ref, book.id, digest, title, snapshot, exclusiveOwner = !duplicate)
             },
             minSourcePacingMs = pacingMs,
         )
@@ -470,12 +486,14 @@ internal class FeedLibraryDialog(
             val snapshot = ChapterRevisionDiffer.snapshotFromArticle(candidate)
             val digest = entry.remoteEditionDigest
                 ?: computeEditionDigest(title, entry.summary, snapshot, entry.updatedAt)
-            val book = if (!entry.savedBookId.isNullOrBlank()) {
-                db.replaceReviewedArticle(entry.savedBookId, candidate, title, candidate.blocks)
+            val exclusive = !entry.savedBookId.isNullOrBlank() &&
+                FeedStore(app).use { it.isExclusiveBookOwner(entry.ref, entry.savedBookId) }
+            val (book, duplicate) = if (exclusive) {
+                db.replaceReviewedArticle(entry.savedBookId!!, candidate, title, candidate.blocks) to false
             } else {
-                db.importReviewedArticle(candidate, title, candidate.blocks).first
+                db.importReviewedArticle(candidate, title, candidate.blocks, deduplicate = false)
             }
-            FeedStore(app).use { it.savedWithBook(entry.ref, book.id, digest, title, snapshot) }
+            FeedStore(app).use { it.savedWithBook(entry.ref, book.id, digest, title, snapshot, exclusiveOwner = !duplicate) }
         }, {
             onLibraryChanged()
             Toast.makeText(activity, tr("Розділ оновлено.", "Chapter replaced."), Toast.LENGTH_SHORT).show()

@@ -304,7 +304,7 @@ internal class LibraryImportSession(context: Context) {
                         val snapshot = selected.joinToString("\n") { it.text.trim() }.take(32_000)
                         val digest = existing?.remoteEditionDigest
                             ?: com.holos.reader.web.computeEditionDigest(title, existing?.summary.orEmpty(), snapshot, existing?.updatedAt)
-                        store.savedWithBook(ref, book.id, digest, title, snapshot)
+                        store.savedWithBook(ref, book.id, digest, title, snapshot, exclusiveOwner = !duplicate)
                     }
                 }
             }

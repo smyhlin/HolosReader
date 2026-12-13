@@ -36,6 +36,7 @@ data class AudioCacheRecipe(
     val stressOverridesSize: Long = 0L,
     val adaptiveRoleAssignments: String = "",
     val runtimeRevision: String = "",
+    val chapterContentDigest: String = "",
 ) {
     fun canonicalString(): String {
         val speedMillis = (speechSpeed * 1000f).roundToInt()
@@ -64,6 +65,7 @@ data class AudioCacheRecipe(
             append("|ss=").append(stressOverridesSize)
             if (adaptiveRoleAssignments.isNotEmpty()) append("|routes=").append(adaptiveRoleAssignments)
             if (runtimeRevision.isNotEmpty()) append("|runtime=").append(runtimeRevision)
+            if (chapterContentDigest.isNotEmpty()) append("|ch=").append(chapterContentDigest)
         }
     }
 
@@ -106,6 +108,38 @@ data class AudioCacheRecipe(
         // v6 predates floor locative, day-month, and expiry month-year narration fixes (#228).
         const val CURRENT_RECIPE_VERSION = 7
         private const val HEX = "0123456789abcdef"
+
+        /**
+         * Deterministic digest of the chapter's spoken text content (#643).
+         * Binds local offline WAV caches to the actual text rather than only bookId + chapterIndex +
+         * block IDs, so in-place serial chapter revisions with identical block IDs never reuse stale WAVs.
+         */
+        fun chapterContentDigest(blocks: List<com.holos.reader.epub.ReaderBlock>): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            var count = 0
+            for (block in blocks) {
+                if (!NarrationPlan.isSpoken(block)) continue
+                count++
+                md.update(block.index.toString().toByteArray(Charsets.UTF_8))
+                md.update(0)
+                md.update((block.lang ?: "").toByteArray(Charsets.UTF_8))
+                md.update(0)
+                md.update(block.text.toByteArray(Charsets.UTF_8))
+                md.update(0)
+                for (span in block.langSpans) {
+                    md.update("${span.start}:${span.end}:${span.lang};".toByteArray(Charsets.UTF_8))
+                }
+                md.update('\n'.code.toByte())
+            }
+            if (count == 0) return ""
+            val digest = md.digest()
+            val sb = StringBuilder(24)
+            for (i in 0 until 12) {
+                val b = digest[i].toInt() and 0xFF
+                sb.append(HEX[b ushr 4]).append(HEX[b and 0x0F])
+            }
+            return sb.toString()
+        }
 
         fun resolve(
             parserVersion: Int,

@@ -3,6 +3,7 @@ package com.holos.reader.web
 import com.holos.reader.opds.OpdsRequest
 import java.io.InterruptedIOException
 import java.net.URI
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -68,6 +69,33 @@ internal data class ReconcileResult(
     val summary: SerialRefreshSummary,
 )
 
+internal data class SerialBookBinding(
+    val sourceId: Long,
+    val entryKey: String,
+    val savedBookId: String?,
+    val savedBookOwned: Boolean,
+)
+
+/**
+ * Separates byte-level deduplication at import time from permission to mutate a book in place (#638).
+ * In-place replacement is permitted only when the requesting feed entry itself owns the target book
+ * and no other feed entry across any source references that book ID.
+ */
+internal object SerialChapterOwnership {
+    fun canReplaceInPlace(
+        sourceId: Long,
+        entryKey: String,
+        targetBookId: String?,
+        allBindingsForBook: List<SerialBookBinding>,
+    ): Boolean {
+        if (targetBookId.isNullOrBlank()) return false
+        val matching = allBindingsForBook.filter { it.savedBookId == targetBookId }
+        val self = matching.firstOrNull { it.sourceId == sourceId && it.entryKey == entryKey } ?: return false
+        if (!self.savedBookOwned) return false
+        return matching.none { it.sourceId != sourceId || it.entryKey != entryKey }
+    }
+}
+
 internal object SerialReconciler {
     private val chapterNumberRegex = Regex(
         """(?i)(?:chapter|ch\.?|part|episode|ep\.?|глава|розділ|частина|#)\s*0*(\d{1,6})""",
@@ -99,7 +127,7 @@ internal object SerialReconciler {
         val existingByKey = existing.associateBy { it.entryKey }
         val existingByUrl = existing.mapNotNull { rec ->
             rec.canonicalUrl?.normalize()?.toASCIIString()?.let { it to rec }
-        }.toMap()
+        }.groupBy({ it.first }, { it.second })
         val existingIdCounts = existing.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }
             .groupingBy { it }.eachCount()
         val incomingIdCounts = uniqueIncoming.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }
@@ -112,7 +140,36 @@ internal object SerialReconciler {
         // 3. Determine canonical chapter ordering (handles out-of-order feeds deterministically).
         val orderedIncoming = canonicalOrder(uniqueIncoming)
 
+        // Pass 1: Reserve unambiguous GUID matches across the entire response before URL/key matching (#645).
+        val matchedByIndex = arrayOfNulls<SerialChapterRecord>(orderedIncoming.size)
         val matchedExistingKeys = HashSet<String>()
+        for ((idx, entry) in orderedIncoming.withIndex()) {
+            val id = entry.externalId?.takeIf(String::isNotBlank) ?: continue
+            val candidate = existingByUniqueId[id] ?: continue
+            if (matchedExistingKeys.add(candidate.entryKey)) {
+                matchedByIndex[idx] = candidate
+            }
+        }
+
+        // Pass 2: Match remaining incoming entries by key or canonical URL, consuming each prior row at most once.
+        for ((idx, entry) in orderedIncoming.withIndex()) {
+            if (matchedByIndex[idx] != null) continue
+            val urlKey = entry.url?.normalize()?.toASCIIString()
+            val byKey = existingByKey[entry.key]?.takeIf { it.entryKey !in matchedExistingKeys }
+            val byUrl = urlKey?.let { existingByUrl[it]?.firstOrNull { rec -> rec.entryKey !in matchedExistingKeys } }
+            val candidate = byKey ?: byUrl
+            if (candidate != null) {
+                val prevId = candidate.externalId?.takeIf(String::isNotBlank)
+                val newId = entry.externalId?.takeIf(String::isNotBlank)
+                val distinctGuids = prevId != null && newId != null && prevId != newId &&
+                    existingIdCounts[prevId] == 1 && incomingIdCounts[newId] == 1
+                if (!distinctGuids && matchedExistingKeys.add(candidate.entryKey)) {
+                    matchedByIndex[idx] = candidate
+                }
+            }
+        }
+
+        val reservedKeys = existing.mapTo(HashSet(existing.size + orderedIncoming.size)) { it.entryKey }
         val result = ArrayList<SerialChapterRecord>(existing.size + orderedIncoming.size)
         var newCount = 0
         var renamedCount = 0
@@ -120,15 +177,13 @@ internal object SerialReconciler {
         var preservedDownloads = 0
 
         for ((orderIndex, entry) in orderedIncoming.withIndex()) {
-            val urlKey = entry.url?.normalize()?.toASCIIString()
-            val prev = existingByKey[entry.key]
-                ?: urlKey?.let { existingByUrl[it] }
-                ?: entry.externalId?.let { existingByUniqueId[it] }
+            val prev = matchedByIndex[orderIndex]
 
             if (prev == null) {
                 newCount++
+                val allocatedKey = allocateDistinctKey(entry, reservedKeys)
                 result += SerialChapterRecord(
-                    entryKey = entry.key,
+                    entryKey = allocatedKey,
                     externalId = entry.externalId,
                     canonicalUrl = entry.url,
                     chapterOrder = orderIndex,
@@ -154,7 +209,6 @@ internal object SerialReconciler {
                     lastSeenAt = nowMs,
                 )
             } else {
-                matchedExistingKeys.add(prev.entryKey)
                 val baselineTitle = prev.savedTitle ?: prev.title
                 val titleChanged = entry.title != baselineTitle
                 val digestChanged = if (prev.saved) {
@@ -197,6 +251,16 @@ internal object SerialReconciler {
                     prevTitleToRecord = if (titleChanged) baselineTitle else prev.previousTitle
                 }
 
+                // Invalidate stale inline body when a linked entry drops its inline payload (#639).
+                // The saved EPUB and savedTextSnapshot stay intact until replacement is confirmed.
+                val resolvedBody = if (entry.body != null) {
+                    entry.body
+                } else if (entry.url != null) {
+                    null
+                } else {
+                    prev.body
+                }
+
                 // Preserve stable primary key (prev.entryKey) so bookmarks/queue references never orphan,
                 // and NEVER overwrite savedBookId / savedEditionDigest / savedTitle / savedTextSnapshot!
                 result += prev.copy(
@@ -206,7 +270,7 @@ internal object SerialReconciler {
                     title = entry.title,
                     previousTitle = prevTitleToRecord,
                     summary = entry.summary,
-                    body = entry.body ?: prev.body,
+                    body = resolvedBody,
                     html = entry.html,
                     language = entry.language.ifBlank { prev.language },
                     publishedAt = entry.publishedAt ?: prev.publishedAt,
@@ -248,6 +312,46 @@ internal object SerialReconciler {
         )
     }
 
+    internal fun recomputeUnsavedStatus(
+        removedFromFeed: Boolean,
+        failed: Boolean,
+        seen: Boolean,
+    ): SerialChapterStatus = when {
+        removedFromFeed -> SerialChapterStatus.REMOVED
+        failed -> SerialChapterStatus.FAILED
+        seen -> SerialChapterStatus.SEEN
+        else -> SerialChapterStatus.NEW
+    }
+
+    /**
+     * Clears orphaned Saved bindings whose target [SerialChapterRecord.savedBookId] is no longer
+     * present in [installedBookIds], preserving `seen` and source metadata without triggering
+     * any automatic download (#644).
+     */
+    fun clearOrphanedBookBindings(
+        chapters: List<SerialChapterRecord>,
+        installedBookIds: Set<String>,
+    ): List<SerialChapterRecord> = chapters.map { chapter ->
+        val boundId = chapter.savedBookId
+        if (boundId != null && boundId !in installedBookIds) {
+            chapter.copy(
+                saved = false,
+                savedBookId = null,
+                savedEditionDigest = null,
+                savedTitle = null,
+                savedTextSnapshot = null,
+                previousTitle = null,
+                status = recomputeUnsavedStatus(
+                    removedFromFeed = chapter.removedFromFeed,
+                    failed = chapter.failed,
+                    seen = chapter.seen,
+                ),
+            )
+        } else {
+            chapter
+        }
+    }
+
     private fun canonicalOrder(entries: List<FeedEntry>): List<FeedEntry> {
         if (entries.size <= 1) return entries
         val indexed = entries.withIndex().toList()
@@ -275,6 +379,27 @@ internal object SerialReconciler {
             else -> entries
         }
     }
+
+    private fun allocateDistinctKey(entry: FeedEntry, reservedKeys: MutableSet<String>): String {
+        if (reservedKeys.add(entry.key)) return entry.key
+        val extId = entry.externalId?.takeIf(String::isNotBlank)
+        if (extId != null) {
+            val idKey = sha256Hex("id:$extId")
+            if (reservedKeys.add(idKey)) return idKey
+        }
+        val base = "alt:${entry.key}|id:${extId.orEmpty()}|url:${entry.url?.normalize()?.toASCIIString().orEmpty()}"
+        var suffix = 1
+        while (true) {
+            val candidate = sha256Hex("$base#$suffix")
+            if (reservedKeys.add(candidate)) return candidate
+            suffix++
+        }
+    }
+
+    private fun sha256Hex(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
 
 internal data class ChapterRevisionDiff(

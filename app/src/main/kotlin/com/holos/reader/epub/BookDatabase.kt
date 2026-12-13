@@ -53,8 +53,16 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 booksDir = booksDir,
                 prefs = com.holos.reader.tts.ReaderPreferences(appCtx),
             )
+            SerialEpubReplacer.recoverPendingReplaces(booksDir) { bookId ->
+                readBookFileName(db, bookId)
+            }
         }
     }
+
+    private fun readBookFileName(db: SQLiteDatabase, bookId: String): String? =
+        db.rawQuery("SELECT file_name FROM books WHERE id=?", arrayOf(bookId)).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -720,7 +728,12 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    internal fun importReviewedArticle(article: WebArticle, title: String, selected: List<WebArticle.Block>): Pair<BookRecord, Boolean> {
+    internal fun importReviewedArticle(
+        article: WebArticle,
+        title: String,
+        selected: List<WebArticle.Block>,
+        deduplicate: Boolean = true,
+    ): Pair<BookRecord, Boolean> {
         require(title.isNotBlank() && title.length <= 400 && selected.isNotEmpty())
         val markup = buildString {
             var listTag: String? = null
@@ -749,7 +762,15 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         try {
             writeSingleChapterEpub(staged, title, markup, article.source.host, article.language,
                 article.source.toASCIIString())
-            val imported = indexLocalEpubFile(id, name, staged, title, computeFileSha256(staged), content)
+            val imported = indexLocalEpubFile(
+                id,
+                name,
+                staged,
+                title,
+                computeFileSha256(staged),
+                content,
+                deduplicate = deduplicate,
+            )
             return imported.book to (imported.status == ImportStatus.DUPLICATE)
         } finally {
             staged.delete()
@@ -798,41 +819,44 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             return synchronized(importIndexLock) {
                 val existing = getBook(bookId)
                     ?: return@synchronized importReviewedArticle(article, title, selected).first
-                val dest = getBookFile(existing)
-                val backup = File(booksDir, "${existing.fileName}.bak")
-                if (dest.isFile) dest.copyTo(backup, overwrite = true)
                 val db = writableDatabase
-                db.beginTransaction()
-                var replaced = false
-                try {
-                    checkImportCancelled()
-                    check(staged.renameTo(dest)) { "Unable to replace chapter EPUB file" }
-                    replaced = true
-                    db.update(
-                        "books",
-                        ContentValues().apply {
-                            put("title", title)
-                            put("content_sha256", fileSha256)
-                            put("web_content_sha256", contentDigest)
-                        },
-                        "id=?",
-                        arrayOf(bookId),
-                    )
-                    db.update(
-                        "toc",
-                        ContentValues().apply { put("title", title) },
-                        "book_id=? AND ord=0",
-                        arrayOf(bookId),
-                    )
-                    db.setTransactionSuccessful()
-                } finally {
-                    try {
-                        db.endTransaction()
-                    } finally {
-                        if (replaced && backup.isFile) backup.delete()
-                        if (!replaced && backup.isFile) backup.renameTo(dest)
-                    }
-                }
+                SerialEpubReplacer.replaceAtomically(
+                    booksDir = booksDir,
+                    bookId = bookId,
+                    oldFileName = existing.fileName,
+                    oldSha256 = existing.contentSha256.orEmpty(),
+                    stagedFile = staged,
+                    newSha256 = fileSha256,
+                    checkCancelled = { checkImportCancelled() },
+                    commitDbUpdate = { newFileName ->
+                        db.beginTransaction()
+                        try {
+                            checkImportCancelled()
+                            val booksUpdated = db.update(
+                                "books",
+                                ContentValues().apply {
+                                    put("file_name", newFileName)
+                                    put("title", title)
+                                    put("content_sha256", fileSha256)
+                                    put("web_content_sha256", contentDigest)
+                                },
+                                "id=?",
+                                arrayOf(bookId),
+                            )
+                            check(booksUpdated == 1) { "Unable to update chapter row in books table" }
+                            db.update(
+                                "toc",
+                                ContentValues().apply { put("title", title) },
+                                "book_id=? AND ord=0",
+                                arrayOf(bookId),
+                            )
+                            db.setTransactionSuccessful()
+                        } finally {
+                            db.endTransaction()
+                        }
+                    },
+                    readCurrentDbFileName = { id -> readBookFileName(db, id) },
+                )
                 getBook(bookId) ?: existing
             }
         } finally {
@@ -940,10 +964,21 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String? = null,
         sourceSha256: String? = null,
         sourceCharset: String? = null,
+        deduplicate: Boolean = true,
     ): ImportedBook = synchronized(importIndexLock) {
         val imported = try {
             checkImportCancelled()
-            indexStagedEpub(id, safeName, stagedFile, displayName, sha256, webContent, sourceSha256, sourceCharset)
+            indexStagedEpub(
+                id,
+                safeName,
+                stagedFile,
+                displayName,
+                sha256,
+                webContent,
+                sourceSha256,
+                sourceCharset,
+                deduplicate = deduplicate,
+            )
         } finally {
             stagedFile.delete()
         }
@@ -966,31 +1001,34 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         webContent: String?,
         sourceSha256: String?,
         sourceCharset: String?,
+        deduplicate: Boolean = true,
     ): ImportedBook {
-        if (webContent != null) {
-            val ids = readableDatabase.rawQuery(
-                "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
-            ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
-            ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
-                return ImportedBook(it, ImportStatus.DUPLICATE)
+        if (deduplicate) {
+            if (webContent != null) {
+                val ids = readableDatabase.rawQuery(
+                    "SELECT id FROM books WHERE web_content_sha256=? ORDER BY added_at ASC, id ASC", arrayOf(webContent),
+                ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+                ids.asSequence().mapNotNull(::getBook).firstOrNull { !isDetached(it) }?.let {
+                    return ImportedBook(it, ImportStatus.DUPLICATE)
+                }
             }
-        }
-        val matches = findAllBySha256(sha256)
-        val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
-        attached?.let { healthy ->
-            stagedFile.delete()
-            val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
-            return ImportedBook(book, ImportStatus.DUPLICATE)
-        }
-        matches.firstOrNull { isDetached(it) }?.let { detached ->
-            checkImportCancelled()
-            val dest = getBookFile(detached)
-            dest.parentFile?.mkdirs()
-            if (!stagedFile.renameTo(dest)) {
+            val matches = findAllBySha256(sha256)
+            val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
+            attached?.let { healthy ->
                 stagedFile.delete()
-                error("Не вдалося відновити файл книги")
+                val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
+                return ImportedBook(book, ImportStatus.DUPLICATE)
             }
-            return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            matches.firstOrNull { isDetached(it) }?.let { detached ->
+                checkImportCancelled()
+                val dest = getBookFile(detached)
+                dest.parentFile?.mkdirs()
+                if (!stagedFile.renameTo(dest)) {
+                    stagedFile.delete()
+                    error("Не вдалося відновити файл книги")
+                }
+                return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+            }
         }
 
         val meta = try {
@@ -1639,6 +1677,29 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             getCoverFile(rec)?.delete()
             offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
         }
+        if (bookIds.isNotEmpty() && appCtx.getDatabasePath("reader_feeds.db").exists()) {
+            runCatching {
+                com.holos.reader.web.FeedStore(appCtx).use { store ->
+                    store.clearSavedBindingsForBooks(bookIds)
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns IDs of books that currently exist in the library database and have a live EPUB file
+     * on disk, used to reconcile orphaned serial feed bindings (#644).
+     */
+    fun getInstalledBookIds(): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery("SELECT id, file_name FROM books", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val fileName = c.getString(1)
+                if (File(booksDir, fileName).isFile) out.add(id)
+            }
+        }
+        return out
     }
 
     private fun escapeLike(raw: String): String =

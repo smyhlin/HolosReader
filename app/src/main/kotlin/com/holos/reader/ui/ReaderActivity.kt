@@ -2036,13 +2036,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         activeBlockIndex = idx
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
-        val offlineFile = explicitOfflineWavFile ?: book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
+        val offlineFile = explicitOfflineWavFile ?: book?.let {
+            TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs, currentBlocks)
+        }
+        val expectedLocalDigest = if (explicitOfflineWavFile == null) {
+            com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(currentBlocks).takeIf { it.isNotEmpty() }
+        } else null
         val gen = controller.startFrom(
             currentBlocks, idx, offlineWavFile = offlineFile, requireFocusGrant = true,
             remoteCacheBook = book?.let { it.id to chapterIndex },
             bookLanguage = book?.language,
             allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
             offlineOnly = offlineOnly,
+            expectedContentDigest = expectedLocalDigest,
         )
         if (gen > 0L) {
             playbackStartCount.incrementAndGet()
@@ -4989,20 +4995,34 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         singleVoiceProfile = remoteSingleVoice,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
-                    TtsPlaybackController.offlineChapterFile(this, b.id, idx, snapshot.recipe)
+                    val chDigest = com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(chBlocks)
+                    val chRecipe = if (chDigest.isNotEmpty()) {
+                        snapshot.recipe.copy(chapterContentDigest = chDigest)
+                    } else {
+                        snapshot.recipe
+                    }
+                    TtsPlaybackController.offlineChapterFile(this, b.id, idx, chRecipe)
                 }
                 val expectedIds = if (chBlocks.isNotEmpty()) {
                     com.holos.reader.tts.NarrationPlan.spokenBlockIds(chBlocks).takeIf { it.isNotEmpty() }
+                } else null
+                val expectedDigest = if (remoteEndpoint == null) {
+                    com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(chBlocks).takeIf { it.isNotEmpty() }
                 } else null
                 com.holos.reader.tts.NarrationExporter.ExportChapterSpec(
                     chapterIndex = idx,
                     title = chapterTitle(idx),
                     wavFile = wav,
                     expectedSpeakableBlockIds = expectedIds,
+                    expectedContentDigest = expectedDigest,
                 )
             }
             val readyFlags = allSpecs.map { spec ->
-                com.holos.reader.tts.OfflineAudioCache.validate(spec.wavFile, spec.expectedSpeakableBlockIds) != null
+                com.holos.reader.tts.OfflineAudioCache.validate(
+                    spec.wavFile,
+                    spec.expectedSpeakableBlockIds,
+                    spec.expectedContentDigest,
+                ) != null
             }
             val currentReady = readyFlags.getOrNull(currentChIdx) == true
             val readyCount = readyFlags.count { it }
