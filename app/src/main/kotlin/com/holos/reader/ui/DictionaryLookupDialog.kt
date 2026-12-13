@@ -82,6 +82,48 @@ internal object DictionaryLookupGuard {
         }
         return serverResult to false
     }
+
+    /**
+     * R565: Builds human-distinguishable chip labels for multi-sense results.
+     * Starts with headword (+ POS) and progressively refines colliding labels using
+     * translation, definition, example, and finally a 1-based ordinal suffix when
+     * entries share identical prefixes or blank fields.
+     */
+    fun formatSenseChipLabels(entries: List<DictionaryEntry>): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val labels = entries.map { e ->
+            if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
+        }.toMutableList()
+
+        fun refineCollidingGroups(extractor: (DictionaryEntry) -> String, maxLen: Int) {
+            val groups = labels.indices.groupBy { labels[it] }
+            for ((_, indices) in groups) {
+                if (indices.size <= 1) continue
+                val values = indices.map { extractor(entries[it]).trim() }
+                if (values.any { it.isNotEmpty() } && values.distinct().size > 1) {
+                    for (idx in indices) {
+                        val v = extractor(entries[idx]).trim()
+                        if (v.isNotEmpty()) {
+                            labels[idx] = "${labels[idx]} · ${v.take(maxLen)}"
+                        }
+                    }
+                }
+            }
+        }
+
+        refineCollidingGroups({ it.translation }, 24)
+        refineCollidingGroups({ it.definition }, 24)
+        refineCollidingGroups({ it.example }, 28)
+
+        val finalGroups = labels.indices.groupBy { labels[it] }
+        for ((_, indices) in finalGroups) {
+            if (indices.size <= 1) continue
+            indices.forEachIndexed { pos, idx ->
+                labels[idx] = "${labels[idx]} #${pos + 1}"
+            }
+        }
+        return labels
+    }
 }
 
 object DictionaryLookupDialog {
@@ -352,16 +394,9 @@ object DictionaryLookupDialog {
             if (res.entries.size > 1) {
                 altLabel.visibility = View.VISIBLE
                 altScroller.visibility = View.VISIBLE
-                val labelCounts = res.entries.groupingBy { e ->
-                    if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
-                }.eachCount()
-                res.entries.forEachIndexed { i, e ->
-                    val baseChip = if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
-                    val chipLabel = if ((labelCounts[baseChip] ?: 0) > 1 && e.translation.isNotBlank()) {
-                        "$baseChip · ${e.translation.take(24)}"
-                    } else {
-                        baseChip
-                    }
+                val chipLabels = DictionaryLookupGuard.formatSenseChipLabels(res.entries)
+                res.entries.forEachIndexed { i, _ ->
+                    val chipLabel = chipLabels[i]
                     val chip = TextView(activity).apply {
                         text = chipLabel
                         textSize = 12f
