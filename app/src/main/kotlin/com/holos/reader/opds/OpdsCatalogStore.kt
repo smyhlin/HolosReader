@@ -213,6 +213,37 @@ internal fun OpdsEntry.selectedHolosEditionDigest(origin: URI, feedSourceUrl: UR
     return holosEditionDigest(acquisition, origin)
 }
 
+/**
+ * R607: On explicit Refresh of a confirmed Holos OPDS catalog page, drop the pinned `rev`
+ * query parameter while preserving `page`, `page_size`, mount path, and other query params
+ * so newly added items appear. Unrelated third-party feeds and non-Holos routes are returned
+ * unchanged.
+ */
+internal fun resolveHolosRefreshUrl(clientOrigin: URI, pageUrl: URI, feed: OpdsFeed): URI {
+    if (!isSameOrigin(clientOrigin, pageUrl)) return pageUrl
+    val mountPrefix = holosOpdsMountPrefix(clientOrigin) ?: return pageUrl
+    val holosPaths = setOf(
+        "$mountPrefix/v1/opds",
+        "$mountPrefix/v1/opds/",
+        "$mountPrefix/v1/opds/catalog",
+        "$mountPrefix/v1/opds/catalog.xml",
+    )
+    if (pageUrl.rawPath !in holosPaths) return pageUrl
+    val hasHolosEntry = feed.entries.any { it.id?.startsWith("urn:holos:opds:book:") == true }
+    val hasHolosStart = feed.start != null &&
+        isSameOrigin(clientOrigin, feed.start) &&
+        feed.start.rawPath in holosPaths &&
+        feed.start.rawQuery?.split('&')?.none { it.substringBefore('=') == "rev" } != false
+    if (!hasHolosEntry && !hasHolosStart) return pageUrl
+    val rawQuery = pageUrl.rawQuery ?: return pageUrl
+    val parts = rawQuery.split('&').filter { it.isNotEmpty() }
+    val filtered = parts.filterNot { it.substringBefore('=') == "rev" }
+    if (filtered.size == parts.size) return pageUrl
+    val base = pageUrl.toASCIIString().substringBefore('?').substringBefore('#')
+    val nextQuery = filtered.joinToString("&")
+    return if (nextQuery.isEmpty()) URI(base) else URI("$base?$nextQuery")
+}
+
 private fun isLowerHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f'
 
 internal class OpdsCatalogStore(

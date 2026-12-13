@@ -598,6 +598,99 @@ class OpdsResilienceAndAuthTest {
         assertNull(entry.selectedHolosEditionDigest(rootCatalog, rootCatalog))
     }
 
+    @Test
+    fun r607_explicitRefreshDropsRevOnHolosCatalogWhilePreservingPaginationMountPathAndThirdPartyUrls() {
+        val origin = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=1&page_size=1")
+        val pinnedPage2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1&rev=rev1")
+        val unpinnedPage2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1")
+        val pinnedPage3Rev2 = URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=3&page_size=1&rev=rev2")
+        val bookBravo = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val bookCharlie = "cccccccccccccccccccccccccccccccc"
+
+        val page2Rev1Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev1"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=1&amp;page_size=1&amp;rev=rev1"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookBravo</id>
+                <title>Bravo</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookBravo/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val page2Rev2Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=1&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="next" href="/shelf/v1/opds/catalog.xml?page=3&amp;page_size=1&amp;rev=rev2"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookBravo</id>
+                <title>Bravo</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookBravo/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val page3Rev2Xml = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Shelf</title>
+              <link rel="self" href="/shelf/v1/opds/catalog.xml?page=3&amp;page_size=1&amp;rev=rev2"/>
+              <link rel="start" href="/shelf/v1/opds/catalog.xml"/>
+              <link rel="previous" href="/shelf/v1/opds/catalog.xml?page=2&amp;page_size=1&amp;rev=rev2"/>
+              <entry>
+                <id>urn:holos:opds:book:$bookCharlie</id>
+                <title>Charlie</title>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/shelf/v1/opds/books/$bookCharlie/download"/>
+              </entry>
+            </feed>
+        """.trimIndent().toByteArray()
+
+        val client = OpdsClient(origin, "reader", "secret") { uri ->
+            when (uri) {
+                pinnedPage2 -> Response(uri, body = page2Rev1Xml)
+                unpinnedPage2 -> Response(uri, body = page2Rev2Xml)
+                pinnedPage3Rev2 -> Response(uri, body = page3Rev2Xml)
+                else -> error("Unexpected request: $uri")
+            }
+        }
+
+        // 1. Pinned last page (rev1) still returns HTTP 200 with Bravo and no Next link.
+        val oldPage2 = client.feed(pinnedPage2)
+        assertEquals("Bravo", oldPage2.entries.single().title)
+        assertNull(oldPage2.next)
+
+        // 2. Explicit Refresh drops rev while preserving page, page_size, and /shelf mount path.
+        val refreshUrl = resolveHolosRefreshUrl(client.origin, oldPage2.self!!, oldPage2)
+        assertEquals(unpinnedPage2, refreshUrl)
+
+        val freshPage2 = client.feed(refreshUrl)
+        assertEquals("Bravo", freshPage2.entries.single().title)
+        assertEquals(pinnedPage3Rev2, freshPage2.next)
+
+        // 3. Ordinary pagination from the refreshed page stays pinned to rev2 and reaches Charlie.
+        val page3 = client.feed(freshPage2.next!!)
+        assertEquals("Charlie", page3.entries.single().title)
+        assertEquals(URI("https://reader.example.net/shelf/v1/opds/catalog.xml?page=2&page_size=1&rev=rev2"), page3.previous)
+
+        // 4. Third-party feeds and opaque search URLs keep their exact original URLs untouched.
+        val thirdPartyOrigin = URI("https://thirdparty.example/catalog")
+        val thirdPartyPinned = URI("https://thirdparty.example/catalog?page=2&rev=opaque")
+        val thirdPartyFeed = OpdsFeed(
+            title = "Third Party",
+            entries = emptyList(),
+            next = null,
+            search = null,
+            start = thirdPartyOrigin,
+            self = thirdPartyPinned,
+        )
+        assertEquals(thirdPartyPinned, resolveHolosRefreshUrl(thirdPartyOrigin, thirdPartyPinned, thirdPartyFeed))
+    }
+
     private class Response(
         uri: URI,
         private val code: Int = 200,
