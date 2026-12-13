@@ -426,10 +426,12 @@ object LocalAudiobookImporter {
 
                 parsedW3c.coverHref?.let { href ->
                     val resolved = resolveRelativeZipPath(manifestDir, href)
-                    allEntries[resolved]?.let { ce ->
-                        if (ce.size in 1L..(8L * 1024L * 1024L)) {
-                            coverBytes = zip.getInputStream(ce).use { it.readBytes() }
-                            coverMime = mimeFromImagePath(resolved)
+                    if (resolved.isNotEmpty()) {
+                        allEntries[resolved]?.let { ce ->
+                            if (ce.size in 1L..(8L * 1024L * 1024L)) {
+                                coverBytes = zip.getInputStream(ce).use { it.readBytes() }
+                                coverMime = mimeFromImagePath(resolved)
+                            }
                         }
                     }
                 }
@@ -444,11 +446,11 @@ object LocalAudiobookImporter {
 
                 parsedW3c.readingOrder.take(MAX_TRACKS).forEachIndexed { idx, ref ->
                     val resolved = resolveRelativeZipPath(manifestDir, ref.url)
-                    val zipEntry = allEntries[resolved]
-                    val ext = resolved.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
+                    val zipEntry = if (resolved.isNotEmpty()) allEntries[resolved] else null
+                    val ext = resolved.ifEmpty { ref.url }.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
                     val targetEntryPath = String.format(Locale.US, "OEBPS/media/track_%03d.%s", idx, ext)
                     val mediaType = ref.encodingFormat?.takeIf { it.isNotBlank() } ?: mimeFromAudioExt(ext)
-                    hrefToTrackIndex[resolved] = idx
+                    if (resolved.isNotEmpty()) hrefToTrackIndex[resolved] = idx
                     hrefToTrackIndex[ref.url] = idx
 
                     if (zipEntry == null || zipEntry.size <= 0L) {
@@ -494,7 +496,8 @@ object LocalAudiobookImporter {
                     hasEmbeddedChapters = true
                     parsedW3c.toc.forEach { tocItem ->
                         val resolved = resolveRelativeZipPath(manifestDir, tocItem.href)
-                        val tIdx = hrefToTrackIndex[resolved] ?: hrefToTrackIndex[tocItem.href]
+                        val tIdx = (if (resolved.isNotEmpty()) hrefToTrackIndex[resolved] else null)
+                            ?: hrefToTrackIndex[tocItem.href]
                         if (tIdx == null) {
                             warnings.add("missing_toc_target:${tocItem.href}")
                             return@forEach
@@ -829,18 +832,56 @@ $navPoints  </navMap>
         return segments.any { it.startsWith("__MACOSX") || it.startsWith(".") || it == ".." }
     }
 
-    private fun resolveRelativeZipPath(baseDir: String, href: String): String {
-        val clean = href.substringBefore('#').substringBefore('?').replace('\\', '/').trimStart('/')
-        val combined = if (baseDir.isEmpty()) clean else "$baseDir/$clean"
+    internal fun resolveRelativeZipPath(baseDir: String, href: String): String {
+        val rawPath = href.substringBefore('#').substringBefore('?')
+        if (rawPath.isBlank()) return ""
+        val normalizedRaw = rawPath.replace('\\', '/').trimStart('/')
         val out = ArrayList<String>()
-        for (seg in combined.split('/')) {
+        if (baseDir.isNotEmpty()) {
+            for (seg in baseDir.replace('\\', '/').trim('/').split('/')) {
+                if (seg.isNotEmpty() && seg != ".") out.add(seg)
+            }
+        }
+        for (rawSeg in normalizedRaw.split('/')) {
+            if (rawSeg.isEmpty()) continue
+            val seg = percentDecodeUtf8Once(rawSeg)
+            if (seg.indexOf('/') >= 0 || seg.indexOf('\\') >= 0 || seg.indexOf('\u0000') >= 0) {
+                return ""
+            }
             when {
                 seg.isEmpty() || seg == "." -> Unit
-                seg == ".." -> if (out.isNotEmpty()) out.removeAt(out.lastIndex)
+                seg == ".." -> {
+                    if (out.isEmpty()) return ""
+                    out.removeAt(out.lastIndex)
+                }
                 else -> out.add(seg)
             }
         }
-        return out.joinToString("/")
+        val joined = out.joinToString("/")
+        if (joined.isEmpty() || isUnsafePath(joined)) return ""
+        return joined
+    }
+
+    internal fun percentDecodeUtf8Once(raw: String): String {
+        if ('%' !in raw) return raw
+        val out = java.io.ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < raw.length) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
+        }
+        return out.toByteArray().toString(Charsets.UTF_8)
     }
 
     private fun detectTrackNumberGaps(sortedNames: List<String>): List<String> {

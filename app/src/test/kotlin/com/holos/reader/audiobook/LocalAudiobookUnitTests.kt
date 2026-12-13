@@ -199,6 +199,139 @@ class LocalAudiobookUnitTests {
         assertEquals(loc, parsed)
     }
 
+    @Test
+    fun w3cPercentEncodedUrlsDecodeOnceAndEnforceTraversalSafety() {
+        val dummyMp3 = buildSyntheticMp3Frames(durationSec = 3)
+        val singleZip = tempDir.newFile("w3c_space_single.audiobook")
+        ZipOutputStream(singleZip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(
+                """{"name":"Space case","readingOrder":[{"url":"part%20one.mp3","duration":"PT3S","encodingFormat":"audio/mpeg"}]}"""
+                    .toByteArray(Charsets.UTF_8),
+            )
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("part one.mp3"))
+            zos.write(dummyMp3)
+            zos.closeEntry()
+        }
+        val singleOut = tempDir.newFile("w3c_space_single.epub")
+        val singleRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+            singleZip,
+            LocalAudiobookImporter.computeSha256(singleZip),
+            "w3c_space_single.audiobook",
+            singleOut,
+        )
+        assertEquals(1, singleRes.manifest.tracks.size)
+        assertFalse(singleRes.manifest.tracks[0].missing)
+        assertTrue(singleRes.manifest.metadataWarnings.isEmpty())
+        assertEquals(0, AudiobookTimeline.resolveTarget(singleRes.manifest, 0L)!!.trackIndex)
+
+        val wav1s = buildMinimalWav(durationMs = 1_000L)
+        val mixedZip = tempDir.newFile("w3c_encoded_mixed.audiobook")
+        val mixedManifest = """
+            {
+              "name": "Encoded Chronicle",
+              "resources": [
+                {"url": "covers/cover%20art.jpg", "rel": "cover", "encodingFormat": "image/jpeg"}
+              ],
+              "readingOrder": [
+                {"url": "audio/intro%20one.wav", "duration": "PT1S", "encodingFormat": "audio/wav"},
+                {"url": "audio/%D0%A0%D0%BE%D0%B7%D0%B4%D1%96%D0%BB%202.wav", "duration": "PT1S", "encodingFormat": "audio/wav"},
+                {"url": "audio/part+three.wav", "duration": "PT1S", "encodingFormat": "audio/wav"},
+                {"url": "audio/literal%2520four.wav", "duration": "PT1S", "encodingFormat": "audio/wav"},
+                {"url": "audio/missing%20five.wav", "duration": "PT1S", "encodingFormat": "audio/wav"}
+              ],
+              "toc": [
+                {"title": "Intro Marker", "href": "audio/intro%20one.wav#t=1"},
+                {"title": "Ukrainian Chapter", "href": "audio/%D0%A0%D0%BE%D0%B7%D0%B4%D1%96%D0%BB%202.wav#t=0"},
+                {"title": "Literal Plus", "href": "audio/part+three.wav"},
+                {"title": "Literal Percent", "href": "audio/literal%2520four.wav"}
+              ]
+            }
+        """.trimIndent()
+        ZipOutputStream(mixedZip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(mixedManifest.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("covers/cover art.jpg"))
+            zos.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+            zos.closeEntry()
+            for (name in listOf(
+                "audio/intro one.wav",
+                "audio/Розділ 2.wav",
+                "audio/part+three.wav",
+                "audio/literal%20four.wav",
+            )) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(wav1s)
+                zos.closeEntry()
+            }
+        }
+        val mixedOut = tempDir.newFile("w3c_encoded_mixed.epub")
+        val mixedRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+            mixedZip,
+            LocalAudiobookImporter.computeSha256(mixedZip),
+            "w3c_encoded_mixed.audiobook",
+            mixedOut,
+        )
+        val m = LocalAudiobookImporter.readManifest(mixedOut)!!
+        assertEquals(5, m.tracks.size)
+        assertFalse(m.tracks[0].missing)
+        assertFalse(m.tracks[1].missing)
+        assertFalse(m.tracks[2].missing)
+        assertFalse(m.tracks[3].missing)
+        assertTrue(m.tracks[4].missing)
+        assertEquals(listOf("missing_manifest_track:audio/missing%20five.wav"), m.metadataWarnings)
+        assertEquals(0, AudiobookTimeline.resolveTarget(m, 0L)!!.trackIndex)
+        assertEquals(4, m.chapters.size)
+        assertEquals(0, m.chapters[0].trackIndex)
+        assertEquals(1_000L, m.chapters[0].startMs)
+        assertEquals(1, m.chapters[1].trackIndex)
+        assertEquals(2, m.chapters[2].trackIndex)
+        assertEquals(3, m.chapters[3].trackIndex)
+
+        // Path traversal and encoded-slash smuggling must be rejected
+        assertEquals("", LocalAudiobookImporter.resolveRelativeZipPath("", "../secret.mp3"))
+        assertEquals("", LocalAudiobookImporter.resolveRelativeZipPath("", "%2e%2e/secret.mp3"))
+        assertEquals("", LocalAudiobookImporter.resolveRelativeZipPath("audio", "../../secret.mp3"))
+        assertEquals("", LocalAudiobookImporter.resolveRelativeZipPath("audio", "sub%2f..%2f..%2fsecret.mp3"))
+        assertEquals("audio/part one.mp3", LocalAudiobookImporter.resolveRelativeZipPath("audio/sub", "../part%20one.mp3#t=10"))
+    }
+
+    private fun buildMinimalWav(durationMs: Long, sampleRate: Int = 8_000): ByteArray {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val dataBytes = ((byteRate.toLong() * durationMs) / 1000L).toInt().coerceAtLeast(2)
+        val out = ByteArray(44 + dataBytes)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        out[0] = 'R'.code.toByte(); out[1] = 'I'.code.toByte(); out[2] = 'F'.code.toByte(); out[3] = 'F'.code.toByte()
+        bb.putInt(4, 36 + dataBytes)
+        out[8] = 'W'.code.toByte(); out[9] = 'A'.code.toByte(); out[10] = 'V'.code.toByte(); out[11] = 'E'.code.toByte()
+        out[12] = 'f'.code.toByte(); out[13] = 'm'.code.toByte(); out[14] = 't'.code.toByte(); out[15] = ' '.code.toByte()
+        bb.putInt(16, 16)
+        bb.putShort(20, 1) // PCM
+        bb.putShort(22, channels.toShort())
+        bb.putInt(24, sampleRate)
+        bb.putInt(28, byteRate)
+        bb.putShort(32, (channels * (bitsPerSample / 8)).toShort())
+        bb.putShort(34, bitsPerSample.toShort())
+        out[36] = 'd'.code.toByte(); out[37] = 'a'.code.toByte(); out[38] = 't'.code.toByte(); out[39] = 'a'.code.toByte()
+        bb.putInt(40, dataBytes)
+        return out
+    }
+
+    private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
+        // MPEG1 Layer III 128kbps 44.1kHz -> 16,000 bytes/sec
+        val totalBytes = (durationSec * 16_000).coerceAtLeast(417)
+        return ByteArray(totalBytes).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xFB.toByte()
+            this[2] = 0x90.toByte()
+            this[3] = 0x00
+        }
+    }
+
     private fun buildMinimalMp4(target: File, durationMs: Long): File {
         fun box(type: String, payload: ByteArray): ByteArray {
             val out = ByteArray(8 + payload.size)
