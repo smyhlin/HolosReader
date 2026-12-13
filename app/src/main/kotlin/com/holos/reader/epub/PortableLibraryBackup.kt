@@ -880,7 +880,7 @@ object PortableLibraryBackup {
                     txn.upsertUserMetadata(incomingMeta)
                     userMetadataRestored++
                     outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.CREATED))
-                } else if (incomingMeta.updatedAtMs >= localMeta.updatedAtMs) {
+                } else if (incomingMeta.updatedAtMs > localMeta.updatedAtMs) {
                     val merged = incomingMeta.copy(
                         importedSeriesName = incomingMeta.importedSeriesName ?: localMeta.importedSeriesName,
                         importedSeriesIndex = incomingMeta.importedSeriesIndex ?: localMeta.importedSeriesIndex,
@@ -889,7 +889,29 @@ object PortableLibraryBackup {
                     userMetadataRestored++
                     outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.UPDATED_FROM_BACKUP))
                 } else {
-                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, RestoreItemStatus.KEPT_LOCAL_NEWER))
+                    val needsImportedBackfill =
+                        (localMeta.importedSeriesName == null && incomingMeta.importedSeriesName != null) ||
+                            (localMeta.importedSeriesIndex == null && incomingMeta.importedSeriesIndex != null)
+                    if (needsImportedBackfill) {
+                        txn.upsertUserMetadata(
+                            localMeta.copy(
+                                importedSeriesName = localMeta.importedSeriesName ?: incomingMeta.importedSeriesName,
+                                importedSeriesIndex = localMeta.importedSeriesIndex ?: incomingMeta.importedSeriesIndex,
+                            ),
+                        )
+                    }
+                    val sameOverrides = localMeta.titleOverride == incomingMeta.titleOverride &&
+                        localMeta.authorOverride == incomingMeta.authorOverride &&
+                        localMeta.descriptionOverride == incomingMeta.descriptionOverride &&
+                        localMeta.seriesName == incomingMeta.seriesName &&
+                        localMeta.seriesIndex == incomingMeta.seriesIndex &&
+                        localMeta.seriesIndexCleared == incomingMeta.seriesIndexCleared
+                    val status = if (incomingMeta.updatedAtMs == localMeta.updatedAtMs && sameOverrides) {
+                        RestoreItemStatus.SKIPPED_DUPLICATE
+                    } else {
+                        RestoreItemStatus.KEPT_LOCAL_NEWER
+                    }
+                    outcomes.add(RestoreItemOutcome("user_metadata", targetBookId, status))
                 }
             }
 
