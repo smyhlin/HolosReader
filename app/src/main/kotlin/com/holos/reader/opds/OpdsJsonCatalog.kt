@@ -58,9 +58,14 @@ internal object OpdsJsonCatalog {
                 }
             }
         } else {
-            // A partial publication may lead to its full OPDS publication document.
-            entries += publication(root, source, null, unsupported)
-                ?: throw IllegalArgumentException("Expected an OPDS feed or downloadable publication")
+            // A partial publication may lead to its full OPDS publication document, or resolve to
+            // a recognized informational loan/purchase/indirect-only publication.
+            val entry = publication(root, source, null, unsupported)
+            if (entry != null) {
+                entries += entry
+            } else if (unsupported.isEmpty()) {
+                throw IllegalArgumentException("Expected an OPDS feed or downloadable publication")
+            }
         }
         val links = root.objects("links")
         val subsections = links.mapNotNull { link ->
