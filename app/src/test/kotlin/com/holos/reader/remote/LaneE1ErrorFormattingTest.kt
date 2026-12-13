@@ -1,6 +1,7 @@
 package com.holos.reader.remote
 
 import com.holos.reader.tts.formatRemotePlayErrorDetail
+import com.holos.reader.ui.formatVoicePreviewError
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -108,5 +109,34 @@ class LaneE1ErrorFormattingTest {
         val receiptUk = formatRemoteSaveErrorMessage(english = false, failure = receiptFailure, emotion = true)
         assertTrue(receiptUk.contains("динамічних емоцій", ignoreCase = true))
         assertTrue(receiptUk.contains("підтвердити", ignoreCase = true))
+    }
+
+    @Test
+    fun serverVoicePreviewErrorsShowLocalizedGuidanceNeverRawEnumNames() {
+        val allProblems = ReaderApiProblem.entries
+        for (problem in allProblems) {
+            val err = ReaderApiException(problem, httpStatus = 400)
+            val enMsg = formatVoicePreviewError(err, en)
+            val ukMsg = formatVoicePreviewError(err, uk)
+            assertFalse("EN preview message must not leak raw enum ${problem.name}: $enMsg", enMsg.contains(problem.name))
+            assertFalse("UK preview message must not leak raw enum ${problem.name}: $ukMsg", ukMsg.contains(problem.name))
+        }
+
+        val authEn = formatVoicePreviewError(ReaderApiException(ReaderApiProblem.AUTHENTICATION, 401), en)
+        assertTrue(authEn.contains("token", ignoreCase = true))
+        val authUk = formatVoicePreviewError(ReaderApiException(ReaderApiProblem.AUTHENTICATION, 401), uk)
+        assertTrue(authUk.contains("токен", ignoreCase = true))
+
+        val recipeEn = formatVoicePreviewError(ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, 412), en)
+        assertTrue(recipeEn.contains("Refresh", ignoreCase = true))
+        val recipeUk = formatVoicePreviewError(ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, 412), uk)
+        assertTrue(recipeUk.contains("Оновіть", ignoreCase = true))
+
+        val genericEn = formatVoicePreviewError(IllegalStateException("boom"), en)
+        assertTrue(genericEn.contains("preview", ignoreCase = true))
+        assertFalse(genericEn.contains("boom"))
+        val genericUk = formatVoicePreviewError(IllegalStateException("boom"), uk)
+        assertTrue(genericUk.contains("прев’ю", ignoreCase = true))
+        assertFalse(genericUk.contains("boom"))
     }
 }

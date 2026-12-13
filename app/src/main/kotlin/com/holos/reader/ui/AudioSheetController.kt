@@ -2359,7 +2359,7 @@ class AudioSheetController(
                             }
                             activePreviewPcmConsentDialog = dialog
                         } else {
-                            val msg = tr("Помилка прев’ю: ${t.message}", "Preview error: ${t.message}")
+                            val msg = formatVoicePreviewError(t, ::tr)
                             Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -2982,4 +2982,70 @@ internal fun resolveRemotePreviewPlan(
         throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
     }
     return plan to null
+}
+
+internal fun formatVoicePreviewError(
+    error: Throwable,
+    tr: (uk: String, en: String) -> String,
+): String {
+    if (error is ReaderApiException) {
+        return when (error.problem) {
+            ReaderApiProblem.AUTHENTICATION -> tr(
+                "Сервер відхилив токен. Перевірте токен у налаштуваннях сервера.",
+                "The server rejected the token. Check your token in Server settings.",
+            )
+            ReaderApiProblem.RECIPE_CHANGED -> tr(
+                "Голос або рецепт сервера змінився. Оновіть список голосів у налаштуваннях сервера.",
+                "The server voice or recipe changed. Refresh the voice list in Server settings.",
+            )
+            ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> tr(
+                "Вибраний адаптивний голос недоступний на сервері. Оновіть список голосів у налаштуваннях сервера.",
+                "The selected adaptive voice is unavailable on the server. Refresh the voice list in Server settings.",
+            )
+            ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE -> tr(
+                "Вибраний власний голос більше недоступний на сервері. Оновіть список голосів у налаштуваннях сервера.",
+                "The selected private voice is no longer available on the server. Refresh the voice list in Server settings.",
+            )
+            ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE -> tr(
+                "Модуль FlashSR недоступний на сервері. Перевірте сервер або вимкніть FlashSR у налаштуваннях.",
+                "FlashSR is unavailable on the server. Retest the server or disable FlashSR in Settings.",
+            )
+            ReaderApiProblem.NO_SPEECH -> tr(
+                "Вибраний голос сервера не створив мовлення для прев’ю. Перевірте або змініть голос.",
+                "The selected server voice produced no speech for the preview. Check or change the voice.",
+            )
+            ReaderApiProblem.DIRECT_LAN_REQUIRED -> tr(
+                "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+                "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
+            )
+            ReaderApiProblem.LAN_POLICY_DENIED -> tr(
+                "Android не дозволив пряме з’єднання. Якщо можливо, використайте довірену HTTPS-адресу.",
+                "Android did not allow the direct connection. Use the server’s trusted HTTPS address if reachable.",
+            )
+            ReaderApiProblem.TLS, ReaderApiProblem.REDIRECT -> tr(
+                "Не вдалося перевірити HTTPS-адресу сервера. Відкрийте налаштування сервера.",
+                "Could not verify the server’s HTTPS address. Open Server settings.",
+            )
+            ReaderApiProblem.BUSY -> tr(
+                "Сервер зайнятий. Спробуйте повторити прев’ю пізніше.",
+                "The server is busy. Try the preview again shortly.",
+            )
+            ReaderApiProblem.OPUS_STREAM_INTERRUPTED, ReaderApiProblem.NETWORK -> tr(
+                "З’єднання із сервером перервано під час прев’ю. Перевірте мережу й спробуйте ще раз.",
+                "The server connection was interrupted during the preview. Check your network and try again.",
+            )
+            ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED -> tr(
+                "Економія трафіку блокує PCM у лімітованій мережі. Підключіться до Wi-Fi або дозвольте PCM.",
+                "Data Saver blocks PCM on a metered network. Switch to Wi-Fi or allow PCM.",
+            )
+            else -> tr(
+                "Не вдалося відтворити прев’ю з сервера. Перевірте з’єднання й налаштування сервера.",
+                "Could not play the server voice preview. Check your connection and server settings.",
+            )
+        }
+    }
+    return tr(
+        "Не вдалося відтворити прев’ю голосу. Спробуйте ще раз.",
+        "Could not play the voice preview. Please try again.",
+    )
 }
