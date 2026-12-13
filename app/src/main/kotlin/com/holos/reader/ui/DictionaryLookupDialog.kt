@@ -28,6 +28,7 @@ import com.holos.reader.dictionary.DictionaryLookupStatus
 import com.holos.reader.dictionary.LocalDictionaryEngine
 import com.holos.reader.dictionary.OptionalServerDictionaryClient
 import com.holos.reader.dictionary.OptionalServerLookupConfig
+import com.holos.reader.dictionary.ServerLookupContinuation
 import com.holos.reader.dictionary.ServerLookupOutcome
 import com.holos.reader.dictionary.UkrainianMorphology
 import com.holos.reader.dictionary.VocabularyEntry
@@ -119,6 +120,88 @@ internal object DictionaryLookupGuard {
             return existingLocal to true // preserved local entry after server no-match
         }
         return serverResult to false
+    }
+
+    /**
+     * R565: Builds human-distinguishable chip labels for multi-sense results.
+     * Starts with headword (+ POS) and progressively refines colliding labels using
+     * translation, definition, example, and finally a 1-based ordinal suffix when
+     * entries share identical prefixes or blank fields.
+     */
+    fun formatSenseChipLabels(entries: List<DictionaryEntry>): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val labels = entries.map { e ->
+            if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
+        }.toMutableList()
+
+        fun refineCollidingGroups(extractor: (DictionaryEntry) -> String, maxLen: Int) {
+            val groups = labels.indices.groupBy { labels[it] }
+            for ((_, indices) in groups) {
+                if (indices.size <= 1) continue
+                val values = indices.map { extractor(entries[it]).trim() }
+                if (values.any { it.isNotEmpty() } && values.distinct().size > 1) {
+                    for (idx in indices) {
+                        val v = extractor(entries[idx]).trim()
+                        if (v.isNotEmpty()) {
+                            labels[idx] = "${labels[idx]} · ${v.take(maxLen)}"
+                        }
+                    }
+                }
+            }
+        }
+
+        refineCollidingGroups({ it.translation }, 24)
+        refineCollidingGroups({ it.definition }, 24)
+        refineCollidingGroups({ it.example }, 28)
+
+        val finalGroups = labels.indices.groupBy { labels[it] }
+        for ((_, indices) in finalGroups) {
+            if (indices.size <= 1) continue
+            indices.forEachIndexed { pos, idx ->
+                labels[idx] = "${labels[idx]} #${pos + 1}"
+            }
+        }
+        return labels
+    }
+
+    /**
+     * R608: Tracks the currently displayed result, selected sense index, and origin/mode badge
+     * so switching senses within the same response preserves Lookup/Translate, cached, and
+     * offline-fallback attribution while a fresh lookup replaces it cleanly.
+     */
+    data class DisplayedSenseState(
+        val result: DictionaryLookupResult,
+        val selectedIndex: Int,
+        val sourceBadge: String,
+    ) {
+        fun switchSense(newIndex: Int): DisplayedSenseState =
+            copy(selectedIndex = newIndex.coerceIn(0, (result.entries.size - 1).coerceAtLeast(0)))
+    }
+
+    fun resolveSourceBadge(
+        result: DictionaryLookupResult,
+        explicitBadge: String?,
+        offlineDefault: String = "Offline",
+        serverDefault: String = "Server",
+    ): String =
+        explicitBadge?.takeIf { it.isNotBlank() }
+            ?: if (result.isOfflineLocal) offlineDefault else serverDefault
+
+    fun isContinuationCoherent(
+        continuation: ServerLookupContinuation?,
+        result: DictionaryLookupResult?,
+        liveQuery: String,
+        liveTargetLang: String,
+        liveOrigin: String,
+    ): Boolean {
+        if (continuation == null || result == null || result.isOfflineLocal || !result.truncated) return false
+        return isSnapshotCoherent(result, liveQuery, liveTargetLang) &&
+            continuation.disclosure.selectedTextToSend.trim() == liveQuery.trim() &&
+            continuation.disclosure.targetLang.equals(liveTargetLang, ignoreCase = true) &&
+            continuation.disclosure.sourceLang.equals(result.resolvedSourceLang, ignoreCase = true) &&
+            continuation.origin == liveOrigin.trim().trimEnd('/') &&
+            continuation.nextOffset > 0 &&
+            (continuation.totalMatches == null || continuation.nextOffset < continuation.totalMatches)
     }
 }
 
@@ -227,8 +310,16 @@ object DictionaryLookupDialog {
             visibility = View.GONE
             addView(altChipsRow)
         }
+        val loadMoreBtn = Button(activity).apply {
+            text = tr("Завантажити ще…", "Load more…")
+            textSize = 12f
+            visibility = View.GONE
+            isEnabled = false
+            tag = "dict_load_more_btn"
+        }
         root.addView(altLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(altScroller, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(loadMoreBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(4) })
 
         // Result card
         val resultScroll = ScrollView(activity)
@@ -327,12 +418,31 @@ object DictionaryLookupDialog {
         var currentResult: DictionaryLookupResult? = null
         var lastLocalResult: DictionaryLookupResult? = null
         var selectedEntryIndex = 0
+        var currentModeBadge: String? = null
+        var activeContinuation: ServerLookupContinuation? = null
+        var activeContinuationConfig: OptionalServerLookupConfig? = null
         var activeServerCancel: AtomicBoolean? = null
         var lookupSeq = 0L
+
+        fun updateLoadMoreButton() {
+            val canLoadMore = DictionaryLookupGuard.isContinuationCoherent(
+                continuation = activeContinuation,
+                result = currentResult,
+                liveQuery = queryEt.text.toString(),
+                liveTargetLang = selectedTargetLang,
+                liveOrigin = activeContinuationConfig?.baseOrigin.orEmpty(),
+            )
+            loadMoreBtn.visibility = if (canLoadMore) View.VISIBLE else View.GONE
+            loadMoreBtn.isEnabled = canLoadMore
+        }
 
         fun invalidateServerRequest() {
             activeServerCancel?.set(true)
             activeServerCancel = null
+            activeContinuation = null
+            activeContinuationConfig = null
+            loadMoreBtn.visibility = View.GONE
+            loadMoreBtn.isEnabled = false
             lookupSeq++
         }
 
@@ -374,7 +484,13 @@ object DictionaryLookupDialog {
         ) {
             currentResult = res
             selectedEntryIndex = idx.coerceIn(0, (res.entries.size - 1).coerceAtLeast(0))
-            val sourceTag = modeBadge ?: if (res.isOfflineLocal) tr("Офлайн", "Offline") else tr("Сервер", "Server")
+            val sourceTag = DictionaryLookupGuard.resolveSourceBadge(
+                result = res,
+                explicitBadge = modeBadge,
+                offlineDefault = tr("Офлайн", "Offline"),
+                serverDefault = tr("Сервер", "Server"),
+            )
+            currentModeBadge = sourceTag
             val truncationSuffix = if (res.truncated) {
                 val note = res.totalMatches?.let { total ->
                     tr("показано ${res.entries.size} з $total", "showing ${res.entries.size} of $total")
@@ -390,16 +506,9 @@ object DictionaryLookupDialog {
             if (res.entries.size > 1) {
                 altLabel.visibility = View.VISIBLE
                 altScroller.visibility = View.VISIBLE
-                val labelCounts = res.entries.groupingBy { e ->
-                    if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
-                }.eachCount()
-                res.entries.forEachIndexed { i, e ->
-                    val baseChip = if (e.partOfSpeech.isNotBlank()) "${e.stressedHeadword} (${e.partOfSpeech})" else e.stressedHeadword
-                    val chipLabel = if ((labelCounts[baseChip] ?: 0) > 1 && e.translation.isNotBlank()) {
-                        "$baseChip · ${e.translation.take(24)}"
-                    } else {
-                        baseChip
-                    }
+                val chipLabels = DictionaryLookupGuard.formatSenseChipLabels(res.entries)
+                res.entries.forEachIndexed { i, _ ->
+                    val chipLabel = chipLabels[i]
                     val chip = TextView(activity).apply {
                         text = chipLabel
                         textSize = 12f
@@ -410,7 +519,7 @@ object DictionaryLookupDialog {
                             setColor(if (i == selectedEntryIndex) p.accentBlue else p.cardBg)
                         }
                         tag = "dict_alt_chip_$i"
-                        setOnClickListener { renderSelectedEntry(res, i) }
+                        setOnClickListener { renderSelectedEntry(res, i, modeBadge = sourceTag) }
                     }
                     altChipsRow.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(6) })
                 }
@@ -461,6 +570,7 @@ object DictionaryLookupDialog {
                 exampleTv.visibility = View.GONE
             }
             refreshResultActions()
+            updateLoadMoreButton()
         }
 
         fun runOfflineLookup(rawWord: String) {
@@ -607,6 +717,7 @@ object DictionaryLookupDialog {
                     stressedForm = entry?.stressedHeadword ?: surface,
                     definition = entry?.definition.orEmpty(),
                     translation = entry?.translation.orEmpty(),
+                    example = entry?.example.orEmpty(),
                     // R444: Save the selected entry's actual language pair (e.g. bilingual fallback uk->en).
                     sourceLang = entry?.sourceLang?.ifBlank { res.resolvedSourceLang } ?: res.resolvedSourceLang,
                     targetLang = entry?.targetLang?.ifBlank { res.targetLang } ?: res.targetLang,
@@ -718,6 +829,8 @@ object DictionaryLookupDialog {
                                         existingLocal = lastLocalResult,
                                     )
                                     if (preservedLocal) {
+                                        activeContinuation = null
+                                        activeContinuationConfig = null
                                         Toast.makeText(
                                             activity,
                                             tr("На сервері не знайдено — показано локальний словник", "No server match — showing local dictionary"),
@@ -729,6 +842,8 @@ object DictionaryLookupDialog {
                                             modeBadge = tr("Офлайн · на сервері не знайдено", "Offline · no server match"),
                                         )
                                     } else {
+                                        activeContinuation = outcome.continuation
+                                        activeContinuationConfig = if (outcome.continuation != null) cfg else null
                                         val baseBadge = if (outcome.mode == DictionaryLookupMode.TRANSLATE) {
                                             tr("Сервер · Переклад", "Server · Translate")
                                         } else {
@@ -808,6 +923,77 @@ object DictionaryLookupDialog {
                             )
                             confirmServerRequest(cfg, req, mode, ::isCurrentSelection)
                         }
+                    }
+                }
+            }
+        }
+
+        loadMoreBtn.setOnClickListener {
+            val res = currentResult ?: return@setOnClickListener
+            val cont = activeContinuation ?: return@setOnClickListener
+            val cfg = activeContinuationConfig ?: return@setOnClickListener
+            if (!DictionaryLookupGuard.isContinuationCoherent(
+                    continuation = cont,
+                    result = res,
+                    liveQuery = queryEt.text.toString(),
+                    liveTargetLang = selectedTargetLang,
+                    liveOrigin = cfg.baseOrigin,
+                )
+            ) {
+                activeContinuation = null
+                activeContinuationConfig = null
+                updateLoadMoreButton()
+                return@setOnClickListener
+            }
+            activeServerCancel?.set(true)
+            val cancelToken = AtomicBoolean(false)
+            activeServerCancel = cancelToken
+            val requestSeq = ++lookupSeq
+            val preservedBadge = currentModeBadge
+            val preservedIndex = selectedEntryIndex
+            loadMoreBtn.isEnabled = false
+            lookupExecutor.execute {
+                val outcome = OptionalServerDictionaryClient.loadNextPage(
+                    config = cfg,
+                    currentResult = res,
+                    continuation = cont,
+                    cancelled = cancelToken,
+                )
+                activity.runOnUiThread {
+                    if (!dialog.isShowing) return@runOnUiThread
+                    if (!DictionaryLookupGuard.shouldAcceptServerCallback(
+                            requestSeq = requestSeq,
+                            activeSeq = lookupSeq,
+                            requestQuery = cont.disclosure.selectedTextToSend,
+                            liveQuery = queryEt.text.toString(),
+                            requestTargetLang = cont.disclosure.targetLang,
+                            liveTargetLang = selectedTargetLang,
+                        )
+                    ) {
+                        return@runOnUiThread
+                    }
+                    when (outcome) {
+                        is ServerLookupOutcome.Success -> {
+                            activeContinuation = outcome.continuation
+                            activeContinuationConfig = if (outcome.continuation != null) cfg else null
+                            renderSelectedEntry(outcome.result, preservedIndex, modeBadge = preservedBadge)
+                        }
+                        is ServerLookupOutcome.Unsupported -> {
+                            activeContinuation = null
+                            activeContinuationConfig = null
+                            Toast.makeText(activity, outcome.reason, Toast.LENGTH_SHORT).show()
+                            updateLoadMoreButton()
+                        }
+                        is ServerLookupOutcome.Unavailable -> {
+                            Toast.makeText(activity, outcome.reason, Toast.LENGTH_SHORT).show()
+                            updateLoadMoreButton()
+                        }
+                        is ServerLookupOutcome.Timeout -> {
+                            Toast.makeText(activity, outcome.reason, Toast.LENGTH_SHORT).show()
+                            updateLoadMoreButton()
+                        }
+                        is ServerLookupOutcome.Disabled,
+                        is ServerLookupOutcome.Cancelled -> updateLoadMoreButton()
                     }
                 }
             }

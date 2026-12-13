@@ -67,9 +67,12 @@ object UkrainianMorphology {
      */
     fun normalizeForLookup(raw: String): String {
         val precomposed = Normalizer.normalize(normalizeApostrophes(raw), Normalizer.Form.NFC)
+        // R641: Preserve trailing word-attached combining/spacing marks (e.g. Devanagari vowel signs
+        // U+093E/U+0940) while still trimming outer punctuation and stray leading marks.
         val cleaned = Normalizer.normalize(stripStressMarks(precomposed), Normalizer.Form.NFC)
             .trim()
-            .trim { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
+            .trimStart { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
+            .trimEnd { ch -> !ch.isLetterOrDigit() && !isWordMark(ch) && ch != '\'' && ch != '-' }
             .trim('\'', '-')
         if (cleaned.isEmpty()) return ""
         val sb = StringBuilder(cleaned.length)
@@ -93,11 +96,13 @@ object UkrainianMorphology {
     /**
      * Normalizes a word for stressed homograph comparison and cache keying: composes canonically
      * equivalent Unicode (NFC), normalizes apostrophes, trims outer punctuation while keeping
-     * combining acute stress marks (`\u0301`), and lowercases with Locale.ROOT.
+     * combining acute stress marks (`\u0301`) and trailing word-attached vowel signs, and lowercases
+     * with Locale.ROOT.
      */
     fun normalizeForStressedComparison(raw: String): String =
         Normalizer.normalize(normalizeApostrophes(raw.trim()), Normalizer.Form.NFC)
-            .trim { ch -> !ch.isLetterOrDigit() && ch != COMBINING_ACUTE && ch != '\'' && ch != '-' }
+            .trimStart { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
+            .trimEnd { ch -> !ch.isLetterOrDigit() && !isWordMark(ch) && ch != '\'' && ch != '-' }
             .trim('\'', '-')
             .lowercase(Locale.ROOT)
 
@@ -129,7 +134,7 @@ object UkrainianMorphology {
             i++
             while (i < n && isWordBodyChar(text, i)) i++
             var end = i
-            while (end > start && !text[end - 1].isLetterOrDigit() && !isCombiningMark(text[end - 1])) {
+            while (end > start && !text[end - 1].isLetterOrDigit() && !isWordMark(text[end - 1])) {
                 end--
             }
             if (end > start) {
@@ -144,12 +149,15 @@ object UkrainianMorphology {
 
     private fun isWordStartChar(ch: Char): Boolean = ch.isLetter()
 
-    private fun isCombiningMark(ch: Char): Boolean =
-        Character.getType(ch) == Character.NON_SPACING_MARK.toInt()
+    private fun isWordMark(ch: Char): Boolean {
+        val type = Character.getType(ch)
+        return type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt()
+    }
 
     private fun isWordBodyChar(text: String, idx: Int): Boolean {
         val ch = text[idx]
-        if (ch.isLetterOrDigit() || isCombiningMark(ch)) return true
+        if (ch.isLetterOrDigit() || isWordMark(ch)) return true
         if (ch == '\'' || ch == '\u2019' || ch == '\u02BC' || ch == '\u0060' || ch == '\u02B9' || ch == '-') {
             val next = idx + 1
             return next < text.length && text[next].isLetter()
@@ -167,6 +175,11 @@ object UkrainianMorphology {
         if (norm.isEmpty()) return emptyList()
 
         val seen = LinkedHashMap<String, LemmaCandidate>()
+        val wasModified = rawSurface.trim().lowercase(Locale.ROOT) != norm
+        // R597: Seed the non-empty exact/normalized query (including one-letter headwords such as
+        // Я, і, I, a) before applying the >=2 char stem floor to generated inflection candidates.
+        seen[norm] = LemmaCandidate(norm, if (wasModified) MatchKind.NORMALIZED else MatchKind.EXACT, 0)
+
         fun add(lemma: String, kind: MatchKind, priority: Int) {
             val clean = lemma.trim()
             if (clean.length < 2) return
@@ -176,18 +189,17 @@ object UkrainianMorphology {
             }
         }
 
-        val wasModified = rawSurface.trim().lowercase(Locale.ROOT) != norm
-        add(norm, if (wasModified) MatchKind.NORMALIZED else MatchKind.EXACT, 0)
-
         // Multi-word phrase: also try normalizing each token if needed, but don't stem phrases aggressively
         if (' ' in norm) {
             return seen.values.sortedBy { it.priority }
         }
 
-        if (hasCyrillic(norm)) {
-            generateUkrainianCandidates(norm, ::add)
-        } else if (hasLatin(norm)) {
-            generateEnglishCandidates(norm, ::add)
+        if (norm.length >= 2) {
+            if (hasCyrillic(norm)) {
+                generateUkrainianCandidates(norm, ::add)
+            } else if (hasLatin(norm)) {
+                generateEnglishCandidates(norm, ::add)
+            }
         }
 
         return seen.values.sortedBy { it.priority }

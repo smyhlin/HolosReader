@@ -260,6 +260,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             // and outbox columns through createTables' in-place column migration.
             SyncLocalStore.createTables(db)
         }
+        if (oldVersion < 19) {
+            // Purely additive vocabulary_entries.example column (#642), preserving existing cards and review history.
+            com.holos.reader.dictionary.VocabularyStore.createTables(db)
+        }
     }
 
     internal fun booksDirectory(): File = booksDir
@@ -1938,7 +1942,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private val pendingPositions = HashMap<String, PendingPosition>()
         private val RE_BLANK_LINES = Regex("\r?\n+")
         private const val DB_NAME = "holos_reader.db"
-        private const val DB_VERSION = 18
+        private const val DB_VERSION = 19
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
