@@ -52,6 +52,7 @@ internal enum class ReaderJobFailure(val wireValue: String) {
     SYNTHESIS_FAILED("synthesis_failed"),
     NO_SPEECH("no_speech"),
     EMOTION_PACING_FAILED("emotion_pacing_failed"),
+    EMOTION_RECEIPT_FAILED("emotion_receipt_failed"),
     OUTPUT_LIMIT("output_limit"),
     ARTIFACT_WRITE_FAILED("artifact_write_failed"),
     ARTIFACT_PUBLISH_FAILED("artifact_publish_failed"),

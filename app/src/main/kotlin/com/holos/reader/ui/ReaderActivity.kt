@@ -1782,6 +1782,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         finishScrubberPreview()
         cancelDelayedChapterPlayback()
         val autoPlayEpoch = if (autoPlay) chapterAutoPlayGate.beginAutoPlay() else 0L
+        activeMeteredPcmConsentDialog?.dismiss()
+        activeMeteredPcmConsentDialog = null
         controller.stop()
         if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
         chapterLoadPending = true
@@ -2018,6 +2020,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun startPlaybackAt(blockIdx: Int, allowMeteredPcmFallbackOnce: Boolean = false) {
+        activeMeteredPcmConsentDialog?.dismiss()
+        activeMeteredPcmConsentDialog = null
         startPlaybackInternal(blockIdx, allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce)
     }
 
@@ -3371,6 +3375,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (audioSheet.isVisible()) {
                 audioSheet.updateState(activeBlockIndex, isPlaying = false, isPaused = false)
             }
+            val dialogChapter = chapterIndex
+            val dialogGeneration = controller.currentSessionGeneration
             activeMeteredPcmConsentDialog?.dismiss()
             val khz = if (sampleRate % 1000 == 0) "${sampleRate / 1000} kHz" else "$sampleRate Hz"
             val dialog = UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
@@ -3383,7 +3389,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 )
                 .setNegativeButton(tr("Скасувати", "Cancel"), null)
                 .setPositiveButton(tr("Використати PCM разово", "Use PCM once")) { _, _ ->
-                    startPlaybackAt(blockIndex, allowMeteredPcmFallbackOnce = true)
+                    if (shouldApplyMeteredPcmConsent(
+                            dialogChapter = dialogChapter,
+                            currentChapter = chapterIndex,
+                            dialogGeneration = dialogGeneration,
+                            currentGeneration = controller.currentSessionGeneration,
+                        )
+                    ) {
+                        startPlaybackAt(blockIndex, allowMeteredPcmFallbackOnce = true)
+                    }
                 }
                 .show()
             dialog.setOnDismissListener {
@@ -7020,3 +7034,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 }
+
+internal fun shouldApplyMeteredPcmConsent(
+    dialogChapter: Int,
+    currentChapter: Int,
+    dialogGeneration: Long,
+    currentGeneration: Long,
+): Boolean = dialogChapter == currentChapter && dialogGeneration == currentGeneration

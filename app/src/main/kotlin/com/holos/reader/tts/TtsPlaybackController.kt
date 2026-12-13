@@ -129,6 +129,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private val sleepTracker = SleepDeadlineTracker()
     val sleepTimerPreset: Int get() = sleepTracker.selectedPreset
     private val activeBlock = AtomicInteger(-1)
+    private val confirmedAudibleBlock = AtomicInteger(-1)
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     private data class ExplicitLocalSource(val generation: Long, val chapter: Pair<String, Int>, val wav: File)
@@ -964,6 +965,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         allowMeteredPcmFallbackOnce: Boolean = false,
         narrationControl: ReaderNarrationControl? = null,
     ) {
+        confirmedAudibleBlock.set(-1)
         val activeStreamBlockIndex = AtomicInteger(startIdx)
         var effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull()
             ?: settings.overview()?.voice?.name
@@ -995,62 +997,24 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         false,
                         AppStrings.t(appContext, "Потрібна згода на PCM", "PCM consent required"),
                     )
+                    val resumeBlock = resolveMeteredPcmConsentResumeBlock(
+                        startBlock = startIdx,
+                        confirmedAudibleBlock = confirmedAudibleBlock.get(),
+                    )
                     listener?.onMeteredPcmFallbackConsentRequired(
-                        activeStreamBlockIndex.get(),
+                        resumeBlock,
                         effectiveVoiceLabel,
                         effectiveSampleRate,
                     )
                     return@post
                 }
-                val detail = if (emotion != null && ((e?.httpStatus == 422 && e.problem == ReaderApiProblem.SERVER) ||
-                    e?.problem == ReaderApiProblem.PREPARATION_FAILED)) {
-                    AppStrings.t(appContext,
-                        "Ритм емоцій підтримує лише короткі підготовлені блоки. Озвучення не перемкнулося автоматично.",
-                        "Emotion Pacing supports only short prepared blocks. Narration did not switch automatically.")
-                } else when (e?.problem) {
-                    ReaderApiProblem.AUTHENTICATION -> AppStrings.t(appContext, "Сервер відхилив токен.", "The server rejected the token.")
-                    ReaderApiProblem.DIRECT_LAN_REQUIRED -> AppStrings.t(
-                        appContext, "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
-                        "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
-                    )
-                    ReaderApiProblem.TLS -> AppStrings.t(appContext, "Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
-                    ReaderApiProblem.BUSY -> AppStrings.t(appContext, "Сервер зайнятий.", "The server is busy.")
-                    ReaderApiProblem.RECIPE_CHANGED -> AppStrings.t(appContext,
-                        "Голос або рецепт сервера змінився. Перевірте сервер та налаштування голосу й модулів.",
-                        "The server voice or recipe changed. Test the connection and review voice and add-on settings.")
-                    ReaderApiProblem.PREPARED_UNAVAILABLE -> AppStrings.t(appContext, "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.", "This server does not support prepared Reader text. Update the server or use on-device narration.")
-                    ReaderApiProblem.PREPARATION_FAILED -> AppStrings.t(appContext, "Не вдалося підготувати текст. Перевірте словник наголосів.", "Could not prepare the text. Check the pronunciation dictionary.")
-                    ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE -> contextualStressRemoteNotAvailable()
-                    ReaderApiProblem.EMOTION_UNAVAILABLE -> AppStrings.t(appContext,
-                        "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
-                        "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.")
-                    ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED -> AppStrings.t(appContext,
-                        "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
-                        "Could not verify Contextual Stress. Retry or turn it off in settings.")
-                    ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> AppStrings.t(appContext, "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.", "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.")
-                    ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE -> AppStrings.t(
-                        appContext,
-                        "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
-                        "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
-                    )
-                    ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED -> AppStrings.t(
-                        appContext,
-                        "Економія трафіку блокує стиснення без Opus у лімітованій мережі. Увімкніть Wi-Fi або оновіть сервер.",
-                        "Data Saver blocks uncompressed PCM fallback on a metered network. Switch to Wi-Fi or update the server.",
-                    )
-                    ReaderApiProblem.OPUS_STREAM_INTERRUPTED -> AppStrings.t(
-                        appContext,
-                        "Потік Ogg Opus перервано посеред відтворення. Перевірте з’єднання й спробуйте ще раз.",
-                        "The Ogg Opus stream was interrupted mid-playback. Check your connection and try again.",
-                    )
-                    ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE -> narrationControlsRemoteNotAvailable()
-                    ReaderApiProblem.NARRATION_CONTROLS_INVALID -> AppStrings.t(
-                        appContext,
-                        "Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.",
-                        "Narration controls are outside the server limits. Review narration settings.",
-                    )
-                    else -> AppStrings.t(appContext, "Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
-                }
+                val detail = formatRemotePlayErrorDetail(
+                    error = e,
+                    emotionActive = emotion != null,
+                    contextualStressUnavailable = ::contextualStressRemoteNotAvailable,
+                    narrationControlsUnavailable = ::narrationControlsRemoteNotAvailable,
+                    tr = { uk, en -> AppStrings.t(appContext, uk, en) },
+                )
                 listener?.onError(AppStrings.t(appContext, "Віддалене озвучення перервано. ", "Remote narration interrupted. ") + detail)
             }
         }
@@ -1122,7 +1086,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@block false
                             // R348: Enforce Data Saver before preparing or streaming PCM-only emotionPreparedBlock Play.
-                            val pcmTransport = resolveEmotionPcmLiveTransport(
+                            var pcmTransport = resolveEmotionPcmLiveTransport(
                                 policy = settings.liveTransportPolicy(),
                                 networkCost = api.networkCost(),
                                 allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
@@ -1137,7 +1101,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
                             )
                             var reportedTransport = false
-                            paced.play(prepared, request, ::consentStillCurrent) { bytes ->
+                            paced.play(
+                                block = prepared,
+                                cancel = request,
+                                mayContinue = ::consentStillCurrent,
+                                mayDispatchRequest = {
+                                    pcmTransport = resolveEmotionPcmLiveTransport(
+                                        policy = settings.liveTransportPolicy(),
+                                        networkCost = api.networkCost(),
+                                        allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+                                    )
+                                    true
+                                },
+                            ) { bytes ->
                                 if (!reportedTransport && isCurrent(gen, sessionCancel)) {
                                     reportedTransport = true
                                     lastEffectiveTransport = pcmTransport
@@ -1593,6 +1569,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 lastWordStart = -1
                                 lastWordEnd = -1
                                 activeBlock.set(head.blockIndex)
+                                confirmedAudibleBlock.set(head.blockIndex)
                                 listener?.onActiveBlockChanged(head.blockIndex)
                                 if (!pausedFlag.get()) listener?.onPlaybackStateChanged(true, false, playingLabel)
                             } else {
@@ -2471,6 +2448,95 @@ internal fun resolveRemoteOfflineChapterFile(
         ).find()
     }
 }.getOrNull()
+
+internal fun formatRemotePlayErrorDetail(
+    error: ReaderApiException?,
+    emotionActive: Boolean,
+    contextualStressUnavailable: () -> String = { "" },
+    narrationControlsUnavailable: () -> String = { "" },
+    tr: (uk: String, en: String) -> String,
+): String {
+    if (emotionActive && ((error?.httpStatus == 422 && error.problem == ReaderApiProblem.SERVER) ||
+        error?.problem == ReaderApiProblem.PREPARATION_FAILED)
+    ) {
+        return tr(
+            "Ритм емоцій підтримує лише короткі підготовлені блоки. Озвучення не перемкнулося автоматично.",
+            "Emotion Pacing supports only short prepared blocks. Narration did not switch automatically.",
+        )
+    }
+    return when (error?.problem) {
+        ReaderApiProblem.AUTHENTICATION -> tr("Сервер відхилив токен.", "The server rejected the token.")
+        ReaderApiProblem.DIRECT_LAN_REQUIRED -> tr(
+            "Сервер без HTTPS потребує тієї самої локальної мережі Wi-Fi або Ethernet.",
+            "A server without HTTPS requires the same local Wi-Fi or Ethernet network.",
+        )
+        ReaderApiProblem.TLS -> tr("Не вдалося перевірити HTTPS.", "Could not verify HTTPS.")
+        ReaderApiProblem.BUSY -> tr("Сервер зайнятий.", "The server is busy.")
+        ReaderApiProblem.RECIPE_CHANGED -> tr(
+            "Голос або рецепт сервера змінився. Перевірте сервер та налаштування голосу й модулів.",
+            "The server voice or recipe changed. Test the connection and review voice and add-on settings.",
+        )
+        ReaderApiProblem.PREPARED_UNAVAILABLE -> tr(
+            "Цей сервер не підтримує підготовлений текст Reader. Оновіть сервер або використайте локальне озвучення.",
+            "This server does not support prepared Reader text. Update the server or use on-device narration.",
+        )
+        ReaderApiProblem.PREPARATION_FAILED -> tr(
+            "Не вдалося підготувати текст. Перевірте словник наголосів.",
+            "Could not prepare the text. Check the pronunciation dictionary.",
+        )
+        ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE -> contextualStressUnavailable()
+        ReaderApiProblem.EMOTION_UNAVAILABLE -> tr(
+            "Динамічні емоції недоступні на сервері. Перевірте сервер або вимкніть їх у налаштуваннях.",
+            "Dynamic Emotions is unavailable on this server. Test the connection or turn it off in settings.",
+        )
+        ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED -> tr(
+            "Не вдалося перевірити результат контекстних наголосів. Повторіть або вимкніть режим у налаштуваннях.",
+            "Could not verify Contextual Stress. Retry or turn it off in settings.",
+        )
+        ReaderApiProblem.ADAPTIVE_UNAVAILABLE -> if (error.errorCode == "adaptive_voice_unavailable") {
+            tr(
+                "Вибраний адаптивний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть інший голос.",
+                "The selected adaptive voice is no longer available on the server. Refresh the server catalog and choose another voice.",
+            )
+        } else {
+            tr(
+                "Адаптивні голоси недоступні на сервері. Вимкніть їх або виберіть локальне озвучення.",
+                "Adaptive voices are unavailable remotely. Turn them off or use on-device narration.",
+            )
+        }
+        ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE -> tr(
+            "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
+            "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+        )
+        ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE -> tr(
+            "Модуль FlashSR недоступний на сервері. Перевірте з’єднання із сервером або вимкніть FlashSR у налаштуваннях.",
+            "FlashSR is unavailable on the server. Retest the server or disable FlashSR in Settings.",
+        )
+        ReaderApiProblem.NO_SPEECH -> tr(
+            "Вибраний голос сервера не створив мовлення для поточного тексту. Перевірте або змініть вибраний голос.",
+            "The selected server voice produced no speech for the current text. Check or change the selected voice.",
+        )
+        ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED -> tr(
+            "Економія трафіку блокує стиснення без Opus у лімітованій мережі. Увімкніть Wi-Fi або оновіть сервер.",
+            "Data Saver blocks uncompressed PCM fallback on a metered network. Switch to Wi-Fi or update the server.",
+        )
+        ReaderApiProblem.OPUS_STREAM_INTERRUPTED -> tr(
+            "Потік Ogg Opus перервано посеред відтворення. Перевірте з’єднання й спробуйте ще раз.",
+            "The Ogg Opus stream was interrupted mid-playback. Check your connection and try again.",
+        )
+        ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE -> narrationControlsUnavailable()
+        ReaderApiProblem.NARRATION_CONTROLS_INVALID -> tr(
+            "Параметри дикції виходять за межі сервера. Перевірте налаштування озвучення.",
+            "Narration controls are outside the server limits. Review narration settings.",
+        )
+        else -> tr("Перевірте з’єднання й налаштування сервера.", "Check your connection and server settings.")
+    }
+}
+
+internal fun resolveMeteredPcmConsentResumeBlock(
+    startBlock: Int,
+    confirmedAudibleBlock: Int,
+): Int = if (confirmedAudibleBlock >= 0) confirmedAudibleBlock else startBlock
 
 internal fun resolveEmotionPcmLiveTransport(
     policy: LiveTransportPolicy,

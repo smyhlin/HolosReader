@@ -162,7 +162,8 @@ internal class ReaderEmotionSave(
         var terminalJob = false
         var scratch: File? = null
         var scratchLease: OfflineStorageManager.Lease? = null
-        fun stop(problem: ReaderSaveProblem, limit: Int = 0): Nothing = throw ReaderSaveException(stage, problem, limit)
+        fun stop(problem: ReaderSaveProblem, limit: Int = 0, jobFailure: ReaderJobFailure? = null): Nothing =
+            throw ReaderSaveException(stage, problem, limit, jobFailure = jobFailure)
         fun checkActive() {
             cancel.check()
             if (!mayContinue()) stop(ReaderSaveProblem.CONSENT)
@@ -236,7 +237,7 @@ internal class ReaderEmotionSave(
                         }
                         is ReaderEmotionClient.Status.Stopped -> {
                             terminalJob = true
-                            stop(ReaderSaveProblem.JOB_STOPPED)
+                            stop(ReaderSaveProblem.JOB_STOPPED, jobFailure = current.failure)
                         }
                         is ReaderEmotionClient.Status.Processing -> {
                             if (completed > current.completedBlocks) stop(ReaderSaveProblem.INVALID_ARTIFACT)

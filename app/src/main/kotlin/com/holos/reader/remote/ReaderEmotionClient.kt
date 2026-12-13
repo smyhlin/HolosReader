@@ -50,12 +50,25 @@ internal class ReaderEmotionClient(
     }
 
     fun play(
-        block: ReaderEmotionBlock, cancel: ReaderRequestCancellation, mayContinue: () -> Boolean,
+        block: ReaderEmotionBlock,
+        cancel: ReaderRequestCancellation,
+        mayContinue: () -> Boolean,
+        mayDispatchRequest: (() -> Boolean)? = null,
         onPcm: (ByteArray) -> Unit,
     ): ReaderEmotionDecision {
         verify(block)
         val body = block.liveBody()
-        return api.request("/v1/synthesize-prepared-block", "audio/pcm", body, cancel, mayContinue, readTimeoutMillis = 130_000) { connection, input ->
+        return api.request(
+            "/v1/synthesize-prepared-block",
+            "audio/pcm",
+            body,
+            cancel,
+            maySendText = {
+                if (!mayContinue()) false
+                else mayDispatchRequest?.invoke() ?: true
+            },
+            readTimeoutMillis = 130_000,
+        ) { connection, input ->
             fun header(name: String) = connection.getHeaderField(name)
             emotionRequire(connection.validEncoding() && connection.mime() == "audio/pcm" &&
                 header("X-Holos-Text-Mode") == READER_PREPARED_TEXT_MODE &&
@@ -108,7 +121,7 @@ internal class ReaderEmotionClient(
 
     sealed interface Status {
         data class Processing(val completedBlocks: Int) : Status
-        data class Stopped(val state: String) : Status
+        data class Stopped(val state: String, val failure: ReaderJobFailure? = null) : Status
         class Finished internal constructor(
             internal val owner: ReaderEmotionClient, internal val job: ReaderEmotionJob, val receipt: ReaderEmotionReady,
         ) : Status
@@ -134,7 +147,17 @@ internal class ReaderEmotionClient(
                 Status.Finished(this, job, job.verifyReady(data))
             } else {
                 emotionRequire(terminalKeys.none(data::containsKey))
-                if (state == "failed" || state == "cancelled") Status.Stopped(state) else Status.Processing(completed)
+                if (state == "failed" || state == "cancelled") {
+                    val rawFailure = (data["failureCode"] as? String)?.trim()?.ifEmpty { null }
+                    val failure = if (state == "failed" && rawFailure != null) {
+                        ReaderJobFailure.entries.firstOrNull { it.wireValue == rawFailure }
+                    } else {
+                        null
+                    }
+                    Status.Stopped(state, failure)
+                } else {
+                    Status.Processing(completed)
+                }
             }
         }
     }

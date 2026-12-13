@@ -178,6 +178,150 @@ class ReaderEmotionProtocolTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun playRechecksDataSaverBeforeDispatchAndBeforeBodyWriteWithoutAbortingActiveStream() {
+        val origin = ReaderOrigin.parse("https://fixture.test")
+        val caps = receipt["negotiated"] as Map<*, *>
+        val live = receipt.records("live")
+        val synthRequests = mutableListOf<Reply>()
+        var currentCost = NetworkCost.UNMETERED_WIFI
+        var currentPolicy = LiveTransportPolicy.DATA_SAVER
+        var allowMeteredOnce = false
+        var switchCostOnConnect: NetworkCost? = null
+        val client = ReaderEmotionClient(origin, "fixture-test-token", profile) { uri ->
+            when (uri.path) {
+                "/v1/experiments/emotion" -> Reply(
+                    uri,
+                    encode(caps).encodeToByteArray(),
+                    mapOf("Content-Type" to "application/json"),
+                )
+                "/v1/synthesize-prepared-block" -> {
+                    switchCostOnConnect?.let { currentCost = it }
+                    val headers = mapOf(
+                        "Content-Type" to "audio/pcm", "Content-Length" to "4", "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                        "X-Holos-Audio-Format" to "pcm_s16le", "X-Holos-Sample-Rate" to "24000", "X-Holos-Channels" to "1",
+                        "X-Holos-Request-SHA256" to live[0]["liveRequestSha256"].toString(), "X-Holos-Emotion-Recipe" to profile.recipe,
+                        "X-Holos-Emotion-Version" to "1", "X-Holos-Emotion-Block-Input-SHA256" to job.first.inputHash,
+                        "X-Holos-Emotion-Joined-Text-SHA256" to job.first.joinedHash,
+                        "X-Holos-Emotion-Block-Decision-SHA256" to live[0]["blockDecisionSha256"].toString(),
+                        "X-Holos-Emotion-Speed-Milli" to "1219", "X-Holos-Emotion-Sentence-Pause-MS" to "130",
+                    )
+                    Reply(uri, byteArrayOf(4, 3, 2, 1), headers).also(synthRequests::add)
+                }
+                else -> error("unexpected path ${uri.path}")
+            }
+        }
+        client.discover(ReaderRequestCancellation())
+
+        // 1. Network flips from Wi-Fi to metered after preparation (before play dispatch) -> zero POSTs
+        currentCost = NetworkCost.METERED
+        val blockedBeforeConnect = assertThrows(ReaderApiException::class.java) {
+            client.play(
+                block = job.first,
+                cancel = ReaderRequestCancellation(),
+                mayContinue = { true },
+                mayDispatchRequest = {
+                    com.holos.reader.tts.resolveEmotionPcmLiveTransport(currentPolicy, currentCost, allowMeteredOnce)
+                    true
+                },
+            ) {}
+        }
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blockedBeforeConnect.problem)
+        assertTrue("Must not open connection when already metered under Data Saver", synthRequests.isEmpty())
+
+        // 2. Network flips between connect and body write -> zero body bytes written
+        currentCost = NetworkCost.UNMETERED_WIFI
+        switchCostOnConnect = NetworkCost.UNKNOWN
+        val blockedBeforeBody = assertThrows(ReaderApiException::class.java) {
+            client.play(
+                block = job.first,
+                cancel = ReaderRequestCancellation(),
+                mayContinue = { true },
+                mayDispatchRequest = {
+                    com.holos.reader.tts.resolveEmotionPcmLiveTransport(currentPolicy, currentCost, allowMeteredOnce)
+                    true
+                },
+            ) {}
+        }
+        assertEquals(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED, blockedBeforeBody.problem)
+        assertEquals(1, synthRequests.size)
+        assertEquals("Must write 0 request body bytes when cost flips before write", 0, synthRequests.last().sent.size())
+
+        // 3. Steady Wi-Fi succeeds, and switching to metered AFTER headers/during PCM stream does not abort active stream
+        currentCost = NetworkCost.UNMETERED_WIFI
+        switchCostOnConnect = null
+        var received = ByteArray(0)
+        client.play(
+            block = job.first,
+            cancel = ReaderRequestCancellation(),
+            mayContinue = { true },
+            mayDispatchRequest = {
+                com.holos.reader.tts.resolveEmotionPcmLiveTransport(currentPolicy, currentCost, allowMeteredOnce)
+                true
+            },
+        ) { chunk ->
+            currentCost = NetworkCost.METERED
+            received += chunk
+        }
+        assertArrayEquals(byteArrayOf(4, 3, 2, 1), received)
+
+        // 4. Approved one-time metered fallback succeeds and updates transport to current metered cost
+        currentCost = NetworkCost.METERED
+        allowMeteredOnce = true
+        var observedTransport: EffectiveLiveTransport? = null
+        client.play(
+            block = job.first,
+            cancel = ReaderRequestCancellation(),
+            mayContinue = { true },
+            mayDispatchRequest = {
+                observedTransport = com.holos.reader.tts.resolveEmotionPcmLiveTransport(currentPolicy, currentCost, allowMeteredOnce)
+                true
+            },
+        ) {}
+        assertEquals(NetworkCost.METERED, observedTransport?.networkCost)
+        assertTrue(observedTransport?.userApprovedMeteredFallback == true)
+    }
+
+    @Test fun progressPreservesFailureCodeForFailedEmotionJobsAndClearsForCancelled() {
+        val origin = ReaderOrigin.parse("https://fixture.test")
+        var currentState = "failed"
+        var currentFailureCode: String? = "emotion_pacing_failed"
+        val client = ReaderEmotionClient(origin, "fixture-token", profile) { uri ->
+            when (uri.path) {
+                "/v1/experiments/emotion" -> Reply(
+                    uri,
+                    encode(receipt["negotiated"]).encodeToByteArray(),
+                    mapOf("Content-Type" to "application/json"),
+                )
+                job.path -> {
+                    val value = ready().apply {
+                        put("state", currentState)
+                        put("completedBlocks", 1.toBigDecimal())
+                        put("chapters", job.chapters.map { mapOf("id" to it.toBigDecimal(), "ready" to false) })
+                        if (currentFailureCode != null) put("failureCode", currentFailureCode) else remove("failureCode")
+                        for (key in listOf("emotionBlockDecisions", "emotionChapterReceipts", "pacingPlanSha256", "finalReceiptSha256")) remove(key)
+                    }
+                    Reply(uri, encode(value).encodeToByteArray(), mapOf("Content-Type" to "application/json"))
+                }
+                else -> error("Unexpected path ${uri.path}")
+            }
+        }
+        client.discover(ReaderRequestCancellation())
+        val cases = listOf(
+            Triple("failed", "emotion_pacing_failed", ReaderJobFailure.EMOTION_PACING_FAILED),
+            Triple("failed", "artifact_write_failed", ReaderJobFailure.ARTIFACT_WRITE_FAILED),
+            Triple("failed", "emotion_receipt_failed", ReaderJobFailure.EMOTION_RECEIPT_FAILED),
+            Triple("failed", "stage_unavailable", ReaderJobFailure.STAGE_UNAVAILABLE),
+            Triple("failed", "unknown_future_code", null),
+            Triple("cancelled", "emotion_pacing_failed", null),
+        )
+        for ((state, code, expectedFailure) in cases) {
+            currentState = state
+            currentFailureCode = code
+            val status = client.progress(job, ReaderRequestCancellation()) { true }
+            assertEquals(ReaderEmotionClient.Status.Stopped(state, expectedFailure), status)
+        }
+    }
+
     @Test fun ordinaryCapabilityDoesNotProbeLabAndRequiresExactBearerDryProfile() {
         val origin = ReaderOrigin.parse("https://fixture.test")
         val negotiated = (receipt["negotiated"] as Map<*, *>).filterKeys { it != "experimental" } +

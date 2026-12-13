@@ -487,7 +487,10 @@ internal fun formatRemoteSaveErrorMessage(
     fun tr(uk: String, en: String) = if (english) en else uk
     val apiProblem = failure?.api?.problem
     val typedAvailability = apiProblem in setOf(
+        ReaderApiProblem.ADAPTIVE_UNAVAILABLE,
         ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE,
+        ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE,
+        ReaderApiProblem.NO_SPEECH,
         ReaderApiProblem.EMOTION_UNAVAILABLE,
         ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE,
         ReaderApiProblem.INCOMPATIBLE,
@@ -525,10 +528,20 @@ internal fun formatRemoteSaveErrorMessage(
         ReaderSaveProblem.TIMED_OUT ->
             tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
         ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {
+            ReaderJobFailure.STAGE_UNAVAILABLE ->
+                tr(
+                    "Тимчасове сховище сервера недоступне. Перевірте вільне місце та права на сервері.",
+                    "The server’s temporary job storage is unavailable. Check server storage and permissions.",
+                )
             ReaderJobFailure.EMOTION_PACING_FAILED ->
                 tr(
                     "Модель динамічних емоцій не завершила обробку. Повторіть або вимкніть її в налаштуваннях.",
                     "The Dynamic Emotions model could not finish. Retry or turn it off in Settings.",
+                )
+            ReaderJobFailure.EMOTION_RECEIPT_FAILED ->
+                tr(
+                    "Не вдалося підтвердити результат динамічних емоцій на сервері. Повторіть або вимкніть їх у налаштуваннях.",
+                    "The server could not verify the Dynamic Emotions output. Retry or turn it off in Settings.",
                 )
             ReaderJobFailure.NO_SPEECH ->
                 tr("Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.", "The server model produced no speech. Check the selected voice.")
@@ -564,6 +577,16 @@ internal fun formatRemoteSaveErrorMessage(
                 tr(
                     "Вибраний власний голос більше недоступний на сервері. Оновіть каталог сервера й виберіть заміну.",
                     "The selected private voice is no longer available on the server. Refresh the server catalog and choose a replacement.",
+                )
+            ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE ->
+                tr(
+                    "Модуль FlashSR недоступний на сервері. Перевірте з’єднання із сервером або вимкніть FlashSR у налаштуваннях.",
+                    "FlashSR is unavailable on the server. Retest the server or disable FlashSR in Settings.",
+                )
+            ReaderApiProblem.NO_SPEECH ->
+                tr(
+                    "Модель сервера не змогла озвучити розділ. Перевірте вибраний голос.",
+                    "The server model produced no speech. Check the selected voice.",
                 )
             ReaderApiProblem.RECIPE_CHANGED ->
                 tr("Рецепт сервера змінився. Перевірте сервер перед повтором.", "The server recipe changed. Check the server before retrying.")
