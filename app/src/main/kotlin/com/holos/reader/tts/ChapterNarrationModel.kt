@@ -92,3 +92,64 @@ class ChapterTimeline(val blocks: List<ReaderBlock>) {
         return ans
     }
 }
+
+/**
+ * Determines whether an explicit start at [startIdx] targets a speakable inline footnote
+ * excluded from normal continuous narration, and whether a cached WAV covers that start block.
+ */
+object ExplicitStartEligibility {
+    enum class Route {
+        NORMAL_SPOKEN,
+        EXPLICIT_INLINE_NOTE,
+        NOTHING_TO_READ,
+    }
+
+    data class Decision(
+        val route: Route,
+        val baseSpokenIds: List<Int>,
+        val effectiveSpokenIds: List<Int>,
+        val isExplicitExcludedNote: Boolean,
+    )
+
+    fun resolve(blocks: List<ReaderBlock>, startIdx: Int): Decision {
+        val baseSpokenIds = NarrationPlan.spokenBlockIds(blocks)
+        val startBlock = blocks.getOrNull(startIdx)
+        val isExplicitExcludedNote = startBlock != null &&
+            startBlock.isSpeakable &&
+            startBlock.index !in baseSpokenIds
+        if (isExplicitExcludedNote) {
+            val combined = (baseSpokenIds + startBlock.index).distinct().sorted()
+            return Decision(
+                route = Route.EXPLICIT_INLINE_NOTE,
+                baseSpokenIds = baseSpokenIds,
+                effectiveSpokenIds = combined,
+                isExplicitExcludedNote = true,
+            )
+        }
+        if (baseSpokenIds.isEmpty() || baseSpokenIds.none { it >= startIdx }) {
+            return Decision(
+                route = Route.NOTHING_TO_READ,
+                baseSpokenIds = baseSpokenIds,
+                effectiveSpokenIds = baseSpokenIds,
+                isExplicitExcludedNote = false,
+            )
+        }
+        return Decision(
+            route = Route.NORMAL_SPOKEN,
+            baseSpokenIds = baseSpokenIds,
+            effectiveSpokenIds = baseSpokenIds,
+            isExplicitExcludedNote = false,
+        )
+    }
+
+    fun canUseCachedWav(
+        decision: Decision,
+        startIdx: Int,
+        cachedBlockIndices: Set<Int>,
+    ): Boolean {
+        if (decision.isExplicitExcludedNote) {
+            return startIdx in cachedBlockIndices
+        }
+        return cachedBlockIndices.any { it >= startIdx }
+    }
+}
