@@ -2673,14 +2673,14 @@ class AudioSheetController(
     private fun hasDisplayedRemoteSave(): Boolean =
         RemoteSaveService.status?.let(::shouldDisplayRemoteSave) == true
 
-    private fun shouldDisplayRemoteSave(status: RemoteSaveStatus): Boolean {
-        if (status.running) return true
-        val bookId = callbacks.getBookId()
-        val chapter = callbacks.getChapterIndex()
-        if (!status.matchesChapter(bookId, chapter)) return false
-        return status.terminal != RemoteSaveTerminal.SUCCEEDED ||
-            lastRemoteSaveRevision != RemoteSaveService.completedRevision
-    }
+    private fun shouldDisplayRemoteSave(status: RemoteSaveStatus): Boolean =
+        shouldOverlayRemoteSaveStatus(
+            status = status,
+            visibleBookId = callbacks.getBookId(),
+            visibleChapterIndex = callbacks.getChapterIndex(),
+            lastHandledCompletedRevision = lastRemoteSaveRevision,
+            completedRevision = RemoteSaveService.completedRevision,
+        )
 
     private fun applyRemoteSaveStatus(status: RemoteSaveStatus?) {
         if (status == null || !::offlineSubTv.isInitialized || !::offlineBadgeTv.isInitialized) return
@@ -2700,9 +2700,11 @@ class AudioSheetController(
         val rev = RemoteSaveService.completedRevision
         if (status.terminal == RemoteSaveTerminal.SUCCEEDED && lastRemoteSaveRevision != rev) {
             lastRemoteSaveRevision = rev
-            cachedOfflineKey = ""
         }
-        if (!sameChapter) {
+        // R592: Once a terminal save result is presented (or applies to another chapter), invalidate
+        // cachedOfflineKey and resolve actual current cache availability (Ready / prior download / local)
+        // instead of letting a stale failure/cancel status hide valid saved audio.
+        if (!sameChapter || status.resultPresented || status.terminal == RemoteSaveTerminal.SUCCEEDED) {
             cachedOfflineKey = ""
             cachedPriorOffline = null
             if (::previousDownloadCard.isInitialized) applyPriorOfflineUi(null)
@@ -2710,12 +2712,8 @@ class AudioSheetController(
             return
         }
         cachedOfflineKey = ""
-        cachedOfflineReady = status.terminal == RemoteSaveTerminal.SUCCEEDED
-        offlineBadgeTv.text = if (status.terminal == RemoteSaveTerminal.SUCCEEDED) {
-            tr("Готово", "Ready")
-        } else {
-            tr("Повторити ›", "Retry ›")
-        }
+        cachedOfflineReady = false
+        offlineBadgeTv.text = tr("Повторити ›", "Retry ›")
         offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
         offlineSubTv.text = status.message
     }
@@ -2724,8 +2722,13 @@ class AudioSheetController(
         val status = RemoteSaveService.status ?: return
         if (status.running) { applyRemoteSaveStatus(status); return }
         if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
-            applyRemoteSaveStatus(status)
-            if (presentRemoteSaveTerminal(status)) RemoteSaveService.markResultPresented(status.operationId)
+            if (presentRemoteSaveTerminal(status)) {
+                RemoteSaveService.markResultPresented(status.operationId)
+                cachedOfflineKey = ""
+                lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+            } else {
+                applyRemoteSaveStatus(status)
+            }
         }
     }
 
@@ -2952,6 +2955,30 @@ class AudioSheetController(
             }
             return super.onTouchEvent(event)
         }
+    }
+}
+
+/**
+ * R592: Determines whether [RemoteSaveStatus] should overlay the Offline Chapter Audio row.
+ * Active runs always overlay; terminal FAILED/CANCELLED/TIMED_OUT results overlay only while
+ * unpresented so returning to valid cached settings or local narration resolves real Ready state.
+ */
+internal fun shouldOverlayRemoteSaveStatus(
+    status: RemoteSaveStatus,
+    visibleBookId: String,
+    visibleChapterIndex: Int,
+    lastHandledCompletedRevision: Long,
+    completedRevision: Long,
+): Boolean {
+    if (status.running) return true
+    if (!status.matchesChapter(visibleBookId, visibleChapterIndex)) return false
+    return when (status.terminal) {
+        RemoteSaveTerminal.SUCCEEDED -> lastHandledCompletedRevision != completedRevision
+        RemoteSaveTerminal.FAILED,
+        RemoteSaveTerminal.CANCELLED,
+        RemoteSaveTerminal.TIMED_OUT,
+        -> !status.resultPresented
+        null -> false
     }
 }
 

@@ -259,4 +259,68 @@ class RemoteSaveCoordinatorTest {
         assertNotNull(next)
         assertNotEquals(handle.operationId, next?.operationId)
     }
+
+    @Test
+    fun r592_presentedTerminalFailureOrCancelDoesNotHideCurrentCacheAvailability() {
+        val coordinator = RemoteSaveCoordinator()
+        val handle = requireNotNull(
+            coordinator.start("book-1", 4, "Book · Ch 5", "Connecting…", emotion = false),
+        )
+        // Running save overlays any visible chapter.
+        assertTrue(
+            com.holos.reader.ui.shouldOverlayRemoteSaveStatus(
+                status = requireNotNull(coordinator.status),
+                visibleBookId = "book-1",
+                visibleChapterIndex = 4,
+                lastHandledCompletedRevision = -1L,
+                completedRevision = coordinator.completedRevision,
+            ),
+        )
+
+        // Unpresented failure overlays matching chapter once so the user sees the outcome.
+        val failed = requireNotNull(
+            coordinator.finish(handle.operationId, RemoteSaveTerminal.FAILED, "Network error"),
+        ).status
+        assertFalse(failed.resultPresented)
+        assertTrue(
+            com.holos.reader.ui.shouldOverlayRemoteSaveStatus(
+                status = failed,
+                visibleBookId = "book-1",
+                visibleChapterIndex = 4,
+                lastHandledCompletedRevision = -1L,
+                completedRevision = coordinator.completedRevision,
+            ),
+        )
+
+        // Once presented, the retained terminal failure must NOT overlay or hide valid Ready/local/prior cache.
+        coordinator.markResultPresented(handle.operationId)
+        val presented = requireNotNull(coordinator.status)
+        assertTrue(presented.resultPresented)
+        assertFalse(
+            com.holos.reader.ui.shouldOverlayRemoteSaveStatus(
+                status = presented,
+                visibleBookId = "book-1",
+                visibleChapterIndex = 4,
+                lastHandledCompletedRevision = -1L,
+                completedRevision = coordinator.completedRevision,
+            ),
+        )
+
+        // Cancelled and timed-out results follow the exact same one-time presentation rule.
+        val h2 = requireNotNull(coordinator.start("book-1", 4, "Book · Ch 5", "Connecting…", emotion = false))
+        coordinator.cancelActive(h2.operationId, "Stopping…")
+        val cancelled = requireNotNull(coordinator.finish(h2.operationId, RemoteSaveTerminal.CANCELLED, "Cancelled")).status
+        assertTrue(
+            com.holos.reader.ui.shouldOverlayRemoteSaveStatus(
+                cancelled, "book-1", 4, -1L, coordinator.completedRevision,
+            ),
+        )
+        coordinator.markResultPresented(h2.operationId)
+        val cancelledPresented = requireNotNull(coordinator.status)
+        assertFalse(
+            com.holos.reader.ui.shouldOverlayRemoteSaveStatus(
+                cancelledPresented, "book-1", 4, -1L, coordinator.completedRevision,
+            ),
+        )
+    }
 }
