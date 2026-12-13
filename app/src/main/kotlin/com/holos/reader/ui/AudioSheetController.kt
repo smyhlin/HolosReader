@@ -1039,6 +1039,21 @@ class AudioSheetController(
         abBtn = textTransportBtn("A–B", 11f) {
             val en = AppStrings.isEnglish(activity)
             val p = UiTheme.readerPalette(prefs)
+            if (!com.holos.reader.tts.ReaderSleepAndLoopCoordinator.isAbLoopSupported(
+                    prefs.audioPlaybackMode,
+                    callbacks.hasMediaOverlay(),
+                )
+            ) {
+                abLoopStart = -1
+                abLoopEnd = -1
+                abBtn.text = "A–B"
+                abBtn.setTextColor(p.secondaryText)
+                val msg = if (en) "A–B repeat is not available in Authored Audio mode."
+                else "Повтор A–B недоступний у режимі авторського аудіо."
+                abBtn.contentDescription = msg
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                return@textTransportBtn
+            }
             when {
                 abLoopStart < 0 -> {
                     abLoopStart = scrubber.progress

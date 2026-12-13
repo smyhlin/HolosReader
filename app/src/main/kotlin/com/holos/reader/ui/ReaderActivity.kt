@@ -448,6 +448,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var currentAnchorToBlock: Map<String, Int> = emptyMap()
     private var currentAnchorRanges: Map<String, com.holos.reader.epub.AnchorTextRange> = emptyMap()
     private lateinit var mediaOverlayController: com.holos.reader.tts.MediaOverlayPlaybackController
+    private lateinit var sleepAndLoopCoordinator: com.holos.reader.tts.ReaderSleepAndLoopCoordinator
     @Volatile private var mediaOverlayPackageInfo: com.holos.reader.epub.MediaOverlayPackageInfo? = null
     private var currentChapterOverlay: com.holos.reader.epub.MediaOverlayDocument? = null
     private var lastOverlayFallback: com.holos.reader.tts.MediaOverlayFallbackEvent? = null
@@ -895,6 +896,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         epubSession?.close()
         bgExecutor.shutdownNow()
+        if (::sleepAndLoopCoordinator.isInitialized) sleepAndLoopCoordinator.clearAll()
         super.onDestroy()
     }
 
@@ -1325,6 +1327,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         frameRoot.addView(bottomDock, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
 
         // Expandable Lyrics-Style Audio Bottom Sheet
+        sleepAndLoopCoordinator = com.holos.reader.tts.ReaderSleepAndLoopCoordinator(
+            onTimedSleepExpired = {
+                if (!isFinishing && !isDestroyed) stopNarration()
+            },
+            onSleepStateChanged = {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && ::audioSheet.isInitialized) {
+                        audioSheet.refreshSleepSelection()
+                    }
+                }
+            },
+            onClearTtsSleepAndLoop = {
+                if (::controller.isInitialized) {
+                    controller.setSleepTimerMinutes(0)
+                    controller.setAbLoop(-1, -1)
+                }
+            },
+        )
         audioSheet = AudioSheetController(this, prefs, object : AudioSheetController.Callbacks {
             override fun isUiVisible(): Boolean = isUiVisible
             override fun onPlayPause() = togglePlayPause()
@@ -1370,12 +1390,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 }
             }
             override fun onSleepTimerClick() = showSleepDialog()
-            override fun sleepTimerPreset(): Int = controller.sleepTimerPreset
+            override fun sleepTimerPreset(): Int = sleepAndLoopCoordinator.sleepTimerPreset
             override fun onSleepTimerMinutesSelected(minutes: Int) {
-                controller.setSleepTimerMinutes(minutes)
+                controller.setSleepTimerMinutes(0)
+                sleepAndLoopCoordinator.setSleepTimerMinutes(minutes)
             }
             override fun onSleepAtChapterEndSelected() {
-                controller.setSleepAtChapterEnd(true)
+                controller.setSleepTimerMinutes(0)
+                sleepAndLoopCoordinator.setSleepAtChapterEnd(true)
             }
             override fun onFontDelta(deltaSp: Float) {
                 prefs.fontSizeSp = prefs.fontSizeSp + deltaSp
@@ -1390,6 +1412,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun getChapterIndex(): Int = chapterIndex
             override fun getBookLanguage(): String? = book?.language
             override fun onAbLoopChanged(startBlock: Int, endBlock: Int) {
+                if (!com.holos.reader.tts.ReaderSleepAndLoopCoordinator.isAbLoopSupported(
+                        prefs.audioPlaybackMode,
+                        currentChapterOverlay != null,
+                    )
+                ) {
+                    controller.setAbLoop(-1, -1)
+                    return
+                }
                 controller.setAbLoop(startBlock, endBlock)
             }
             override fun onExportNarration() = openNarrationExportDialog()
@@ -2388,12 +2418,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             runOnUiThread {
                 if (isFinishing || isDestroyed || mediaOverlayController.currentSessionGeneration != callbackGen) return@runOnUiThread
                 saveProgress(activeBlockIndex.coerceAtLeast(0), com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE)
-                val nextLinear = nextLinearChapterIndex.takeIf { prefs.autoAdvanceChapter }
+                val stoppedForSleep = sleepAndLoopCoordinator.consumeChapterEndStop()
+                val nextLinear = nextLinearChapterIndex.takeIf { !stoppedForSleep && prefs.autoAdvanceChapter }
                 if (nextLinear != null) {
                     loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true)
                 } else {
                     ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                     miniPlayBtn.setImageResource(R.drawable.ic_play)
+                    if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                        audioSheet.updateState(activeBlockIndex.coerceAtLeast(0), isPlaying = false, isPaused = false)
+                    }
                 }
             }
         }
@@ -2408,6 +2442,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     fun setAudioPlaybackMode(mode: com.holos.reader.tts.AudioPlaybackMode) {
         prefs.audioPlaybackMode = mode
+        if (::sleepAndLoopCoordinator.isInitialized) {
+            sleepAndLoopCoordinator.onAudioModeChanged()
+        }
         if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY ||
             controller.explicitLocalWavForChapter(book?.id, chapterIndex) != null
         ) {
@@ -3350,8 +3387,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         runOnUiThread {
             if (isFinishing || isDestroyed || controller.currentSessionGeneration != generation) return@runOnUiThread
             saveProgress(activeBlockIndex.coerceAtLeast(0), com.holos.reader.tts.ProgressEvent.AUDIO_CHAPTER_COMPLETE)
+            val stoppedForSleep = stopForSleepTimer || sleepAndLoopCoordinator.consumeChapterEndStop()
             val nextLinear = nextLinearChapterIndex.takeIf {
-                !stopForSleepTimer && prefs.autoAdvanceChapter && internalPreviewAudio.automaticPlaybackAllowed
+                !stoppedForSleep && prefs.autoAdvanceChapter && internalPreviewAudio.automaticPlaybackAllowed
             }
             if (nextLinear != null) {
                 if (prefs.chapterToneEnabled) playChapterTone()
@@ -3649,13 +3687,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Таймер сну", "Sleep Timer"))
             .setItems(labels) { _, which ->
+                controller.setSleepTimerMinutes(0)
                 when (which) {
-                    0 -> controller.setSleepTimerMinutes(0)
-                    1 -> controller.setSleepTimerMinutes(15)
-                    2 -> controller.setSleepTimerMinutes(30)
-                    3 -> controller.setSleepTimerMinutes(45)
-                    4 -> controller.setSleepTimerMinutes(60)
-                    5 -> controller.setSleepAtChapterEnd(true)
+                    0 -> sleepAndLoopCoordinator.setSleepTimerMinutes(0)
+                    1 -> sleepAndLoopCoordinator.setSleepTimerMinutes(15)
+                    2 -> sleepAndLoopCoordinator.setSleepTimerMinutes(30)
+                    3 -> sleepAndLoopCoordinator.setSleepTimerMinutes(45)
+                    4 -> sleepAndLoopCoordinator.setSleepTimerMinutes(60)
+                    5 -> sleepAndLoopCoordinator.setSleepAtChapterEnd(true)
                 }
                 Toast.makeText(this, tr("Таймер: ${labels[which]}", "Sleep timer: ${labels[which]}"), Toast.LENGTH_SHORT).show()
             }
