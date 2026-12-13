@@ -1,13 +1,21 @@
 # Changelog
 
-## Unreleased
+## v6.1.1
 
-- Keep verified update downloads available when you return to the app. Retry a signed release draft without replacing its APKs.
-- Preserve stress rules during previews and glossary drafts after invalid input. Distinguish dotted and plain I in remote translations. Long Unicode device names no longer block Reading Sync.
-- Keep paused audiobooks paused when changing speed. Show exact quarter-step rates, support keyboard and accessibility seeking, and clear expired sleep timers.
-- Keep the Play button in sync after a quick pause. If audio output stalls at chapter end, preserve the last heard position instead of advancing or marking the book finished.
-- Follow narration and navigate by the visible spread in paginated mode. Cancel interrupted chapter transitions and sheet drags without carrying motion into the next action.
-- Improve contrast, large-text layouts, reduced-motion behavior and accessible controls in the library, reader, narration player, settings and statistics.
+### Narration, voices and pronunciation
+
+- Set default adaptive narration role voices to **Bohdan (84)** for narrator, **Daryna (78)** for system/status blocks, and **Lada (3)** for dialogue across local and server catalogs.
+- **Test & Speak** in **Stress Dictionary** now plays audio through an active remote narration server (using unsaved draft stress rules) in addition to on-device models, and shows clear guidance if neither is configured.
+- Under metered **Data Saver**, single-voice Supertonic now upgrades to an available 48 kHz Opus-capable mixed profile for both Live Play and Save Audio before binding the job and cache identity.
+- Preserve newly committed server chapters and timing sidecars in offline storage management, make **Prune Stale** digest-aware, pin single-voice `recipePrecondition` across retries/Opus, and refresh offline availability on idle speed changes.
+- Unify Authored Audio and TTS playback ownership, fix MediaSession speed progress, keep paused audiobooks paused on speed changes, align paragraph stepping and A–B repeat with spoken queues, and preserve last heard position on chapter-end stalls.
+
+### EPUB import, sync, OPDS and reader polish
+
+- Improve EPUB metadata import: skip non-author creator roles (`trl`, `ill`) when picking a fallback author, preserve literal text inside `<![CDATA[...]]>` (including comment-like sequences) while stripping XML processing instructions, exclude EPUB 3 `set` collections from series names, and support BOM-less UTF-16 `container.xml`.
+- Harden Reading Sync and annotations: rehydrate zero-checkpoint outbox scopes, restore queued re-imported notes/bookmarks, resolve cross-edition anchors, preserve original `createdAtMs` across coalesced edits, and export unplaced notes cleanly in Markdown and JSON.
+- Improve OPDS catalogs with NFC-normalized page filtering, terminal mount detection, and undated cover revalidation.
+- Keep verified update downloads available across app returns, preserve stress/glossary drafts after invalid input, follow narration by visible spread in paginated mode, and improve contrast, large-text layouts, reduced motion, and accessibility controls.
 
 ## v6.1.0
 
