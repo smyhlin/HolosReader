@@ -4429,6 +4429,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (b == null || block.text.isBlank()) {
                         startPlaybackAt(position)
                     } else {
+                        val capturedSpine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+                            SpineItem(i, "s$i", h, "application/xhtml+xml")
+                        }
+                        val capturedNoteTarget = AnnotationsDialog.captureNoteTarget(
+                            book = b,
+                            spine = capturedSpine,
+                            spineIndex = chapterIndex,
+                            blocks = currentBlocks.toList(),
+                            block = block,
+                        )
                         UiTheme.showIconMenuDialog(
                             activity = this@ReaderActivity,
                             p = UiTheme.readerPalette(prefs),
@@ -4467,26 +4477,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                     title = tr("Виділити / додати нотатку", "Highlight / add note"),
                                     subtitle = tr("Зберегти цитату або власну примітку", "Save a highlight or personal note"),
                                 ) {
-                                    val quote = block.text.take(200)
                                     AnnotationsDialog.showEditor(
                                         activity = this@ReaderActivity,
                                         prefs = prefs,
-                                        quote = quote,
+                                        quote = capturedNoteTarget.quote,
                                         onSave = { hex, note ->
-                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-                                            val loc = PublicationLocatorResolver.capture(
-                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
-                                            )
-                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                            val created = BookAnnotation(
-                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
-                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
-                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                            )
+                                            val created = capturedNoteTarget.buildAnnotation(hex, note)
                                             val insertedId = db.addAnnotation(created)
                                             if (insertedId > 0L) {
                                                 ReaderSyncController.onAnnotationSaved(
-                                                    applicationContext, b, created.copy(id = insertedId),
+                                                    applicationContext, capturedNoteTarget.book, created.copy(id = insertedId),
                                                 )
                                             }
                                             refreshChapterAnnotations()

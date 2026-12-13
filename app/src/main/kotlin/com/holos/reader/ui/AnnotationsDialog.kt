@@ -25,6 +25,10 @@ import com.holos.reader.epub.AnnotationStore
 import com.holos.reader.epub.BookAnnotation
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
+import com.holos.reader.epub.PublicationLocator
+import com.holos.reader.epub.PublicationLocatorResolver
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.SyncLocalStore
 import com.holos.reader.remote.ReaderSyncCoordinator
 import com.holos.reader.remote.ReaderSyncController
@@ -37,6 +41,63 @@ import com.holos.reader.remote.SyncWireCodec
 import com.holos.reader.tts.ReaderPreferences
 import com.holos.reader.tts.ReaderTheme
 object AnnotationsDialog {
+
+    /**
+     * Immutable paragraph/selection target captured when the paragraph action menu opens so
+     * TTS or Media Overlay chapter auto-advance while the menu or editor is open never
+     * rebinds the created highlight/note to a later chapter.
+     */
+    internal data class CapturedNoteTarget(
+        val book: BookRecord,
+        val spineIndex: Int,
+        val blockIndex: Int,
+        val quote: String,
+        val locator: PublicationLocator,
+    ) {
+        fun buildAnnotation(colorHex: String, noteText: String): BookAnnotation {
+            val trimmedNote = noteText.trim()
+            val kind = if (trimmedNote.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+            return BookAnnotation(
+                bookId = book.id,
+                kind = kind,
+                colorHex = colorHex,
+                noteText = trimmedNote,
+                quote = locator.quote,
+                spineIndex = spineIndex,
+                blockIndex = blockIndex,
+                startOffset = locator.startOffset,
+                endOffset = locator.endOffset,
+                locatorJson = locator.toJson(),
+            )
+        }
+    }
+
+    internal fun captureNoteTarget(
+        book: BookRecord,
+        spine: List<SpineItem>,
+        spineIndex: Int,
+        blocks: List<ReaderBlock>,
+        block: ReaderBlock,
+    ): CapturedNoteTarget {
+        val quote = block.text.take(200)
+        val locator = PublicationLocatorResolver.capture(
+            publicationId = book.id,
+            contentSha256 = book.contentSha256,
+            spine = spine,
+            spineIndex = spineIndex,
+            blocks = blocks,
+            blockIndex = block.index,
+            startOffset = 0,
+            endOffset = quote.length,
+        )
+        return CapturedNoteTarget(
+            book = book,
+            spineIndex = spineIndex,
+            blockIndex = block.index,
+            quote = quote,
+            locator = locator,
+        )
+    }
 
     fun showEditor(
         activity: Activity, prefs: ReaderPreferences, quote: String,
