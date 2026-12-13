@@ -310,4 +310,52 @@ class LaneIDictionaryTest {
             assertEquals(1, postCalls.get())
         }
     }
+
+    @Test
+    fun r564_explicitStressMissInMonolingualPackFallsBackToCompatibleBilingualSense() {
+        val assetsDir = File("src/main/assets/dictionaries")
+        val bundledUkEn = File(assetsDir, "holos_uk_en_cc0.hdict").inputStream().use { HdictPack.parse(it) }
+        val monoUkLock = listOf(
+            "# id: uk-lock",
+            "# source_lang: uk",
+            "# target_lang: uk",
+            "замок\tзамо\u0301к\tіменник\tПристрій для замикання дверей.",
+        ).joinToString("\n").byteInputStream(StandardCharsets.UTF_8).use { HdictPack.parse(it, "uk-lock") }
+        val engine = LocalDictionaryEngine(listOf(monoUkLock, bundledUkEn))
+
+        // 1. Explicit castle stress (plain and quoted) in UK->UK selects bundled UK->EN castle first
+        for (castleQuery in listOf("за\u0301мок", "«за\u0301мок»")) {
+            val res = engine.lookup(DictionaryLookupRequest(castleQuery, sourceLang = "uk", targetLang = "uk"))
+            assertTrue("Expected castle hit for $castleQuery", res.entries.isNotEmpty())
+            val first = res.entries.first()
+            assertEquals("за\u0301мок", first.stressedHeadword)
+            assertTrue(first.translation.contains("castle", ignoreCase = true))
+            assertEquals("uk", first.sourceLang)
+            assertEquals("en", first.targetLang)
+            // Does not pull duplicate UK->EN lock sense when monolingual lock already exists
+            assertEquals(2, res.entries.size)
+            assertEquals("uk", res.entries[1].targetLang)
+        }
+
+        // 2. Exact monolingual stressed lock keeps precedence with UK->UK only
+        val lockRes = engine.lookup(DictionaryLookupRequest("замо\u0301к", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, lockRes.status)
+        assertEquals("uk", lockRes.entries.single().targetLang)
+        assertEquals("замо\u0301к", lockRes.entries.single().stressedHeadword)
+
+        // 3. Unstressed query keeps monolingual lock first
+        val unstressed = engine.lookup(DictionaryLookupRequest("замок", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, unstressed.status)
+        assertEquals("uk", unstressed.entries.single().targetLang)
+
+        // 4. Ordinary missing-lemma fallback in UK->UK still works
+        val missingLemma = engine.lookup(DictionaryLookupRequest("книжка", sourceLang = "uk", targetLang = "uk"))
+        assertEquals(DictionaryLookupStatus.FOUND, missingLemma.status)
+        assertEquals("en", missingLemma.entries.single().targetLang)
+        assertTrue(missingLemma.entries.single().translation.contains("book", ignoreCase = true))
+
+        // 5. Explicit UK->EN still works
+        val explicitEn = engine.lookup(DictionaryLookupRequest("за\u0301мок", sourceLang = "uk", targetLang = "en"))
+        assertTrue(explicitEn.entries.first().translation.contains("castle", ignoreCase = true))
+    }
 }
