@@ -314,6 +314,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         bookLanguage: String? = null,
         allowMeteredPcmFallbackOnce: Boolean = false,
         offlineOnly: Boolean = false,
+        expectedContentDigest: String? = null,
     ): Long {
         // A configured-source request replaces the explicit choice even if preflight rejects it.
         val replacedExplicitSource = !offlineOnly && explicitLocalSource != null
@@ -414,7 +415,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     if (readLease != null) {
                         var handedOff = false
                         try {
-                            val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds)
+                            val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds, expectedContentDigest)
                             if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
                                 startOfflineWavPipeline(gen, genCounters, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession, diagnosticTraceId)
                                 handedOff = true
@@ -510,7 +511,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 if (readLease != null) {
                     var handedOff = false
                     try {
-                        val validated = OfflineAudioCache.validate(cachedFile, spokenIds)
+                        val localDigest = if (remote == null) expectedContentDigest else null
+                        val validated = OfflineAudioCache.validate(cachedFile, spokenIds, localDigest)
                         if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
                             startOfflineWavPipeline(gen, genCounters, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession, diagnosticTraceId)
                             handedOff = true
@@ -2219,9 +2221,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             return File(offlineDir(context), "${bookId}_ch${chapterIndex}_${recipe.cacheKeyHex()}.wav")
         }
 
-        fun offlineChapterFile(context: Context, bookId: String, chapterIndex: Int, prefs: ReaderPreferences): File {
+        fun offlineChapterFile(
+            context: Context,
+            bookId: String,
+            chapterIndex: Int,
+            prefs: ReaderPreferences,
+            blocks: List<ReaderBlock> = emptyList(),
+        ): File {
             val snapshot = resolveOfflineSnapshot(context, prefs)
-            return offlineChapterFile(context, bookId, chapterIndex, snapshot.recipe)
+            val digest = if (blocks.isNotEmpty()) AudioCacheRecipe.chapterContentDigest(blocks) else ""
+            val recipe = if (digest.isNotEmpty()) snapshot.recipe.copy(chapterContentDigest = digest) else snapshot.recipe
+            return offlineChapterFile(context, bookId, chapterIndex, recipe)
         }
 
         fun writeOfflineIndex(idxFile: File, entries: List<OfflineBlockIndex>) {

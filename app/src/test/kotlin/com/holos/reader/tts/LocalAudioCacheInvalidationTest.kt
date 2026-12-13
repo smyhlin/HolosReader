@@ -1,0 +1,200 @@
+package com.holos.reader.tts
+
+import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.ReaderBlock
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class LocalAudioCacheInvalidationTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun baseRecipe(): AudioCacheRecipe = AudioCacheRecipe(
+        modelId = "supertonic-v2",
+        selectedVoice = "v1",
+        adaptiveVoicesEnabled = false,
+        speechSpeed = 1.0f,
+    )
+
+    private fun writePcm16Wav(file: File, sampleRate: Int = 24000, samples: Int = 2400): Long {
+        val dataBytes = samples * 2L
+        val hdr = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt((36 + dataBytes).toInt())
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(1) // mono
+            putInt(sampleRate)
+            putInt(sampleRate * 2)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes.toInt())
+        }.array()
+        FileOutputStream(file).use { out ->
+            out.write(hdr)
+            out.write(ByteArray(dataBytes.toInt()))
+        }
+        return dataBytes
+    }
+
+    @Test
+    fun r643RevisedTextWithIdenticalBlockIdsInvalidatesCacheKeyAndValidation() {
+        val dir = tmp.newFolder("offline")
+        val blocksNorth = listOf(
+            ReaderBlock(index = 0, type = BlockType.HEADING_1, text = "Chapter 1"),
+            ReaderBlock(index = 1, type = BlockType.PARAGRAPH, text = "The caravan turned north at dawn."),
+        )
+        val blocksSouth = listOf(
+            ReaderBlock(index = 0, type = BlockType.HEADING_1, text = "Chapter 1"),
+            ReaderBlock(index = 1, type = BlockType.PARAGRAPH, text = "The caravan turned south at dawn."),
+        )
+
+        // Identical speakable block IDs [0, 1], but different spoken text.
+        val spokenNorth = NarrationPlan.spokenBlockIds(blocksNorth)
+        val spokenSouth = NarrationPlan.spokenBlockIds(blocksSouth)
+        assertEquals(listOf(0, 1), spokenNorth)
+        assertEquals(spokenNorth, spokenSouth)
+
+        val digestNorth = AudioCacheRecipe.chapterContentDigest(blocksNorth)
+        val digestSouth = AudioCacheRecipe.chapterContentDigest(blocksSouth)
+        assertTrue(digestNorth.isNotEmpty())
+        assertNotEquals(digestNorth, digestSouth)
+
+        val recipeNorth = baseRecipe().copy(chapterContentDigest = digestNorth)
+        val recipeSouth = baseRecipe().copy(chapterContentDigest = digestSouth)
+        assertNotEquals(recipeNorth.cacheKeyHex(), recipeSouth.cacheKeyHex())
+
+        // Publish WAV for "north".
+        val wavNorth = File(dir, "book1_ch0_${recipeNorth.cacheKeyHex()}.wav")
+        val tmpNorth = File(wavNorth.path + ".part")
+        val dataBytes = writePcm16Wav(tmpNorth)
+        val entries = listOf(
+            OfflineAudioCache.BlockEntry(0, 0L, 1200L),
+            OfflineAudioCache.BlockEntry(1, 1200L, 1200L),
+        )
+        assertTrue(
+            OfflineAudioCache.publishAtomically(
+                tmpWav = tmpNorth,
+                entries = entries,
+                sampleRate = 24000,
+                dataBytes = dataBytes,
+                targetWav = wavNorth,
+                contentDigest = digestNorth,
+            ),
+        )
+
+        // Unchanged text reuses cache cleanly.
+        assertNotNull(OfflineAudioCache.validate(wavNorth, spokenNorth, digestNorth))
+
+        // After text changes to "south" with identical block IDs:
+        // 1. Lookup file for recipeSouth does not exist -> not Ready / Play / Export.
+        val wavSouth = File(dir, "book1_ch0_${recipeSouth.cacheKeyHex()}.wav")
+        assertNull(OfflineAudioCache.validate(wavSouth, spokenSouth, digestSouth))
+        // 2. Even if old wavNorth is passed directly, expectedContentDigest rejects it.
+        assertNull(OfflineAudioCache.validate(wavNorth, spokenSouth, digestSouth))
+
+        // Re-rendering for "south" publishes and validates cleanly.
+        val tmpSouth = File(wavSouth.path + ".part")
+        val dataBytesSouth = writePcm16Wav(tmpSouth)
+        assertTrue(
+            OfflineAudioCache.publishAtomically(
+                tmpWav = tmpSouth,
+                entries = entries,
+                sampleRate = 24000,
+                dataBytes = dataBytesSouth,
+                targetWav = wavSouth,
+                contentDigest = digestSouth,
+            ),
+        )
+        assertNotNull(OfflineAudioCache.validate(wavSouth, spokenSouth, digestSouth))
+    }
+
+    @Test
+    fun r643LateWriterFromSupersededGenerationRejectedWithoutOverwritingCurrentCache() {
+        val dir = tmp.newFolder("offline-race")
+        val blocksNorth = listOf(
+            ReaderBlock(index = 0, type = BlockType.PARAGRAPH, text = "North version."),
+        )
+        val blocksSouth = listOf(
+            ReaderBlock(index = 0, type = BlockType.PARAGRAPH, text = "South version."),
+        )
+        val digestNorth = AudioCacheRecipe.chapterContentDigest(blocksNorth)
+        val digestSouth = AudioCacheRecipe.chapterContentDigest(blocksSouth)
+
+        // Simulate active book generation moving from "gen-north" to "gen-south" while old render finishes.
+        var confirmedBookGeneration = "gen-north"
+        val renderStartedForGen = confirmedBookGeneration
+
+        val targetWav = File(dir, "book1_ch0_shared.wav")
+        val tmpLate = File(targetWav.path + ".part")
+        val lateBytes = writePcm16Wav(tmpLate)
+        val entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 2400L))
+
+        // Meanwhile, chapter replacement commits "gen-south".
+        confirmedBookGeneration = "gen-south"
+
+        // Late writer from "gen-north" attempts to publish -> rejected by publishEligibility.
+        val publishedLate = OfflineAudioCache.publishAtomically(
+            tmpWav = tmpLate,
+            entries = entries,
+            sampleRate = 24000,
+            dataBytes = lateBytes,
+            targetWav = targetWav,
+            contentDigest = digestNorth,
+            publishEligibility = { confirmedBookGeneration == renderStartedForGen },
+        )
+        assertFalse(publishedLate)
+        assertFalse(tmpLate.exists())
+        assertFalse(targetWav.exists())
+        assertFalse(OfflineAudioCache.readyFileFor(targetWav).exists())
+
+        // Current generation ("gen-south") publishes cleanly.
+        val tmpCurrent = File(targetWav.path + ".part")
+        val currentBytes = writePcm16Wav(tmpCurrent)
+        val publishedCurrent = OfflineAudioCache.publishAtomically(
+            tmpWav = tmpCurrent,
+            entries = entries,
+            sampleRate = 24000,
+            dataBytes = currentBytes,
+            targetWav = targetWav,
+            contentDigest = digestSouth,
+            publishEligibility = { confirmedBookGeneration == "gen-south" },
+        )
+        assertTrue(publishedCurrent)
+        assertNotNull(OfflineAudioCache.validate(targetWav, listOf(0), digestSouth))
+
+        // Another late writer from "gen-north" trying to overwrite targetWav is rejected without touching "gen-south".
+        val tmpLate2 = File(targetWav.path + ".part")
+        val lateBytes2 = writePcm16Wav(tmpLate2, samples = 1200)
+        val publishedLate2 = OfflineAudioCache.publishAtomically(
+            tmpWav = tmpLate2,
+            entries = listOf(OfflineAudioCache.BlockEntry(0, 0L, 1200L)),
+            sampleRate = 24000,
+            dataBytes = lateBytes2,
+            targetWav = targetWav,
+            contentDigest = digestNorth,
+            publishEligibility = { confirmedBookGeneration == renderStartedForGen },
+        )
+        assertFalse(publishedLate2)
+        assertFalse(tmpLate2.exists())
+        // "gen-south" cache remains intact and valid.
+        val validated = OfflineAudioCache.validate(targetWav, listOf(0), digestSouth)
+        assertNotNull(validated)
+        assertEquals(2400L, validated!!.totalSamples)
+    }
+}

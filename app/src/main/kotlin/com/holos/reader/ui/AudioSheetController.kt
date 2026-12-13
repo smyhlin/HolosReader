@@ -71,6 +71,7 @@ import com.holos.reader.tts.internalPreviewAudio
 import com.holos.reader.tts.TtsModelCatalog
 import com.holos.reader.tts.HolosTtsEngine
 import com.holos.reader.tts.OfflineAudioCache
+import com.holos.reader.tts.AudioCacheRecipe
 import com.holos.tts.FlashSrOnnx
 import com.holos.reader.tts.TtsPlaybackController
 import com.holos.reader.tts.VoiceRole
@@ -568,7 +569,8 @@ class AudioSheetController(
                 offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 return
             }
-            val wavFile = if (remote == null) getChapterWavFile() else null
+            val chapterDigest = if (remote == null) AudioCacheRecipe.chapterContentDigest(blocks) else ""
+            val wavFile = if (remote == null) getChapterWavFile(blocks) else null
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val renderSpeed = prefs.speechSpeed
@@ -578,7 +580,7 @@ class AudioSheetController(
                 server.verifiedSingleVoiceProfile(remote)
             } else null
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
-            val cacheKey = "$bookId:$chapter:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -607,7 +609,8 @@ class AudioSheetController(
                             resolution.current != null
                         }
                     }.getOrDefault(false)
-                    val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() && OfflineAudioCache.validate(wavFile, spokenIds) != null
+                    val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() &&
+                        OfflineAudioCache.validate(wavFile, spokenIds, chapterDigest.takeIf { it.isNotEmpty() }) != null
                     if (cachedOfflineKey == cacheKey) {
                         cachedOfflineReady = ok
                         cachedPriorOffline = priorOffline
@@ -2368,8 +2371,8 @@ class AudioSheetController(
         }
     }
 
-    private fun getChapterWavFile(): File =
-        TtsPlaybackController.offlineChapterFile(activity, callbacks.getBookId(), callbacks.getChapterIndex(), prefs)
+    private fun getChapterWavFile(blocks: List<com.holos.reader.epub.ReaderBlock> = callbacks.getCurrentBlocks()): File =
+        TtsPlaybackController.offlineChapterFile(activity, callbacks.getBookId(), callbacks.getChapterIndex(), prefs, blocks)
 
     private fun preRenderChapterOffline() {
         val activeRemote = RemoteSaveService.status?.takeIf { it.running }
@@ -2448,6 +2451,10 @@ class AudioSheetController(
         val renderBookId = callbacks.getBookId()
         val renderChapterIdx = callbacks.getChapterIndex()
         val renderBookLanguage = callbacks.getBookLanguage()
+        val renderContentDigest = AudioCacheRecipe.chapterContentDigest(allBlocks)
+        val renderBookDigest = runCatching {
+            com.holos.reader.epub.BookDatabase(activity).use { it.getBook(renderBookId)?.contentSha256 }
+        }.getOrNull()
         offlineRenderCancel.set(false)
         offlineRendering.set(true)
         offlineSubTv.text = tr("Генерація офлайн-аудіо розділу (0/${blocks.size})…", "Generating chapter offline audio (0/${blocks.size})…")
@@ -2493,7 +2500,12 @@ class AudioSheetController(
                 emotionActiveOverride = emotionClassifier != null,
                 contextualStressActiveOverride = prefs.contextualStressEnabled && com.holos.reader.tts.OnnxAddonManager.isAddonReady(activity, com.holos.reader.tts.OnnxAddonId.CONTEXTUAL_STRESS),
             )
-            val outFile = TtsPlaybackController.offlineChapterFile(activity, renderBookId, renderChapterIdx, snapshot.recipe)
+            val chapterRecipe = if (renderContentDigest.isNotEmpty()) {
+                snapshot.recipe.copy(chapterContentDigest = renderContentDigest)
+            } else {
+                snapshot.recipe
+            }
+            val outFile = TtsPlaybackController.offlineChapterFile(activity, renderBookId, renderChapterIdx, chapterRecipe)
             val defaultVoice = roleEngines.route(VoiceRole.NARRATOR).voice
             val cacheLease = com.holos.reader.tts.OfflineStorageManager.acquireWrite(outFile)
             if (cacheLease == null) {
@@ -2583,19 +2595,40 @@ class AudioSheetController(
                     raf.fd.sync()
                 }
                 if (!offlineRenderCancel.get() && totalPcmBytes > 0L) {
-                    OfflineAudioCache.publishAtomically(
+                    val published = OfflineAudioCache.publishAtomically(
                         tmpWav = tmp,
                         entries = blockIndices.map { OfflineAudioCache.BlockEntry(it.blockIndex, it.startSample, it.speechSamples) },
                         sampleRate = outputRate,
                         dataBytes = totalPcmBytes,
                         targetWav = outFile,
+                        contentDigest = renderContentDigest.takeIf { it.isNotEmpty() },
+                        publishEligibility = {
+                            if (offlineRenderCancel.get()) {
+                                false
+                            } else if (renderBookDigest.isNullOrBlank()) {
+                                true
+                            } else {
+                                runCatching {
+                                    com.holos.reader.epub.BookDatabase(activity).use {
+                                        it.getBook(renderBookId)?.contentSha256
+                                    }
+                                }.getOrNull() == renderBookDigest
+                            }
+                        },
                     )
                     activity.runOnUiThread {
                         cachedOfflineKey = ""
-                        cachedOfflineReady = true
-                        offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
-                        offlineBadgeTv.text = tr("Готово", "Ready")
-                        offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
+                        if (published) {
+                            cachedOfflineReady = true
+                            offlineSubTv.text = tr("Розділ збережено локально (0% CPU)", "Chapter cached locally (0% CPU)")
+                            offlineBadgeTv.text = tr("Готово", "Ready")
+                            offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).accentBlue)
+                        } else {
+                            cachedOfflineReady = false
+                            offlineSubTv.text = tr("Зберегти аудіо розділу локально", "Save chapter audio locally")
+                            offlineBadgeTv.text = tr("Офлайн ›", "Offline ›")
+                            offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
+                        }
                     }
                 } else {
                     tmp.delete()
