@@ -548,6 +548,53 @@ class OpdsOverhaulTest {
     }
 
     @Test
+    fun r651_clientSideFilterMatchesCanonicalNfcAndNfdEquivalentsWithoutConflatingDistinctLetters() {
+        val nfdTitle = "Украі\u0308нські казки" // NFD і + U+0308
+        val nfcTitle = "Київські легенди"     // NFC ї
+        val plainITitle = "Книга про місто"   // plain і without diaeresis
+        val nfdAuthor = "Іван Франко-Киі\u0308в"
+        val nfcAuthor = "Олена Їжак"
+        val epub1 = URI("https://catalog.test/nfd.epub")
+        val epub2 = URI("https://catalog.test/nfc.epub")
+        val epub3 = URI("https://catalog.test/plain-i.epub")
+
+        val entries = listOf(
+            OpdsEntry(title = nfdTitle, authors = listOf(nfdAuthor), summary = null, catalog = null, epub = epub1),
+            OpdsEntry(title = nfcTitle, authors = listOf(nfcAuthor), summary = null, catalog = null, epub = epub2),
+            OpdsEntry(title = plainITitle, authors = listOf("Автор"), summary = null, catalog = null, epub = epub3),
+        )
+        val unsupported = listOf(
+            OpdsUnsupportedEntry(title = "Аудіо Украі\u0308на", authors = listOf(nfcAuthor), reason = OpdsUnsupportedReason.PROTECTED_OR_INDIRECT),
+            OpdsUnsupportedEntry(title = "Київський архів", authors = listOf(nfdAuthor), reason = OpdsUnsupportedReason.PURCHASE),
+        )
+
+        // NFC query matches NFD title and preserves original display text & link identity
+        val nfcHits = filterOpdsEntries(entries, "українські")
+        assertEquals(1, nfcHits.size)
+        assertEquals(nfdTitle, nfcHits[0].title)
+        assertEquals(epub1, nfcHits[0].epub)
+
+        // NFD query matches NFC title
+        val nfdHits = filterOpdsEntries(entries, "Киі\u0308вські")
+        assertEquals(1, nfdHits.size)
+        assertEquals(nfcTitle, nfdHits[0].title)
+        assertEquals(epub2, nfdHits[0].epub)
+
+        // Multi-token cross-field query across NFD title + NFC query + NFD author
+        val crossHits = filterOpdsEntries(entries, "українські київ")
+        assertEquals(1, crossHits.size)
+        assertEquals(epub1, crossHits[0].epub)
+
+        // Unsupported entries match in both NFC <-> NFD directions
+        assertEquals(1, filterOpdsUnsupportedEntries(unsupported, "україна").size)
+        assertEquals(1, filterOpdsUnsupportedEntries(unsupported, "Киі\u0308вський").size)
+
+        // Distinct letters: ї must NOT match plain і, and plain і must NOT match ї
+        assertEquals(0, filterOpdsEntries(listOf(entries[2]), "ї").size)
+        assertEquals(0, filterOpdsEntries(listOf(entries[0]), "украінські").size)
+    }
+
+    @Test
     fun coverInSampleSizeDownsamplesLargeImagesSafely() {
         assertEquals(1, OpdsCoverLoader.computeInSampleSize(120, 180, 144, 210))
         assertEquals(8, OpdsCoverLoader.computeInSampleSize(1600, 2400, 144, 210))
