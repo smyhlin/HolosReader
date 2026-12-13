@@ -2,6 +2,8 @@ package com.holos.reader.remote
 
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookmarkRecord
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpineItem
 import org.junit.Assert.assertEquals
@@ -1004,6 +1006,85 @@ class CriticalSyncIssuesTest {
         val pull = coord1.syncNow() as SyncRunResult.Synced
         assertEquals(0, pull.conflicts)
         assertEquals("peer", store1.annotations[syncId]?.noteText)
+    }
+
+    @Test
+    fun r580_bookmarkLookupPrefersExactBlockMatchAndStableDistanceTieBreakers() {
+        assertTrue(BookDatabase.BOOKMARK_LOOKUP_SQL.contains("ORDER BY ABS(block_idx - ?) ASC, created_at DESC, id DESC LIMIT 1"))
+
+        // Older exact match at block 10 vs newer nearby match at block 12
+        val olderAt10NewerAt12 = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 1000L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 2000L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 12))
+        // Midpoint block 11 has distance 1 to both -> newer timestamp wins
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 11))
+
+        // Reversed timestamps: exact match still wins at both 10 and 12
+        val newerAt10OlderAt12 = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 2000L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 1000L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 12))
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 11))
+
+        // Equal timestamps: exact match wins, midpoint breaks tie deterministically by id DESC
+        val equalTimestamps = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 1500L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 1500L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 12))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 11))
+
+        // Single nearby mark within 3 blocks still matches; beyond 3 blocks does not
+        val singleNearby = listOf(BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 2000L, null))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(singleNearby, "b1", 2, 10))
+        assertNull(BookDatabase.selectBookmarkIdForBlock(singleNearby, "b1", 2, 8))
+
+        // Chapter boundaries and unplaced bookmarks (-1, -1) never cross-match
+        val withOtherChapterAndUnplaced = listOf(
+            BookmarkRecord(1L, "b1", 1, 10, "Other chapter", 3000L, null),
+            BookmarkRecord(2L, "b1", -1, -1, "Unplaced", 4000L, null),
+        )
+        assertNull(BookDatabase.selectBookmarkIdForBlock(withOtherChapterAndUnplaced, "b1", 2, 10))
+        assertNull(BookDatabase.selectBookmarkIdForBlock(withOtherChapterAndUnplaced, "b1", -1, -1))
+    }
+
+    @Test
+    fun r580_removingExactBookmarkQueuesTombstoneForThatExactSyncIdOnly() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val evA = coordA.queueBookmarkUpsert(book, 1L, 2, 10, "Block ten", clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val evB = coordB.queueBookmarkUpsert(book, 2L, 2, 12, "Block twelve", clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        coordA.syncNow()
+
+        val localBookmarks = listOf(
+            BookmarkRecord(1L, book.bookId, 2, 10, "Block ten", 1000L, null),
+            BookmarkRecord(2L, book.bookId, 2, 12, "Block twelve", 2000L, null),
+        )
+        val selectedPk = BookDatabase.selectBookmarkIdForBlock(localBookmarks, book.bookId, 2, 10)
+        assertEquals(1L, selectedPk)
+
+        val deleteEv = coordA.queueBookmarkDelete(book, evA.syncId, storeA.getBookmarkRevision(evA.syncId), destinationScope = "s1")
+        assertEquals(evA.syncId, deleteEv.syncId)
+        assertEquals(SyncOp.DELETE, deleteEv.op)
+        coordA.syncNow()
+        coordB.syncNow()
+
+        assertEquals(2L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evA.syncId))
+        assertEquals(0L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evB.syncId))
+        assertEquals(1L, storeB.getBookmarkRevision(evB.syncId))
     }
 
     private fun note(text: String) = BookAnnotation(
