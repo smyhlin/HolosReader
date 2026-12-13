@@ -381,4 +381,231 @@ class LibraryOrganizationAndBackupTest {
         assertEquals("col-2", restoredView.collectionId)
         assertEquals(LibrarySortMode.SERIES, restoredView.sortBy)
     }
+
+    @Test
+    fun bulkAddTagsUnionsNormalizedTagsPerBookAndIgnoresBlankInputs() {
+        val booksTags = linkedMapOf(
+            "a" to "Mystery",
+            "b" to "History",
+            "c" to "Sci-Fi",
+        )
+        // Blank, whitespace, and comma-only inputs must be strict no-ops
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", ""))
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", "   "))
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", " , ,  , "))
+
+        // Bulk add "Classics" to books a and b, leaving untargeted book c untouched
+        for (id in listOf("a", "b")) {
+            LibraryTagUtils.mergeAddedTags(booksTags.getValue(id), "Classics")?.let { booksTags[id] = it }
+        }
+        assertEquals("Mystery, Classics", booksTags["a"])
+        assertEquals("History, Classics", booksTags["b"])
+        assertEquals("Sci-Fi", booksTags["c"])
+
+        // Adding "Classics, Mystery" twice creates no duplicates or empty tokens and preserves order
+        repeat(2) {
+            for (id in listOf("a", "b")) {
+                LibraryTagUtils.mergeAddedTags(booksTags.getValue(id), " Classics,  mystery , ")?.let { booksTags[id] = it }
+            }
+        }
+        assertEquals("Mystery, Classics", booksTags["a"])
+        assertEquals("History, Classics, mystery", booksTags["b"])
+
+        // Verify both original tags remain searchable via LibrarySortAndFilter
+        val records = listOf(
+            book(id = "a", title = "Book A").copy(tags = booksTags.getValue("a")),
+            book(id = "b", title = "Book B").copy(tags = booksTags.getValue("b")),
+            book(id = "c", title = "Book C").copy(tags = booksTags.getValue("c")),
+        )
+        assertEquals(listOf("a", "b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Mystery")).map { it.id })
+        assertEquals(listOf("b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "History")).map { it.id })
+        assertEquals(listOf("a", "b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Classics")).map { it.id })
+        assertEquals(listOf("c"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Sci-Fi")).map { it.id })
+    }
+
+    @Test
+    fun mergeBackupReservesIdMatchesBeforeNameFallbackSoRenamedAndNewSameNameCollectionsStayDistinct() {
+        fun buildArchive(collections: List<LibraryCollection>, fileName: String): File {
+            val src = FullInMemoryBackupStore()
+            src.books["b1"] = BackupBookEntry("b1", "sha-b1", "Book 1", "Author", fileName = "b1.epub")
+            src.books["b2"] = BackupBookEntry("b2", "sha-b2", "Book 2", "Author", fileName = "b2.epub")
+            for (c in collections) src.collections[c.id] = c
+            src.bookCollections.add("c1" to "b1")
+            src.bookCollections.add("c2" to "b2")
+            src.savedViews["v-zulu"] = SavedLibraryView(
+                id = "v-zulu",
+                name = "Zulu View",
+                collectionId = "c2",
+                updatedAtMs = 2000L,
+            )
+            return tmp.newFile(fileName).also { f ->
+                f.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+            }
+        }
+
+        val c1Renamed = LibraryCollection("c1", "Alpha", createdAtMs = 100L, updatedAtMs = 200L)
+        val c2NewZulu = LibraryCollection("c2", "Zulu", createdAtMs = 150L, updatedAtMs = 200L)
+        val forwardArchive = buildArchive(listOf(c1Renamed, c2NewZulu), "r626-forward.zip")
+        val reversedArchive = buildArchive(listOf(c2NewZulu, c1Renamed), "r626-reversed.zip")
+
+        // 1 & 2. Both forward [c1, c2] and reversed [c2, c1] order keep c1 (Alpha) and c2 (Zulu) distinct
+        for (archive in listOf(forwardArchive, reversedArchive)) {
+            val dst = FullInMemoryBackupStore()
+            dst.books["b1"] = BackupBookEntry("b1", "sha-b1", "Book 1", "Author", fileName = "b1.epub")
+            dst.collections["c1"] = LibraryCollection("c1", "Zulu", createdAtMs = 100L, updatedAtMs = 100L)
+            dst.bookCollections.add("c1" to "b1")
+
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.MERGE)
+            assertEquals(2, dst.collections.size)
+            assertEquals("Alpha", dst.collections["c1"]?.name)
+            assertEquals("Zulu", dst.collections["c2"]?.name)
+            assertEquals(setOf("b1"), dst.bookCollections.filter { it.first == "c1" }.map { it.second }.toSet())
+            assertEquals(setOf("b2"), dst.bookCollections.filter { it.first == "c2" }.map { it.second }.toSet())
+            assertEquals("c2", dst.savedViews["v-zulu"]?.collectionId)
+
+            // 3. Repeat MERGE is idempotent with zero duplicates
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.MERGE)
+            assertEquals(2, dst.collections.size)
+            assertEquals("Alpha", dst.collections["c1"]?.name)
+            assertEquals("Zulu", dst.collections["c2"]?.name)
+        }
+
+        // 4. REPLACE mode restores both collections cleanly
+        val dstReplace = FullInMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, reversedArchive, RestoreMode.REPLACE)
+        assertEquals(2, dstReplace.collections.size)
+        assertEquals("Alpha", dstReplace.collections["c1"]?.name)
+        assertEquals("Zulu", dstReplace.collections["c2"]?.name)
+
+        // 5. Independent libraries with different IDs sharing an unambiguous name still merge by name
+        val dstIndep = FullInMemoryBackupStore()
+        dstIndep.collections["local-zulu"] = LibraryCollection("local-zulu", "Zulu", createdAtMs = 50L, updatedAtMs = 50L)
+        val singleSrc = FullInMemoryBackupStore()
+        singleSrc.books["b2"] = BackupBookEntry("b2", "sha-b2", "Book 2", "Author", fileName = "b2.epub")
+        singleSrc.collections["backup-zulu"] = LibraryCollection("backup-zulu", "Zulu", createdAtMs = 100L, updatedAtMs = 150L)
+        singleSrc.bookCollections.add("backup-zulu" to "b2")
+        val indepArchive = tmp.newFile("r626-indep.zip").also { f ->
+            f.outputStream().use { PortableLibraryBackup.exportArchive(singleSrc, it, includePublications = false) }
+        }
+        PortableLibraryBackup.restoreArchive(dstIndep, indepArchive, RestoreMode.MERGE)
+        assertEquals(1, dstIndep.collections.size)
+        assertEquals("local-zulu", dstIndep.collections.keys.single())
+        assertEquals(setOf("b2"), dstIndep.bookCollections.filter { it.first == "local-zulu" }.map { it.second }.toSet())
+
+        // 6. Newer local rename survives older archive while archive's distinct same-name collection stays separate
+        val dstNewerLocal = FullInMemoryBackupStore()
+        dstNewerLocal.collections["c1"] = LibraryCollection("c1", "Zulu", createdAtMs = 100L, updatedAtMs = 500L)
+        PortableLibraryBackup.restoreArchive(dstNewerLocal, reversedArchive, RestoreMode.MERGE)
+        assertEquals(2, dstNewerLocal.collections.size)
+        assertEquals("Zulu", dstNewerLocal.collections["c1"]?.name) // local newer (500 > 200) survived
+        assertEquals("Zulu", dstNewerLocal.collections["c2"]?.name) // c2 stayed separate, did not hijack c1
+    }
+
+    @Test
+    fun resetToImportedTombstoneSurvivesOlderBackupMergeAndPropagatesByTimestamp() {
+        val editedAt100NoSeries = BookUserMetadata(
+            bookId = "b-noseries",
+            titleOverride = "Custom Title",
+            authorOverride = "Custom Author",
+            descriptionOverride = "Custom Desc",
+            updatedAtMs = 100L,
+        )
+        val editedAt100WithSeries = BookUserMetadata(
+            bookId = "b-series",
+            titleOverride = "Custom Series Title",
+            seriesName = "Custom Saga",
+            seriesIndex = 2.0,
+            importedSeriesName = "Publisher Saga",
+            importedSeriesIndex = 1.0,
+            updatedAtMs = 100L,
+        )
+
+        // Build older backup (t=100) containing custom edits for both books
+        val oldSrc = FullInMemoryBackupStore()
+        oldSrc.books["b-noseries"] = BackupBookEntry("b-noseries", "sha-ns", "Imported Title", "Imported Author", fileName = "ns.epub")
+        oldSrc.books["b-series"] = BackupBookEntry("b-series", "sha-s", "Imported Series Book", "Imported Author", fileName = "s.epub")
+        oldSrc.userMetadata["b-noseries"] = editedAt100NoSeries
+        oldSrc.userMetadata["b-series"] = editedAt100WithSeries
+        val olderBackup = tmp.newFile("r629-old.zip").also { f ->
+            f.outputStream().use { PortableLibraryBackup.exportArchive(oldSrc, it, includePublications = false) }
+        }
+
+        // 1. Resetting both books at t=200 produces dated reset-to-imported tombstones (even without series)
+        val resetAt200NoSeries = editedAt100NoSeries.clearUserOverrides(nowMs = 200L)
+        val resetAt200WithSeries = editedAt100WithSeries.clearUserOverrides(nowMs = 200L)
+        assertFalse(resetAt200NoSeries.hasUserEdits())
+        assertEquals(200L, resetAt200NoSeries.updatedAtMs)
+        assertFalse(resetAt200WithSeries.hasUserEdits())
+        assertEquals("Publisher Saga", resetAt200WithSeries.importedSeriesName)
+        assertEquals(1.0, resetAt200WithSeries.importedSeriesIndex!!, 1e-6)
+
+        // Merging older backup (t=100) into reset device (t=200) must NOT resurrect cleared edits
+        val resetDevice = FullInMemoryBackupStore()
+        resetDevice.books["b-noseries"] = BackupBookEntry("b-noseries", "sha-ns", "Imported Title", "Imported Author", fileName = "ns.epub")
+        resetDevice.books["b-series"] = BackupBookEntry("b-series", "sha-s", "Imported Series Book", "Imported Author", fileName = "s.epub")
+        resetDevice.userMetadata["b-noseries"] = resetAt200NoSeries
+        resetDevice.userMetadata["b-series"] = resetAt200WithSeries
+        val mergeOldReport = PortableLibraryBackup.restoreArchive(resetDevice, olderBackup, RestoreMode.MERGE)
+        assertFalse(resetDevice.userMetadata.getValue("b-noseries").hasUserEdits())
+        assertFalse(resetDevice.userMetadata.getValue("b-series").hasUserEdits())
+        assertEquals("Imported Title", resetDevice.userMetadata.getValue("b-noseries").effectiveTitle("Imported Title"))
+        assertEquals("Publisher Saga", resetDevice.userMetadata.getValue("b-series").effectiveSeriesName())
+        assertTrue(mergeOldReport.outcomes.filter { it.entityType == "user_metadata" }.all { it.status == RestoreItemStatus.KEPT_LOCAL_NEWER })
+
+        // 2. Exporting the reset device (t=200) and merging into another device holding older edits (t=100)
+        // clears the older edits while preserving imported series metadata
+        val resetBackup = tmp.newFile("r629-reset.zip").also { f ->
+            f.outputStream().use { PortableLibraryBackup.exportArchive(resetDevice, it, includePublications = false) }
+        }
+        val otherDevice = FullInMemoryBackupStore()
+        otherDevice.books["b-noseries"] = BackupBookEntry("b-noseries", "sha-ns", "Imported Title", "Imported Author", fileName = "ns.epub")
+        otherDevice.books["b-series"] = BackupBookEntry("b-series", "sha-s", "Imported Series Book", "Imported Author", fileName = "s.epub")
+        otherDevice.userMetadata["b-noseries"] = editedAt100NoSeries
+        otherDevice.userMetadata["b-series"] = editedAt100WithSeries
+        val propagateReport = PortableLibraryBackup.restoreArchive(otherDevice, resetBackup, RestoreMode.MERGE)
+        assertFalse(otherDevice.userMetadata.getValue("b-noseries").hasUserEdits())
+        assertFalse(otherDevice.userMetadata.getValue("b-series").hasUserEdits())
+        assertEquals("Publisher Saga", otherDevice.userMetadata.getValue("b-series").importedSeriesName)
+        assertEquals(200L, otherDevice.userMetadata.getValue("b-noseries").updatedAtMs)
+        assertTrue(propagateReport.outcomes.filter { it.entityType == "user_metadata" }.all { it.status == RestoreItemStatus.UPDATED_FROM_BACKUP })
+
+        // 3. Repeat MERGE at equal timestamp is idempotent and reports SKIPPED_DUPLICATE
+        val repeatReport = PortableLibraryBackup.restoreArchive(otherDevice, resetBackup, RestoreMode.MERGE)
+        assertTrue(repeatReport.outcomes.filter { it.entityType == "user_metadata" }.all { it.status == RestoreItemStatus.SKIPPED_DUPLICATE })
+
+        // 4. Equal-timestamp tie-break keeps local deterministically (does not silently overwrite local)
+        val tieDevice = FullInMemoryBackupStore()
+        tieDevice.books["b-noseries"] = BackupBookEntry("b-noseries", "sha-ns", "Imported Title", "Imported Author", fileName = "ns.epub")
+        tieDevice.userMetadata["b-noseries"] = BookUserMetadata(
+            bookId = "b-noseries",
+            titleOverride = "Local Same-Timestamp Title",
+            updatedAtMs = 200L,
+        )
+        val tieReport = PortableLibraryBackup.restoreArchive(tieDevice, resetBackup, RestoreMode.MERGE)
+        assertEquals("Local Same-Timestamp Title", tieDevice.userMetadata.getValue("b-noseries").titleOverride)
+        assertEquals(
+            RestoreItemStatus.KEPT_LOCAL_NEWER,
+            tieReport.outcomes.first { it.entityType == "user_metadata" && it.key == "b-noseries" }.status,
+        )
+
+        // 5. Newer edit (t=300) wins over older reset (t=200)
+        val newerSrc = FullInMemoryBackupStore()
+        newerSrc.books["b-noseries"] = BackupBookEntry("b-noseries", "sha-ns", "Imported Title", "Imported Author", fileName = "ns.epub")
+        newerSrc.userMetadata["b-noseries"] = BookUserMetadata(
+            bookId = "b-noseries",
+            titleOverride = "Fresh Edit After Reset",
+            updatedAtMs = 300L,
+        )
+        val newerBackup = tmp.newFile("r629-newer.zip").also { f ->
+            f.outputStream().use { PortableLibraryBackup.exportArchive(newerSrc, it, includePublications = false) }
+        }
+        PortableLibraryBackup.restoreArchive(otherDevice, newerBackup, RestoreMode.MERGE)
+        assertEquals("Fresh Edit After Reset", otherDevice.userMetadata.getValue("b-noseries").titleOverride)
+        assertEquals(300L, otherDevice.userMetadata.getValue("b-noseries").updatedAtMs)
+
+        // 6. REPLACE mode honors the archive's reset tombstone regardless of local timestamp
+        PortableLibraryBackup.restoreArchive(otherDevice, resetBackup, RestoreMode.REPLACE)
+        assertFalse(otherDevice.userMetadata.getValue("b-noseries").hasUserEdits())
+        assertEquals(200L, otherDevice.userMetadata.getValue("b-noseries").updatedAtMs)
+    }
 }

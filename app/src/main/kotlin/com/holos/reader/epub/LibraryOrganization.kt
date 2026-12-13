@@ -104,6 +104,48 @@ object LibrarySortMode {
     val ALL: List<String> = listOf(RECENT, TITLE, AUTHOR, SERIES, PROGRESS, ADDED)
 }
 
+object LibraryTagUtils {
+    /**
+     * Parses comma-separated tags, trimming whitespace, dropping blanks, and deduplicating
+     * case-insensitively while preserving first-seen order and casing.
+     */
+    fun parseTags(raw: String): List<String> {
+        val seen = HashSet<String>()
+        val out = ArrayList<String>()
+        for (part in raw.split(',')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            if (seen.add(trimmed.lowercase(Locale.ROOT))) {
+                out.add(trimmed)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Unions normalized [tagsToAdd] into [existingTags], preserving existing tag order and
+     * ignoring blanks and case-insensitive duplicates. Returns null when [tagsToAdd] contains
+     * no non-blank tags (so callers perform no write).
+     */
+    fun mergeAddedTags(existingTags: String, tagsToAdd: String): String? {
+        val additions = parseTags(tagsToAdd)
+        if (additions.isEmpty()) return null
+        val merged = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (tag in parseTags(existingTags)) {
+            if (seen.add(tag.lowercase(Locale.ROOT))) {
+                merged.add(tag)
+            }
+        }
+        for (tag in additions) {
+            if (seen.add(tag.lowercase(Locale.ROOT))) {
+                merged.add(tag)
+            }
+        }
+        return merged.joinToString(", ")
+    }
+}
+
 object SeriesIndexFormatter {
     fun parse(raw: String?): Double? {
         val cleaned = raw?.trim()?.replace(',', '.')?.takeIf { it.isNotEmpty() } ?: return null

@@ -282,6 +282,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
+    class TxtRelinkEncodingMismatchException(
+        val bookId: String,
+        message: String,
+    ) : IllegalArgumentException(message)
+
     fun relinkBookFile(
         bookId: String,
         uri: Uri,
@@ -316,8 +321,20 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     val matchesLegacyRawTxt = existing.sourceCharset.isNullOrBlank() &&
                         prepared.format == BookImportRegistry.Format.TXT &&
                         originalHash.equals(prepared.sourceSha256, ignoreCase = true)
-                    require(matchesDerived || matchesLegacyRawTxt) {
-                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    if (!matchesDerived && !matchesLegacyRawTxt) {
+                        if (prepared.format == BookImportRegistry.Format.TXT &&
+                            existing.sourceCharset.isNullOrBlank() &&
+                            charsetOverride == null
+                        ) {
+                            throw TxtRelinkEncodingMismatchException(
+                                bookId = bookId,
+                                message = "Обраний TXT-файл не збігається з оригінальною книгою (SHA-256 mismatch). " +
+                                    "Якщо файл було імпортовано в іншому кодуванні, оберіть кодування вручну.",
+                            )
+                        }
+                        throw IllegalArgumentException(
+                            "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)",
+                        )
                     }
                 }
                 val meta = EpubStreamingParser.parsePackage(staged)
@@ -1531,6 +1548,34 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+    }
+
+    /**
+     * Transactionally unions normalized comma-separated [tagsToAdd] into each selected book's
+     * existing tags without overwriting or clearing prior tags (#628). Empty, whitespace-only,
+     * or comma-only inputs perform no writes and return 0.
+     */
+    fun addTags(bookIds: Collection<String>, tagsToAdd: String): Int {
+        if (bookIds.isEmpty() || LibraryTagUtils.parseTags(tagsToAdd).isEmpty()) return 0
+        val db = writableDatabase
+        var updatedCount = 0
+        db.beginTransaction()
+        try {
+            for (id in bookIds.distinct()) {
+                val existing = db.rawQuery("SELECT tags FROM books WHERE id=? LIMIT 1", arrayOf(id)).use { c ->
+                    if (c.moveToFirst()) c.getString(0).orEmpty() else null
+                } ?: continue
+                val merged = LibraryTagUtils.mergeAddedTags(existing, tagsToAdd) ?: continue
+                if (merged != existing) {
+                    db.update("books", ContentValues().apply { put("tags", merged) }, "id=?", arrayOf(id))
+                    updatedCount++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return updatedCount
     }
 
     fun getReadingStats(): ReadingStats {
