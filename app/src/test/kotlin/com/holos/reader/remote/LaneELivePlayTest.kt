@@ -8,6 +8,7 @@ import com.holos.reader.tts.TimingGranularity
 import com.holos.reader.tts.resolveEmotionPcmLiveTransport
 import com.holos.reader.ui.resolveRemotePreviewPlan
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -930,5 +931,158 @@ class LaneELivePlayTest {
             allowMeteredPcmFallback = false,
         )
         assertEquals(nativePlan, wifiPlan)
+    }
+
+    @Test
+    fun r654_singleVoiceRecipePreconditionOmittedOnLegacyServerAndPinnedAcrossRetriesAndOpus() {
+        // 1. Legacy server without live.recipePrecondition omits "recipe" from single-voice Live Play.
+        val legacyBodies = mutableListOf<String>()
+        val legacyPcm = ByteArray(480)
+        val legacyApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "GET" && path == "/v1/capabilities") {
+                        FakeResponse(
+                            200,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"apiVersion":1,"maxTextCodePoints":2000,"offline":null,"live":{"voice":"holos-uk","recipe":"recipe-A","backend":"ort-cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le","textModes":["$READER_PREPARED_TEXT_MODE"]}}""".toByteArray(),
+                        )
+                    } else if (method == "POST" && path == "/v1/synthesize") {
+                        legacyBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            200,
+                            mapOf(
+                                "Content-Type" to "audio/pcm",
+                                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+                                "X-Holos-Audio-Format" to "pcm_s16le",
+                                "X-Holos-Sample-Rate" to "24000",
+                                "X-Holos-Channels" to "1",
+                                "X-Holos-Voice" to "holos-uk",
+                                "X-Holos-Recipe" to "recipe-A",
+                            ),
+                            legacyPcm,
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val legacyCaps = legacyApi.discover(ReaderRequestCancellation { false })
+        assertFalse(legacyCaps.live.recipePrecondition)
+        legacyApi.streamBlock(
+            capabilities = legacyCaps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation { false },
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            onPcm = { _ -> },
+        )
+        assertEquals(1, legacyBodies.size)
+        assertFalse("Legacy server must not receive recipe precondition", legacyBodies.single().contains(""""recipe":"""))
+
+        // 2. Retry on 503 BUSY keeps the same pinned recipe, and subsequent 412 surfaces RECIPE_CHANGED
+        //    without silently retrying without precondition.
+        val retryBodies = mutableListOf<String>()
+        var attempts = 0
+        val retryApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            sleepMillis = {},
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        retryBodies += String(body, Charsets.UTF_8)
+                        attempts++
+                        if (attempts == 1) {
+                            FakeResponse(
+                                503,
+                                mapOf("Content-Type" to "application/json", "Retry-After" to "1"),
+                                """{"error":"synthesis_busy"}""".toByteArray(),
+                            )
+                        } else {
+                            FakeResponse(
+                                412,
+                                mapOf("Content-Type" to "application/json"),
+                                """{"error":"recipe_changed"}""".toByteArray(),
+                            )
+                        }
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val pinnedVoice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "recipe-A",
+            backend = "ort-cpu",
+            sampleRate = 24000,
+            acceptsPreparedText = true,
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 24000),
+            recipePrecondition = true,
+        )
+        val pinnedCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pinnedVoice, offline = null)
+        val retryEx = runCatching {
+            retryApi.streamBlock(
+                capabilities = pinnedCaps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, retryEx?.problem)
+        assertEquals(412, retryEx?.httpStatus)
+        assertEquals(2, retryBodies.size)
+        assertTrue(retryBodies.all { it.contains(""""recipe":"recipe-A"""") })
+
+        // 3. Negotiated Opus also includes the pinned recipe and fails fast on 412 without fallback to PCM.
+        val opusBodies = mutableListOf<String>()
+        val opusApi = ReaderApiV1(
+            origin = origin,
+            token = token,
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        opusBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            412,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"error":"recipe_changed"}""".toByteArray(),
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val opusEx = runCatching {
+            opusApi.streamBlock(
+                capabilities = pinnedCaps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+                networkCost = { NetworkCost.METERED },
+                deviceHasOpusDecoder = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, opusEx?.problem)
+        assertEquals(1, opusBodies.size)
+        assertTrue(opusBodies.single().contains(""""audioFormat":"ogg_opus""""))
+        assertTrue(opusBodies.single().contains(""""recipe":"recipe-A""""))
     }
 }
