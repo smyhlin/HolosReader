@@ -2003,8 +2003,85 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun seekPlaybackAt(blockIdx: Int) {
+        if (currentBlocks.isEmpty() || chapterLoadPending) return
+        val idx = blockIdx.coerceIn(0, currentBlocks.lastIndex)
+        val overlayActive = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying
+        when (com.holos.reader.tts.ReaderSeekIntentRouter.route(
+            isMediaOverlayActive = overlayActive,
+            isTtsPlaying = controller.isPlaying,
+            isTtsPaused = controller.isPaused,
+        )) {
+            com.holos.reader.tts.SeekRouteOutcome.SMIL_SEEK -> {
+                val overlay = currentChapterOverlay
+                if (overlay != null) {
+                    val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
+                    val matchingClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForBlock(
+                        doc = overlay,
+                        chapter = chapterSnapshot,
+                        blockIndex = idx,
+                        includeSkippable = !prefs.mediaOverlaySkipNotes,
+                    )
+                    if (mediaOverlayController.seekToClip(matchingClip?.index ?: 0, allowSkippable = true)) {
+                        activeBlockIndex = idx
+                        saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
+                        val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
+                        ReaderAudioService.refresh(
+                            context = this,
+                            positionMs = posMs,
+                            durationMs = durMs,
+                            speed = mediaOverlayController.playbackSpeed,
+                        )
+                        if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                            audioSheet.updateState(idx, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
+                        }
+                        return
+                    }
+                }
+            }
+            com.holos.reader.tts.SeekRouteOutcome.TTS_PAUSED_SEEK -> {
+                cancelDelayedChapterPlayback()
+                val pinnedWav = controller.explicitLocalWavForChapter(book?.id, chapterIndex)
+                val offlineFile = pinnedWav ?: book?.let { TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs) }
+                val gen = controller.seekWhilePaused(
+                    blocks = currentBlocks,
+                    startBlockIndex = idx,
+                    offlineWavFile = offlineFile,
+                    remoteCacheBook = book?.let { it.id to chapterIndex },
+                    bookLanguage = book?.language,
+                    offlineOnly = pinnedWav != null,
+                )
+                if (gen > 0L) {
+                    activeBlockIndex = idx
+                    blocksAdapter.notifyDataSetChanged()
+                    if (scrubberPreview.active == null && followAudio) {
+                        val first = blocksListView.firstVisiblePosition
+                        val last = blocksListView.lastVisiblePosition
+                        if (idx < first || idx > last) {
+                            blocksListView.setSelectionFromTop(idx, blocksListView.height / 3)
+                        }
+                    }
+                    saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
+                    val (posMs, durMs) = estimateChapterAudioTiming(idx)
+                    val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
+                        ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
+                    ReaderAudioService.refresh(
+                        context = this,
+                        title = snippet,
+                        subtitle = chapterTitle,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        speed = prefs.speechSpeed,
+                    )
+                    if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                        audioSheet.updateState(idx, isPlaying = true, isPaused = true)
+                    }
+                    return
+                }
+            }
+            com.holos.reader.tts.SeekRouteOutcome.TTS_ACTIVE_SEEK -> Unit
+        }
         val pinnedWav = controller.explicitLocalWavForChapter(book?.id, chapterIndex)
-        startPlaybackInternal(blockIdx, explicitOfflineWavFile = pinnedWav, offlineOnly = pinnedWav != null)
+        startPlaybackInternal(idx, explicitOfflineWavFile = pinnedWav, offlineOnly = pinnedWav != null)
     }
 
     private fun startPlaybackInternal(

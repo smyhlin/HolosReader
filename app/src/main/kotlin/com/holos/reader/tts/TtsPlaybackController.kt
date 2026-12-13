@@ -132,8 +132,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private val queuedNextBlockAtomic = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     private data class ExplicitLocalSource(val generation: Long, val chapter: Pair<String, Int>, val wav: File)
-
+    private data class PendingPausedSeek(
+        val blocks: List<ReaderBlock>,
+        val startBlockIndex: Int,
+        val offlineWavFile: File?,
+        val remoteCacheBook: Pair<String, Int>?,
+        val bookLanguage: String?,
+        val allowMeteredPcmFallbackOnce: Boolean,
+        val offlineOnly: Boolean,
+    )
     @Volatile private var explicitLocalSource: ExplicitLocalSource? = null
+    @Volatile private var pendingPausedSeek: PendingPausedSeek? = null
 
     internal fun explicitLocalWavForChapter(bookId: String?, chapterIndex: Int): File? {
         val source = explicitLocalSource ?: return null
@@ -348,6 +357,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 }
             }
         }
+        pendingPausedSeek = null
         internalPreviewAudio.bookPlaybackRequested()
         if (!replacedExplicitSource) stop()
         if (blocks.isEmpty()) return 0L
@@ -2051,6 +2061,23 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Таймер сну завершено", "Sleep timer finished"))
             return true
         }
+        if (!nowPaused) {
+            val deferredSeek = pendingPausedSeek
+            if (deferredSeek != null) {
+                pendingPausedSeek = null
+                startFrom(
+                    blocks = deferredSeek.blocks,
+                    startBlockIndex = deferredSeek.startBlockIndex,
+                    offlineWavFile = deferredSeek.offlineWavFile,
+                    requireFocusGrant = false,
+                    remoteCacheBook = deferredSeek.remoteCacheBook,
+                    bookLanguage = deferredSeek.bookLanguage,
+                    allowMeteredPcmFallbackOnce = deferredSeek.allowMeteredPcmFallbackOnce,
+                    offlineOnly = deferredSeek.offlineOnly,
+                )
+                return false
+            }
+        }
         val rewindListener = listener
         if (!nowPaused && rewindListener != null && shouldSmartRewind()) {
             // Keep an explicit WAV available until the reader resolves this same-chapter restart.
@@ -2104,11 +2131,81 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         sleepScheduler.shutdownNow()
     }
 
+    /**
+     * Repositions a paused TTS or pinned-offline-WAV session without emitting an intermediate
+     * Playing state or starting audio synthesis/playback until explicit Resume.
+     */
+    fun seekWhilePaused(
+        blocks: List<ReaderBlock>,
+        startBlockIndex: Int,
+        offlineWavFile: File? = null,
+        remoteCacheBook: Pair<String, Int>? = null,
+        bookLanguage: String? = null,
+        allowMeteredPcmFallbackOnce: Boolean = false,
+        offlineOnly: Boolean = false,
+    ): Long {
+        if (!playingFlag.get() || !pausedFlag.get() || blocks.isEmpty()) return 0L
+        val prevGen = sessionGen.get()
+        val gen = sessionGen.incrementAndGet()
+        focusGate.cancel(prevGen)
+        scheduleSleepDeadline(gen, null)
+        activeCancel?.set(true)
+        activeCancel = null
+        activeRemote?.disconnect()
+        activeRemote = null
+        queuedNextBlockAtomic.set(-1)
+        activeFlashSrPipeline?.cancel()
+        activeFlashSrPipeline = null
+        if (TtsDiagnostics.ENABLED) {
+            TtsDiagnostics.stopSystemSampler(diagnosticSystemSession)
+            diagnosticSystemSession = 0L
+        }
+        synchronized(trackLock) {
+            try {
+                currentTrack?.pause()
+                currentTrack?.flush()
+            } catch (_: Exception) {
+            }
+        }
+        initThread?.interrupt()
+        producerThread?.interrupt()
+        consumerThread?.interrupt()
+        trackOwner.interruptAndDetachSync()
+        initThread = null
+        producerThread = null
+        consumerThread = null
+        explicitLocalSource = if (offlineOnly && offlineWavFile != null && remoteCacheBook != null) {
+            ExplicitLocalSource(gen, remoteCacheBook, offlineWavFile)
+        } else {
+            null
+        }
+        val clampedIdx = startBlockIndex.coerceIn(0, blocks.lastIndex)
+        pendingPausedSeek = PendingPausedSeek(
+            blocks = blocks.toList(),
+            startBlockIndex = clampedIdx,
+            offlineWavFile = offlineWavFile,
+            remoteCacheBook = remoteCacheBook,
+            bookLanguage = bookLanguage,
+            allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
+            offlineOnly = offlineOnly,
+        )
+        playingFlag.set(true)
+        pausedFlag.set(true)
+        pausedAtElapsedMs = SystemClock.elapsedRealtime()
+        listener?.onPlaybackStateChanged(
+            isPlaying = true,
+            isPaused = true,
+            statusText = AppStrings.t(appContext, "Пауза", "Paused"),
+        )
+        return gen
+    }
+
     /** Non-blocking stop: signals cancellation and interrupts worker threads without stalling the UI thread. */
     override fun stop() {
         val prevGen = sessionGen.get()
         sessionGen.incrementAndGet()
         explicitLocalSource = null
+        pendingPausedSeek = null
         focusGate.cancel(prevGen)
         scheduleSleepDeadline(sessionGen.get(), null)
         activeCancel?.set(true)

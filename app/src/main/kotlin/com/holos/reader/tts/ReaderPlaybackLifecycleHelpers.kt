@@ -45,3 +45,26 @@ internal class ChapterAutoPlayGate {
 
     fun isStillValid(expectedEpoch: Long): Boolean = expectedEpoch > 0L && epoch.get() == expectedEpoch
 }
+
+internal enum class SeekRouteOutcome {
+    SMIL_SEEK,
+    TTS_PAUSED_SEEK,
+    TTS_ACTIVE_SEEK,
+}
+
+/**
+ * Pure routing policy for in-chapter seeks (MediaSession onSeekTo, scrubber drag release,
+ * and TalkBack non-drag progress changes) so paused playback always stays paused across
+ * Media Overlays (SMIL), live TTS, and pinned offline WAV without emitting Playing frames.
+ */
+internal object ReaderSeekIntentRouter {
+    fun route(
+        isMediaOverlayActive: Boolean,
+        isTtsPlaying: Boolean,
+        isTtsPaused: Boolean,
+    ): SeekRouteOutcome = when {
+        isMediaOverlayActive -> SeekRouteOutcome.SMIL_SEEK
+        isTtsPlaying && isTtsPaused -> SeekRouteOutcome.TTS_PAUSED_SEEK
+        else -> SeekRouteOutcome.TTS_ACTIVE_SEEK
+    }
+}

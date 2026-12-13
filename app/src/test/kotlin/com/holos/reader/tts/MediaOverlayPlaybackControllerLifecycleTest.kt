@@ -467,4 +467,73 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertEquals(0L, h.controller.currentAudioPositionMs())
         assertEquals(SavedCheckpoint("book-1", 0, 0, 0L), h.persistence.last)
     }
+
+    @Test
+    fun seekDuringPausePreservesPausedStateWithoutIntermediatePlayingFrames() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+        )
+        val player = h.players.single()
+        assertEquals(1, player.startCount)
+
+        h.controller.pauseIfPlaying(immediate = true)
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+        assertFalse(player.isPlaying)
+
+        val stateCountBeforeSeek = h.listener.stateEvents.size
+        // Seek via clip index (scrubber drag release / TalkBack) and via fraction (MediaSession onSeekTo).
+        assertTrue(h.controller.seekToClip(1, allowSkippable = true))
+        assertTrue(h.controller.seekToFraction(0.75f))
+
+        val eventsAfterSeek = h.listener.stateEvents.drop(stateCountBeforeSeek)
+        assertTrue(eventsAfterSeek.isNotEmpty())
+        assertTrue(
+            "Seek during pause must never emit an intermediate Playing state",
+            eventsAfterSeek.all { (playing, paused, _) -> playing && paused },
+        )
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+        assertFalse(player.isPlaying)
+        assertEquals("Player must not start while paused", 1, player.startCount)
+        assertEquals(2, h.controller.currentClipIndex)
+        assertEquals(22_500L, player.currentPositionMs)
+
+        // Explicit resume starts from the latest paused seek target.
+        assertTrue(h.controller.resumeIfPaused())
+        assertFalse(h.controller.isPaused)
+        assertTrue(player.isPlaying)
+        assertEquals(2, player.startCount)
+        assertEquals(22_500L, player.currentPositionMs)
+    }
+
+    @Test
+    fun seekDuringActivePlaybackContinuesPlaying() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+        )
+        val player = h.players.single()
+        assertTrue(player.isPlaying)
+
+        assertTrue(h.controller.seekToClip(2, allowSkippable = true))
+        assertTrue(h.controller.isPlaying)
+        assertFalse(h.controller.isPaused)
+        assertTrue(player.isPlaying)
+        assertEquals(2, h.controller.currentClipIndex)
+        assertEquals(20_000L, player.currentPositionMs)
+    }
 }

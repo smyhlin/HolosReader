@@ -298,4 +298,27 @@ class ReaderPlaybackIntentAndStopTest {
         gate.invalidate()
         assertFalse(gate.isStillValid(secondEpoch))
     }
+
+    @Test
+    fun seekRouterPreservesPausedStateForSmilAndTtsAndContinuesPlayingWhenActive() {
+        // Active SMIL (playing or paused) always routes through MediaOverlayPlaybackController seek.
+        assertEquals(
+            SeekRouteOutcome.SMIL_SEEK,
+            ReaderSeekIntentRouter.route(isMediaOverlayActive = true, isTtsPlaying = false, isTtsPaused = false),
+        )
+        // Paused TTS or pinned offline WAV routes to paused seek without restarting playback.
+        assertEquals(
+            SeekRouteOutcome.TTS_PAUSED_SEEK,
+            ReaderSeekIntentRouter.route(isMediaOverlayActive = false, isTtsPlaying = true, isTtsPaused = true),
+        )
+        // Actively playing TTS or idle playback routes to active seek/start.
+        assertEquals(
+            SeekRouteOutcome.TTS_ACTIVE_SEEK,
+            ReaderSeekIntentRouter.route(isMediaOverlayActive = false, isTtsPlaying = true, isTtsPaused = false),
+        )
+        assertEquals(
+            SeekRouteOutcome.TTS_ACTIVE_SEEK,
+            ReaderSeekIntentRouter.route(isMediaOverlayActive = false, isTtsPlaying = false, isTtsPaused = false),
+        )
+    }
 }
