@@ -22,8 +22,12 @@ import com.holos.reader.web.FeedRef
 import com.holos.reader.web.FeedSource
 import com.holos.reader.web.FeedStore
 import com.holos.reader.web.QueueRunReport
+import com.holos.reader.web.SerialQueueSummaryFormatter
 import com.holos.reader.web.SerialAcquisitionPlanner
 import com.holos.reader.web.SerialChapterStatus
+import com.holos.reader.web.SerialChapterLabels
+import com.holos.reader.web.SerialChapterBrowser
+import com.holos.reader.web.SerialChapterFilter
 import com.holos.reader.web.SerialQueueEngine
 import com.holos.reader.web.SerialQueueItem
 import com.holos.reader.web.SerialQueueStatus
@@ -56,6 +60,9 @@ internal class FeedLibraryDialog(
     private var activeQueueEngine: SerialQueueEngine? = null
     private var generation = 0L
     private var closed = false
+    private var entriesSourceId: Long = -1L
+    private var entriesPageIndex: Int = 0
+    private var entriesFilter: SerialChapterFilter = SerialChapterFilter.ALL
 
     private fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
@@ -163,23 +170,41 @@ internal class FeedLibraryDialog(
         }, token = token, retry = { preview(url) })
     }
 
-    private fun loadEntries(source: FeedSource) = perform(
-        tr("Відкриваємо записи…", "Opening entries…"), ::loadSources,
-        {
-            FeedStore(app).use { store ->
-                reconcileOrphanedFeedBindings(store)
-                val current = store.sources().firstOrNull { it.id == source.id }
-                current?.let { Triple(it, store.entries(it), store.listItems(it.id)) }
-            }
-        }, { result ->
-            if (result == null) loadSources() else showEntries(result.first, result.second, result.third)
-        },
-    )
+    private fun loadEntries(source: FeedSource, resetNavigation: Boolean = false) {
+        if (resetNavigation || source.id != entriesSourceId) {
+            entriesSourceId = source.id
+            entriesPageIndex = 0
+            entriesFilter = SerialChapterFilter.ALL
+        }
+        perform(
+            tr("Відкриваємо записи…", "Opening entries…"), ::loadSources,
+            {
+                FeedStore(app).use { store ->
+                    reconcileOrphanedFeedBindings(store)
+                    val current = store.sources().firstOrNull { it.id == source.id }
+                    current?.let { Triple(it, store.entries(it), store.listItems(it.id)) }
+                }
+            }, { result ->
+                if (result == null) loadSources() else showEntries(result.first, result.second, result.third)
+            },
+        )
+    }
 
     private fun showEntries(source: FeedSource, entries: List<CachedFeedEntry>, queueItems: List<SerialQueueItem>) {
         val activeQueue = queueItems.count {
             it.status in setOf(SerialQueueStatus.QUEUED, SerialQueueStatus.RUNNING, SerialQueueStatus.WAITING_RETRY, SerialQueueStatus.PAUSED_OFFLINE)
         }
+        val pageSize = SerialChapterBrowser.DEFAULT_PAGE_SIZE
+        val page = SerialChapterBrowser.page(
+            all = entries,
+            pageIndex = entriesPageIndex,
+            pageSize = pageSize,
+            filter = entriesFilter,
+            isRevised = { it.saved && (it.status == SerialChapterStatus.REVISED || it.status == SerialChapterStatus.RENAMED) },
+        )
+        entriesPageIndex = page.pageIndex
+        entriesFilter = page.filter
+
         val items = mutableListOf(
             IconMenuItem(R.drawable.ic_book, tr("Оновити стрічку", "Refresh feed")) { refresh(source) },
             IconMenuItem(
@@ -194,26 +219,81 @@ internal class FeedLibraryDialog(
             ) { showQueueDialog(source) },
             IconMenuItem(R.drawable.ic_delete, tr("Відписатися", "Unsubscribe")) { confirmRemove(source) },
         )
-        val queueByKey = queueItems.associateBy { it.entryKey }
-        for (entry in entries.take(200)) {
-            val q = queueByKey[entry.ref.key]
-            val state = when {
-                q?.status == SerialQueueStatus.RUNNING -> tr("Завантажується…", "Downloading…")
-                q?.status == SerialQueueStatus.WAITING_RETRY -> {
-                    val sec = ((q.retryAfterMs ?: 0L) / 1000L).coerceAtLeast(1L)
-                    tr("Очікує повтору (${sec}с)", "Retry in ${sec}s")
+        if (page.revisedTotal > 0) {
+            if (page.filter == SerialChapterFilter.ALL) {
+                items += IconMenuItem(
+                    R.drawable.ic_book,
+                    tr("Лише оновлені (${page.revisedTotal})", "Revised only (${page.revisedTotal})"),
+                    tr("Переглянути збережені розділи зі змінами", "Jump directly to saved chapters with revisions"),
+                ) {
+                    entriesFilter = SerialChapterFilter.REVISED
+                    entriesPageIndex = 0
+                    showEntries(source, entries, queueItems)
                 }
-                q?.status == SerialQueueStatus.PAUSED_OFFLINE -> tr("Пауза (офлайн)", "Paused (offline)")
-                q?.status == SerialQueueStatus.QUEUED -> tr("У черзі", "Queued")
-                entry.status == SerialChapterStatus.REVISED -> tr("Оновлено · переглянути зміни", "Revised · review diff")
-                entry.status == SerialChapterStatus.RENAMED -> tr("Перейменовано · збережено", "Renamed · saved")
-                entry.status == SerialChapterStatus.REMOVED && entry.saved -> tr("Видалено зі стрічки · збережено", "Removed from feed · saved offline")
-                entry.status == SerialChapterStatus.REMOVED -> tr("Видалено зі стрічки", "Removed from feed")
-                entry.failed -> tr("Помилка імпорту", "Import failed")
-                entry.saved -> tr("Збережено", "Saved")
-                entry.seen -> tr("Переглянуто", "Seen")
-                else -> tr("Нове", "New")
+            } else {
+                items += IconMenuItem(
+                    R.drawable.ic_book,
+                    tr("Показати всі розділи (${entries.size})", "Show all chapters (${entries.size})"),
+                ) {
+                    entriesFilter = SerialChapterFilter.ALL
+                    entriesPageIndex = 0
+                    showEntries(source, entries, queueItems)
+                }
             }
+        }
+
+        fun prevPageItem(): IconMenuItem {
+            val prevStart = (page.pageIndex - 1) * pageSize + 1
+            val prevEnd = page.pageIndex * pageSize
+            return IconMenuItem(
+                R.drawable.ic_book,
+                tr("Попередні розділи ($prevStart–$prevEnd)", "Previous chapters ($prevStart–$prevEnd)"),
+                tr("Сторінка ${page.pageIndex} з ${page.totalPages}", "Page ${page.pageIndex} of ${page.totalPages}"),
+            ) {
+                entriesPageIndex = page.pageIndex - 1
+                showEntries(source, entries, queueItems)
+            }
+        }
+
+        fun nextPageItem(): IconMenuItem {
+            val nextStart = (page.pageIndex + 1) * pageSize + 1
+            val nextEnd = ((page.pageIndex + 2) * pageSize).coerceAtMost(page.totalMatching)
+            return IconMenuItem(
+                R.drawable.ic_book,
+                tr("Наступні розділи ($nextStart–$nextEnd)", "Next chapters ($nextStart–$nextEnd)"),
+                tr("Сторінка ${page.pageIndex + 2} з ${page.totalPages}", "Page ${page.pageIndex + 2} of ${page.totalPages}"),
+            ) {
+                entriesPageIndex = page.pageIndex + 1
+                showEntries(source, entries, queueItems)
+            }
+        }
+
+        if (page.hasPrev) items += prevPageItem()
+        if (page.hasNext) items += nextPageItem()
+
+        val queueByKey = queueItems.associateBy { it.entryKey }
+        for (entry in page.items) {
+            val q = queueByKey[entry.ref.key]
+            val state = tr(
+                SerialChapterLabels.statusLabel(
+                    status = entry.status,
+                    saved = entry.saved,
+                    seen = entry.seen,
+                    failed = entry.failed,
+                    queueStatus = q?.status,
+                    retryAfterMs = q?.retryAfterMs,
+                    isUkrainian = true,
+                ),
+                SerialChapterLabels.statusLabel(
+                    status = entry.status,
+                    saved = entry.saved,
+                    seen = entry.seen,
+                    failed = entry.failed,
+                    queueStatus = q?.status,
+                    retryAfterMs = q?.retryAfterMs,
+                    isUkrainian = false,
+                ),
+            )
             val detail = listOf("#${entry.chapterOrder + 1}", state, entry.summary).filter(String::isNotBlank).joinToString(" · ")
             items += IconMenuItem(R.drawable.ic_book, entry.title, detail) {
                 if (entry.saved && (entry.status == SerialChapterStatus.REVISED || entry.status == SerialChapterStatus.RENAMED)) {
@@ -223,7 +303,16 @@ internal class FeedLibraryDialog(
                 }
             }
         }
-        val title = if (entries.size > 200) "${source.title} (${entries.size})" else source.title
+        if (page.hasPrev) items += prevPageItem()
+        if (page.hasNext) items += nextPageItem()
+
+        val title = when {
+            page.filter == SerialChapterFilter.REVISED ->
+                "${source.title} · ${tr("Оновлені", "Revised")} (${page.totalMatching})"
+            page.totalPages > 1 ->
+                "${source.title} (${page.startOffset + 1}–${page.endOffsetExclusive} / ${page.totalMatching})"
+            else -> source.title
+        }
         showMenu(title, items, tr("До підписок", "All subscriptions"), ::loadSources)
     }
 
@@ -291,6 +380,16 @@ internal class FeedLibraryDialog(
             .setMessage(msg)
             .setNegativeButton(tr("Назад", "Back")) { _, _ -> loadEntries(source) }
             .setOnCancelListener { loadEntries(source) }
+        if (plan.revisionsNeedingReview.isNotEmpty()) {
+            builder.setNeutralButton(
+                tr("Переглянути оновлені (${plan.revisionsNeedingReview.size})", "Review revised (${plan.revisionsNeedingReview.size})"),
+            ) { _, _ ->
+                entriesSourceId = source.id
+                entriesFilter = SerialChapterFilter.REVISED
+                entriesPageIndex = 0
+                loadEntries(source)
+            }
+        }
         if (plan.toQueue.isNotEmpty()) {
             builder.setPositiveButton(tr("Додати в чергу і почати", "Queue & start")) { _, _ ->
                 enqueueAndRun(source, plan.toQueue.map { it.entryKey })
@@ -321,8 +420,8 @@ internal class FeedLibraryDialog(
             { report ->
                 onLibraryChanged()
                 val text = tr(
-                    "Черга: збережено ${report.completed}, очікують повтору ${report.waitingRetry}, офлайн ${report.pausedOffline}, помилок ${report.failed}.",
-                    "Queue: saved ${report.completed}, waiting retry ${report.waitingRetry}, offline ${report.pausedOffline}, failed ${report.failed}.",
+                    SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+                    SerialQueueSummaryFormatter.format(report, isUkrainian = false),
                 )
                 Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
                 loadEntries(source)

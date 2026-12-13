@@ -439,7 +439,8 @@ class SerialUpdatesTest {
             )
             val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 5_000L)
             assertEquals(2, report.completed)
-            assertEquals(1, report.waitingRetry) // ch2 hit 429 once, then succeeded after Retry-After: 1 (1000ms)
+            assertEquals(0, report.waitingRetry) // ch2 succeeded after retry; no item remains waiting (#647)
+            assertEquals(1, report.retryEvents) // ch2 hit 429 once, then succeeded after Retry-After: 1 (1000ms)
             assertEquals(0, report.failed)
             assertEquals(listOf("Chapter 1", "Chapter 2"), savedTitles)
             assertTrue("Expected pacing sleep of 250ms, got $recordedSleeps", recordedSleeps.contains(250L))
@@ -892,5 +893,534 @@ class SerialUpdatesTest {
             installedBookIds = setOf("book-1", "book-2"),
         )
         assertTrue(afterCancelledDelete.all { it.saved && it.status == SerialChapterStatus.SAVED })
+    }
+
+    @Test
+    fun r646TerminalRateLimitHonorsRetryAfterForNextChapterAndPreservesLaterDeadline() {
+        // Verify both delta-seconds and HTTP-date Retry-After header formats.
+        val baseNow = 1_700_000_000_000L // Tue, 14 Nov 2023 22:13:20 GMT
+        assertEquals(60_000L, com.holos.reader.opds.parseRetryAfterMillis("60", baseNow))
+        assertEquals(
+            60_000L,
+            com.holos.reader.opds.parseRetryAfterMillis("Tue, 14 Nov 2023 22:14:20 GMT", baseNow),
+        )
+        assertNull(com.holos.reader.opds.parseRetryAfterMillis(null, baseNow))
+
+        for (status in listOf(429, 503)) {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 10_000L
+            backend.enqueue(sourceId = 1L, entryKeys = listOf("ch-A", "ch-B"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(sourceId = 2L, entryKeys = listOf("other-1"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+
+            val attemptsA = AtomicInteger(0)
+            val ranBAt = AtomicLong(-1L)
+            val ranOtherAt = AtomicLong(-1L)
+
+            val handler: (SerialQueueItem, OpdsRequest) -> Unit = { item, _ ->
+                when (item.entryKey) {
+                    "ch-A" -> {
+                        val n = attemptsA.incrementAndGet()
+                        val retryMs = if (n < 5) 1_000L else 60_000L
+                        throw WebImportException(WebProblem.HTTP, httpStatus = status, retryAfterMillis = retryMs)
+                    }
+                    "ch-B" -> ranBAt.set(fakeNow)
+                    "other-1" -> ranOtherAt.set(fakeNow)
+                }
+            }
+
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report1 = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+
+            // A exhausted 5 attempts and failed; other source ran during source 1's delay; B is still blocked!
+            assertEquals(5, attemptsA.get())
+            assertEquals(1, report1.failed)
+            assertEquals(1, report1.completed) // other-1
+            assertEquals(-1L, ranBAt.get())
+            assertTrue(ranOtherAt.get() >= 10_000L)
+            val fifthAttemptTime = backend.sourceNextAllowedAt(1L) - 60_000L
+            assertEquals(SerialQueueStatus.FAILED, backend.listItems(1L).first { it.entryKey == "ch-A" }.status)
+            assertEquals(SerialQueueStatus.QUEUED, backend.listItems(1L).first { it.entryKey == "ch-B" }.status)
+
+            // Simulated restart at +59,999 ms: B must STILL be blocked, and A must not get a 6th attempt.
+            fakeNow = fifthAttemptTime + 59_999L
+            val restartedBefore = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val reportBefore = restartedBefore.drain(waitForRetryDelays = false)
+            assertEquals(0, reportBefore.completed)
+            assertEquals(-1L, ranBAt.get())
+            assertEquals(5, attemptsA.get())
+
+            // At +60,000 ms: B becomes eligible and completes; A still has only 5 attempts.
+            fakeNow = fifthAttemptTime + 60_000L
+            val restartedAfter = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = handler,
+                minSourcePacingMs = 1_000L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val reportAfter = restartedAfter.drain(waitForRetryDelays = false)
+            assertEquals(1, reportAfter.completed)
+            assertEquals(fifthAttemptTime + 60_000L, ranBAt.get())
+            assertEquals(5, attemptsA.get())
+        }
+
+        // Preserve any later existing source deadline AND cover missing Retry-After fallback.
+        val backendPreserve = InMemoryQueueBackend()
+        var nowPreserve = 1_000L
+        backendPreserve.updateSourceNextAllowedAt(1L, 200_000L)
+        backendPreserve.enqueue(sourceId = 1L, entryKeys = listOf("ch-later"), replaceExisting = false, maxQueueSize = 200, nowMs = nowPreserve)
+        // Advance clock to 200_000L so item can run, then pre-set an even later deadline 500_000L before error.
+        nowPreserve = 200_000L
+        val enginePreserve = SerialQueueEngine(
+            backend = backendPreserve,
+            fetchAndSave = { _, _ ->
+                backendPreserve.updateSourceNextAllowedAt(1L, 500_000L)
+                throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = null)
+            },
+            minSourcePacingMs = 1_000L,
+            maxRetryAttempts = 1,
+            clockMs = { nowPreserve },
+            sleeper = { ms -> nowPreserve += ms },
+        )
+        enginePreserve.drain(waitForRetryDelays = false)
+        assertEquals(500_000L, backendPreserve.sourceNextAllowedAt(1L))
+    }
+
+    @Test
+    fun r647QueueSummaryCountsDistinctFinalWaitingItemsNotHistoricalRetryEvents() {
+        // 1. Short retries (429 and 503) followed by success -> completed=1, waitingRetry=0, retryEvents>0.
+        for (status in listOf(429, 503)) {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ch-1"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val attempts = AtomicInteger(0)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { _, _ ->
+                    if (attempts.incrementAndGet() <= 2) {
+                        throw WebImportException(WebProblem.HTTP, httpStatus = status, retryAfterMillis = 1_000L)
+                    }
+                },
+                minSourcePacingMs = 500L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(1, report.completed)
+            assertEquals(0, report.waitingRetry)
+            assertEquals(0, report.pausedOffline)
+            assertEquals(0, report.failed)
+            assertEquals(2, report.retryEvents)
+            assertEquals(
+                "Queue: saved 1, waiting retry 0, offline 0, failed 0.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = false),
+            )
+            assertEquals(
+                "Черга: збережено 1, очікують повтору 0, офлайн 0, помилок 0.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+            )
+        }
+
+        // 2. Exhaustion shows failed=1 and waitingRetry=0.
+        run {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ch-fail"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { _, _ ->
+                    throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 1_000L)
+                },
+                minSourcePacingMs = 500L,
+                maxRetryAttempts = 3,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(0, report.completed)
+            assertEquals(0, report.waitingRetry)
+            assertEquals(1, report.failed)
+            assertEquals(2, report.retryEvents)
+        }
+
+        // 3. Mixed run: 1 succeeds after retry, 1 exceeds wait limit (still waiting), 1 exhausts (failed), 1 offline.
+        run {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ok-after-retry"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(2L, listOf("long-wait"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(3L, listOf("exhausted"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(4L, listOf("offline-item"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val okAttempts = AtomicInteger(0)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { item, _ ->
+                    when (item.entryKey) {
+                        "ok-after-retry" -> if (okAttempts.incrementAndGet() == 1) {
+                            throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 1_000L)
+                        }
+                        "long-wait" -> throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 60_000L)
+                        "exhausted" -> throw WebImportException(WebProblem.HTTP, httpStatus = 503, retryAfterMillis = 500L)
+                        "offline-item" -> throw WebImportException(WebProblem.OFFLINE)
+                    }
+                },
+                minSourcePacingMs = 100L,
+                maxRetryAttempts = 2,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(1, report.completed)
+            assertEquals(1, report.waitingRetry)
+            assertEquals(1, report.pausedOffline)
+            assertEquals(1, report.failed)
+            assertEquals(
+                "Queue: saved 1, waiting retry 1, offline 1, failed 1.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = false),
+            )
+            assertEquals(
+                "Черга: збережено 1, очікують повтору 1, офлайн 1, помилок 1.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+            )
+        }
+    }
+
+    @Test
+    fun r648PlannerExcludesActiveSourceChaptersAndAccountsForOfflineResumeWithoutConsumingSlots() {
+        val chapters200 = SerialReconciler.reconcile(
+            existing = emptyList(),
+            incoming = (1..200).map { i ->
+                FeedEntry(
+                    key = "ch-$i",
+                    url = URI.create("https://example.com/ch/$i"),
+                    title = "Chapter $i",
+                    summary = "",
+                    body = null,
+                    html = false,
+                    language = "en",
+                    externalId = "guid-$i",
+                    publishedAt = i * 1_000L,
+                    updatedAt = i * 1_000L,
+                )
+            },
+            nowMs = 1_000L,
+        ).chapters
+
+        // 1. Chapters 1..100 active in this source -> plan offers exactly 101..200, 0 deferred.
+        val active100 = (1..100).map { "ch-$it" }.toSet()
+        val plan100 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 100,
+            maxQueueSize = 200,
+            activeSourceKeys = active100,
+        )
+        assertEquals((101..200).map { "ch-$it" }, plan100.toQueue.map { it.entryKey })
+        assertEquals(0, plan100.boundedDeferredCount)
+        assertEquals(100, plan100.alreadyActiveSkipped.size)
+        assertTrue(plan100.toQueue.none { it.entryKey in active100 })
+
+        // 2. With 199 active, only Chapter 200 is offered.
+        val active199 = (1..199).map { "ch-$it" }.toSet()
+        val plan199 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 199,
+            maxQueueSize = 200,
+            activeSourceKeys = active199,
+        )
+        assertEquals(listOf("ch-200"), plan199.toQueue.map { it.entryKey })
+        assertEquals(0, plan199.boundedDeferredCount)
+
+        // 3. With all 200 active, no duplicate work is proposed.
+        val active200 = (1..200).map { "ch-$it" }.toSet()
+        val plan200 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 200,
+            maxQueueSize = 200,
+            activeSourceKeys = active200,
+        )
+        assertTrue(plan200.toQueue.isEmpty())
+        assertEquals(0, plan200.boundedDeferredCount)
+
+        // 4. Other feed consumes 50 global slots (and may share keys like "ch-1"):
+        // activeSourceKeys is scoped to this source only, so "ch-1" is NOT suppressed, and 150 slots remain.
+        val planOtherFeed = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 50,
+            maxQueueSize = 200,
+            activeSourceKeys = emptySet(),
+        )
+        assertEquals(150, planOtherFeed.toQueue.size)
+        assertEquals("ch-1", planOtherFeed.toQueue.first().entryKey)
+        assertEquals("ch-150", planOtherFeed.toQueue.last().entryKey)
+        assertEquals(50, planOtherFeed.boundedDeferredCount)
+
+        // 5. PAUSED_OFFLINE entries in this source can resume without consuming additional slots beyond existingActiveQueueSize.
+        val paused10 = (1..10).map { "ch-$it" }.toSet()
+        val planPaused = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 200, // 190 active + 10 paused offline
+            maxQueueSize = 200,
+            activeSourceKeys = (11..200).map { "ch-$it" }.toSet(),
+            pausedOfflineSourceKeys = paused10,
+        )
+        assertEquals((1..10).map { "ch-$it" }, planPaused.toQueue.map { it.entryKey })
+        assertEquals(0, planPaused.boundedDeferredCount)
+    }
+
+    @Test
+    fun r649RenamedChapterLabelReservesSavedClaimForActuallySavedEntries() {
+        val initialEntry = FeedEntry(
+            key = "k-link",
+            url = URI.create("https://example.com/ch1"),
+            title = "Chapter 1: Original",
+            summary = "",
+            body = null,
+            html = false,
+            language = "en",
+            externalId = "guid-ch1",
+            publishedAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        val initialRec = SerialReconciler.reconcile(emptyList(), listOf(initialEntry), nowMs = 1_000L).chapters.single()
+
+        // 1. Preview-only (seen=true, saved=false), then title-only rename on refresh.
+        val previewed = initialRec.copy(seen = true, saved = false, status = SerialChapterStatus.SEEN)
+        val renamedEntry = initialEntry.copy(title = "Chapter 1: Revised Title")
+        val renamedUnsaved = SerialReconciler.reconcile(listOf(previewed), listOf(renamedEntry), nowMs = 2_000L).chapters.single()
+        assertEquals(SerialChapterStatus.RENAMED, renamedUnsaved.status)
+        assertTrue(renamedUnsaved.seen)
+        assertFalse(renamedUnsaved.saved)
+
+        val enUnsaved = SerialChapterLabels.statusLabel(
+            status = renamedUnsaved.status,
+            saved = renamedUnsaved.saved,
+            seen = renamedUnsaved.seen,
+            failed = renamedUnsaved.failed,
+            isUkrainian = false,
+        )
+        val ukUnsaved = SerialChapterLabels.statusLabel(
+            status = renamedUnsaved.status,
+            saved = renamedUnsaved.saved,
+            seen = renamedUnsaved.seen,
+            failed = renamedUnsaved.failed,
+            isUkrainian = true,
+        )
+        assertEquals("Renamed · seen", enUnsaved)
+        assertEquals("Перейменовано · переглянуто", ukUnsaved)
+        assertFalse(enUnsaved.contains("saved", ignoreCase = true))
+        assertFalse(ukUnsaved.contains("збережено", ignoreCase = true))
+        // Still eligible for offline download.
+        assertEquals(listOf("k-link"), SerialAcquisitionPlanner.buildPlan(listOf(renamedUnsaved)).toQueue.map { it.entryKey })
+
+        // 2. Genuinely saved chapter with title-only rename retains saved label & goes to revision review.
+        val savedRec = initialRec.copy(
+            seen = true,
+            saved = true,
+            savedBookId = "book-1",
+            savedTitle = initialEntry.title,
+            savedEditionDigest = initialRec.remoteEditionDigest,
+            status = SerialChapterStatus.SAVED,
+        )
+        val renamedSaved = SerialReconciler.reconcile(listOf(savedRec), listOf(renamedEntry), nowMs = 2_000L).chapters.single()
+        assertEquals(SerialChapterStatus.RENAMED, renamedSaved.status)
+        assertTrue(renamedSaved.saved)
+
+        assertEquals(
+            "Renamed · saved",
+            SerialChapterLabels.statusLabel(
+                status = renamedSaved.status,
+                saved = renamedSaved.saved,
+                seen = renamedSaved.seen,
+                failed = renamedSaved.failed,
+                isUkrainian = false,
+            ),
+        )
+        assertEquals(
+            "Перейменовано · збережено",
+            SerialChapterLabels.statusLabel(
+                status = renamedSaved.status,
+                saved = renamedSaved.saved,
+                seen = renamedSaved.seen,
+                failed = renamedSaved.failed,
+                isUkrainian = true,
+            ),
+        )
+        assertEquals(
+            listOf("k-link"),
+            SerialAcquisitionPlanner.buildPlan(listOf(renamedSaved)).revisionsNeedingReview.map { it.entryKey },
+        )
+    }
+
+    @Test
+    fun r640ChapterBrowserPagesBeyond200UpTo2500AndFiltersRevisedLastChapter() {
+        val isSavedRevision: (SerialChapterRecord) -> Boolean = {
+            it.saved && (it.status == SerialChapterStatus.REVISED || it.status == SerialChapterStatus.RENAMED)
+        }
+
+        // 1. Short feed (12 entries): single page, no prev/next.
+        val shortFeed = SerialReconciler.reconcile(
+            existing = emptyList(),
+            incoming = (1..12).map { i ->
+                FeedEntry(
+                    key = "short-$i",
+                    url = URI.create("https://example.com/short/$i"),
+                    title = "Chapter $i",
+                    summary = "",
+                    body = "<p>Short body $i</p>",
+                    html = true,
+                    language = "en",
+                    externalId = "short-guid-$i",
+                    publishedAt = i * 1_000L,
+                )
+            },
+            nowMs = 1_000L,
+        ).chapters
+        val shortPage = SerialChapterBrowser.page(shortFeed, pageIndex = 0, isRevised = isSavedRevision)
+        assertEquals(1, shortPage.totalPages)
+        assertEquals(12, shortPage.items.size)
+        assertFalse(shortPage.hasPrev)
+        assertFalse(shortPage.hasNext)
+
+        // 2. 1,000-entry feed delivered in reverse order -> sorted 1..1000, all reachable across 5 pages.
+        val entries1000 = (1000 downTo 1).map { i ->
+            FeedEntry(
+                key = "ch-$i",
+                url = URI.create("https://example.com/serial/$i"),
+                title = "Chapter $i",
+                summary = "",
+                body = "<p>Original body for chapter $i.</p>",
+                html = true,
+                language = "en",
+                externalId = "serial-guid-$i",
+                publishedAt = i * 1_000L,
+                updatedAt = i * 1_000L,
+            )
+        }
+        val reconciled1000 = SerialReconciler.reconcile(emptyList(), entries1000, nowMs = 10_000L).chapters
+        assertEquals(1_000, reconciled1000.size)
+
+        val collectedKeys = ArrayList<String>(1_000)
+        for (p in 0 until 5) {
+            val page = SerialChapterBrowser.page(reconciled1000, pageIndex = p, isRevised = isSavedRevision)
+            assertEquals(5, page.totalPages)
+            assertEquals(200, page.items.size)
+            assertEquals(p > 0, page.hasPrev)
+            assertEquals(p < 4, page.hasNext)
+            collectedKeys.addAll(page.items.map { it.entryKey })
+        }
+        assertEquals((1..1000).map { "ch-$it" }, collectedKeys)
+        // Verify entries 200, 201, and 1,000 specifically.
+        assertEquals("ch-200", SerialChapterBrowser.page(reconciled1000, pageIndex = 0, isRevised = isSavedRevision).items.last().entryKey)
+        assertEquals("ch-201", SerialChapterBrowser.page(reconciled1000, pageIndex = 1, isRevised = isSavedRevision).items.first().entryKey)
+        assertEquals("ch-1000", SerialChapterBrowser.page(reconciled1000, pageIndex = 4, isRevised = isSavedRevision).items.last().entryKey)
+
+        // 3. Save all 1,000 chapters, revise only Chapter 1,000, and verify diff + filter + keep/replace.
+        val saved1000 = reconciled1000.map { rec ->
+            rec.copy(
+                saved = true,
+                seen = true,
+                savedBookId = "book-${rec.entryKey}",
+                savedEditionDigest = rec.remoteEditionDigest,
+                savedTitle = rec.title,
+                savedTextSnapshot = "Original body for ${rec.title.lowercase()}.",
+                status = SerialChapterStatus.SAVED,
+            )
+        }
+        val updatedEntries1000 = entries1000.map { e ->
+            if (e.key == "ch-1000") {
+                val newBody = "<p>Revised finale body for chapter 1000.</p>"
+                e.copy(
+                    body = newBody,
+                    updatedAt = 20_000L,
+                    editionDigest = computeEditionDigest(e.title, e.summary, newBody, 20_000L),
+                )
+            } else e
+        }
+        val afterRevision = SerialReconciler.reconcile(saved1000, updatedEntries1000, nowMs = 20_000L).chapters
+        val planAfterRevision = SerialAcquisitionPlanner.buildPlan(afterRevision)
+        assertTrue(planAfterRevision.toQueue.isEmpty())
+        assertEquals(listOf("ch-1000"), planAfterRevision.revisionsNeedingReview.map { it.entryKey })
+
+        // Reachable via direct REVISED filter AND on page 4.
+        val revisedOnlyPage = SerialChapterBrowser.page(
+            afterRevision,
+            pageIndex = 0,
+            filter = SerialChapterFilter.REVISED,
+            isRevised = isSavedRevision,
+        )
+        assertEquals(1, revisedOnlyPage.revisedTotal)
+        assertEquals(listOf("ch-1000"), revisedOnlyPage.items.map { it.entryKey })
+        val ch1000 = revisedOnlyPage.items.single()
+        val diff = ChapterRevisionDiffer.diff(
+            oldTitle = ch1000.savedTitle!!,
+            newTitle = ch1000.title,
+            oldText = ch1000.savedTextSnapshot!!,
+            newText = "Revised finale body for chapter 1000.",
+            oldDigest = ch1000.savedEditionDigest,
+            newDigest = ch1000.remoteEditionDigest,
+        )
+        assertTrue(diff.hasChanges)
+        assertTrue(diff.addedLines.any { it.contains("Revised finale") })
+
+        // Keep existing leaves ch-1000 pending; confirming replacement clears it and falls back cleanly.
+        val afterConfirm = afterRevision.map { rec ->
+            if (rec.entryKey == "ch-1000") {
+                rec.copy(
+                    savedEditionDigest = rec.remoteEditionDigest,
+                    savedTextSnapshot = "Revised finale body for chapter 1000.",
+                    status = SerialChapterStatus.SAVED,
+                )
+            } else rec
+        }
+        val afterClearPage = SerialChapterBrowser.page(
+            afterConfirm,
+            pageIndex = 0,
+            filter = SerialChapterFilter.REVISED,
+            isRevised = isSavedRevision,
+        )
+        assertEquals(0, afterClearPage.revisedTotal)
+        assertEquals(SerialChapterFilter.ALL, afterClearPage.filter)
+
+        // 4. 2,500-entry boundary: all 2,500 entries reachable across 13 pages, queue cap stays 200.
+        val entries2500 = (1..2500).map { i ->
+            FeedEntry(
+                key = "b-$i",
+                url = URI.create("https://example.com/big/$i"),
+                title = "Chapter $i",
+                summary = "",
+                body = "<p>Big $i</p>",
+                html = true,
+                language = "en",
+                externalId = "big-guid-$i",
+                publishedAt = i * 1_000L,
+            )
+        }
+        val reconciled2500 = SerialReconciler.reconcile(emptyList(), entries2500, nowMs = 30_000L).chapters
+        val all2500 = ArrayList<String>(2500)
+        for (p in 0 until 13) {
+            val pg = SerialChapterBrowser.page(reconciled2500, pageIndex = p, isRevised = isSavedRevision)
+            assertEquals(13, pg.totalPages)
+            all2500.addAll(pg.items.map { it.entryKey })
+        }
+        assertEquals((1..2500).map { "b-$it" }, all2500)
+        val bigPlan = SerialAcquisitionPlanner.buildPlan(reconciled2500)
+        assertEquals(200, bigPlan.toQueue.size)
+        assertEquals(2300, bigPlan.boundedDeferredCount)
     }
 }

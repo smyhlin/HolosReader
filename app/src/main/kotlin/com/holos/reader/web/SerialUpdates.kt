@@ -495,6 +495,7 @@ internal data class AcquisitionPlan(
     val boundedDeferredCount: Int,
     val estimatedHttpRequests: Int,
     val pacingIntervalMs: Long,
+    val alreadyActiveSkipped: List<SerialChapterRecord> = emptyList(),
 )
 
 internal object SerialAcquisitionPlanner {
@@ -507,6 +508,8 @@ internal object SerialAcquisitionPlanner {
         existingActiveQueueSize: Int = 0,
         maxQueueSize: Int = DEFAULT_MAX_QUEUE_SIZE,
         pacingIntervalMs: Long = DEFAULT_PACING_MS,
+        activeSourceKeys: Set<String> = emptySet(),
+        pausedOfflineSourceKeys: Set<String> = emptySet(),
     ): AcquisitionPlan {
         val candidates = if (selectedKeys == null) {
             chapters.sortedBy { it.chapterOrder }
@@ -515,6 +518,7 @@ internal object SerialAcquisitionPlanner {
         }
         val eligible = ArrayList<SerialChapterRecord>()
         val alreadySaved = ArrayList<SerialChapterRecord>()
+        val alreadyActive = ArrayList<SerialChapterRecord>()
         val revisions = ArrayList<SerialChapterRecord>()
         val removed = ArrayList<SerialChapterRecord>()
 
@@ -524,12 +528,25 @@ internal object SerialAcquisitionPlanner {
                 chapter.saved && (chapter.status == SerialChapterStatus.REVISED || chapter.status == SerialChapterStatus.RENAMED) ->
                     revisions += chapter
                 chapter.saved -> alreadySaved += chapter
+                chapter.entryKey in activeSourceKeys -> alreadyActive += chapter
                 else -> eligible += chapter
             }
         }
         val availableSlots = (maxQueueSize - existingActiveQueueSize).coerceAtLeast(0)
-        val toQueue = eligible.take(availableSlots)
-        val deferred = (eligible.size - toQueue.size).coerceAtLeast(0)
+        val toQueue = ArrayList<SerialChapterRecord>(eligible.size)
+        var newSlotsUsed = 0
+        var deferred = 0
+        for (chapter in eligible) {
+            if (chapter.entryKey in pausedOfflineSourceKeys) {
+                // Already counted in existingActiveQueueSize; resuming PAUSED_OFFLINE consumes 0 extra slots (#648).
+                toQueue += chapter
+            } else if (newSlotsUsed < availableSlots) {
+                toQueue += chapter
+                newSlotsUsed++
+            } else {
+                deferred++
+            }
+        }
         val httpRequests = toQueue.count { it.body.isNullOrBlank() && it.canonicalUrl != null }
         return AcquisitionPlan(
             toQueue = toQueue,
@@ -539,6 +556,7 @@ internal object SerialAcquisitionPlanner {
             boundedDeferredCount = deferred,
             estimatedHttpRequests = httpRequests,
             pacingIntervalMs = pacingIntervalMs,
+            alreadyActiveSkipped = alreadyActive,
         )
     }
 }
@@ -593,7 +611,118 @@ internal data class QueueRunReport(
     val pausedOffline: Int,
     val failed: Int,
     val cancelled: Boolean,
+    val retryEvents: Int = 0,
 )
+
+internal object SerialQueueSummaryFormatter {
+    fun format(report: QueueRunReport, isUkrainian: Boolean): String = if (isUkrainian) {
+        "Черга: збережено ${report.completed}, очікують повтору ${report.waitingRetry}, офлайн ${report.pausedOffline}, помилок ${report.failed}."
+    } else {
+        "Queue: saved ${report.completed}, waiting retry ${report.waitingRetry}, offline ${report.pausedOffline}, failed ${report.failed}."
+    }
+}
+
+internal enum class SerialChapterFilter {
+    ALL,
+    REVISED,
+}
+
+internal data class SerialChapterPage<T>(
+    val items: List<T>,
+    val pageIndex: Int,
+    val totalPages: Int,
+    val totalMatching: Int,
+    val startOffset: Int,
+    val endOffsetExclusive: Int,
+    val hasPrev: Boolean,
+    val hasNext: Boolean,
+    val revisedTotal: Int,
+    val filter: SerialChapterFilter,
+)
+
+/**
+ * Paginates and filters long serial chapter lists independently of the bounded download queue (#640),
+ * so chapters beyond the first 200 (up to 2,500+) remain reachable for reading and revision review.
+ */
+internal object SerialChapterBrowser {
+    const val DEFAULT_PAGE_SIZE = 200
+
+    fun <T> page(
+        all: List<T>,
+        pageIndex: Int = 0,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        filter: SerialChapterFilter = SerialChapterFilter.ALL,
+        isRevised: (T) -> Boolean,
+    ): SerialChapterPage<T> {
+        require(pageSize > 0) { "pageSize must be > 0" }
+        val revisedTotal = all.count(isRevised)
+        val effectiveFilter = if (filter == SerialChapterFilter.REVISED && revisedTotal == 0) {
+            SerialChapterFilter.ALL
+        } else {
+            filter
+        }
+        val filtered = if (effectiveFilter == SerialChapterFilter.REVISED) {
+            all.filter(isRevised)
+        } else {
+            all
+        }
+        val totalMatching = filtered.size
+        val totalPages = if (totalMatching == 0) 1 else (totalMatching + pageSize - 1) / pageSize
+        val clampedPage = pageIndex.coerceIn(0, totalPages - 1)
+        val start = clampedPage * pageSize
+        val end = (start + pageSize).coerceAtMost(totalMatching)
+        return SerialChapterPage(
+            items = if (start < end) filtered.subList(start, end) else emptyList(),
+            pageIndex = clampedPage,
+            totalPages = totalPages,
+            totalMatching = totalMatching,
+            startOffset = start,
+            endOffsetExclusive = end,
+            hasPrev = clampedPage > 0,
+            hasNext = clampedPage + 1 < totalPages,
+            revisedTotal = revisedTotal,
+            filter = effectiveFilter,
+        )
+    }
+}
+
+/**
+ * Pure status-label formatter for feed chapter rows (#649).
+ * Reserves "saved" / "збережено" labels strictly for chapters with [saved] == true.
+ */
+internal object SerialChapterLabels {
+    fun statusLabel(
+        status: SerialChapterStatus,
+        saved: Boolean,
+        seen: Boolean,
+        failed: Boolean,
+        queueStatus: SerialQueueStatus? = null,
+        retryAfterMs: Long? = null,
+        isUkrainian: Boolean,
+    ): String {
+        fun tr(uk: String, en: String): String = if (isUkrainian) uk else en
+        return when {
+            queueStatus == SerialQueueStatus.RUNNING -> tr("Завантажується…", "Downloading…")
+            queueStatus == SerialQueueStatus.WAITING_RETRY -> {
+                val sec = ((retryAfterMs ?: 0L) / 1000L).coerceAtLeast(1L)
+                tr("Очікує повтору (${sec}с)", "Retry in ${sec}s")
+            }
+            queueStatus == SerialQueueStatus.PAUSED_OFFLINE -> tr("Пауза (офлайн)", "Paused (offline)")
+            queueStatus == SerialQueueStatus.QUEUED -> tr("У черзі", "Queued")
+            status == SerialChapterStatus.REVISED && saved -> tr("Оновлено · переглянути зміни", "Revised · review diff")
+            status == SerialChapterStatus.REVISED -> tr("Оновлено", "Updated")
+            status == SerialChapterStatus.RENAMED && saved -> tr("Перейменовано · збережено", "Renamed · saved")
+            status == SerialChapterStatus.RENAMED && seen -> tr("Перейменовано · переглянуто", "Renamed · seen")
+            status == SerialChapterStatus.RENAMED -> tr("Перейменовано", "Renamed")
+            status == SerialChapterStatus.REMOVED && saved -> tr("Видалено зі стрічки · збережено", "Removed from feed · saved offline")
+            status == SerialChapterStatus.REMOVED -> tr("Видалено зі стрічки", "Removed from feed")
+            failed -> tr("Помилка імпорту", "Import failed")
+            saved -> tr("Збережено", "Saved")
+            seen -> tr("Переглянуто", "Seen")
+            else -> tr("Нове", "New")
+        }
+    }
+}
 
 /**
  * Resumable, bounded offline download queue engine with per-source pacing,
@@ -648,9 +777,19 @@ internal class SerialQueueEngine(
         stopped.set(false)
         backend.recoverInterrupted(clockMs())
         var completed = 0
-        var waitingRetry = 0
-        var pausedOffline = 0
         var failed = 0
+        var retryEvents = 0
+        val waitingRetryIds = LinkedHashSet<Long>()
+        val pausedOfflineIds = LinkedHashSet<Long>()
+
+        fun buildReport(cancelled: Boolean) = QueueRunReport(
+            completed = completed,
+            waitingRetry = waitingRetryIds.size,
+            pausedOffline = pausedOfflineIds.size,
+            failed = failed,
+            cancelled = cancelled,
+            retryEvents = retryEvents,
+        )
 
         while (!stopped.get() && !Thread.currentThread().isInterrupted) {
             val now = clockMs()
@@ -664,7 +803,7 @@ internal class SerialQueueEngine(
                             if (delay > 0L) sleeper(delay)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
-                            return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                            return buildReport(cancelled = true)
                         }
                         continue
                     }
@@ -681,10 +820,10 @@ internal class SerialQueueEngine(
                         sleeper(waitMs)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                     if (stopped.get()) {
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                 } else {
                     break
@@ -693,6 +832,8 @@ internal class SerialQueueEngine(
 
             val runStart = clockMs()
             if (!backend.markRunning(item.id, runStart)) continue
+            waitingRetryIds.remove(item.id)
+            pausedOfflineIds.remove(item.id)
             onProgress?.invoke(item.copy(status = SerialQueueStatus.RUNNING))
             val req = OpdsRequest()
             activeRequest.set(req)
@@ -701,37 +842,40 @@ internal class SerialQueueEngine(
                 val doneAt = clockMs()
                 backend.markCompleted(item.id, doneAt)
                 if (minSourcePacingMs > 0L) {
-                    backend.updateSourceNextAllowedAt(item.sourceId, doneAt + minSourcePacingMs)
+                    val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                    backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, doneAt + minSourcePacingMs))
                 }
                 completed++
                 onProgress?.invoke(item.copy(status = SerialQueueStatus.COMPLETED))
             } catch (_: InterruptedIOException) {
                 if (stopped.get() || req.isCancelled()) {
                     backend.cancelItem(item.id, clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 } else {
                     backend.recoverInterrupted(clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 }
             } catch (error: WebImportException) {
                 val errAt = clockMs()
                 when {
                     error.problem == WebProblem.HTTP && (error.httpStatus == 429 || error.httpStatus == 503) -> {
                         val nextAttempts = item.attemptCount + 1
+                        val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
+                        val wakeAt = errAt + delayMs
+                        val existingDeadline = backend.sourceNextAllowedAt(item.sourceId)
+                        backend.updateSourceNextAllowedAt(item.sourceId, maxOf(existingDeadline, wakeAt))
                         if (nextAttempts >= maxRetryAttempts) {
                             backend.markFailed(item.id, "HTTP_${error.httpStatus}_EXHAUSTED", errAt)
                             failed++
                         } else {
-                            val delayMs = error.retryAfterMillis ?: (minSourcePacingMs * (1 shl nextAttempts.coerceAtMost(4))).coerceAtLeast(1_000L)
-                            val wakeAt = errAt + delayMs
-                            backend.updateSourceNextAllowedAt(item.sourceId, wakeAt)
                             backend.markWaitingRetry(item.id, wakeAt, delayMs, "HTTP_${error.httpStatus}", errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     error.problem == WebProblem.OFFLINE -> {
                         backend.markPausedOffline(item.id, "OFFLINE", errAt)
-                        pausedOffline++
+                        pausedOfflineIds.add(item.id)
                     }
                     error.problem == WebProblem.TIMEOUT || error.problem == WebProblem.NETWORK -> {
                         val nextAttempts = item.attemptCount + 1
@@ -741,7 +885,8 @@ internal class SerialQueueEngine(
                         } else {
                             val delayMs = (minSourcePacingMs * nextAttempts).coerceAtLeast(500L)
                             backend.markWaitingRetry(item.id, errAt + delayMs, delayMs, error.problem.name, errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     else -> {
@@ -757,12 +902,6 @@ internal class SerialQueueEngine(
             }
         }
 
-        return QueueRunReport(
-            completed = completed,
-            waitingRetry = waitingRetry,
-            pausedOffline = pausedOffline,
-            failed = failed,
-            cancelled = stopped.get(),
-        )
+        return buildReport(cancelled = stopped.get())
     }
 }
