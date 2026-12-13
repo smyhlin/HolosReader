@@ -527,13 +527,32 @@ internal class FeedStore(
         selectedKeys: Set<String>? = null,
         maxQueueSize: Int = SerialAcquisitionPlanner.DEFAULT_MAX_QUEUE_SIZE,
     ): AcquisitionPlan {
-        val chapters = loadSerialChapters(readableDatabase, source.id)
+        val db = readableDatabase
+        val chapters = loadSerialChapters(db, source.id)
+        val activeKeys = HashSet<String>()
+        val pausedOfflineKeys = HashSet<String>()
+        db.rawQuery(
+            "SELECT entry_key, status FROM download_queue WHERE source_id=? AND status IN ('QUEUED', 'RUNNING', 'WAITING_RETRY', 'PAUSED_OFFLINE')",
+            arrayOf(source.id.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0)
+                val status = c.getString(1)
+                if (status == SerialQueueStatus.PAUSED_OFFLINE.name) {
+                    pausedOfflineKeys.add(key)
+                } else {
+                    activeKeys.add(key)
+                }
+            }
+        }
         return SerialAcquisitionPlanner.buildPlan(
             chapters = chapters,
             selectedKeys = selectedKeys,
             existingActiveQueueSize = activeCount(),
             maxQueueSize = maxQueueSize,
             pacingIntervalMs = source.pacingMs,
+            activeSourceKeys = activeKeys,
+            pausedOfflineSourceKeys = pausedOfflineKeys,
         )
     }
 

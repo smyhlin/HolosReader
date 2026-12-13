@@ -495,6 +495,7 @@ internal data class AcquisitionPlan(
     val boundedDeferredCount: Int,
     val estimatedHttpRequests: Int,
     val pacingIntervalMs: Long,
+    val alreadyActiveSkipped: List<SerialChapterRecord> = emptyList(),
 )
 
 internal object SerialAcquisitionPlanner {
@@ -507,6 +508,8 @@ internal object SerialAcquisitionPlanner {
         existingActiveQueueSize: Int = 0,
         maxQueueSize: Int = DEFAULT_MAX_QUEUE_SIZE,
         pacingIntervalMs: Long = DEFAULT_PACING_MS,
+        activeSourceKeys: Set<String> = emptySet(),
+        pausedOfflineSourceKeys: Set<String> = emptySet(),
     ): AcquisitionPlan {
         val candidates = if (selectedKeys == null) {
             chapters.sortedBy { it.chapterOrder }
@@ -515,6 +518,7 @@ internal object SerialAcquisitionPlanner {
         }
         val eligible = ArrayList<SerialChapterRecord>()
         val alreadySaved = ArrayList<SerialChapterRecord>()
+        val alreadyActive = ArrayList<SerialChapterRecord>()
         val revisions = ArrayList<SerialChapterRecord>()
         val removed = ArrayList<SerialChapterRecord>()
 
@@ -524,12 +528,25 @@ internal object SerialAcquisitionPlanner {
                 chapter.saved && (chapter.status == SerialChapterStatus.REVISED || chapter.status == SerialChapterStatus.RENAMED) ->
                     revisions += chapter
                 chapter.saved -> alreadySaved += chapter
+                chapter.entryKey in activeSourceKeys -> alreadyActive += chapter
                 else -> eligible += chapter
             }
         }
         val availableSlots = (maxQueueSize - existingActiveQueueSize).coerceAtLeast(0)
-        val toQueue = eligible.take(availableSlots)
-        val deferred = (eligible.size - toQueue.size).coerceAtLeast(0)
+        val toQueue = ArrayList<SerialChapterRecord>(eligible.size)
+        var newSlotsUsed = 0
+        var deferred = 0
+        for (chapter in eligible) {
+            if (chapter.entryKey in pausedOfflineSourceKeys) {
+                // Already counted in existingActiveQueueSize; resuming PAUSED_OFFLINE consumes 0 extra slots (#648).
+                toQueue += chapter
+            } else if (newSlotsUsed < availableSlots) {
+                toQueue += chapter
+                newSlotsUsed++
+            } else {
+                deferred++
+            }
+        }
         val httpRequests = toQueue.count { it.body.isNullOrBlank() && it.canonicalUrl != null }
         return AcquisitionPlan(
             toQueue = toQueue,
@@ -539,6 +556,7 @@ internal object SerialAcquisitionPlanner {
             boundedDeferredCount = deferred,
             estimatedHttpRequests = httpRequests,
             pacingIntervalMs = pacingIntervalMs,
+            alreadyActiveSkipped = alreadyActive,
         )
     }
 }

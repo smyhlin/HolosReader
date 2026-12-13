@@ -1100,4 +1100,86 @@ class SerialUpdatesTest {
             )
         }
     }
+
+    @Test
+    fun r648PlannerExcludesActiveSourceChaptersAndAccountsForOfflineResumeWithoutConsumingSlots() {
+        val chapters200 = SerialReconciler.reconcile(
+            existing = emptyList(),
+            incoming = (1..200).map { i ->
+                FeedEntry(
+                    key = "ch-$i",
+                    url = URI.create("https://example.com/ch/$i"),
+                    title = "Chapter $i",
+                    summary = "",
+                    body = null,
+                    html = false,
+                    language = "en",
+                    externalId = "guid-$i",
+                    publishedAt = i * 1_000L,
+                    updatedAt = i * 1_000L,
+                )
+            },
+            nowMs = 1_000L,
+        ).chapters
+
+        // 1. Chapters 1..100 active in this source -> plan offers exactly 101..200, 0 deferred.
+        val active100 = (1..100).map { "ch-$it" }.toSet()
+        val plan100 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 100,
+            maxQueueSize = 200,
+            activeSourceKeys = active100,
+        )
+        assertEquals((101..200).map { "ch-$it" }, plan100.toQueue.map { it.entryKey })
+        assertEquals(0, plan100.boundedDeferredCount)
+        assertEquals(100, plan100.alreadyActiveSkipped.size)
+        assertTrue(plan100.toQueue.none { it.entryKey in active100 })
+
+        // 2. With 199 active, only Chapter 200 is offered.
+        val active199 = (1..199).map { "ch-$it" }.toSet()
+        val plan199 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 199,
+            maxQueueSize = 200,
+            activeSourceKeys = active199,
+        )
+        assertEquals(listOf("ch-200"), plan199.toQueue.map { it.entryKey })
+        assertEquals(0, plan199.boundedDeferredCount)
+
+        // 3. With all 200 active, no duplicate work is proposed.
+        val active200 = (1..200).map { "ch-$it" }.toSet()
+        val plan200 = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 200,
+            maxQueueSize = 200,
+            activeSourceKeys = active200,
+        )
+        assertTrue(plan200.toQueue.isEmpty())
+        assertEquals(0, plan200.boundedDeferredCount)
+
+        // 4. Other feed consumes 50 global slots (and may share keys like "ch-1"):
+        // activeSourceKeys is scoped to this source only, so "ch-1" is NOT suppressed, and 150 slots remain.
+        val planOtherFeed = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 50,
+            maxQueueSize = 200,
+            activeSourceKeys = emptySet(),
+        )
+        assertEquals(150, planOtherFeed.toQueue.size)
+        assertEquals("ch-1", planOtherFeed.toQueue.first().entryKey)
+        assertEquals("ch-150", planOtherFeed.toQueue.last().entryKey)
+        assertEquals(50, planOtherFeed.boundedDeferredCount)
+
+        // 5. PAUSED_OFFLINE entries in this source can resume without consuming additional slots beyond existingActiveQueueSize.
+        val paused10 = (1..10).map { "ch-$it" }.toSet()
+        val planPaused = SerialAcquisitionPlanner.buildPlan(
+            chapters = chapters200,
+            existingActiveQueueSize = 200, // 190 active + 10 paused offline
+            maxQueueSize = 200,
+            activeSourceKeys = (11..200).map { "ch-$it" }.toSet(),
+            pausedOfflineSourceKeys = paused10,
+        )
+        assertEquals((1..10).map { "ch-$it" }, planPaused.toQueue.map { it.entryKey })
+        assertEquals(0, planPaused.boundedDeferredCount)
+    }
 }
