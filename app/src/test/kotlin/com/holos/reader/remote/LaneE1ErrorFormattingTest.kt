@@ -1,0 +1,85 @@
+package com.holos.reader.remote
+
+import com.holos.reader.tts.formatRemotePlayErrorDetail
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LaneE1ErrorFormattingTest {
+    private val en: (String, String) -> String = { _, enText -> enText }
+    private val uk: (String, String) -> String = { ukText, _ -> ukText }
+
+    @Test
+    fun adaptiveVoiceUnavailable422ReportsVoiceCatalogGuidanceNotPacingOrConnectivity() {
+        val err = ReaderApiException(
+            problem = ReaderApiProblem.ADAPTIVE_UNAVAILABLE,
+            httpStatus = 422,
+            errorCode = "adaptive_voice_unavailable",
+        )
+        for (emotionActive in listOf(false, true)) {
+            val enMsg = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = en)
+            assertTrue(enMsg.contains("adaptive voice", ignoreCase = true))
+            assertTrue(enMsg.contains("catalog", ignoreCase = true))
+            assertFalse("Must not blame short prepared blocks", enMsg.contains("short prepared blocks", ignoreCase = true))
+            assertFalse("Must not blame generic connectivity", enMsg.contains("Check your connection", ignoreCase = true))
+
+            val ukMsg = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = uk)
+            assertTrue(ukMsg.contains("адаптивний голос", ignoreCase = true))
+            assertTrue(ukMsg.contains("каталог", ignoreCase = true))
+            assertFalse(ukMsg.contains("короткі підготовлені блоки", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun audioAddonUnavailable422ReportsFlashSrGuidanceInPlayAndSaveAudio() {
+        val err = ReaderApiException(
+            problem = ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE,
+            httpStatus = 422,
+            errorCode = "audio_addon_unavailable",
+        )
+        for (emotionActive in listOf(false, true)) {
+            val playEn = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = en)
+            assertTrue(playEn.contains("FlashSR"))
+            assertTrue(playEn.contains("Settings", ignoreCase = true))
+            assertFalse(playEn.contains("short prepared blocks", ignoreCase = true))
+
+            val playUk = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = uk)
+            assertTrue(playUk.contains("FlashSR"))
+            assertTrue(playUk.contains("налаштуваннях", ignoreCase = true))
+
+            val saveFailure = ReaderSaveException(ReaderSaveStage.SUBMIT, ReaderSaveProblem.API, api = err)
+            val saveEn = formatRemoteSaveErrorMessage(english = true, failure = saveFailure, emotion = emotionActive)
+            assertTrue(saveEn.contains("FlashSR"))
+            assertTrue(saveEn.contains("Settings", ignoreCase = true))
+            assertFalse(saveEn.contains("Emotion Pacing", ignoreCase = true))
+
+            val saveUk = formatRemoteSaveErrorMessage(english = false, failure = saveFailure, emotion = emotionActive)
+            assertTrue(saveUk.contains("FlashSR"))
+            assertTrue(saveUk.contains("налаштуваннях", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun noSpeech422ExplainsServerVoiceProducedNoSpeechDuringLivePlay() {
+        val err = ReaderApiException(
+            problem = ReaderApiProblem.NO_SPEECH,
+            httpStatus = 422,
+            errorCode = "no_speech",
+        )
+        for (emotionActive in listOf(false, true)) {
+            val playEn = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = en)
+            assertTrue(playEn.contains("no speech", ignoreCase = true))
+            assertTrue(playEn.contains("voice", ignoreCase = true))
+            assertFalse(playEn.contains("short prepared blocks", ignoreCase = true))
+
+            val playUk = formatRemotePlayErrorDetail(err, emotionActive = emotionActive, tr = uk)
+            assertTrue(playUk.contains("не створив мовлення", ignoreCase = true))
+            assertTrue(playUk.contains("голос", ignoreCase = true))
+        }
+
+        // Control: unknown 422 SERVER error with emotionActive still reports Emotion Pacing short-block guidance
+        val unknown422 = ReaderApiException(ReaderApiProblem.SERVER, httpStatus = 422, errorCode = "block_too_long")
+        val pacingEn = formatRemotePlayErrorDetail(unknown422, emotionActive = true, tr = en)
+        assertTrue(pacingEn.contains("short prepared blocks", ignoreCase = true))
+    }
+}

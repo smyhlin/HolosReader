@@ -136,7 +136,7 @@ internal data class ReaderCapabilities(
 
 internal enum class ReaderApiProblem {
     AUTHENTICATION, TLS, INCOMPATIBLE, REDIRECT, BUSY, JOB_SPOOL_UNAVAILABLE, RECIPE_CHANGED, SERVER, NETWORK,
-    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
+    PREPARED_UNAVAILABLE, PREPARATION_FAILED, ADAPTIVE_UNAVAILABLE, PRIVATE_VOICE_UNAVAILABLE, AUDIO_ADDON_UNAVAILABLE, NO_SPEECH, CONTEXTUAL_STRESS_UNAVAILABLE, CONTEXTUAL_STRESS_REJECTED, EMOTION_UNAVAILABLE, DIRECT_LAN_REQUIRED, LAN_POLICY_DENIED,
     SYNC_STORAGE_FULL,
     OPUS_DATA_SAVER_BLOCKED,
     OPUS_STREAM_INTERRUPTED,
@@ -706,8 +706,14 @@ internal class ReaderApiV1(
             is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
             is LiveFormatDecision.Selected -> decision
         }
+        fun isRetryableBusy(error: ReaderApiException): Boolean =
+            error.problem == ReaderApiProblem.BUSY && (
+                error.errorCode == "synthesis_busy" ||
+                    (error.errorCode == null && error.retryAfterSeconds != null)
+            )
+
         fun retrySynthesisBusy(error: ReaderApiException, retries: Int): Boolean {
-            if (error.problem != ReaderApiProblem.BUSY || error.errorCode != "synthesis_busy" ||
+            if (!isRetryableBusy(error) ||
                 retries >= MAX_PRE_START_BUSY_RETRIES || !maySendText()) return false
             val waitSeconds = (error.retryAfterSeconds ?: 1).coerceIn(1, MAX_PRE_START_RETRY_AFTER_S)
             sleepCancellable(waitSeconds * 1000L, cancel)
@@ -796,9 +802,12 @@ internal class ReaderApiV1(
                         // and skipping already-emitted frames so speech is neither duplicated nor skipped.
                         if (e.problem == ReaderApiProblem.BUSY) {
                             if (postStartBusyRetries < MAX_OPUS_POST_START_BUSY_RETRIES && maySendText()) {
-                                postStartBusyRetries++
                                 val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
                                 sleepCancellable(waitSeconds * 1000L, cancel)
+                                if (!awaitPlayback()) throw InterruptedIOException()
+                                cancel.check()
+                                if (!maySendText()) throw InterruptedIOException()
+                                postStartBusyRetries++
                                 continue
                             }
                             throw e
@@ -806,10 +815,27 @@ internal class ReaderApiV1(
                         val retryable = e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED ||
                             e.problem == ReaderApiProblem.NETWORK
                         if (retryable && postStartRetries < MAX_OPUS_POST_START_RETRIES && maySendText()) {
+                            if (!awaitPlayback()) throw InterruptedIOException()
+                            cancel.check()
+                            if (!maySendText()) throw InterruptedIOException()
                             postStartRetries++
                             continue
                         }
-                        throw if (e.problem == ReaderApiProblem.NETWORK) e
+                        val preserveProblem = e.problem == ReaderApiProblem.NETWORK ||
+                            e.problem == ReaderApiProblem.AUTHENTICATION ||
+                            e.problem == ReaderApiProblem.RECIPE_CHANGED ||
+                            e.problem == ReaderApiProblem.ADAPTIVE_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.NO_SPEECH ||
+                            e.problem == ReaderApiProblem.EMOTION_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE ||
+                            e.problem == ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED ||
+                            e.problem == ReaderApiProblem.TLS ||
+                            e.problem == ReaderApiProblem.REDIRECT ||
+                            e.problem == ReaderApiProblem.INCOMPATIBLE ||
+                            e.problem == ReaderApiProblem.OPUS_STREAM_INTERRUPTED
+                        throw if (preserveProblem) e
                         else ReaderApiException(ReaderApiProblem.OPUS_STREAM_INTERRUPTED, e.httpStatus)
                     }
                     // Fail-before-audio (emittedFrames == 0L):
@@ -906,9 +932,12 @@ internal class ReaderApiV1(
                 if (emittedFrames > 0L) {
                     if (e.problem == ReaderApiProblem.BUSY) {
                         if (pcmPostStartBusyRetries < MAX_PCM_POST_START_BUSY_RETRIES && maySendText()) {
-                            pcmPostStartBusyRetries++
                             val waitSeconds = (e.retryAfterSeconds ?: 1).coerceIn(1, MAX_OPUS_POST_START_RETRY_AFTER_S)
                             sleepCancellable(waitSeconds * 1000L, cancel)
+                            if (!awaitPlayback()) throw InterruptedIOException()
+                            cancel.check()
+                            if (!maySendText()) throw InterruptedIOException()
+                            pcmPostStartBusyRetries++
                             continue
                         }
                         throw e
@@ -916,6 +945,9 @@ internal class ReaderApiV1(
                     if (e.problem == ReaderApiProblem.NETWORK &&
                         pcmPostStartRetries < MAX_PCM_POST_START_RETRIES && maySendText()
                     ) {
+                        if (!awaitPlayback()) throw InterruptedIOException()
+                        cancel.check()
+                        if (!maySendText()) throw InterruptedIOException()
                         pcmPostStartRetries++
                         continue
                     }
@@ -1556,14 +1588,18 @@ internal class ReaderApiV1(
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
                     422 -> {
-                        val problem = when (connection.readJsonErrorCode(cancel)) {
+                        val code = connection.readJsonErrorCode(cancel)
+                        val problem = when (code) {
                             "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
                             "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                            "adaptive_voice_unavailable" -> ReaderApiProblem.ADAPTIVE_UNAVAILABLE
                             "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
+                            "audio_addon_unavailable" -> ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE
+                            "no_speech" -> ReaderApiProblem.NO_SPEECH
                             "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
                             else -> ReaderApiProblem.SERVER
                         }
-                        throw ReaderApiException(problem, status)
+                        throw ReaderApiException(problem, status, errorCode = code)
                     }
                     503 -> {
                         val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }

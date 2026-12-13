@@ -12,6 +12,11 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.cert.Certificate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import org.junit.Assert.assertArrayEquals
@@ -863,11 +868,306 @@ class ReaderOpusPostStartRecoveryTest {
         }
     }
 
+    @Test
+    fun postStartOpusRecoveryPreservesAuthenticationAndRecipeChangedErrors() {
+        val preSkip = 312
+        val packetFrames48k = 960
+        val truncated = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2), includeEos = false) +
+            byteArrayOf('O'.code.toByte(), 'g'.code.toByte(), 'g'.code.toByte())
+
+        val authFixture = CountedServerFixture(
+            listOf(
+                CountedReply.opus(truncated),
+                CountedReply.error(401, """{"error":"unauthorized"}"""),
+            ),
+        )
+        val authApi = ReaderApiV1(
+            origin = origin,
+            token = "tok",
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+            connect = authFixture::open,
+        )
+        val authEx = assertThrows(ReaderApiException::class.java) {
+            authApi.streamBlock(
+                capabilities = caps,
+                text = "Перевірка збереження 401 після часткового Opus.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                isMeteredNetwork = { true },
+                deviceHasOpusDecoder = { true },
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.AUTHENTICATION, authEx.problem)
+        assertEquals(401, authEx.httpStatus)
+        assertEquals(2, authFixture.opusRequests)
+        assertEquals(0, authFixture.pcmRequests)
+
+        val recipeFixture = CountedServerFixture(
+            listOf(
+                CountedReply.opus(truncated),
+                CountedReply.error(412, """{"error":"recipe_changed"}"""),
+            ),
+        )
+        val recipeApi = ReaderApiV1(
+            origin = origin,
+            token = "tok",
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+            connect = recipeFixture::open,
+        )
+        val recipeEx = assertThrows(ReaderApiException::class.java) {
+            recipeApi.streamBlock(
+                capabilities = caps,
+                text = "Перевірка збереження 412 після часткового Opus.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                isMeteredNetwork = { true },
+                deviceHasOpusDecoder = { true },
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, recipeEx.problem)
+        assertEquals(412, recipeEx.httpStatus)
+        assertEquals(2, recipeFixture.opusRequests)
+        assertEquals(0, recipeFixture.pcmRequests)
+    }
+
+    @Test
+    fun emptyGateway503WithRetryAfterRetriesForBothOpusAndPcmWhileNamedNonSynthesisBusyDoesNot() {
+        val preSkip = 312
+        val packetFrames48k = 960
+        val fullOpus = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2))
+        val opusFixture = CountedServerFixture(
+            listOf(
+                CountedReply.error(503, "", retryAfter = "1"),
+                CountedReply.opus(fullOpus),
+            ),
+        )
+        val opusApi = ReaderApiV1(
+            origin = origin,
+            token = null,
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+            connect = opusFixture::open,
+        )
+        assertTrue(
+            opusApi.streamBlock(
+                capabilities = caps,
+                text = "Перевірка 503 Retry-After для Opus.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                isMeteredNetwork = { true },
+                deviceHasOpusDecoder = { true },
+                onPcm = {},
+            ),
+        )
+        assertEquals(2, opusFixture.opusRequests)
+
+        val pcmVoice = opusVoice.copy(supportsOggOpus = false)
+        val pcmCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pcmVoice, offline = null)
+        val pcmBytes = ByteArray(160) { 1 }
+        val pcmFixture = CountedServerFixture(
+            listOf(
+                CountedReply.error(503, "", retryAfter = "1"),
+                CountedReply.pcm(pcmBytes),
+            ),
+        )
+        val pcmApi = ReaderApiV1(origin = origin, token = null, connect = pcmFixture::open)
+        assertTrue(
+            pcmApi.streamBlock(
+                capabilities = pcmCaps,
+                text = "Перевірка 503 Retry-After для PCM.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                isMeteredNetwork = { false },
+                deviceHasOpusDecoder = { false },
+                onPcm = {},
+            ),
+        )
+        assertEquals(2, pcmFixture.pcmRequests)
+
+        val namedBusyFixture = CountedServerFixture(
+            listOf(
+                CountedReply.error(503, """{"error":"contextual_busy"}""", retryAfter = "1"),
+            ),
+        )
+        val namedBusyApi = ReaderApiV1(origin = origin, token = null, connect = namedBusyFixture::open)
+        val busyEx = assertThrows(ReaderApiException::class.java) {
+            namedBusyApi.streamBlock(
+                capabilities = pcmCaps,
+                text = "Іменована 503 помилка не повинна повторюватись.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation(),
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                isMeteredNetwork = { false },
+                deviceHasOpusDecoder = { false },
+                onPcm = {},
+            )
+        }
+        assertEquals(ReaderApiProblem.BUSY, busyEx.problem)
+        assertEquals("contextual_busy", busyEx.errorCode)
+        assertEquals(1, namedBusyFixture.pcmRequests)
+    }
+
+    @Test
+    fun postStartOpusAndPcmRecoveryHoldWhilePlaybackIsPaused() {
+        val preSkip = 312
+        val packetFrames48k = 960
+        val fullOpus = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2, 3, 4))
+        val truncatedOpus = buildOggOpusStream(preSkip, packetFrames48k, listOf(1, 2), includeEos = false) +
+            byteArrayOf('O'.code.toByte(), 'g'.code.toByte(), 'g'.code.toByte())
+
+        val opusPauseEntered = CountDownLatch(1)
+        val opusReleasePause = CountDownLatch(1)
+        val opusRequestsBeforeResume = AtomicInteger(0)
+        val opusFixture = CountedServerFixture(
+            listOf(
+                CountedReply.opus(truncatedOpus),
+                CountedReply.opus(fullOpus),
+            ),
+        )
+        val opusApi = ReaderApiV1(
+            origin = origin,
+            token = null,
+            createOpusPacketDecoder = { DeterministicOpusPacketDecoder(packetFrames48k) },
+            connect = opusFixture::open,
+        )
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val pausedAfterStart = AtomicBoolean(false)
+            val future = executor.submit<Boolean> {
+                opusApi.streamBlock(
+                    capabilities = caps,
+                    text = "Пауза під час відновлення Opus.",
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation(),
+                    stressify = { it },
+                    awaitPlayback = {
+                        if (pausedAfterStart.get()) {
+                            opusPauseEntered.countDown()
+                            opusReleasePause.await(5, TimeUnit.SECONDS)
+                        }
+                        true
+                    },
+                    maySendText = { true },
+                    liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                    isMeteredNetwork = { true },
+                    deviceHasOpusDecoder = { true },
+                    onPcm = { pausedAfterStart.set(true) },
+                )
+            }
+            assertTrue("Expected Opus recovery to block on awaitPlayback", opusPauseEntered.await(5, TimeUnit.SECONDS))
+            opusRequestsBeforeResume.set(opusFixture.opusRequests)
+            assertEquals("Must not send Opus retry while paused", 1, opusRequestsBeforeResume.get())
+            opusReleasePause.countDown()
+            assertTrue(future.get(5, TimeUnit.SECONDS))
+            assertEquals(2, opusFixture.opusRequests)
+
+            // PCM post-start interruption also holds on awaitPlayback while paused
+            val pcmVoice = opusVoice.copy(supportsOggOpus = false)
+            val pcmCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pcmVoice, offline = null)
+            val pcmPauseEntered = CountDownLatch(1)
+            val pcmReleasePause = CountDownLatch(1)
+            val pcmPausedAfterStart = AtomicBoolean(false)
+            val pcmFixture = CountedServerFixture(
+                listOf(
+                    CountedReply.truncatedPcm(ByteArray(160) { 2 }, declaredBytes = 320),
+                    CountedReply.pcm(ByteArray(320) { 2 }),
+                ),
+            )
+            val pcmApi = ReaderApiV1(origin = origin, token = null, connect = pcmFixture::open)
+            val pcmFuture = executor.submit<Boolean> {
+                pcmApi.streamBlock(
+                    capabilities = pcmCaps,
+                    text = "Пауза під час відновлення PCM.",
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation(),
+                    stressify = { it },
+                    awaitPlayback = {
+                        if (pcmPausedAfterStart.get()) {
+                            pcmPauseEntered.countDown()
+                            pcmReleasePause.await(5, TimeUnit.SECONDS)
+                        }
+                        true
+                    },
+                    maySendText = { true },
+                    liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                    isMeteredNetwork = { false },
+                    deviceHasOpusDecoder = { false },
+                    onPcm = { pcmPausedAfterStart.set(true) },
+                )
+            }
+            assertTrue("Expected PCM recovery to block on awaitPlayback", pcmPauseEntered.await(5, TimeUnit.SECONDS))
+            assertEquals("Must not send PCM retry while paused", 1, pcmFixture.pcmRequests)
+            pcmReleasePause.countDown()
+            assertTrue(pcmFuture.get(5, TimeUnit.SECONDS))
+            assertEquals(2, pcmFixture.pcmRequests)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun http422MapsAdaptiveAudioAddonAndNoSpeechErrorCodes() {
+        val pcmVoice = opusVoice.copy(supportsOggOpus = false)
+        val pcmCaps = ReaderCapabilities(maxTextCodePoints = 2000, live = pcmVoice, offline = null)
+        val cases = listOf(
+            "adaptive_voice_unavailable" to ReaderApiProblem.ADAPTIVE_UNAVAILABLE,
+            "audio_addon_unavailable" to ReaderApiProblem.AUDIO_ADDON_UNAVAILABLE,
+            "no_speech" to ReaderApiProblem.NO_SPEECH,
+            "unknown_422_code" to ReaderApiProblem.SERVER,
+        )
+        for ((code, expectedProblem) in cases) {
+            val fixture = CountedServerFixture(
+                listOf(CountedReply.error(422, """{"error":"$code"}""")),
+            )
+            val api = ReaderApiV1(origin = origin, token = null, connect = fixture::open)
+            val ex = assertThrows(ReaderApiException::class.java) {
+                api.streamBlock(
+                    capabilities = pcmCaps,
+                    text = "Перевірка мапінгу 422.",
+                    speed = 1.0f,
+                    cancel = ReaderRequestCancellation(),
+                    stressify = { it },
+                    awaitPlayback = { true },
+                    maySendText = { true },
+                    liveTransportPolicy = LiveTransportPolicy.AUTOMATIC,
+                    isMeteredNetwork = { false },
+                    deviceHasOpusDecoder = { false },
+                    onPcm = {},
+                )
+            }
+            assertEquals("Expected $expectedProblem for $code", expectedProblem, ex.problem)
+            assertEquals(422, ex.httpStatus)
+            assertEquals(code, ex.errorCode)
+        }
+    }
+
     private class CountedReply(
         private val code: Int,
         private val mime: String,
         private val audioFormat: String,
         private val payload: ByteArray,
+        private val retryAfter: String? = null,
+        private val declaredLength: Long? = null,
     ) : HttpsURLConnection(URI("https://reader.example.test/v1/synthesize").toURL()) {
         val sent = ByteArrayOutputStream()
         var closed = false
@@ -880,10 +1180,15 @@ class ReaderOpusPostStartRecoveryTest {
         override fun getServerCertificates(): Array<Certificate> = emptyArray()
         override fun getResponseCode(): Int = code
         override fun getOutputStream() = sent
-        override fun getInputStream(): InputStream = ByteArrayInputStream(payload)
-        override fun getContentLengthLong(): Long = if (audioFormat == "pcm_s16le") payload.size.toLong() else -1L
+        override fun getInputStream(): InputStream =
+            if (code >= 400) throw IOException("HTTP $code") else ByteArrayInputStream(payload)
+        override fun getErrorStream(): InputStream? =
+            if (code >= 400) ByteArrayInputStream(payload) else null
+        override fun getContentLengthLong(): Long =
+            declaredLength ?: if (audioFormat == "pcm_s16le") payload.size.toLong() else -1L
         override fun getHeaderField(name: String?): String? = when (name?.lowercase()) {
             "content-type" -> mime
+            "retry-after" -> retryAfter
             "x-holos-text-mode" -> READER_PREPARED_TEXT_MODE
             "x-holos-audio-format" -> audioFormat
             "x-holos-sample-rate" -> "24000"
@@ -895,6 +1200,10 @@ class ReaderOpusPostStartRecoveryTest {
         companion object {
             fun opus(bytes: ByteArray) = CountedReply(200, "audio/ogg; codecs=opus", "ogg_opus", bytes)
             fun pcm(bytes: ByteArray) = CountedReply(200, "audio/pcm", "pcm_s16le", bytes)
+            fun truncatedPcm(bytes: ByteArray, declaredBytes: Long) =
+                CountedReply(200, "audio/pcm", "pcm_s16le", bytes, declaredLength = declaredBytes)
+            fun error(code: Int, body: String, retryAfter: String? = null) =
+                CountedReply(code, "application/json", "", body.toByteArray(Charsets.UTF_8), retryAfter = retryAfter)
         }
     }
 }
