@@ -24,6 +24,7 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         var releaseCount: Int = 0
         val seekHistory = mutableListOf<Long>()
         private var completionListener: (() -> Unit)? = null
+        private var errorListener: ((Int, Int) -> Boolean)? = null
 
         override fun seekToMs(positionMs: Long) {
             currentPositionMs = positionMs
@@ -46,15 +47,23 @@ class MediaOverlayPlaybackControllerLifecycleTest {
             completionListener = listener
         }
 
+        override fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?) {
+            errorListener = listener
+        }
+
         override fun release() {
             isPlaying = false
             releaseCount++
             completionListener = null
+            errorListener = null
         }
 
         fun fireCompletion() {
             completionListener?.invoke()
         }
+
+        fun fireError(what: Int = 1, extra: Int = -1004): Boolean =
+            errorListener?.invoke(what, extra) ?: false
     }
 
     private class FakeMainPoster : OverlayMainPoster {
@@ -656,5 +665,85 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertEquals(2, loadedFiles.size)
         assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[1].first)
         assertEquals(2_000L, loadedFiles[1].second.currentPositionMs)
+    }
+
+    @Test
+    fun asyncDecodeErrorRecoversToNextPlayableClipOnceWithoutStalePoller() {
+        val h = createHarness()
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/bad.mp3", "audio/bad.mp3", 0L, null),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/good.mp3", "audio/good.mp3", 0L, 10_000L),
+        )
+        val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Unbounded bad clip.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Good second clip.", anchorId = "p1"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1),
+        )
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val failedPlayer = h.players.single()
+        assertTrue(failedPlayer.isPlaying)
+
+        // Inject async decode error + stale queued completion; only one recovery should happen.
+        assertTrue(failedPlayer.fireError(1, -1004))
+        failedPlayer.fireCompletion()
+        h.poster.drainPosted()
+
+        assertEquals(1, failedPlayer.releaseCount)
+        assertEquals(2, h.players.size)
+        assertTrue(h.players[1].isPlaying)
+        assertEquals(1, h.controller.currentClipIndex)
+        assertEquals(1, h.controller.recordedFallbacks.size)
+        assertTrue(h.controller.recordedFallbacks.single().recoveredBySkipping)
+        assertEquals(0, h.listener.chapterFinishedCount)
+        assertTrue(h.listener.errors.isEmpty())
+    }
+
+    @Test
+    fun asyncDecodeErrorOnFinalClipStopsWithFallbackErrorWithoutChapterCompletion() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 2)
+        val player = h.players.single()
+        assertTrue(player.fireError(1, -1004))
+        h.poster.drainPosted()
+
+        assertFalse(h.controller.isPlaying)
+        assertFalse(h.controller.isPaused)
+        assertEquals(1, player.releaseCount)
+        assertEquals(0, h.listener.chapterFinishedCount)
+        assertEquals(1, h.listener.errors.size)
+        assertEquals(1, h.controller.recordedFallbacks.size)
+        assertFalse(h.controller.recordedFallbacks.single().recoveredBySkipping)
+    }
+
+    @Test
+    fun asyncDecodeErrorWhilePausedNeverResumesAndStalePlayerErrorIsIgnored() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val firstPlayer = h.players.single()
+
+        // Pause, then inject decode error on active player: must stop cleanly, never resume playing.
+        h.controller.pauseIfPlaying(immediate = true)
+        assertTrue(firstPlayer.fireError(1, -1004))
+        h.poster.drainPosted()
+        assertFalse(h.controller.isPlaying)
+        assertEquals(1, h.players.size)
+        assertEquals(1, h.listener.errors.size)
+
+        // Start a fresh session; a stale error from firstPlayer must not disturb the new player.
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val secondPlayer = h.players[1]
+        assertTrue(secondPlayer.isPlaying)
+        firstPlayer.fireError(1, -1004)
+        h.poster.drainPosted()
+        assertTrue(h.controller.isPlaying)
+        assertTrue(secondPlayer.isPlaying)
     }
 }

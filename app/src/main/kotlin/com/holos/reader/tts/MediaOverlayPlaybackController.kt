@@ -99,6 +99,7 @@ internal interface OverlayAudioPlayer {
     fun start()
     fun pause()
     fun setOnCompletionListener(listener: (() -> Unit)?)
+    fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?)
     fun release()
 }
 
@@ -384,7 +385,9 @@ class MediaOverlayPlaybackController internal constructor(
             val mp = mediaPlayer
             if (mp != null) {
                 try {
-                    bindCompletionListenerLocked(mp, gen, attempt)
+                    val idx = activeClipIdx.get()
+                    val clipAudio = overlayDoc?.clips?.getOrNull(idx)?.audioPath
+                    bindPlaybackListenersLocked(mp, gen, attempt, idx, clipAudio)
                     applySpeedLocked(mp, currentSpeed)
                     mp.start()
                     true
@@ -647,7 +650,7 @@ class MediaOverlayPlaybackController internal constructor(
                     val mp = mediaPlayer
                     if (mp != null) {
                         try {
-                            bindCompletionListenerLocked(mp, gen, attempt)
+                            bindPlaybackListenersLocked(mp, gen, attempt, idx, audioPath)
                             applySpeedLocked(mp, currentSpeed)
                             if (startPlaying && !mp.isPlaying) mp.start()
                             true
@@ -657,7 +660,7 @@ class MediaOverlayPlaybackController internal constructor(
                     } else false
                 }
             } else {
-                prepareAndSeekAudio(cachedAudio, audioPath, targetPosMs, gen, attempt, startPlaying)
+                prepareAndSeekAudio(cachedAudio, audioPath, targetPosMs, gen, attempt, idx, startPlaying)
             }
 
             if (!prepareOk) {
@@ -703,7 +706,13 @@ class MediaOverlayPlaybackController internal constructor(
         listener?.onChapterFinished()
     }
 
-    private fun bindCompletionListenerLocked(mp: OverlayAudioPlayer, gen: Long, attempt: Long) {
+    private fun bindPlaybackListenersLocked(
+        mp: OverlayAudioPlayer,
+        gen: Long,
+        attempt: Long,
+        clipIndex: Int,
+        audioEntryPath: String?,
+    ) {
         mp.setOnCompletionListener {
             if (sessionGen.get() == gen &&
                 playbackAttemptSeq.get() == attempt &&
@@ -720,6 +729,52 @@ class MediaOverlayPlaybackController internal constructor(
                 }
             }
         }
+        mp.setOnErrorListener { what, extra ->
+            runCatching { Log.w(TAG, "MediaPlayer error what=$what extra=$extra on $audioEntryPath") }
+            mainPoster.post {
+                handleAsyncPlayerError(mp, gen, attempt, clipIndex, audioEntryPath, what, extra)
+            }
+            true
+        }
+    }
+
+    private fun handleAsyncPlayerError(
+        failedPlayer: OverlayAudioPlayer,
+        gen: Long,
+        attempt: Long,
+        failedClipIdx: Int,
+        audioPath: String?,
+        what: Int,
+        extra: Int,
+    ) {
+        if (sessionGen.get() != gen || !playingFlag.get()) return
+        val isActivePlayer = synchronized(playerLock) { mediaPlayer === failedPlayer }
+        if (!isActivePlayer) return
+        if (!playbackAttemptSeq.compareAndSet(attempt, attempt + 1L)) return
+
+        cancelActivePoll()
+        releasePlayerLocked()
+
+        val doc = overlayDoc
+        val wasPaused = pausedFlag.get()
+        val nextPlayable = if (!wasPaused && doc != null) {
+            EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, failedClipIdx + 1, skipNotesEnabled)
+        } else {
+            null
+        }
+        recordFallback(
+            MediaOverlayFallbackEvent(
+                clipIndex = failedClipIdx,
+                audioPath = audioPath,
+                reason = "MediaPlayer decode error ($what/$extra): ${audioPath.orEmpty()}",
+                recoveredBySkipping = nextPlayable != null,
+            )
+        )
+        if (nextPlayable != null) {
+            playClipAt(nextPlayable, explicitPositionMs = null, gen = gen, previousClip = null, startPlaying = true)
+        } else {
+            stopWithFallbackError("Media Overlay audio playback error (${audioPath.orEmpty()}); switch to synthesized TTS mode.")
+        }
     }
 
     private fun prepareAndSeekAudio(
@@ -728,6 +783,7 @@ class MediaOverlayPlaybackController internal constructor(
         seekPosMs: Long,
         gen: Long,
         attempt: Long,
+        clipIndex: Int,
         startPlaying: Boolean,
     ): Boolean = synchronized(playerLock) {
         try {
@@ -742,7 +798,7 @@ class MediaOverlayPlaybackController internal constructor(
                 } ?: return false
             }
 
-            bindCompletionListenerLocked(mp, gen, attempt)
+            bindPlaybackListenersLocked(mp, gen, attempt, clipIndex, audioEntryPath)
             val durMs = mp.durationMs.coerceAtLeast(0L)
             val clampedSeek = if (durMs > 0L) seekPosMs.coerceIn(0L, (durMs - 1L).coerceAtLeast(0L)) else seekPosMs.coerceAtLeast(0L)
             mp.seekToMs(clampedSeek)
@@ -809,6 +865,13 @@ class MediaOverlayPlaybackController internal constructor(
                     mp.setOnCompletionListener { listener() }
                 }
             }
+            override fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?) {
+                if (listener == null) {
+                    mp.setOnErrorListener(null)
+                } else {
+                    mp.setOnErrorListener { _, what, extra -> listener(what, extra) }
+                }
+            }
             override fun release() {
                 try {
                     mp.reset()
@@ -832,6 +895,7 @@ class MediaOverlayPlaybackController internal constructor(
         synchronized(playerLock) {
             try {
                 mediaPlayer?.setOnCompletionListener(null)
+                mediaPlayer?.setOnErrorListener(null)
                 mediaPlayer?.release()
             } catch (_: Exception) {
             }

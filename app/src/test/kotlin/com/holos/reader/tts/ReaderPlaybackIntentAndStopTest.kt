@@ -61,6 +61,7 @@ class ReaderPlaybackIntentAndStopTest {
         override fun setOnCompletionListener(listener: (() -> Unit)?) {
             completion = listener
         }
+        override fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?) = Unit
         override fun release() {
             isPlaying = false
             released = true
