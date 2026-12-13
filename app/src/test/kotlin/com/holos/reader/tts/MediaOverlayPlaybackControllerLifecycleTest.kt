@@ -339,4 +339,132 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertTrue(h.controller.isPlaying)
         assertEquals(0, h.listener.chapterFinishedCount)
     }
+
+    @Test
+    fun pauseBeforeFocusGrantRemainsPausedWhenGrantArrives() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        val gen = h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            requireFocusGrant = true,
+        )
+        assertTrue(h.players.isEmpty())
+
+        h.controller.pauseIfPlaying(immediate = true)
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+
+        // Focus grant arrives after pause: must NOT start MediaPlayer.
+        h.controller.onAudioFocusGranted(gen)
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+        assertTrue("MediaPlayer must not be created or started while paused", h.players.isEmpty())
+
+        // Explicit resume later starts playback at the requested offset.
+        assertTrue(h.controller.resumeIfPaused())
+        assertFalse(h.controller.isPaused)
+        assertEquals(1, h.players.size)
+        assertTrue(h.players.single().isPlaying)
+        assertEquals(0L, h.players.single().currentPositionMs)
+    }
+
+    @Test
+    fun seekBeforeFocusGrantDefersStartAndUsesLatestTargetOnGrant() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        val gen = h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            requireFocusGrant = true,
+        )
+        assertTrue(h.players.isEmpty())
+
+        // Seek while still waiting for focus grant: must NOT start player early.
+        assertTrue(h.controller.seekToChapterPositionMs(14_500L))
+        assertTrue("MediaPlayer must not start before audio focus grant", h.players.isEmpty())
+        assertEquals(1, h.controller.currentClipIndex)
+        assertEquals(14_500L, h.controller.currentAudioPositionMs())
+
+        // Focus grant arrives: starts once at 14,500ms (clip 1), NOT clip 0 / 0ms.
+        h.controller.onAudioFocusGranted(gen)
+        assertEquals(1, h.players.size)
+        val player = h.players.single()
+        assertTrue(player.isPlaying)
+        assertEquals(1, h.controller.currentClipIndex)
+        assertEquals(14_500L, player.currentPositionMs)
+        assertEquals(listOf(14_500L), player.seekHistory)
+    }
+
+    @Test
+    fun seekAndPauseBeforeFocusGrantRemainsSilentAtLatestTargetUntilResume() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        val gen = h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            requireFocusGrant = true,
+        )
+
+        assertTrue(h.controller.seekToChapterPositionMs(14_500L))
+        h.controller.pauseIfPlaying(immediate = true)
+        h.controller.onAudioFocusGranted(gen)
+
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+        assertTrue(h.players.isEmpty())
+        assertEquals(SavedCheckpoint("book-1", 0, 1, 14_500L), h.persistence.last)
+
+        assertTrue(h.controller.resumeIfPaused())
+        assertEquals(1, h.players.size)
+        assertTrue(h.players.single().isPlaying)
+        assertEquals(1, h.controller.currentClipIndex)
+        assertEquals(14_500L, h.players.single().currentPositionMs)
+    }
+
+    @Test
+    fun focusDenialNeverInheritsPriorSessionPosition() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        // Session 1 plays and stops at 8,300ms.
+        h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+        )
+        h.players.single().currentPositionMs = 8_300L
+        h.controller.stop()
+        assertEquals(SavedCheckpoint("book-1", 0, 0, 8_300L), h.persistence.last)
+
+        // Session 2 starts fresh at clip 0 (0ms) waiting for focus, then focus is denied.
+        val gen2 = h.controller.startOverlay(
+            bookId = "book-1",
+            epubFile = File("/tmp/fake.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            requireFocusGrant = true,
+        )
+        h.controller.onAudioFocusDenied(gen2)
+
+        assertTrue(h.controller.isPlaying)
+        assertTrue(h.controller.isPaused)
+        assertEquals(0L, h.controller.currentAudioPositionMs())
+        assertEquals(SavedCheckpoint("book-1", 0, 0, 0L), h.persistence.last)
+    }
 }

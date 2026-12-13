@@ -327,6 +327,7 @@ class MediaOverlayPlaybackController internal constructor(
         activeClipIdx.set(resolvedStartIdx)
         val startClip = doc.clips[resolvedStartIdx]
         pendingStartOffsetMs = initialAudioPositionMs?.coerceAtLeast(startClip.clipBeginMs) ?: startClip.clipBeginMs
+        lastReportedAudioPosMs = pendingStartOffsetMs
 
         if (!requireFocusGrant) {
             playClipAt(resolvedStartIdx, explicitPositionMs = pendingStartOffsetMs, gen = gen)
@@ -339,8 +340,9 @@ class MediaOverlayPlaybackController internal constructor(
     override fun onAudioFocusGranted(generation: Long) {
         if (sessionGen.get() != generation || !playingFlag.get()) return
         if (waitingForFocus.compareAndSet(true, false)) {
+            if (pausedFlag.get()) return
             val idx = activeClipIdx.get().coerceAtLeast(0)
-            playClipAt(idx, explicitPositionMs = pendingStartOffsetMs, gen = generation)
+            playClipAt(idx, explicitPositionMs = pendingStartOffsetMs, gen = generation, startPlaying = true)
         }
     }
 
@@ -375,6 +377,7 @@ class MediaOverlayPlaybackController internal constructor(
     override fun resumeIfPaused(): Boolean {
         if (!playingFlag.get() || !pausedFlag.get()) return false
         pausedFlag.set(false)
+        waitingForFocus.set(false)
         val gen = sessionGen.get()
         val attempt = playbackAttemptSeq.incrementAndGet()
         val started = synchronized(playerLock) {
@@ -429,8 +432,9 @@ class MediaOverlayPlaybackController internal constructor(
         val clip = doc.clips[targetIdx]
         val posMs = audioPositionMs?.coerceAtLeast(clip.clipBeginMs) ?: clip.clipBeginMs
         val gen = sessionGen.get()
-        if (!playingFlag.get()) {
+        if (!playingFlag.get() || waitingForFocus.get()) {
             activeClipIdx.set(targetIdx)
+            pendingStartOffsetMs = posMs
             lastReportedAudioPosMs = posMs
             persistResumeCheckpoint(posMs)
             emitActiveClip(clip, posMs)
