@@ -1329,13 +1329,6 @@ class ReaderSyncCoordinator(
         } else emptyMap()
 
         try {
-            if (historicalThrough == null && cursor > 0L) {
-                val pendingShas = store.listPendingBookRehydrationShas(scope)
-                if (pendingShas.isNotEmpty()) {
-                    pulled += rehydrateRemovedBooks(binding, cursor, pendingShas)
-                    if (!binding.stillCurrent()) return SyncRunResult.Disabled
-                }
-            }
             while (binding.stillCurrent()) {
                 val pull = transport.pullEvents(cursor, 100)
                 if (!binding.stillCurrent()) return SyncRunResult.Disabled
@@ -1383,6 +1376,20 @@ class ReaderSyncCoordinator(
                 if (!pull.hasMore) {
                     if (historicalThrough != null && cursor != pull.latestSeq) throw IOException("Reading-sync history was incomplete")
                     break
+                }
+            }
+            // R655: Run pending book restoration AFTER the pull loop advances `cursor` past any
+            // writes acknowledged in this sync, and clear markers only when push succeeded cleanly.
+            if (historicalThrough == null && cursor > 0L && binding.stillCurrent()) {
+                val pendingShas = store.listPendingBookRehydrationShas(scope)
+                if (pendingShas.isNotEmpty()) {
+                    pulled += rehydrateRemovedBooks(
+                        binding,
+                        cursor,
+                        pendingShas,
+                        clearMarkers = pushError == null && !writeBlocked,
+                    )
+                    if (!binding.stillCurrent()) return SyncRunResult.Disabled
                 }
             }
         } catch (e: IOException) {
@@ -1436,6 +1443,7 @@ class ReaderSyncCoordinator(
         binding: SyncTransportBinding,
         cursor: Long,
         pendingShas: Set<String>,
+        clearMarkers: Boolean = true,
     ): Int {
         val scope = binding.scope
         val transport = binding.transport
@@ -1443,8 +1451,10 @@ class ReaderSyncCoordinator(
             store.findBookForSync(sha, "")?.takeIf { it.contentSha256.equals(sha, ignoreCase = true) }
         }
         if (pendingBooks.isEmpty()) {
-            binding.withApprovedWrite {
-                for (sha in pendingShas) store.clearPendingBookRehydration(scope, sha)
+            if (clearMarkers) {
+                binding.withApprovedWrite {
+                    for (sha in pendingShas) store.clearPendingBookRehydration(scope, sha)
+                }
             }
             return 0
         }
@@ -1463,7 +1473,7 @@ class ReaderSyncCoordinator(
                 val key = ev.entityType to ev.syncId
                 val matchesAny = pendingBooks.any { b ->
                     (!ev.bookSha256.isNullOrBlank() && ev.bookSha256.equals(b.contentSha256, ignoreCase = true)) ||
-                        ev.editionGroupId == b.editionGroupId
+                        SyncWireCodec.editionGroupIdMatches(b.title, b.author, ev.editionGroupId)
                 }
                 if (!matchesAny) continue
                 for (b in pendingBooks) {
@@ -1520,7 +1530,9 @@ class ReaderSyncCoordinator(
                     restored++
                 }
             }
-            for (sha in pendingShas) store.clearPendingBookRehydration(scope, sha)
+            if (clearMarkers) {
+                for (sha in pendingShas) store.clearPendingBookRehydration(scope, sha)
+            }
         }
         return restored
     }

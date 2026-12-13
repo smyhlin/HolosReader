@@ -53,11 +53,21 @@ class CriticalSyncIssuesTest {
         private val bookmarkSyncIds = HashMap<Long, String>()
         val annotationSyncIds = HashMap<Long, String>()
 
+        val pendingRehydration = HashMap<String, MutableSet<String>>()
+        override fun listPendingBookRehydrationShas(destinationScope: String): Set<String> =
+            pendingRehydration[destinationScope]?.toSet().orEmpty()
+        override fun clearPendingBookRehydration(destinationScope: String, contentSha256: String) {
+            pendingRehydration[destinationScope]?.remove(contentSha256.lowercase())
+        }
+        fun queuePendingRehydration(destinationScope: String, contentSha256: String) {
+            pendingRehydration.getOrPut(destinationScope) { LinkedHashSet() }.add(contentSha256.lowercase())
+        }
+
         override fun findBookForSync(bookSha256: String?, editionGroupId: String): SyncBookRef? {
             if (!bookSha256.isNullOrBlank()) {
                 books.values.firstOrNull { it.contentSha256.equals(bookSha256, ignoreCase = true) }?.let { return it }
             }
-            return books.values.firstOrNull { it.editionGroupId == editionGroupId }
+            return books.values.firstOrNull { SyncWireCodec.editionGroupIdMatches(it.title, it.author, editionGroupId) }
         }
 
         override fun findBookById(bookId: String): SyncBookRef? = books[bookId]
@@ -1945,6 +1955,184 @@ class CriticalSyncIssuesTest {
         // 5. Subsequent idle checkpoint at (0, 1) is again RECORD_TIME_ONLY.
         assertEquals(PositionSaveAction.RECORD_TIME_ONLY, checkpoint.classifySave(0, 1))
         assertEquals(PositionSaveAction.SAVE_AND_SYNC, checkpoint.classifySave(0, 9))
+    }
+
+    @Test
+    fun r655_restoreQueuedNotesAndBookmarksAfterOfflineRemoveAndReimport() {
+        val server = RecordingServerTransport()
+        val sha = "a".repeat(64)
+        val book = sampleBook().copy(bookId = "b1", contentSha256 = sha)
+        val store = MemoryStore().apply {
+            books[book.bookId] = book
+            spines[book.bookId] = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+            chapterBlocks[book.bookId to 0] = listOf(ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Перший абзац для синхронізації."))
+        }
+        var failPush = false
+        val flakeyTransport = object : SyncTransport {
+            override fun pushEvents(bodyJson: String): SyncPushResponse {
+                if (failPush) throw IOException("offline during push")
+                return server.pushEvents(bodyJson)
+            }
+            override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = server.pullEvents(sinceSeq, limit)
+            override fun verifiedOwnerMatches(): Boolean = true
+        }
+        val coord = ReaderSyncCoordinator("dev-a", "Phone", store, { "s1" }) { flakeyTransport }
+
+        // 1. Completed initial sync at seq 1 (position update)
+        coord.queuePositionUpdate(book, 0, 0, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        assertTrue(coord.syncNow() is SyncRunResult.Synced)
+        assertEquals(1L, store.getLastServerSeq("s1"))
+
+        // 2. Offline: create note + bookmark so both reach local outbox
+        val localNote = BookAnnotation(
+            id = 10L, bookId = book.bookId, kind = AnnotationKind.NOTE, colorHex = "#FDE047",
+            noteText = "Офлайн нотатка", quote = "Перший абзац", spineIndex = 0, blockIndex = 0,
+            startOffset = 0, endOffset = 12, createdAtMs = 200L, updatedAtMs = 200L,
+        )
+        val localBm = BookmarkRecord(
+            id = 20L, bookId = book.bookId, chapterIndex = 0, blockIndex = 0,
+            excerpt = "Закладка офлайн", createdAtMs = 210L,
+        )
+        store.annotations["ann-10"] = localNote
+        store.annotationSyncIds[10L] = "ann-10"
+        store.bookmarks["bm-20"] = localBm
+        store.ensureBookmarkSyncId(20L)
+        coord.queueAnnotationUpsert(book, localNote, destinationScope = "s1")
+        coord.queueBookmarkUpsert(book, localBm.id, localBm.chapterIndex, localBm.blockIndex, localBm.excerpt, destinationScope = "s1")
+        assertEquals(2, store.outbox.size)
+
+        // 3. Remove book from Library (rows cleared, outbox survives) and re-import identical EPUB
+        store.books.remove(book.bookId)
+        store.annotations.clear()
+        store.bookmarks.clear()
+        val reimported = book.copy(bookId = "b1-reimported")
+        store.books[reimported.bookId] = reimported
+        store.spines[reimported.bookId] = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+        store.chapterBlocks[reimported.bookId to 0] = listOf(ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Перший абзац для синхронізації."))
+        store.queuePendingRehydration("s1", sha)
+
+        // 4. Failed push must leave pending rehydration marker intact for retry
+        failPush = true
+        val offlineRes = coord.syncNow()
+        assertTrue(offlineRes is SyncRunResult.Offline)
+        assertEquals(setOf(sha), store.listPendingBookRehydrationShas("s1"))
+        assertEquals(2, store.outbox.size)
+
+        // 5. Reconnect and sync twice -> both items restored once with original sync IDs and rev 1
+        failPush = false
+        val sync1 = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(2, sync1.applied)
+        assertEquals(3L, sync1.latestSeq)
+        assertTrue(store.outbox.isEmpty())
+        assertTrue(store.listPendingBookRehydrationShas("s1").isEmpty())
+        assertEquals(1, store.annotations.size)
+        assertEquals(1, store.bookmarks.size)
+        assertEquals(reimported.bookId, store.annotations["ann-10"]?.bookId)
+        assertEquals("Офлайн нотатка", store.annotations["ann-10"]?.noteText)
+        assertEquals(1L, store.annotationRevs["ann-10"])
+        assertEquals(reimported.bookId, store.bookmarks["bm-20"]?.bookId)
+        assertEquals("Закладка офлайн", store.bookmarks["bm-20"]?.excerpt)
+        assertEquals(1L, store.bookmarkRevs["bm-20"])
+
+        val sync2 = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(0, sync2.pulled)
+        assertEquals(1, store.annotations.size)
+        assertEquals(1, store.bookmarks.size)
+
+        // 6. A later tombstone from another device wins on subsequent re-import
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordB = ReaderSyncCoordinator("dev-b", "Tablet", storeB, { "s1" }) { server }
+        coordB.syncNow()
+        coordB.queueAnnotationDelete(book, syncId = "ann-10", baseRevision = 1L, destinationScope = "s1")
+        coordB.syncNow()
+
+        store.annotations.clear()
+        store.bookmarks.clear()
+        store.queuePendingRehydration("s1", sha)
+        coord.syncNow()
+        assertFalse(store.annotations.containsKey("ann-10"))
+        assertTrue(store.bookmarks.containsKey("bm-20"))
+    }
+
+    @Test
+    fun r656_reimportRestoresNotesAndBookmarksAcrossLegacyDecomposedAndNfcUnicodeEditionGroups() {
+        val server = RecordingServerTransport()
+        val senderSha = "1".repeat(64)
+        val receiverSha = "2".repeat(64)
+        val nfdTitle = "І\u0308жак"   // decomposed Ї
+        val nfdAuthor = "Киі\u0308в"  // decomposed ї in author
+        val nfcTitle = "Їжак"
+        val nfcAuthor = "Київ"
+        val legacyGroup = SyncWireCodec.legacyUnnormalizedEditionGroupId(nfdTitle, nfdAuthor)
+
+        // Seed server history directly with legacy decomposed editionGroupId (simulating pre-#551 sender)
+        val spine = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+        val blocks = listOf(ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Унікальний текст для якоря."))
+        val locWithAnchor = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            "sender-1", senderSha, spine, 0, blocks, 0, 0, 16,
+        )!!.toJson()
+        val notePayload = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FDE047", "Нотатка з іншого видання", "Унікальний текст",
+            0, 0, 0, 16, locWithAnchor, createdAtMs = 300L,
+        )
+        val unplacedBmPayload = SyncWireCodec.encodeBookmarkPayload(
+            99, 99, "Неіснуючий розділ", null,
+        )
+        server.pushEvents(
+            """{"deviceId":"legacy-dev","deviceLabel":"Legacy","events":[""" +
+                """{"eventId":"ev-n1","entityType":"annotation","syncId":"ann-nfd","bookSha256":"$senderSha","editionGroupId":"$legacyGroup","baseRevision":0,"op":"upsert","clientUpdatedAtMs":300,"payload":$notePayload},""" +
+                """{"eventId":"ev-b1","entityType":"bookmark","syncId":"bm-nfd","bookSha256":"$senderSha","editionGroupId":"$legacyGroup","baseRevision":0,"op":"upsert","clientUpdatedAtMs":310,"payload":$unplacedBmPayload}""" +
+                """]}""",
+        )
+
+        val receiverBook = SyncBookRef("rec-1", receiverSha, nfcTitle, nfcAuthor, 0, 0)
+        val store = MemoryStore().apply {
+            books[receiverBook.bookId] = receiverBook
+            spines[receiverBook.bookId] = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+            chapterBlocks[receiverBook.bookId to 0] = listOf(ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Унікальний текст для якоря."))
+        }
+        val coord = ReaderSyncCoordinator("dev-r", "Receiver", store, { "s1" }) { server }
+
+        // 1. Normal sync matches legacy decomposed group
+        assertTrue(coord.syncNow() is SyncRunResult.Synced)
+        assertEquals(1, store.annotations.size)
+        assertEquals(1, store.bookmarks.size)
+
+        // 2. Remove receiver book, re-import identical EPUB, mark pending rehydration, sync twice
+        store.books.remove(receiverBook.bookId)
+        store.annotations.clear()
+        store.bookmarks.clear()
+        val reimported = receiverBook.copy(bookId = "rec-2")
+        store.books[reimported.bookId] = reimported
+        store.spines[reimported.bookId] = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+        store.chapterBlocks[reimported.bookId to 0] = listOf(ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Унікальний текст для якоря."))
+        store.queuePendingRehydration("s1", receiverSha)
+
+        assertTrue(coord.syncNow() is SyncRunResult.Synced)
+        assertTrue(coord.syncNow() is SyncRunResult.Synced)
+        assertTrue(store.listPendingBookRehydrationShas("s1").isEmpty())
+        assertEquals(1, store.annotations.size)
+        assertEquals(1, store.bookmarks.size)
+        val restoredNote = store.annotations["ann-nfd"]!!
+        assertEquals(reimported.bookId, restoredNote.bookId)
+        assertEquals(0, restoredNote.spineIndex)
+        assertEquals(0, restoredNote.blockIndex)
+        // Unresolvable bookmark locator stays unplaced (-1, -1)
+        val restoredBm = store.bookmarks["bm-nfd"]!!
+        assertEquals(reimported.bookId, restoredBm.bookId)
+        assertEquals(-1, restoredBm.chapterIndex)
+        assertEquals(-1, restoredBm.blockIndex)
+
+        // 3. Unrelated work never acquires these records
+        val otherBook = SyncBookRef("other-1", "3".repeat(64), "Інша книга", "Інший автор", 0, 0)
+        val otherStore = MemoryStore().apply {
+            books[otherBook.bookId] = otherBook
+            queuePendingRehydration("s1", otherBook.contentSha256!!)
+        }
+        val otherCoord = ReaderSyncCoordinator("dev-o", "Other", otherStore, { "s1" }) { server }
+        otherCoord.syncNow()
+        assertTrue(otherStore.annotations.isEmpty())
+        assertTrue(otherStore.bookmarks.isEmpty())
     }
 
     private fun note(text: String) = BookAnnotation(
