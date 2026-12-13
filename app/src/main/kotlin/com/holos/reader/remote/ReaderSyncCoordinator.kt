@@ -251,6 +251,7 @@ interface SyncBookStore {
     fun deleteSyncedAnnotation(syncId: String)
     fun setAnnotationOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) = Unit
     fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? = null
+    fun findBookIdForScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): String? = null
     fun getBoundEntityId(type: SyncEntityType, localId: Long, scope: String): String? = null
     fun getAnnotationById(annotationId: Long): BookAnnotation? = null
     fun updateAnnotationById(
@@ -606,6 +607,9 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
         SyncLocalStore.setAnnotationOversizedBytes(bookDb.writableDatabase, scope, syncId, payloadBytes)
     override fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? =
         SyncLocalStore.getAnnotationBySyncId(bookDb.readableDatabase, syncId, scope)
+
+    override fun findBookIdForScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): String? =
+        SyncLocalStore.findBookIdBySyncId(bookDb.readableDatabase, entityType, syncId, scope)
 
     override fun hasScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): Boolean = when (entityType) {
         SyncEntityType.ANNOTATION -> getAnnotationBySyncId(syncId, scope) != null
@@ -1363,7 +1367,7 @@ class ReaderSyncCoordinator(
                         ) {
                             // Ordinary own echoes only acknowledge edits. A rebuilt baseline needs
                             // their entity payloads too, but must not replay historical positions.
-                            val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId)
+                            val book = resolveBookForRemoteEvent(ev, scope)
                             store.recordEntityRevision(ev.entityType, book?.bookId, ev.syncId, scope, ev.revision, ev.op)
                         } else {
                             pulled++
@@ -1934,8 +1938,20 @@ class ReaderSyncCoordinator(
         if (orig.entityType == SyncEntityType.ANNOTATION) store.setAnnotationOversizedBytes(scope, orig.syncId, null)
     }
 
+    private fun resolveBookForRemoteEvent(ev: SyncRemoteEvent, scope: String): SyncBookRef? {
+        // R650: Prefer an already-bound local book for this (entityType, syncId, scope) before
+        // falling back to SHA/edition-group lookup so edits and deletions keep flowing even if
+        // a different EPUB edition was renamed locally.
+        if (ev.entityType != SyncEntityType.POSITION) {
+            store.findBookIdForScopedEntity(ev.entityType, ev.syncId, scope)
+                ?.let(store::findBookById)
+                ?.let { return it }
+        }
+        return store.findBookForSync(ev.bookSha256, ev.editionGroupId)
+    }
+
     private fun applyRemoteEvent(ev: SyncRemoteEvent, scope: String): RemoteOutcome {
-        val book = store.findBookForSync(ev.bookSha256, ev.editionGroupId) ?: return RemoteOutcome.DEFERRED
+        val book = resolveBookForRemoteEvent(ev, scope) ?: return RemoteOutcome.DEFERRED
         // #450: Ignore earlier/equal revisions before comparing coordinates or recording conflicts.
         if (ev.revision <= store.getEntityRevision(ev.entityType, book.bookId, ev.syncId, scope)) return RemoteOutcome.HANDLED
         if (store.hasPendingOutboxFor(ev.entityType, ev.syncId, scope)) return RemoteOutcome.DEFERRED

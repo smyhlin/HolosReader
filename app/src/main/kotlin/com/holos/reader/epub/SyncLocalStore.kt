@@ -835,6 +835,23 @@ object SyncLocalStore {
             bindingArgs(syncId, scope),
         ).use { it.moveToFirst() }
 
+    internal fun findBookIdBySyncId(
+        db: SQLiteDatabase,
+        type: SyncEntityType,
+        syncId: String,
+        scope: String,
+    ): String? {
+        val table = when (type) {
+            SyncEntityType.ANNOTATION -> "annotations"
+            SyncEntityType.BOOKMARK -> "bookmarks"
+            SyncEntityType.POSITION -> return null
+        }
+        return db.rawQuery(
+            "SELECT book_id FROM $table WHERE ${bindingFilter(scope)} LIMIT 1",
+            bindingArgs(syncId, scope),
+        ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+    }
+
     fun ensureAnnotationSyncId(db: SQLiteDatabase, annotationId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM annotations WHERE id = ? LIMIT 1",

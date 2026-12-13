@@ -61,6 +61,11 @@ class CriticalSyncIssuesTest {
         }
 
         override fun findBookById(bookId: String): SyncBookRef? = books[bookId]
+        override fun findBookIdForScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): String? = when (entityType) {
+            SyncEntityType.ANNOTATION -> annotations[syncId]?.bookId
+            SyncEntityType.BOOKMARK -> bookmarks[syncId]?.bookId
+            SyncEntityType.POSITION -> null
+        }
 
         override fun loadSpine(bookId: String): List<SpineItem> = spines[bookId] ?: emptyList()
         override fun loadChapterBlocks(bookId: String, spineIndex: Int): List<ReaderBlock> =
@@ -1703,6 +1708,67 @@ class CriticalSyncIssuesTest {
         assertEquals(9, sameCorrupt.blockIndex)
         assertEquals(2, sameCorrupt.startOffset)
         assertEquals(6, sameCorrupt.endOffset)
+    }
+
+    @Test
+    fun r650_renamedDifferentEditionKeepsSyncedNoteAndBookmarkEditsAndDeletesFlowing() {
+        val server = RecordingServerTransport()
+        val spine = listOf(com.holos.reader.epub.SpineItem(0, "s0", "Text/ch1.xhtml", "application/xhtml+xml"))
+        val blocks = listOf(com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Shared sentence."))
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Original Title", "Author", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Original Title", "Author", 0, 0)
+        val locA = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            bookA.bookId, bookA.contentSha256, spine, 0, blocks, 0, 0, "Shared sentence.".length,
+        )
+
+        val storeA = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            spines[bookA.bookId] = spine
+            chapterBlocks[bookA.bookId to 0] = blocks
+        }
+        val storeB = MemoryStore().apply {
+            books[bookB.bookId] = bookB
+            spines[bookB.bookId] = spine
+            chapterBlocks[bookB.bookId to 0] = blocks
+        }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        // 1. Initial sync binds note and bookmark to bookB across differing EPUB SHAs.
+        val ann = BookAnnotation(
+            id = 1L, bookId = bookA.bookId, kind = AnnotationKind.NOTE, noteText = "Initial note",
+            quote = "Shared sentence.", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 16,
+            locatorJson = locA.toJson(),
+        )
+        val annEv = coordA.queueAnnotationUpsert(bookA, ann, locA, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        val bmEv = coordA.queueBookmarkUpsert(bookA, 1L, 0, 0, "Shared sentence.", locA, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        assertEquals("Initial note", storeB.annotations[annEv.syncId]?.noteText)
+        assertNotNull(storeB.bookmarks[bmEv.syncId])
+
+        // 2. Rename bookB so its editionGroupId no longer matches bookA (and SHAs already differ).
+        storeB.books[bookB.bookId] = bookB.copy(title = "Completely Renamed Local Edition")
+
+        // 3. Device A edits the note and deletes the bookmark; an unseen note from A is also pushed.
+        coordA.queueAnnotationUpsert(bookA, ann.copy(noteText = "Updated after rename"), locA, clientUpdatedAtMs = 200L, destinationScope = "s1")
+        coordA.queueBookmarkDelete(bookA, bmEv.syncId, 1L, clientUpdatedAtMs = 200L, destinationScope = "s1")
+        val unseenAnn = ann.copy(id = 2L, noteText = "Brand new unseen note")
+        val unseenEv = coordA.queueAnnotationUpsert(bookA, unseenAnn, locA, clientUpdatedAtMs = 200L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Already-bound note edit and bookmark deletion still apply on bookB.
+        assertEquals("Updated after rename", storeB.annotations[annEv.syncId]?.noteText)
+        assertNull(storeB.bookmarks[bmEv.syncId])
+        // Genuinely unseen note for the unmatched edition remains deferred.
+        assertNull(storeB.annotations[unseenEv.syncId])
+
+        // 4. Subsequent note delete also applies cleanly on bookB.
+        coordA.queueAnnotationDelete(bookA, annEv.syncId, 2L, clientUpdatedAtMs = 300L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        assertNull(storeB.annotations[annEv.syncId])
     }
 
     private fun note(text: String) = BookAnnotation(
