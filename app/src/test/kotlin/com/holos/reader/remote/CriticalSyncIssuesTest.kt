@@ -1771,6 +1771,61 @@ class CriticalSyncIssuesTest {
         assertNull(storeB.annotations[annEv.syncId])
     }
 
+    @Test
+    fun r582_backwardPositionConflictAppearsInGlobalReviewAndResolvesBothWays() {
+        val server = RecordingServerTransport()
+        val book = sampleBook().copy(lastChapter = 0, lastBlock = 12)
+        val storeA = MemoryStore().apply { books[book.bookId] = book.copy(lastChapter = 0, lastBlock = 4) }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "Tablet A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { "s1" }) { server }
+
+        // Device A pushes an earlier position (block 4) while Device B is already at block 12.
+        coordA.queuePositionUpdate(storeA.books[book.bookId]!!, 0, 4, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        coordA.syncNow()
+        val res = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(1, res.conflicts)
+
+        val unresolved = storeB.listUnresolvedConflicts()
+        assertEquals(1, unresolved.size)
+        val posConflict = unresolved.single()
+        assertEquals(SyncEntityType.POSITION, posConflict.entityType)
+        assertFalse(posConflict.blocksPush)
+
+        // Global review (bookId == null) surfaces the backward position conflict;
+        // book-scoped annotation review (bookId != null) remains note-only.
+        val globalVisible = SyncConflictPresentation.filterReviewableConflicts(unresolved, bookId = null)
+        assertEquals(listOf(posConflict), globalVisible)
+        assertTrue(SyncConflictPresentation.filterReviewableConflicts(unresolved, bookId = book.bookId).isEmpty())
+
+        // Superseded older position conflict for the same entity is deduplicated to the latest only.
+        val older = posConflict.copy(id = posConflict.id - 1L, serverRevision = 0L)
+        val deduped = SyncConflictPresentation.filterReviewableConflicts(listOf(older, posConflict), bookId = null)
+        assertEquals(listOf(posConflict), deduped)
+
+        // Branch 1: KEEP_REMOTE moves local progress to block 4 and clears the conflict.
+        assertTrue(coordB.resolveConflict(posConflict, SyncConflictResolution.KEEP_REMOTE))
+        assertEquals(0 to 4, storeB.getBookProgress(book.bookId))
+        assertTrue(SyncConflictPresentation.filterReviewableConflicts(storeB.listUnresolvedConflicts(), bookId = null).isEmpty())
+
+        // Branch 2: Fresh backward conflict resolved with KEEP_LOCAL_AS_NEW_REVISION keeps block 12
+        // and pushes against the remote revision so Device A advances to block 12.
+        val server2 = RecordingServerTransport()
+        val storeA2 = MemoryStore().apply { books[book.bookId] = book.copy(lastChapter = 0, lastBlock = 4) }
+        val storeB2 = MemoryStore().apply { books[book.bookId] = book }
+        val coordA2 = ReaderSyncCoordinator("dev-a", "Tablet A", storeA2, { "s1" }) { server2 }
+        val coordB2 = ReaderSyncCoordinator("dev-b", "Phone B", storeB2, { "s1" }) { server2 }
+        coordA2.queuePositionUpdate(storeA2.books[book.bookId]!!, 0, 4, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        coordA2.syncNow()
+        coordB2.syncNow()
+        val posConflict2 = SyncConflictPresentation.filterReviewableConflicts(storeB2.listUnresolvedConflicts(), bookId = null).single()
+        assertTrue(coordB2.resolveConflict(posConflict2, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        assertEquals(0 to 12, storeB2.getBookProgress(book.bookId))
+        coordB2.syncNow()
+        coordA2.syncNow()
+        assertEquals(0 to 12, storeA2.getBookProgress(book.bookId))
+    }
+
     private fun note(text: String) = BookAnnotation(
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,

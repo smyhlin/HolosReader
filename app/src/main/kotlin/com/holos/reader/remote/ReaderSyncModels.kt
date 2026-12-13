@@ -171,6 +171,37 @@ data class SyncAnnotationConflictView(
 )
 
 object SyncConflictPresentation {
+    /**
+     * Filters unresolved sync conflicts for UI review (#582).
+     * - When [bookId] is non-null (book-scoped annotation dialog), returns only note conflicts for that book.
+     * - When [bookId] is null (global sync review), includes actionable reading-position conflicts
+     *   alongside annotations and push-blocking conflicts, deduplicated to the latest unresolved
+     *   entry per `(entityType, syncId, destinationScope)` so superseded cards are never shown.
+     */
+    fun filterReviewableConflicts(
+        conflicts: List<SyncConflictRecord>,
+        bookId: String? = null,
+    ): List<SyncConflictRecord> {
+        val eligible = conflicts.filter { conflict ->
+            if (bookId == null) {
+                conflict.entityType == SyncEntityType.ANNOTATION ||
+                    conflict.entityType == SyncEntityType.POSITION ||
+                    conflict.blocksPush
+            } else {
+                conflict.entityType == SyncEntityType.ANNOTATION && conflict.bookId == bookId
+            }
+        }
+        val latestIdByKey = HashMap<Triple<SyncEntityType, String, String>, Long>()
+        for (c in eligible) {
+            val key = Triple(c.entityType, c.syncId, c.destinationScope)
+            val prev = latestIdByKey[key]
+            if (prev == null || c.id >= prev) latestIdByKey[key] = c.id
+        }
+        return eligible.filter { c ->
+            latestIdByKey[Triple(c.entityType, c.syncId, c.destinationScope)] == c.id
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     fun describeAnnotationConflict(conflict: SyncConflictRecord): SyncAnnotationConflictView {
         val localMap = SyncWireCodec.parseJsonObject(conflict.localJson) ?: emptyMap()
