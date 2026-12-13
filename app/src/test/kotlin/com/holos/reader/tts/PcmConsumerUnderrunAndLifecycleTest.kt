@@ -40,6 +40,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
         private val writtenSamples = ArrayList<Float>()
         val playTransitions = AtomicInteger(0)
         val pauseTransitions = AtomicInteger(0)
+        val releaseCount = AtomicInteger(0)
 
         override val playState: Int get() = synchronized(lock) { state }
         override val playbackHeadPosition: Int get() = synchronized(lock) { (headFrames and 0xFFFF_FFFFL).toInt() }
@@ -79,7 +80,12 @@ class PcmConsumerUnderrunAndLifecycleTest {
 
         override fun flush() = synchronized(lock) { Unit }
         override fun stop() = synchronized(lock) { state = AudioTrack.PLAYSTATE_STOPPED }
-        override fun release() = synchronized(lock) { state = AudioTrack.PLAYSTATE_STOPPED }
+        override fun release() {
+            synchronized(lock) {
+                state = AudioTrack.PLAYSTATE_STOPPED
+                releaseCount.incrementAndGet()
+            }
+        }
         override fun setVolume(gain: Float) = Unit
 
         override fun write(samples: FloatArray, offset: Int, count: Int): Int {
@@ -570,5 +576,238 @@ class PcmConsumerUnderrunAndLifecycleTest {
         assertEquals("Consumer-limited regime must have ZERO refill pauses", 0, consumer.refillPauseCount)
         assertTrue("Software queue should build up under consumer backpressure (maxQueue=${maxObservedQueueSize.get()})",
             maxObservedQueueSize.get() >= 2)
+    }
+
+    @Test
+    fun staleConsumerBlockedAfterTrackBuildCannotOverwriteOrClearSupersedingSession() {
+        val sampleRate = 24_000
+        val trackOwner = TrackOwnershipCoordinator<PcmAudioSink>()
+        val activeGen = AtomicLong(1L)
+        val pauseLock = ReentrantLock()
+        val pauseChanged = pauseLock.newCondition()
+
+        val aReachedBarrier = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val aSyncStarted = AtomicInteger(0)
+        val bSyncStarted = AtomicInteger(0)
+
+        val sinkA = FakeAudioTrackSink(playThroughAt = 4_800)
+        val cancelA = AtomicBoolean(false)
+        val queueA = LinkedBlockingQueue<PlaybackPacket>().apply {
+            add(PlaybackPacket.Audio(0, uniquePcm(0, 4_800)))
+            add(PlaybackPacket.ChapterEnd)
+        }
+        val consumerA = PcmConsumerEngine(
+            sink = sinkA,
+            sampleRate = sampleRate,
+            prebufferMs = 100,
+            recoverFromStarvation = false,
+            queue = queueA,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = cancelA,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseChanged,
+            counters = GenerationCounters(),
+            trackOwner = trackOwner,
+            beforeTrackPublish = {
+                aReachedBarrier.countDown()
+                assertTrue(releaseA.await(5, TimeUnit.SECONDS))
+            },
+            syncWorkerFactory = { keepRunning ->
+                Thread({
+                    aSyncStarted.incrementAndGet()
+                    while (keepRunning()) {
+                        try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                    }
+                }, "SyncA")
+            },
+        )
+        val threadA = Thread({ consumerA.runLoop() }, "ConsumerA")
+        threadA.start()
+        assertTrue(aReachedBarrier.await(5, TimeUnit.SECONDS))
+
+        // Supersede session A with session B while A is paused between AudioTrack build and publish.
+        cancelA.set(true)
+        activeGen.set(2L)
+        trackOwner.interruptAndDetachSync()
+
+        val bPublished = CountDownLatch(1)
+        val releaseBWrite = CountDownLatch(1)
+        val sinkB = FakeAudioTrackSink(playThroughAt = 4_800)
+        val cancelB = AtomicBoolean(false)
+        val queueB = LinkedBlockingQueue<PlaybackPacket>()
+        val countersB = GenerationCounters()
+        val consumerB = PcmConsumerEngine(
+            sink = sinkB,
+            sampleRate = sampleRate,
+            prebufferMs = 100,
+            recoverFromStarvation = false,
+            queue = queueB,
+            gen = 2L,
+            activeGen = activeGen,
+            sessionCancel = cancelB,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseChanged,
+            counters = countersB,
+            trackOwner = trackOwner,
+            syncWorkerFactory = { keepRunning ->
+                Thread({
+                    bSyncStarted.incrementAndGet()
+                    bPublished.countDown()
+                    while (keepRunning()) {
+                        try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                    }
+                }, "SyncB")
+            },
+        )
+        val threadB = Thread({ consumerB.runLoop() }, "ConsumerB")
+        threadB.start()
+        assertTrue("B must publish track and start sync worker", bPublished.await(5, TimeUnit.SECONDS))
+        assertTrue(trackOwner.isOwner(sinkB))
+        val bSyncWorker = trackOwner.syncWorker
+        assertTrue(bSyncWorker != null)
+
+        // Now let stale A resume and attempt to publish and clean up.
+        releaseA.countDown()
+        threadA.join(5_000)
+        assertFalse(threadA.isAlive)
+
+        // Stale A must have released its own track exactly once, never started sync, and left B's ownership intact.
+        assertEquals(1, sinkA.releaseCount.get())
+        assertEquals(0L, sinkA.totalWritten)
+        assertEquals(0, aSyncStarted.get())
+        assertTrue("B must remain the sole track owner after A exits", trackOwner.isOwner(sinkB))
+        assertTrue("B's sync worker must remain attached", trackOwner.syncWorker === bSyncWorker)
+
+        // Feed B and verify it writes and drains cleanly.
+        val expectedB = uniquePcm(100, 4_800)
+        queueB.put(PlaybackPacket.Audio(1, expectedB))
+        queueB.put(PlaybackPacket.ChapterEnd)
+        releaseBWrite.countDown()
+        threadB.join(5_000)
+        assertFalse(threadB.isAlive)
+
+        assertEquals(AudioDrainResult.DRAINED, consumerB.drainResult)
+        assertArrayEquals(expectedB, sinkB.snapshotSamples(), 0f)
+        assertEquals(4_800L, countersB.playedFrames.get())
+        assertEquals(1, bSyncStarted.get())
+        assertEquals(1, sinkB.releaseCount.get())
+    }
+
+    @Test
+    fun reversePublicationOrderAllowsNewerSessionToTakeOwnershipCleanly() {
+        val sampleRate = 24_000
+        val trackOwner = TrackOwnershipCoordinator<PcmAudioSink>()
+        val activeGen = AtomicLong(1L)
+        val pauseLock = ReentrantLock()
+        val pauseChanged = pauseLock.newCondition()
+
+        val aPublished = CountDownLatch(1)
+        val sinkA = FakeAudioTrackSink()
+        val cancelA = AtomicBoolean(false)
+        val queueA = LinkedBlockingQueue<PlaybackPacket>()
+        val consumerA = PcmConsumerEngine(
+            sink = sinkA,
+            sampleRate = sampleRate,
+            prebufferMs = 100,
+            recoverFromStarvation = false,
+            queue = queueA,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = cancelA,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseChanged,
+            counters = GenerationCounters(),
+            trackOwner = trackOwner,
+            syncWorkerFactory = { keepRunning ->
+                Thread({
+                    aPublished.countDown()
+                    while (keepRunning()) {
+                        try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                    }
+                }, "SyncA")
+            },
+        )
+        val threadA = Thread({ consumerA.runLoop() }, "ConsumerA")
+        threadA.start()
+        assertTrue(aPublished.await(5, TimeUnit.SECONDS))
+        assertTrue(trackOwner.isOwner(sinkA))
+
+        // Supersede A after A published; let B publish before A finishes unwinding.
+        cancelA.set(true)
+        activeGen.set(2L)
+        trackOwner.interruptAndDetachSync()
+
+        val sinkB = FakeAudioTrackSink(playThroughAt = 4_800)
+        val cancelB = AtomicBoolean(false)
+        val queueB = LinkedBlockingQueue<PlaybackPacket>().apply {
+            add(PlaybackPacket.Audio(2, uniquePcm(200, 4_800)))
+            add(PlaybackPacket.ChapterEnd)
+        }
+        val countersB = GenerationCounters()
+        val consumerB = PcmConsumerEngine(
+            sink = sinkB,
+            sampleRate = sampleRate,
+            prebufferMs = 100,
+            recoverFromStarvation = false,
+            queue = queueB,
+            gen = 2L,
+            activeGen = activeGen,
+            sessionCancel = cancelB,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseChanged,
+            counters = countersB,
+            trackOwner = trackOwner,
+        )
+        val threadB = Thread({ consumerB.runLoop() }, "ConsumerB")
+        threadB.start()
+        threadA.join(5_000)
+        threadB.join(5_000)
+        assertFalse(threadA.isAlive)
+        assertFalse(threadB.isAlive)
+
+        assertEquals(AudioDrainResult.DRAINED, consumerB.drainResult)
+        assertEquals(4_800L, sinkB.totalWritten)
+        assertEquals(4_800L, countersB.playedFrames.get())
+        assertEquals(1, sinkA.releaseCount.get())
+        assertEquals(1, sinkB.releaseCount.get())
+    }
+
+    @Test
+    fun cancelledConsumerWithoutReplacementReleasesTrackOnceWithoutStartingSync() {
+        val trackOwner = TrackOwnershipCoordinator<PcmAudioSink>()
+        val activeGen = AtomicLong(1L)
+        val cancel = AtomicBoolean(true)
+        val syncStarted = AtomicInteger(0)
+        val sink = FakeAudioTrackSink()
+        val pauseLock = ReentrantLock()
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = 24_000,
+            prebufferMs = 100,
+            recoverFromStarvation = false,
+            queue = LinkedBlockingQueue(),
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = cancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            trackOwner = trackOwner,
+            syncWorkerFactory = {
+                Thread({ syncStarted.incrementAndGet() }, "SyncShouldNotStart")
+            },
+        )
+        consumer.runLoop()
+        assertEquals(1, sink.releaseCount.get())
+        assertEquals(0, syncStarted.get())
+        assertEquals(null, trackOwner.currentTrack)
+        assertEquals(null, trackOwner.syncWorker)
     }
 }

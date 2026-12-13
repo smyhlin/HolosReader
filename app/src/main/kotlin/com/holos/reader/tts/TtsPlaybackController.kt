@@ -105,7 +105,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     )
 
     private val appContext: Context = context.applicationContext
-    private val trackLock = Any()
+    private val trackOwner = TrackOwnershipCoordinator<AudioTrack>()
+    private val trackLock: Any get() = trackOwner.lock
 
     @Volatile
     private var activeCancel: AtomicBoolean? = null
@@ -172,10 +173,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
     private var producerThread: Thread? = null
     @Volatile
     private var consumerThread: Thread? = null
-    @Volatile
-    private var syncThread: Thread? = null
-    @Volatile
-    private var currentTrack: AudioTrack? = null
+    private val currentTrack: AudioTrack? get() = trackOwner.currentTrack
 
     override val isPlaying: Boolean get() = playingFlag.get()
     override val isPaused: Boolean get() = pausedFlag.get()
@@ -1450,14 +1448,35 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             } finally {
                 if (TtsDiagnostics.ENABLED) TtsDiagnostics.finish(TtsTraceStage.TRACK_INIT, trackInitStarted)
             }
-            synchronized(trackLock) {
-                currentTrack = track
+            val published = trackOwner.publishTrack(
+                isCurrent = { isCurrent(gen, sessionCancel) },
+                track = track,
+            ) {
                 trackHasPlayed = false
                 trackWaitingForPcm = false
                 lastAppliedGain = -1f
                 edgeGain = 1f
                 edgeFrom = 1f
                 edgeTo = 1f
+            }
+            if (!published) {
+                try {
+                    track.release()
+                } catch (_: Exception) {
+                }
+                onConsumerStopped?.invoke()
+                if (sessionGen.get() == gen) {
+                    listener?.onAudioBufferingChanged(gen, false)
+                    playingFlag.set(false)
+                    pausedFlag.set(false)
+                    queuedNextBlockAtomic.set(-1)
+                    listener?.onPlaybackStateChanged(
+                        false,
+                        false,
+                        AppStrings.t(appContext, "Зупинено", "Stopped"),
+                    )
+                }
+                return@Thread
             }
 
             val pendingMarkers = ConcurrentLinkedQueue<BlockMarker>()
@@ -1613,8 +1632,14 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
                 }
             }, "HolosSync")
-            syncThread = sync
-            sync.start()
+            val syncStarted = trackOwner.publishSyncWorker(
+                isCurrent = { isCurrent(gen, sessionCancel) },
+                track = track,
+                worker = sync,
+            )
+            if (syncStarted) {
+                sync.start()
+            }
 
             val prebuffer = PlaybackPrefill<PlaybackPacket>(sampleRate, prebufferMs)
             var playbackStarted = false
@@ -1875,18 +1900,17 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             } finally {
                 onConsumerStopped?.invoke()
                 syncRunning.set(false)
-                sync.interrupt()
-                try { sync.join(120) } catch (_: Exception) {}
-                if (syncThread === sync) syncThread = null
-                synchronized(trackLock) {
-                    if (currentTrack === track) currentTrack = null
-                    try {
-                        track.pause()
-                        track.flush()
-                        track.stop()
-                        track.release()
-                    } catch (_: Exception) {
-                    }
+                if (syncStarted) {
+                    sync.interrupt()
+                    try { sync.join(120) } catch (_: Exception) {}
+                }
+                trackOwner.releaseOwnership(track, if (syncStarted) sync else null)
+                try {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                    track.release()
+                } catch (_: Exception) {
                 }
                 if (sessionGen.get() == gen) {
                     listener?.onAudioBufferingChanged(gen, false)
@@ -2093,11 +2117,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         initThread?.interrupt()
         producerThread?.interrupt()
         consumerThread?.interrupt()
-        syncThread?.interrupt()
+        trackOwner.interruptAndDetachSync()
         initThread = null
         producerThread = null
         consumerThread = null
-        syncThread = null
         playingFlag.set(false)
         lastEffectiveTransport = null
         listener?.onEffectiveTransportChanged(null)
