@@ -439,7 +439,8 @@ class SerialUpdatesTest {
             )
             val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 5_000L)
             assertEquals(2, report.completed)
-            assertEquals(1, report.waitingRetry) // ch2 hit 429 once, then succeeded after Retry-After: 1 (1000ms)
+            assertEquals(0, report.waitingRetry) // ch2 succeeded after retry; no item remains waiting (#647)
+            assertEquals(1, report.retryEvents) // ch2 hit 429 once, then succeeded after Retry-After: 1 (1000ms)
             assertEquals(0, report.failed)
             assertEquals(listOf("Chapter 1", "Chapter 2"), savedTitles)
             assertTrue("Expected pacing sleep of 250ms, got $recordedSleeps", recordedSleeps.contains(250L))
@@ -998,5 +999,105 @@ class SerialUpdatesTest {
         )
         enginePreserve.drain(waitForRetryDelays = false)
         assertEquals(500_000L, backendPreserve.sourceNextAllowedAt(1L))
+    }
+
+    @Test
+    fun r647QueueSummaryCountsDistinctFinalWaitingItemsNotHistoricalRetryEvents() {
+        // 1. Short retries (429 and 503) followed by success -> completed=1, waitingRetry=0, retryEvents>0.
+        for (status in listOf(429, 503)) {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ch-1"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val attempts = AtomicInteger(0)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { _, _ ->
+                    if (attempts.incrementAndGet() <= 2) {
+                        throw WebImportException(WebProblem.HTTP, httpStatus = status, retryAfterMillis = 1_000L)
+                    }
+                },
+                minSourcePacingMs = 500L,
+                maxRetryAttempts = 5,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(1, report.completed)
+            assertEquals(0, report.waitingRetry)
+            assertEquals(0, report.pausedOffline)
+            assertEquals(0, report.failed)
+            assertEquals(2, report.retryEvents)
+            assertEquals(
+                "Queue: saved 1, waiting retry 0, offline 0, failed 0.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = false),
+            )
+            assertEquals(
+                "Черга: збережено 1, очікують повтору 0, офлайн 0, помилок 0.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+            )
+        }
+
+        // 2. Exhaustion shows failed=1 and waitingRetry=0.
+        run {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ch-fail"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { _, _ ->
+                    throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 1_000L)
+                },
+                minSourcePacingMs = 500L,
+                maxRetryAttempts = 3,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(0, report.completed)
+            assertEquals(0, report.waitingRetry)
+            assertEquals(1, report.failed)
+            assertEquals(2, report.retryEvents)
+        }
+
+        // 3. Mixed run: 1 succeeds after retry, 1 exceeds wait limit (still waiting), 1 exhausts (failed), 1 offline.
+        run {
+            val backend = InMemoryQueueBackend()
+            var fakeNow = 1_000L
+            backend.enqueue(1L, listOf("ok-after-retry"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(2L, listOf("long-wait"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(3L, listOf("exhausted"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            backend.enqueue(4L, listOf("offline-item"), replaceExisting = false, maxQueueSize = 200, nowMs = fakeNow)
+            val okAttempts = AtomicInteger(0)
+            val engine = SerialQueueEngine(
+                backend = backend,
+                fetchAndSave = { item, _ ->
+                    when (item.entryKey) {
+                        "ok-after-retry" -> if (okAttempts.incrementAndGet() == 1) {
+                            throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 1_000L)
+                        }
+                        "long-wait" -> throw WebImportException(WebProblem.HTTP, httpStatus = 429, retryAfterMillis = 60_000L)
+                        "exhausted" -> throw WebImportException(WebProblem.HTTP, httpStatus = 503, retryAfterMillis = 500L)
+                        "offline-item" -> throw WebImportException(WebProblem.OFFLINE)
+                    }
+                },
+                minSourcePacingMs = 100L,
+                maxRetryAttempts = 2,
+                clockMs = { fakeNow },
+                sleeper = { ms -> fakeNow += ms },
+            )
+            val report = engine.drain(waitForRetryDelays = true, maxSingleWaitMs = 15_000L)
+            assertEquals(1, report.completed)
+            assertEquals(1, report.waitingRetry)
+            assertEquals(1, report.pausedOffline)
+            assertEquals(1, report.failed)
+            assertEquals(
+                "Queue: saved 1, waiting retry 1, offline 1, failed 1.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = false),
+            )
+            assertEquals(
+                "Черга: збережено 1, очікують повтору 1, офлайн 1, помилок 1.",
+                SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+            )
+        }
     }
 }

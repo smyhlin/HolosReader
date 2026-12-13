@@ -593,7 +593,16 @@ internal data class QueueRunReport(
     val pausedOffline: Int,
     val failed: Int,
     val cancelled: Boolean,
+    val retryEvents: Int = 0,
 )
+
+internal object SerialQueueSummaryFormatter {
+    fun format(report: QueueRunReport, isUkrainian: Boolean): String = if (isUkrainian) {
+        "Черга: збережено ${report.completed}, очікують повтору ${report.waitingRetry}, офлайн ${report.pausedOffline}, помилок ${report.failed}."
+    } else {
+        "Queue: saved ${report.completed}, waiting retry ${report.waitingRetry}, offline ${report.pausedOffline}, failed ${report.failed}."
+    }
+}
 
 /**
  * Resumable, bounded offline download queue engine with per-source pacing,
@@ -648,9 +657,19 @@ internal class SerialQueueEngine(
         stopped.set(false)
         backend.recoverInterrupted(clockMs())
         var completed = 0
-        var waitingRetry = 0
-        var pausedOffline = 0
         var failed = 0
+        var retryEvents = 0
+        val waitingRetryIds = LinkedHashSet<Long>()
+        val pausedOfflineIds = LinkedHashSet<Long>()
+
+        fun buildReport(cancelled: Boolean) = QueueRunReport(
+            completed = completed,
+            waitingRetry = waitingRetryIds.size,
+            pausedOffline = pausedOfflineIds.size,
+            failed = failed,
+            cancelled = cancelled,
+            retryEvents = retryEvents,
+        )
 
         while (!stopped.get() && !Thread.currentThread().isInterrupted) {
             val now = clockMs()
@@ -664,7 +683,7 @@ internal class SerialQueueEngine(
                             if (delay > 0L) sleeper(delay)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
-                            return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                            return buildReport(cancelled = true)
                         }
                         continue
                     }
@@ -681,10 +700,10 @@ internal class SerialQueueEngine(
                         sleeper(waitMs)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                     if (stopped.get()) {
-                        return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                        return buildReport(cancelled = true)
                     }
                 } else {
                     break
@@ -693,6 +712,8 @@ internal class SerialQueueEngine(
 
             val runStart = clockMs()
             if (!backend.markRunning(item.id, runStart)) continue
+            waitingRetryIds.remove(item.id)
+            pausedOfflineIds.remove(item.id)
             onProgress?.invoke(item.copy(status = SerialQueueStatus.RUNNING))
             val req = OpdsRequest()
             activeRequest.set(req)
@@ -709,10 +730,10 @@ internal class SerialQueueEngine(
             } catch (_: InterruptedIOException) {
                 if (stopped.get() || req.isCancelled()) {
                     backend.cancelItem(item.id, clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 } else {
                     backend.recoverInterrupted(clockMs())
-                    return QueueRunReport(completed, waitingRetry, pausedOffline, failed, cancelled = true)
+                    return buildReport(cancelled = true)
                 }
             } catch (error: WebImportException) {
                 val errAt = clockMs()
@@ -728,12 +749,13 @@ internal class SerialQueueEngine(
                             failed++
                         } else {
                             backend.markWaitingRetry(item.id, wakeAt, delayMs, "HTTP_${error.httpStatus}", errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     error.problem == WebProblem.OFFLINE -> {
                         backend.markPausedOffline(item.id, "OFFLINE", errAt)
-                        pausedOffline++
+                        pausedOfflineIds.add(item.id)
                     }
                     error.problem == WebProblem.TIMEOUT || error.problem == WebProblem.NETWORK -> {
                         val nextAttempts = item.attemptCount + 1
@@ -743,7 +765,8 @@ internal class SerialQueueEngine(
                         } else {
                             val delayMs = (minSourcePacingMs * nextAttempts).coerceAtLeast(500L)
                             backend.markWaitingRetry(item.id, errAt + delayMs, delayMs, error.problem.name, errAt)
-                            waitingRetry++
+                            waitingRetryIds.add(item.id)
+                            retryEvents++
                         }
                     }
                     else -> {
@@ -759,12 +782,6 @@ internal class SerialQueueEngine(
             }
         }
 
-        return QueueRunReport(
-            completed = completed,
-            waitingRetry = waitingRetry,
-            pausedOffline = pausedOffline,
-            failed = failed,
-            cancelled = stopped.get(),
-        )
+        return buildReport(cancelled = stopped.get())
     }
 }

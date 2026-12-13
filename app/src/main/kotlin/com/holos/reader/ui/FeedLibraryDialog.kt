@@ -22,6 +22,7 @@ import com.holos.reader.web.FeedRef
 import com.holos.reader.web.FeedSource
 import com.holos.reader.web.FeedStore
 import com.holos.reader.web.QueueRunReport
+import com.holos.reader.web.SerialQueueSummaryFormatter
 import com.holos.reader.web.SerialAcquisitionPlanner
 import com.holos.reader.web.SerialChapterStatus
 import com.holos.reader.web.SerialQueueEngine
@@ -321,8 +322,8 @@ internal class FeedLibraryDialog(
             { report ->
                 onLibraryChanged()
                 val text = tr(
-                    "Черга: збережено ${report.completed}, очікують повтору ${report.waitingRetry}, офлайн ${report.pausedOffline}, помилок ${report.failed}.",
-                    "Queue: saved ${report.completed}, waiting retry ${report.waitingRetry}, offline ${report.pausedOffline}, failed ${report.failed}.",
+                    SerialQueueSummaryFormatter.format(report, isUkrainian = true),
+                    SerialQueueSummaryFormatter.format(report, isUkrainian = false),
                 )
                 Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
                 loadEntries(source)
