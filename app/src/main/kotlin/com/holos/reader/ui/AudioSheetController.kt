@@ -580,7 +580,8 @@ class AudioSheetController(
                 server.verifiedSingleVoiceProfile(remote)
             } else null
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
-            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.encode()}:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val legacyFlashSrKey = if (remote != null && flashSr?.combinedPlan != null) server.legacyFlashSrCacheKey(remote) else null
+            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             if (cacheKey != cachedOfflineKey) {
                 cachedOfflineKey = cacheKey
                 cachedOfflineReady = false
@@ -603,7 +604,8 @@ class AudioSheetController(
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 legacyAdaptiveFingerprint = legacyAdaptiveFp,
                                 narrationControl = narrationControl,
-                                singleVoiceProfile = singleVoiceProfile)
+                                singleVoiceProfile = singleVoiceProfile,
+                                legacyFlashSrCacheKey = legacyFlashSrKey)
                                 .resolveOfflineChapters(includePrior = singleVoiceProfile != null)
                             priorOffline = if (singleVoiceProfile != null) resolution.prior else null
                             resolution.current != null

@@ -5073,6 +5073,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
             } else null
+            val remoteLegacyFlashSrKey = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.legacyFlashSrCacheKey(remoteEndpoint)
+            } else null
             val offlineDir = TtsPlaybackController.offlineDir(this)
 
             fun chapterTitle(idx: Int): String =
@@ -5107,6 +5110,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         legacyAdaptiveFingerprint = remoteLegacyFp,
                         narrationControl = if (remotePrivateCache != null) remotePrivateCache.narrationControl else requestedControl,
                         singleVoiceProfile = remoteSingleVoice,
+                        legacyFlashSrCacheKey = remoteLegacyFlashSrKey,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     val chDigest = com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(chBlocks)

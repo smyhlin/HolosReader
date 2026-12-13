@@ -427,6 +427,13 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
         return legacyAdaptiveFingerprintFor(approved, current)
     }
 
+    /** Prior approved combined FlashSR pre-#552 legacy cache key when only the aggregate catalog recipe changed. */
+    fun legacyFlashSrCacheKey(expected: Endpoint): String? {
+        val current = flashSrFor(expected) ?: return null
+        val approved = approvedFlashSr() ?: return null
+        return legacyFlashSrCacheKeyFor(approved, current)
+    }
+
     companion object {
         // Part of the same preference transaction as the approved endpoint and enrollment capability.
         private const val CONFIG_EPOCH = "credential_generation"
@@ -436,6 +443,13 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
             current: ReaderAdaptivePlan,
         ): String? = approved.legacyCacheFingerprint.takeIf {
             current.copy(offlineRecipe = approved.offlineRecipe) == approved && it != current.legacyCacheFingerprint
+        }
+
+        internal fun legacyFlashSrCacheKeyFor(
+            approved: ReaderFlashSrProfile,
+            current: ReaderFlashSrProfile,
+        ): String? = approved.legacyCacheKey.takeIf {
+            approved.combinedPlan != null && current.sameEffectiveSelection(approved) && it != current.legacyCacheKey
         }
     }
 

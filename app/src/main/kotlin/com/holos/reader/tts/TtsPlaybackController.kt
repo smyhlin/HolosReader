@@ -512,6 +512,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     legacyAdaptiveFingerprint = if (privateCache == null) remoteSettings.legacyAdaptiveFingerprint(remote) else null,
                     narrationControl = if (privateCache != null) privateCache.narrationControl else remoteNarrationControl,
                     singleVoiceProfile = singleVoiceProfile,
+                    legacyFlashSrCacheKey = if (privateCache == null) remoteSettings.legacyFlashSrCacheKey(remote) else null,
                 )
             } else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -2438,6 +2439,7 @@ internal fun resolveRemoteOfflineChapterFile(
     legacyAdaptiveFingerprint: String? = null,
     narrationControl: ReaderNarrationControl? = null,
     singleVoiceProfile: ReaderSingleVoiceProfile? = null,
+    legacyFlashSrCacheKey: String? = null,
 ): File? = runCatching {
     val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
     if (emotion != null && !emotion.paragraphPacing) {
@@ -2469,6 +2471,7 @@ internal fun resolveRemoteOfflineChapterFile(
             legacyAdaptiveFingerprint = legacyAdaptiveFingerprint.takeIf { flashSr == null },
             narrationControl = narrationControl,
             singleVoiceProfile = singleVoiceProfile.takeIf { adaptivePlan == null && flashSr == null },
+            legacyFlashSrCacheKey = legacyFlashSrCacheKey.takeIf { flashSr?.combinedPlan != null },
         ).find()
     }
 }.getOrNull()

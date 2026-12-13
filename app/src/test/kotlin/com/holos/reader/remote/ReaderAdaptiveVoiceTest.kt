@@ -362,4 +362,84 @@ class ReaderAdaptiveVoiceTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun r552_combinedFlashSrCacheKeyIgnoresAggregateCatalogChurnAndSupportsLegacyLookup() {
+        val dir = kotlin.io.path.createTempDirectory("r552-flashsr-cache").toFile()
+        try {
+            val origin = ReaderOrigin.parse("https://reader.example")
+            val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Привіт світе."))
+            val planA = ReaderAdaptivePlan(
+                voiceIds = listOf("holos-uk", "holos-uk-speaker43", "holos-uk"),
+                liveRecipes = listOf("r4-84-fsr", "r4-43-fsr", "r4-84-fsr"),
+                offlineRecipes = listOf("r4-84-fsr-vt135", "r4-43-fsr-vt135", "r4-84-fsr-vt135"),
+                offlineRecipe = "catalog-digest-A",
+                liveRate = READER_FLASH_SR_RATE,
+                offlineRate = READER_FLASH_SR_RATE,
+            )
+            val planB = planA.copy(offlineRecipe = "catalog-digest-B")
+            val planChangedVoiceRecipe = planA.copy(
+                offlineRecipes = listOf("r5-84-fsr-vt135", "r4-43-fsr-vt135", "r5-84-fsr-vt135"),
+                offlineRecipe = "catalog-digest-C",
+            )
+            val flashA = ReaderFlashSrProfile.fromCombined(planA)
+            val flashB = ReaderFlashSrProfile.fromCombined(planB)
+            val flashChanged = ReaderFlashSrProfile.fromCombined(planChangedVoiceRecipe)
+
+            // New versioned cacheKey is identical across aggregate-only catalog churn, but changes on role recipe change.
+            assertEquals(flashA.cacheKey, flashB.cacheKey)
+            assertNotEquals(flashA.cacheKey, flashChanged.cacheKey)
+            assertNotEquals(flashA.encode(), flashB.encode())
+
+            // 1. Pre-R552 legacy WAV saved under flashA.encode() is found under flashB when approved legacy key is provided.
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+            fun add(v: String) {
+                val b = v.toByteArray(Charsets.UTF_8)
+                hash.update(java.nio.ByteBuffer.allocate(4).putInt(b.size).array())
+                hash.update(b)
+            }
+            add("reader-api-v1")
+            add(READER_PREPARED_TEXT_MODE)
+            add(READER_PREPARATION_REVISION)
+            add("flashsr-v1")
+            add(flashA.encode())
+            add(origin.address)
+            add("1.0")
+            add("0")
+            add("Привіт світе.")
+            val legacyPrefix = "book_r552_ch0_${hash.digest().readerHex().take(40)}"
+            val legacyStem = "${legacyPrefix}${"a".repeat(40)}"
+            val legacyWav = java.io.File(dir, "$legacyStem.wav")
+            val tmpWav = java.io.File(dir, "$legacyStem.wav.part")
+            val frames = 4800
+            writeMinimalWav(tmpWav, sampleRate = READER_FLASH_SR_RATE, speechFrames = frames, pauseMs = 0)
+            com.holos.reader.tts.OfflineAudioCache.publishAtomically(
+                tmpWav = tmpWav,
+                entries = listOf(com.holos.reader.tts.OfflineAudioCache.BlockEntry(0, 0L, frames.toLong())),
+                sampleRate = READER_FLASH_SR_RATE,
+                dataBytes = frames * 2L,
+                targetWav = legacyWav,
+            )
+
+            val approvedLegacyKey = ReaderServerSettings.legacyFlashSrCacheKeyFor(approved = flashA, current = flashB)
+            assertEquals(flashA.legacyCacheKey, approvedLegacyKey)
+            assertNull(ReaderServerSettings.legacyFlashSrCacheKeyFor(approved = flashA, current = flashChanged))
+
+            assertEquals(
+                legacyWav,
+                ReaderChapterCache(
+                    dir, "book_r552", 0, origin, 1.0f, blocks,
+                    flashSr = flashB,
+                    legacyFlashSrCacheKey = approvedLegacyKey,
+                ).find(),
+            )
+            assertNull(
+                ReaderChapterCache(
+                    dir, "book_r552", 0, origin, 1.0f, blocks,
+                    flashSr = flashChanged,
+                ).find(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

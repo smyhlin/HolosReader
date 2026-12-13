@@ -445,11 +445,13 @@ internal class ReaderChapterCache(
     private val legacyAdaptiveFingerprint: String? = null,
     val narrationControl: ReaderNarrationControl? = null,
     val singleVoiceProfile: ReaderSingleVoiceProfile? = null,
+    private val legacyFlashSrCacheKey: String? = null,
 ) {
     val spoken: List<ReaderBlock>
     private val prefix: String
     private val legacyPrefix: String
     private val legacyAdaptivePrefixes: List<String>
+    private val legacyFlashSrPrefixes: List<String>
     private val ids: List<Int>
 
     init {
@@ -459,7 +461,12 @@ internal class ReaderChapterCache(
         val spokenIds = NarrationPlan.spokenBlockIds(blocks).toHashSet()
         spoken = blocks.filter { it.index in spokenIds }
         ids = spoken.map { it.index }
-        fun cachePrefix(prepared: Boolean, adaptiveFingerprint: String? = adaptivePlan?.cacheFingerprint): String {
+        fun cachePrefix(
+            prepared: Boolean,
+            adaptiveFingerprint: String? = adaptivePlan?.cacheFingerprint,
+            flashSrKey: String? = flashSr?.cacheKey,
+            flashSrLegacyTag: Boolean = false,
+        ): String {
             val hash = MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
@@ -472,7 +479,11 @@ internal class ReaderChapterCache(
                 add(READER_PREPARATION_REVISION)
                 pronunciationRevision?.let { add("pronunciation"); add(it) }
                 adaptiveFingerprint?.let { add("adaptive-v1"); add(it) }
-                flashSr?.let { add("flashsr-v1"); add(it.encode()) }
+                flashSr?.let { profile ->
+                    val key = flashSrKey ?: profile.cacheKey
+                    val tag = if (!flashSrLegacyTag && profile.combinedPlan != null) "flashsr-v2" else "flashsr-v1"
+                    add(tag); add(key)
+                }
                 emotionPacing?.let { add("emotion-pacing"); add(it.recipe) }
                 narrationControl?.takeIf { it.isActive }?.let {
                     add(if ((it.breakMs ?: 0) > 0) "narration-controls-v2" else "narration-controls-v1")
@@ -493,6 +504,12 @@ internal class ReaderChapterCache(
             add(cachePrefix(prepared = true, adaptiveFingerprint = adaptivePlan.legacyCacheFingerprint))
             if (legacyAdaptiveFingerprint != null && legacyAdaptiveFingerprint != adaptivePlan.legacyCacheFingerprint) {
                 add(cachePrefix(prepared = true, adaptiveFingerprint = legacyAdaptiveFingerprint))
+            }
+        }
+        legacyFlashSrPrefixes = if (flashSr?.combinedPlan == null) emptyList() else buildList {
+            add(cachePrefix(prepared = true, flashSrKey = flashSr.legacyCacheKey, flashSrLegacyTag = true))
+            if (legacyFlashSrCacheKey != null && legacyFlashSrCacheKey != flashSr.legacyCacheKey) {
+                add(cachePrefix(prepared = true, flashSrKey = legacyFlashSrCacheKey, flashSrLegacyTag = true))
             }
         }
     }
@@ -531,6 +548,7 @@ internal class ReaderChapterCache(
         // Previously downloaded audio remains playable on the device without a network request.
         return findWithPrefix(prefix, expectedSingle)
             ?: legacyAdaptivePrefixes.firstNotNullOfOrNull { findWithPrefix(it, null) }
+            ?: legacyFlashSrPrefixes.firstNotNullOfOrNull { findWithPrefix(it, null) }
             ?: if (expectedSingle == null && adaptivePlan == null && flashSr == null &&
                 pronunciationRevision == null && emotionPacing == null && narrationControl?.isActive != true
             ) {
@@ -547,6 +565,7 @@ internal class ReaderChapterCache(
         val candidateKeys = buildList {
             add(prefix)
             addAll(legacyAdaptivePrefixes)
+            addAll(legacyFlashSrPrefixes)
             if (adaptivePlan == null && flashSr == null && pronunciationRevision == null &&
                 emotionPacing == null && narrationControl?.isActive != true
             ) {
