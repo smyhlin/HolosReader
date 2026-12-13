@@ -1510,7 +1510,7 @@ class ReaderSyncCoordinator(
                     val payload = SyncWireCodec.parseJsonObject(ev.payloadJson)
                         ?: throw IOException("Invalid reading-sync event payload")
                     applyEntityPayload(
-                        type, targetBook.bookId, targetBook.contentSha256, syncId, scope,
+                        type, targetBook.bookId, targetBook.contentSha256, ev.bookSha256, syncId, scope,
                         SyncOp.UPSERT, payload, ev.revision, ev.clientUpdatedAtMs,
                     )
                     restored++
@@ -1686,8 +1686,9 @@ class ReaderSyncCoordinator(
                             applyPosition(conflict.bookId, conflict.syncId, scope, position, conflict.serverRevision, conflict.remoteUpdatedAtMs)
                         }
                     } else {
+                        val remoteSha = SyncWireCodec.parseJsonObject(conflict.remoteJson)?.get("bookSha256") as? String
                         applyEntityPayload(
-                            type, conflict.bookId, plan.bookSha, conflict.syncId, scope,
+                            type, conflict.bookId, plan.bookSha, remoteSha, conflict.syncId, scope,
                             remote.op, remote.payload, conflict.serverRevision, conflict.remoteUpdatedAtMs,
                         )
                     }
@@ -1697,7 +1698,7 @@ class ReaderSyncCoordinator(
                     val syncId = if (keepBoth) "ann-" + UUID.randomUUID().toString() else conflict.syncId
                     val base = if (keepBoth) 0L else conflict.serverRevision
                     if (type != SyncEntityType.POSITION) {
-                        applyEntityPayload(type, conflict.bookId, plan.bookSha, syncId, scope, plan.localOp, plan.localPayload, base, nowMs)
+                        applyEntityPayload(type, conflict.bookId, plan.bookSha, plan.bookSha, syncId, scope, plan.localOp, plan.localPayload, base, nowMs)
                     }
                     val payloadJson = if (plan.localOp == SyncOp.DELETE) "{}" else SyncWireCodec.encodeAny(plan.localPayload)
                     val oversized = if (type == SyncEntityType.ANNOTATION && plan.localOp == SyncOp.UPSERT) {
@@ -1816,7 +1817,12 @@ class ReaderSyncCoordinator(
     private fun hasNotePayload(payload: Map<String, Any?>): Boolean =
         payload["noteText"] is String || payload["quote"] is String
 
-    private fun BookAnnotation.matchesNote(bookId: String, bookSha: String?, payload: Map<String, Any?>): Boolean {
+    private fun BookAnnotation.matchesNote(
+        bookId: String,
+        bookSha: String?,
+        payload: Map<String, Any?>,
+        sourceBookSha: String? = bookSha,
+    ): Boolean {
         if (this.bookId != bookId || kind != AnnotationKind.fromCode(payload["kind"] as? String) ||
             colorHex != ((payload["colorHex"] as? String) ?: "#FDE047") ||
             noteText != (payload["noteText"] as? String).orEmpty() ||
@@ -1828,7 +1834,7 @@ class ReaderSyncCoordinator(
             (payload["startOffset"] as? Number)?.toInt()?.let { it == startOffset } != false &&
             (payload["endOffset"] as? Number)?.toInt()?.let { it == endOffset } != false
         if (sameCoords || payload["locatorJson"] !is String) return sameCoords
-        val coords = resolveLocatorFromPayload(bookId, bookSha, payload)
+        val coords = resolveLocatorFromPayload(bookId, bookSha, sourceBookSha, payload)
         return coords.spineIndex == spineIndex && coords.blockIndex == blockIndex &&
             coords.startOffset == startOffset && coords.endOffset == endOffset
     }
@@ -1922,7 +1928,8 @@ class ReaderSyncCoordinator(
                 if (orig.op == SyncOp.DELETE || !current.matchesNote(orig.bookId, orig.bookSha256, queuedPayload)) return
             }
         }
-        applyEntityPayload(orig.entityType, orig.bookId, orig.bookSha256, orig.syncId, scope,
+        val remoteBookSha = remote?.get("bookSha256") as? String
+        applyEntityPayload(orig.entityType, orig.bookId, orig.bookSha256, remoteBookSha, orig.syncId, scope,
             version.op, version.payload, res.revision, remoteUpdatedAtMs)
         if (orig.entityType == SyncEntityType.ANNOTATION) store.setAnnotationOversizedBytes(scope, orig.syncId, null)
     }
@@ -1964,7 +1971,7 @@ class ReaderSyncCoordinator(
                     SyncOp.DELETE -> current == null && SyncWireCodec.parseJsonObject(blocker.localJson)?.get("op") != SyncOp.DELETE.wire
                 }
                 if (wasShowingRemote) {
-                    applyEntityPayload(ev.entityType, targetBookId, targetSha, ev.syncId, scope,
+                    applyEntityPayload(ev.entityType, targetBookId, targetSha, ev.bookSha256, ev.syncId, scope,
                         ev.op, payload, ev.revision, ev.clientUpdatedAtMs)
                 }
             }
@@ -2027,7 +2034,7 @@ class ReaderSyncCoordinator(
             applyPosition(book.bookId, ev.syncId, scope, resolved, ev.revision, ev.clientUpdatedAtMs)
         } else {
             applyEntityPayload(
-                ev.entityType, book.bookId, book.contentSha256, ev.syncId, scope, ev.op, payload, ev.revision, ev.clientUpdatedAtMs,
+                ev.entityType, book.bookId, book.contentSha256, ev.bookSha256, ev.syncId, scope, ev.op, payload, ev.revision, ev.clientUpdatedAtMs,
             )
         }
         return RemoteOutcome.HANDLED
@@ -2142,15 +2149,15 @@ class ReaderSyncCoordinator(
     }
 
     private fun applyEntityPayload(
-        type: SyncEntityType, bookId: String, bookSha: String?, syncId: String, scope: String, op: SyncOp,
+        type: SyncEntityType, bookId: String, bookSha: String?, sourceBookSha: String?, syncId: String, scope: String, op: SyncOp,
         payload: Map<String, Any?>, revision: Long, updatedAtMs: Long,
     ) {
         if (type == SyncEntityType.POSITION) return
         if (op == SyncOp.DELETE) {
             store.deleteScopedEntity(type, syncId, scope)
         } else when (type) {
-            SyncEntityType.ANNOTATION -> applyAnnotationPayload(bookId, bookSha, syncId, scope, payload, revision, updatedAtMs)
-            SyncEntityType.BOOKMARK -> applyBookmarkPayload(bookId, bookSha, syncId, scope, payload, revision, updatedAtMs)
+            SyncEntityType.ANNOTATION -> applyAnnotationPayload(bookId, bookSha, sourceBookSha, syncId, scope, payload, revision, updatedAtMs)
+            SyncEntityType.BOOKMARK -> applyBookmarkPayload(bookId, bookSha, sourceBookSha, syncId, scope, payload, revision, updatedAtMs)
             SyncEntityType.POSITION -> Unit
         }
         if (revision > 0L) store.recordEntityRevision(type, bookId, syncId, scope, revision, op)
@@ -2159,13 +2166,14 @@ class ReaderSyncCoordinator(
     private fun applyBookmarkPayload(
         bookId: String,
         bookSha256: String?,
+        sourceBookSha256: String?,
         syncId: String,
         scope: String,
         payload: Map<String, Any?>,
         revision: Long,
         createdAtMs: Long,
     ) {
-        val resolved = resolveLocatorFromPayload(bookId, bookSha256, payload)
+        val resolved = resolveLocatorFromPayload(bookId, bookSha256, sourceBookSha256, payload)
         val excerpt = (payload["excerpt"] as? String).orEmpty()
         store.upsertScopedBookmark(
             scope = scope,
@@ -2183,13 +2191,14 @@ class ReaderSyncCoordinator(
     private fun applyAnnotationPayload(
         bookId: String,
         bookSha256: String?,
+        sourceBookSha256: String?,
         syncId: String,
         scope: String,
         payload: Map<String, Any?>,
         revision: Long,
         updatedAtMs: Long,
     ) {
-        val resolved = resolveLocatorFromPayload(bookId, bookSha256, payload)
+        val resolved = resolveLocatorFromPayload(bookId, bookSha256, sourceBookSha256, payload)
         val kind = AnnotationKind.fromCode(payload["kind"] as? String)
         val color = (payload["colorHex"] as? String) ?: "#FDE047"
         val note = (payload["noteText"] as? String).orEmpty()
@@ -2223,6 +2232,7 @@ class ReaderSyncCoordinator(
     private fun resolveLocatorFromPayload(
         localBookId: String,
         localBookSha256: String?,
+        sourceBookSha256: String?,
         payload: Map<String, Any?>,
     ): ResolvedCoords {
         val fallbackSpine = ((payload["spineIndex"] as? Number) ?: (payload["chapterIndex"] as? Number))?.toInt() ?: 0
@@ -2230,6 +2240,9 @@ class ReaderSyncCoordinator(
         val fallbackStart = (payload["startOffset"] as? Number)?.toInt() ?: 0
         val fallbackEnd = (payload["endOffset"] as? Number)?.toInt() ?: 0
         val rawLocJson = payload["locatorJson"] as? String
+        val sameEdition = !sourceBookSha256.isNullOrBlank() &&
+            !localBookSha256.isNullOrBlank() &&
+            sourceBookSha256.equals(localBookSha256, ignoreCase = true)
         val loc = PublicationLocator.fromJson(rawLocJson)
             ?: return ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, rawLocJson)
 
@@ -2239,18 +2252,29 @@ class ReaderSyncCoordinator(
             return ResolvedCoords(fallbackSpine, fallbackBlock, fallbackStart, fallbackEnd, rebound.toJson())
         }
 
-        val candidateLoc = loc.copy(publicationId = localBookId)
         val blockCache = HashMap<Int, List<ReaderBlock>>()
-        val res = PublicationLocatorResolver.resolve(
-            locator = candidateLoc,
-            currentPublicationId = localBookId,
-            currentContentSha256 = localBookSha256,
-            spine = spine,
-            chapterBlocksProvider = { idx -> blockCache.getOrPut(idx) { store.loadChapterBlocks(localBookId, idx) } },
-        )
+        val res = if (sameEdition) {
+            val candidateLoc = loc.copy(publicationId = localBookId)
+            PublicationLocatorResolver.resolve(
+                locator = candidateLoc,
+                currentPublicationId = localBookId,
+                currentContentSha256 = localBookSha256,
+                spine = spine,
+                chapterBlocksProvider = { idx -> blockCache.getOrPut(idx) { store.loadChapterBlocks(localBookId, idx) } },
+            )
+        } else {
+            // R547: Event SHA does not prove identical EPUB bytes; verify via text-anchor/fragment
+            // before rebinding the destination publication identity.
+            PublicationLocatorResolver.resolveTextAnchor(
+                locator = loc,
+                spine = spine,
+                chapterBlocksProvider = { idx -> blockCache.getOrPut(idx) { store.loadChapterBlocks(localBookId, idx) } },
+            )
+        }
         return when (res) {
             is LocatorResolution.Exact -> {
-                val updated = candidateLoc.copy(
+                val updated = loc.copy(
+                    publicationId = localBookId,
                     contentSha256 = localBookSha256 ?: loc.contentSha256,
                     spineIndex = res.spineIndex,
                     blockIndex = res.blockIndex,
@@ -2260,7 +2284,8 @@ class ReaderSyncCoordinator(
                 ResolvedCoords(res.spineIndex, res.blockIndex, res.startOffset, res.endOffset, updated.toJson())
             }
             is LocatorResolution.Relocated -> {
-                val updated = candidateLoc.copy(
+                val updated = loc.copy(
+                    publicationId = localBookId,
                     contentSha256 = localBookSha256 ?: loc.contentSha256,
                     spineIndex = res.spineIndex,
                     blockIndex = res.blockIndex,

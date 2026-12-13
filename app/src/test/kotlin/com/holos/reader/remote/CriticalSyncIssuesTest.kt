@@ -42,8 +42,11 @@ class CriticalSyncIssuesTest {
         val conflicts = ArrayList<SyncConflictRecord>()
         val posRevsBySyncId = HashMap<String, Long>()
         val bookmarkRevs = HashMap<String, Long>()
+        val bookmarks = LinkedHashMap<String, BookmarkRecord>()
         val annotationRevs = HashMap<String, Long>()
         val annotations = LinkedHashMap<String, BookAnnotation>()
+        val spines = HashMap<String, List<SpineItem>>()
+        val chapterBlocks = HashMap<Pair<String, Int>, List<ReaderBlock>>()
         val deletedRevs = HashMap<Pair<SyncEntityType, String>, Long>()
         val oversizedAnnBytes = HashMap<Pair<String, String>, Int>()
         private var nextConflictId = 1L
@@ -59,8 +62,9 @@ class CriticalSyncIssuesTest {
 
         override fun findBookById(bookId: String): SyncBookRef? = books[bookId]
 
-        override fun loadSpine(bookId: String): List<SpineItem> = emptyList()
-        override fun loadChapterBlocks(bookId: String, spineIndex: Int): List<ReaderBlock> = emptyList()
+        override fun loadSpine(bookId: String): List<SpineItem> = spines[bookId] ?: emptyList()
+        override fun loadChapterBlocks(bookId: String, spineIndex: Int): List<ReaderBlock> =
+            chapterBlocks[bookId to spineIndex] ?: emptyList()
         override fun getLastServerSeq(): Long = seqByScope["default"] ?: 0L
         override fun setLastServerSeq(seq: Long) { seqByScope["default"] = seq }
         override fun getLastServerSeq(logScope: String): Long = seqByScope[logScope] ?: 0L
@@ -122,9 +126,15 @@ class CriticalSyncIssuesTest {
         override fun getBookmarkRevision(syncId: String): Long = bookmarkRevs[syncId] ?: 0L
         override fun updateBookmarkRevision(syncId: String, revision: Long) { bookmarkRevs[syncId] = revision }
         override fun upsertSyncedBookmark(syncId: String, bookId: String, chapterIndex: Int, blockIndex: Int, excerpt: String, locatorJson: String?, revision: Long, createdAtMs: Long) {
+            val existingId = bookmarks[syncId]?.id ?: ((bookmarks.values.maxOfOrNull { it.id } ?: 0L) + 1L)
+            bookmarks[syncId] = BookmarkRecord(existingId, bookId, chapterIndex, blockIndex, excerpt, createdAtMs, locatorJson)
+            bookmarkSyncIds[existingId] = syncId
             bookmarkRevs[syncId] = revision
         }
-        override fun deleteSyncedBookmark(syncId: String) { bookmarkRevs.remove(syncId) }
+        override fun deleteSyncedBookmark(syncId: String) {
+            bookmarks.remove(syncId)?.let { bookmarkSyncIds.remove(it.id) }
+            bookmarkRevs.remove(syncId)
+        }
 
         override fun ensureAnnotationSyncId(annotationId: Long): Pair<String, Long> {
             val id = annotationSyncIds.getOrPut(annotationId) { "ann-$annotationId" }
@@ -1493,6 +1503,106 @@ class CriticalSyncIssuesTest {
         coordB.syncNow()
         assertEquals(0 to 8, storeB.getBookProgress(refBoth.bookId))
         assertEquals(2L, storeB.getPositionRevisionForSyncId(refBoth.bookId, ev1.syncId, "s1"))
+    }
+
+    @Test
+    fun r547_crossEditionRepeatedTextUsesFragmentAnchorAndLeavesAmbiguousDuplicateUnplaced() {
+        val server = RecordingServerTransport()
+        val spine = listOf(com.holos.reader.epub.SpineItem(0, "s0", "Text/ch1.xhtml", "application/xhtml+xml"))
+        val bookA = SyncBookRef("book-a", "1".repeat(64), "Repeated Tale", "Author", 0, 0)
+        val bookB = SyncBookRef("book-b", "2".repeat(64), "Repeated Tale", "Author", 0, 0)
+
+        val blocksA = listOf(
+            com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Intro."),
+            com.holos.reader.epub.ReaderBlock(1, com.holos.reader.epub.BlockType.PARAGRAPH, "Second."),
+            com.holos.reader.epub.ReaderBlock(2, com.holos.reader.epub.BlockType.PARAGRAPH, "Third."),
+            com.holos.reader.epub.ReaderBlock(3, com.holos.reader.epub.BlockType.PARAGRAPH, "Once more.", anchorId = "target"),
+        )
+        val blocksBWithIds = listOf(
+            com.holos.reader.epub.ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Intro."),
+            com.holos.reader.epub.ReaderBlock(1, com.holos.reader.epub.BlockType.PARAGRAPH, "Second."),
+            com.holos.reader.epub.ReaderBlock(2, com.holos.reader.epub.BlockType.PARAGRAPH, "Third."),
+            com.holos.reader.epub.ReaderBlock(3, com.holos.reader.epub.BlockType.PARAGRAPH, "Once more.", anchorId = "other"),
+            com.holos.reader.epub.ReaderBlock(4, com.holos.reader.epub.BlockType.PARAGRAPH, "Once more.", anchorId = "target"),
+        )
+        val locWithId = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            bookA.bookId, bookA.contentSha256, spine, 0, blocksA, 3, 0, "Once more.".length,
+        )
+
+        val storeA = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            spines[bookA.bookId] = spine
+            chapterBlocks[bookA.bookId to 0] = blocksA
+        }
+        val storeB = MemoryStore().apply {
+            books[bookB.bookId] = bookB
+            spines[bookB.bookId] = spine
+            chapterBlocks[bookB.bookId to 0] = blocksBWithIds
+        }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val ann = BookAnnotation(
+            id = 1L, bookId = bookA.bookId, kind = AnnotationKind.NOTE, noteText = "Target note",
+            quote = "Once more.", spineIndex = 0, blockIndex = 3, startOffset = 0, endOffset = 10,
+            locatorJson = locWithId.toJson(),
+        )
+        val annEv = coordA.queueAnnotationUpsert(bookA, ann, locWithId, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val bmEv = coordA.queueBookmarkUpsert(bookA, 1L, 0, 3, "Once more.", locWithId, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Both note and bookmark resolve to block 4 via fragment #target, NOT block 3 (#other)
+        val syncedAnn = storeB.annotations[annEv.syncId]!!
+        assertEquals(0, syncedAnn.spineIndex)
+        assertEquals(4, syncedAnn.blockIndex)
+        val syncedBm = storeB.bookmarks[bmEv.syncId]!!
+        assertEquals(0, syncedBm.chapterIndex)
+        assertEquals(4, syncedBm.blockIndex)
+
+        // Now remove IDs on both A and B so duplicate paragraphs are equally good matches -> must stay unplaced
+        val server2 = RecordingServerTransport()
+        val blocksANoId = blocksA.map { it.copy(anchorId = null) }
+        val blocksBNoId = blocksBWithIds.map { it.copy(anchorId = null) }
+        val locNoId = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            bookA.bookId, bookA.contentSha256, spine, 0, blocksANoId, 3, 0, "Once more.".length,
+        )
+        val storeA2 = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            spines[bookA.bookId] = spine
+            chapterBlocks[bookA.bookId to 0] = blocksANoId
+        }
+        val storeB2 = MemoryStore().apply {
+            books[bookB.bookId] = bookB
+            spines[bookB.bookId] = spine
+            chapterBlocks[bookB.bookId to 0] = blocksBNoId
+        }
+        val coordA2 = ReaderSyncCoordinator("dev-a", "A", storeA2, { "s1" }) { server2 }
+        val coordB2 = ReaderSyncCoordinator("dev-b", "B", storeB2, { "s1" }) { server2 }
+
+        val ann2 = ann.copy(locatorJson = locNoId.toJson())
+        val annEv2 = coordA2.queueAnnotationUpsert(bookA, ann2, locNoId, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val bmEv2 = coordA2.queueBookmarkUpsert(bookA, 1L, 0, 3, "Once more.", locNoId, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA2.syncNow()
+        coordB2.syncNow()
+
+        assertEquals(-1, storeB2.annotations[annEv2.syncId]!!.spineIndex)
+        assertEquals(-1, storeB2.annotations[annEv2.syncId]!!.blockIndex)
+        assertEquals(locNoId.toJson(), storeB2.annotations[annEv2.syncId]!!.locatorJson)
+        assertEquals(-1, storeB2.bookmarks[bmEv2.syncId]!!.chapterIndex)
+        assertEquals(-1, storeB2.bookmarks[bmEv2.syncId]!!.blockIndex)
+        assertEquals(locNoId.toJson(), storeB2.bookmarks[bmEv2.syncId]!!.locatorJson)
+
+        // Control: identical SHA-256 edition with duplicate paragraphs still places at exact block 3
+        val storeSameSha = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            spines[bookA.bookId] = spine
+            chapterBlocks[bookA.bookId to 0] = blocksBNoId
+        }
+        val coordSameSha = ReaderSyncCoordinator("dev-c", "C", storeSameSha, { "s1" }) { server2 }
+        coordSameSha.syncNow()
+        assertEquals(0, storeSameSha.annotations[annEv2.syncId]!!.spineIndex)
+        assertEquals(3, storeSameSha.annotations[annEv2.syncId]!!.blockIndex)
     }
 
     private fun note(text: String) = BookAnnotation(
