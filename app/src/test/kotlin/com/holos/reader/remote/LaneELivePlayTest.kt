@@ -740,4 +740,53 @@ class LaneELivePlayTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun singleVoiceLiveSendsRecipePreconditionAndMaps412ToRecipeChanged() {
+        val origin = ReaderOrigin.parse("https://reader.example")
+        val seenBodies = mutableListOf<String>()
+        val api = ReaderApiV1(
+            origin = origin,
+            token = "tok",
+            connect = { uri ->
+                FakeHttpsConnection(uri) { method, path, body, _ ->
+                    if (method == "POST" && path == "/v1/synthesize") {
+                        seenBodies += String(body, Charsets.UTF_8)
+                        FakeResponse(
+                            412,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"error":"recipe_changed"}""".toByteArray(),
+                        )
+                    } else {
+                        FakeResponse(404)
+                    }
+                }
+            },
+        )
+        val voice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "holos-fp32-speaker84-r4",
+            backend = "ort-cpu",
+            sampleRate = 24000,
+            acceptsPreparedText = true,
+            recipePrecondition = true,
+        )
+        val caps = ReaderCapabilities(maxTextCodePoints = 2000, live = voice, offline = null)
+        val ex = runCatching {
+            api.streamBlock(
+                capabilities = caps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { false },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                onPcm = { _ -> },
+            )
+        }.exceptionOrNull() as? ReaderApiException
+        assertEquals(ReaderApiProblem.RECIPE_CHANGED, ex?.problem)
+        assertEquals(412, ex?.httpStatus)
+        assertEquals(1, seenBodies.size)
+        assertTrue(seenBodies.single().contains(""""recipe":"holos-fp32-speaker84-r4""""))
+    }
 }

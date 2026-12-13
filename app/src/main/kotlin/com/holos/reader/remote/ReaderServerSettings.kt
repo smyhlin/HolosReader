@@ -731,14 +731,40 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
 private fun ReaderEmotionProfile.approvalIdentity(): String = buildString {
     append(recipe)
-    for ((voice, voiceRecipe) in voices.toSortedMap()) append('\t').append(voice).append('\t').append(voiceRecipe)
+    if (version == 2 || offlineVoices != voices || adaptiveOfflineVoices != voices) {
+        append("\tv").append(version)
+        for ((voice, voiceRecipe) in voices.toSortedMap()) {
+            append('\t').append(voice)
+                .append('\t').append(voiceRecipe)
+                .append('\t').append(offlineVoices[voice].orEmpty())
+                .append('\t').append(adaptiveOfflineVoices[voice].orEmpty())
+        }
+    } else {
+        for ((voice, voiceRecipe) in voices.toSortedMap()) append('\t').append(voice).append('\t').append(voiceRecipe)
+    }
 }
 
 private fun decodeEmotionProfile(value: String?): ReaderEmotionProfile? = runCatching {
     val fields = requireNotNull(value).split('\t')
-    require(fields.size in 1..17 && fields.size % 2 == 1)
-    val entries = fields.drop(1).chunked(2)
-    val voices = entries.associate { it[0] to it[1] }
-    require(voices.size == entries.size)
-    ReaderEmotionProfile(fields.first(), voices)
+    if (fields.size >= 2 && fields[1] == "v2") {
+        val rest = fields.drop(2)
+        require(rest.size in 4..32 && rest.size % 4 == 0)
+        val entries = rest.chunked(4)
+        val voices = linkedMapOf<String, String>()
+        val offline = linkedMapOf<String, String>()
+        val adaptiveOffline = linkedMapOf<String, String>()
+        for ((voice, live, off, adaptOff) in entries) {
+            voices[voice] = live
+            offline[voice] = off
+            adaptiveOffline[voice] = adaptOff
+        }
+        require(voices.size == entries.size)
+        ReaderEmotionProfile(fields.first(), voices, version = 2, offlineVoices = offline, adaptiveOfflineVoices = adaptiveOffline)
+    } else {
+        require(fields.size in 1..17 && fields.size % 2 == 1)
+        val entries = fields.drop(1).chunked(2)
+        val voices = entries.associate { it[0] to it[1] }
+        require(voices.size == entries.size)
+        ReaderEmotionProfile(fields.first(), voices)
+    }
 }.getOrNull()

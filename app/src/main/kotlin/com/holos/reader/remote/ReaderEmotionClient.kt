@@ -46,7 +46,7 @@ internal class ReaderEmotionClient(
     }
 
     private fun verify(block: ReaderEmotionBlock) {
-        emotionRequire(confirmed && selected.recipe == block.profile.recipe && selected.voices == block.profile.voices)
+        emotionRequire(confirmed && selected.matches(block.profile))
     }
 
     fun play(
@@ -61,7 +61,7 @@ internal class ReaderEmotionClient(
                 header("X-Holos-Text-Mode") == READER_PREPARED_TEXT_MODE &&
                 header("X-Holos-Audio-Format") == "pcm_s16le" && header("X-Holos-Sample-Rate") == "24000" &&
                 header("X-Holos-Channels") == "1" && header("X-Holos-Request-SHA256") == hashEmotion(body) &&
-                header("X-Holos-Emotion-Recipe") == selected.recipe && header("X-Holos-Emotion-Version") == "1")
+                header("X-Holos-Emotion-Recipe") == selected.recipe && header("X-Holos-Emotion-Version") == selected.version.toString())
             val decision = block.verifyDecision(header("X-Holos-Emotion-Block-Input-SHA256"),
                 header("X-Holos-Emotion-Joined-Text-SHA256"), canonicalInteger(header("X-Holos-Emotion-Speed-Milli")),
                 canonicalInteger(header("X-Holos-Emotion-Sentence-Pause-MS")), header("X-Holos-Emotion-Block-Decision-SHA256"))

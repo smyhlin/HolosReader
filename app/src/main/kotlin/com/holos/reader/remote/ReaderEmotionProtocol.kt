@@ -14,53 +14,121 @@ internal const val EMOTION_READER_PREPARATION_REVISION = "uk-reader-emotion-bloc
 internal const val EMOTION_LAB_RATE = 24000
 internal const val EMOTION_LAB_BLOCK_PAUSE_FRAMES = 6240
 internal const val EMOTION_LAB_RECIPE = "emotion-block-f16-v1-5e61fbb86f73b11f2093cbcbe915df886906a541908fd1c6f644b1abc305d733"
+internal const val EMOTION_LAB_RECIPE_V2 = "emotion-block-f16-v2-84bf54200827f15a28019072ede629b35b8eaf32415ed409bdbcfd6c14a447d7"
+internal const val EMOTION_VOICE_TRANSITION_PAUSE_MS = 135
 
 internal val READER_PACING_PAUSES_MS = setOf(120, 130, 140, 160, 180, 200, 250)
 internal const val READER_PARAGRAPH_PACING_RECIPE = "ukr-emotions-int8-paragraph-d20b9fa7-v1"
 
-internal class ReaderEmotionProfile(val recipe: String, voices: Map<String, String>) {
+internal class ReaderEmotionProfile(
+    val recipe: String,
+    voices: Map<String, String>,
+    val version: Int = 1,
+    offlineVoices: Map<String, String> = voices,
+    adaptiveOfflineVoices: Map<String, String> = offlineVoices,
+) {
     val voices: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(voices))
+    val offlineVoices: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(offlineVoices))
+    val adaptiveOfflineVoices: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(adaptiveOfflineVoices))
 
     val paragraphPacing: Boolean get() = recipe == READER_PARAGRAPH_PACING_RECIPE
 
     init {
-        require(idValue(recipe) && (if (paragraphPacing) this.voices.isEmpty() else this.voices.size in 1..8) && this.voices.all { idValue(it.key) && idValue(it.value) })
+        require(version in 1..2 && idValue(recipe) &&
+            (if (paragraphPacing) this.voices.isEmpty() else this.voices.size in 1..8) &&
+            this.voices.all { idValue(it.key) && idValue(it.value) } &&
+            this.offlineVoices.keys == this.voices.keys &&
+            this.adaptiveOfflineVoices.keys == this.voices.keys &&
+            this.offlineVoices.values.all(::idValue) &&
+            this.adaptiveOfflineVoices.values.all(::idValue))
     }
 
+    fun allowedRecipes(voice: String): Set<String> =
+        listOfNotNull(voices[voice], offlineVoices[voice], adaptiveOfflineVoices[voice]).toSet()
+
     fun confirm(data: Map<*, *>, ordinary: Boolean = false) {
+        val expectedProfile = if (version == 2) "operator-local-f16-v2" else "operator-local-f16-v1"
+        val expectedOption = if (version == 2) "emotion-pacing-f16-block-v2" else "emotion-pacing-f16-block-v1"
         if (ordinary) emotionRequire(!data.containsKey("experimental") &&
-            data["profile"] == "operator-local-f16-v1" && data["scope"] == "reader-prepared-block" &&
+            data["profile"] == expectedProfile && data["scope"] == "reader-prepared-block" &&
             data["modelPrecision"] == "float16" && data["qualityLimitations"] == listOf("anger", "disgust", "surprise"))
         else emotionRequire(data["experimental"] == true)
-        emotionRequire(data["option"] == "emotion-pacing-f16-block-v1" &&
+        emotionRequire(data["option"] == expectedOption &&
             data["emotionRecipe"] == recipe && data["textMode"] == READER_PREPARED_TEXT_MODE && data["format"] == "pcm_s16le")
-        val expected = mapOf("emotionPreparedBlockVersion" to 1, "sampleRate" to EMOTION_LAB_RATE, "channels" to 1,
-            "maxTokensIncludingSpecials" to 128, "maxSegmentsPerBlock" to 8, "maxLiveRequestBytes" to 16384,
-            "maxJobBlocks" to 64, "maxJobChapters" to 16, "maxJobRequestBytes" to 2097152, "maxReadyReceiptBytes" to 65536)
+        val expected = buildMap {
+            put("emotionPreparedBlockVersion", version)
+            put("sampleRate", EMOTION_LAB_RATE)
+            put("channels", 1)
+            if (version == 2) put("voiceTransitionPauseMs", EMOTION_VOICE_TRANSITION_PAUSE_MS)
+            put("maxTokensIncludingSpecials", 128)
+            put("maxSegmentsPerBlock", 8)
+            put("maxLiveRequestBytes", 16384)
+            put("maxJobBlocks", 64)
+            put("maxJobChapters", 16)
+            put("maxJobRequestBytes", 2097152)
+            put("maxReadyReceiptBytes", 65536)
+        }
         for ((key, value) in expected) emotionRequire(data.intField(key) == value)
         val observed = data.records("voices")
         emotionRequire(observed.size == voices.size && observed.all {
             it["backend"] == "ort-cpu" && it["voice"] is String && it["recipe"] is String
         })
         emotionRequire(observed.associate { it["voice"] as String to it["recipe"] as String } == voices)
+        if (version == 2) {
+            emotionRequire(observed.all { it["offlineRecipe"] is String && it["adaptiveOfflineRecipe"] is String })
+            emotionRequire(observed.associate { it["voice"] as String to it["offlineRecipe"] as String } == offlineVoices)
+            emotionRequire(observed.associate { it["voice"] as String to it["adaptiveOfflineRecipe"] as String } == adaptiveOfflineVoices)
+        }
     }
 
     fun acceptsSelection(selected: ReaderAdaptivePlan?, primary: String): Boolean =
-        paragraphPacing || if (selected == null) primary in voices else selected.liveRate == EMOTION_LAB_RATE &&
+        paragraphPacing || if (selected == null) primary in voices && primary in offlineVoices else selected.liveRate == EMOTION_LAB_RATE &&
             selected.offlineRate == EMOTION_LAB_RATE &&
             selected.voiceIds.indices.all { slot ->
-                val recipe = voices[selected.voiceIds[slot]]
-                recipe != null && recipe == selected.liveRecipes[slot] && recipe == selected.offlineRecipes[slot]
+                val voiceId = selected.voiceIds[slot]
+                val liveRecipe = voices[voiceId]
+                val offlineRecipe = offlineVoices[voiceId]
+                val adaptiveOfflineRecipe = adaptiveOfflineVoices[voiceId]
+                liveRecipe != null && liveRecipe == selected.liveRecipes[slot] &&
+                    (selected.offlineRecipes[slot] == adaptiveOfflineRecipe ||
+                        (selected.isSingle && selected.offlineRecipes[slot] == offlineRecipe))
             }
 
-    fun matches(other: ReaderEmotionProfile?): Boolean = other != null && recipe == other.recipe && voices == other.voices
+    fun matches(other: ReaderEmotionProfile?): Boolean = other != null && version == other.version &&
+        recipe == other.recipe && voices == other.voices &&
+        offlineVoices == other.offlineVoices && adaptiveOfflineVoices == other.adaptiveOfflineVoices
     override fun equals(other: Any?): Boolean = other is ReaderEmotionProfile && matches(other)
-    override fun hashCode(): Int = 31 * recipe.hashCode() + voices.hashCode()
+    override fun hashCode(): Int {
+        var result = recipe.hashCode()
+        result = 31 * result + voices.hashCode()
+        result = 31 * result + version
+        result = 31 * result + offlineVoices.hashCode()
+        result = 31 * result + adaptiveOfflineVoices.hashCode()
+        return result
+    }
 
     companion object {
-        /** Exact current paired profile. No discovery/UI paths reference it. */
+        /** Exact legacy v1 paired profile (kept for v1 servers and vector compatibility). */
         val research = ReaderEmotionProfile(EMOTION_LAB_RECIPE,
             linkedMapOf("holos-uk" to "holos-fp32-speaker84-r2", "holos-uk-speaker43" to "holos-fp32-speaker43-r2"))
+
+        /** Exact current v2 operator-local F16 profile (HolosReaderServer#166: r4 + -vt135). */
+        val operatorLocalV2 = ReaderEmotionProfile(
+            recipe = EMOTION_LAB_RECIPE_V2,
+            voices = linkedMapOf(
+                "holos-uk" to "holos-fp32-speaker84-r4",
+                "holos-uk-speaker43" to "holos-fp32-speaker43-r4",
+            ),
+            version = 2,
+            offlineVoices = linkedMapOf(
+                "holos-uk" to "holos-fp32-speaker84-r4",
+                "holos-uk-speaker43" to "holos-fp32-speaker43-r4",
+            ),
+            adaptiveOfflineVoices = linkedMapOf(
+                "holos-uk" to "holos-fp32-speaker84-r4-vt135",
+                "holos-uk-speaker43" to "holos-fp32-speaker43-r4-vt135",
+            ),
+        )
     }
 }
 
@@ -84,7 +152,7 @@ internal class ReaderEmotionBlock(
     init {
         require(chapter >= 0 && block >= 0 && baseSpeed in 500..2500 && idValue(preparation))
         require(this.segments.size in 1..8 && !this.segments.last().sentenceEnd &&
-            this.segments.all { it.recipe == profile.voices[it.voice] })
+            this.segments.all { it.recipe in profile.allowedRecipes(it.voice) })
     }
 
     val joinedHash = hashEmotion(this.segments.joinToString(" ") { it.text }.encodeToByteArray())
@@ -95,7 +163,7 @@ internal class ReaderEmotionBlock(
             text(part.text); text(part.voice); text(part.recipe); flag(part.sentenceEnd)
         }
     }
-    fun config() = """"emotionPreparedBlockVersion":1,"textMode":"$READER_PREPARED_TEXT_MODE","preparationRevision":${readerJsonQuote(preparation)},"emotionRecipe":${readerJsonQuote(profile.recipe)},"baseSpeedMilli":$baseSpeed"""
+    fun config() = """"emotionPreparedBlockVersion":${profile.version},"textMode":"$READER_PREPARED_TEXT_MODE","preparationRevision":${readerJsonQuote(preparation)},"emotionRecipe":${readerJsonQuote(profile.recipe)},"baseSpeedMilli":$baseSpeed"""
     fun pieces() = segments.joinToString(",", "[", "]") { it.toJson() }
     fun liveBody() = """{${config()},"chapter":$chapter,"block":$block,"segments":${pieces()}}""".encodeToByteArray().also { require(it.size <= 16384) }
 
@@ -116,6 +184,7 @@ internal class ReaderEmotionBlock(
             chapter: Int, blockId: Int, baseSpeed: Int, profile: ReaderEmotionProfile,
             raw: String, selected: ReaderAdaptivePlan?, primary: String, stressifier: UkrainianStressifier,
             capPoints: Int = 2000,
+            forOffline: Boolean = false,
             resolveStress: ((List<PreparedStressPart>) -> List<PreparedStressOutputSegment>)? = null,
         ): ReaderEmotionBlock {
             try {
@@ -136,13 +205,28 @@ internal class ReaderEmotionBlock(
                     sentences.map { sentence -> PreparedStressPart(role.role, sentence) }
                 }
                 require(pieces.size in 1..8)
+                fun recipeFor(role: VoiceRole, voice: String): String = when {
+                    !forOffline -> requireNotNull(profile.voices[voice])
+                    selected != null -> selected.offlineRecipes[role.ordinal]
+                    else -> requireNotNull(profile.offlineVoices[voice])
+                }
                 val parts = pieces.mapIndexed { i, part ->
                     val voice = selected?.voiceIds?.get(part.role.ordinal) ?: primary
                     val next = pieces.getOrNull(i + 1)?.raw
                     ReaderEmotionRawPart(part.raw, voice, next != null && isEmotionSentenceBoundary(part.raw, next))
                 }
                 val result = if (resolveStress == null) {
-                    prepare(chapter, blockId, baseSpeed, profile, parts, stressifier, capPoints)
+                    val accents = stressifier.withoutContextualResolver()
+                    val segments = pieces.indices.flatMap { i ->
+                        val part = parts[i]
+                        val recipe = recipeFor(pieces[i].role, part.voice)
+                        val prepared = readerNarrationSegments(part.text, capPoints, accents::stressify)
+                        require(prepared.isNotEmpty())
+                        prepared.mapIndexed { segIdx, text ->
+                            ReaderEmotionSegment(text, part.voice, recipe, part.semanticSentenceEnd && segIdx == prepared.lastIndex)
+                        }
+                    }
+                    ReaderEmotionBlock(chapter, blockId, baseSpeed, EMOTION_READER_PREPARATION_REVISION, profile, segments)
                 } else {
                     val resolved = resolveStress(pieces)
                     require(resolved.map { it.partIndex }.distinct() == pieces.indices.toList())
@@ -151,7 +235,7 @@ internal class ReaderEmotionBlock(
                         require(segment.role == pieces[segment.partIndex].role)
                         val part = parts[segment.partIndex]
                         val endOfPart = resolved.getOrNull(index + 1)?.partIndex != segment.partIndex
-                        ReaderEmotionSegment(segment.text, part.voice, requireNotNull(profile.voices[part.voice]),
+                        ReaderEmotionSegment(segment.text, part.voice, recipeFor(segment.role, part.voice),
                             part.semanticSentenceEnd && endOfPart)
                     }
                     ReaderEmotionBlock(chapter, blockId, baseSpeed, EMOTION_READER_PREPARATION_REVISION, profile, segments)
@@ -195,7 +279,7 @@ internal class ReaderEmotionJob(val id: String, blocks: List<ReaderEmotionBlock>
         require(id.matches(Regex("[0-9a-f]{32}")) && this.blocks.size in 1..64)
         first = this.blocks.first()
         require(this.blocks.all { it.baseSpeed == first.baseSpeed && it.preparation == first.preparation &&
-            it.profile.recipe == first.profile.recipe && it.profile.voices == first.profile.voices && it.liveBody().size <= 16384 })
+            it.profile.matches(first.profile) && it.liveBody().size <= 16384 })
         require(this.blocks.zipWithNext().all { (a, b) -> a.chapter < b.chapter || a.chapter == b.chapter && a.block < b.block })
         chapters = stable(this.blocks.map { it.chapter }.distinct())
         require(chapters.size <= 16)
@@ -216,7 +300,7 @@ internal class ReaderEmotionJob(val id: String, blocks: List<ReaderEmotionBlock>
         emotionRequire(data["requestSha256"] == requestHash && data["pacingInputPlanSha256"] == inputPlan &&
             data["recipe"] == first.profile.recipe && data["emotionRecipe"] == first.profile.recipe &&
             data["textMode"] == READER_PREPARED_TEXT_MODE && data.intField("sampleRate") == EMOTION_LAB_RATE &&
-            data.intField("emotionPreparedBlockVersion") == 1 && data.intField("baseSpeedMilli") == first.baseSpeed)
+            data.intField("emotionPreparedBlockVersion") == first.profile.version && data.intField("baseSpeedMilli") == first.baseSpeed)
     }
 
     fun verifyReady(data: Map<*, *>): ReaderEmotionReady {

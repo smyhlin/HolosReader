@@ -1134,7 +1134,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             }
                             val prepared = ReaderEmotionBlock.prepareReaderBlock(
                                 checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
-                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
+                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints,
+                                resolveStress = resolve,
                             )
                             var reportedTransport = false
                             paced.play(prepared, request, ::consentStillCurrent) { bytes ->
