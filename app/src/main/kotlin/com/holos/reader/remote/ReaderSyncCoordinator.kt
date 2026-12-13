@@ -164,7 +164,7 @@ interface SyncBookStore {
     fun upsertScopedAnnotation(
         scope: String, syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String,
         quote: String, spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?,
-        revision: Long, updatedAtMs: Long,
+        revision: Long, updatedAtMs: Long, createdAtMs: Long = updatedAtMs,
     ) = upsertSyncedAnnotation(
         syncId, bookId, kind, colorHex, noteText, quote, spineIndex, blockIndex, startOffset, endOffset,
         locatorJson, revision, updatedAtMs,
@@ -476,11 +476,11 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
     override fun upsertScopedAnnotation(
         scope: String, syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String,
         quote: String, spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?,
-        revision: Long, updatedAtMs: Long,
+        revision: Long, updatedAtMs: Long, createdAtMs: Long,
     ) {
         SyncLocalStore.upsertAnnotationBySyncId(
             bookDb.writableDatabase, syncId, bookId, kind, colorHex, noteText, quote, spineIndex, blockIndex, startOffset,
-            endOffset, locatorJson, revision, updatedAtMs, scope,
+            endOffset, locatorJson, revision, updatedAtMs, scope, createdAtMs,
         )
     }
 
@@ -1847,6 +1847,7 @@ class ReaderSyncCoordinator(
         SyncWireCodec.encodeAnnotationPayload(
             annotation.kind.code, annotation.colorHex, annotation.noteText, annotation.quote,
             annotation.spineIndex, annotation.blockIndex, annotation.startOffset, annotation.endOffset, locatorJson,
+            createdAtMs = annotation.createdAtMs.takeIf { it > 0L },
         )
 
     private data class OversizedLocalAnnotation(
@@ -2219,6 +2220,7 @@ class ReaderSyncCoordinator(
         val color = (payload["colorHex"] as? String) ?: "#FDE047"
         val note = (payload["noteText"] as? String).orEmpty()
         val quote = (payload["quote"] as? String).orEmpty()
+        val createdAtMs = (payload["createdAtMs"] as? Number)?.toLong()?.takeIf { it > 0L } ?: updatedAtMs
         store.upsertScopedAnnotation(
             scope = scope,
             syncId = syncId,
@@ -2234,6 +2236,7 @@ class ReaderSyncCoordinator(
             locatorJson = resolved.remappedLocatorJson,
             revision = revision,
             updatedAtMs = updatedAtMs,
+            createdAtMs = createdAtMs,
         )
     }
 

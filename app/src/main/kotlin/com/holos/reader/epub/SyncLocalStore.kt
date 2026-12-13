@@ -897,6 +897,7 @@ object SyncLocalStore {
         revision: Long,
         updatedAtMs: Long,
         ownerScope: String? = null,
+        createdAtMs: Long = updatedAtMs,
     ): Long {
         db.rawQuery("SELECT id FROM annotations WHERE ${bindingFilter(ownerScope)} LIMIT 1", bindingArgs(syncId, ownerScope)).use { c ->
             if (c.moveToFirst()) {
@@ -931,7 +932,7 @@ object SyncLocalStore {
             put("start_offset", startOffset)
             put("end_offset", endOffset)
             put("locator_json", locatorJson)
-            put("created_at", updatedAtMs)
+            put("created_at", createdAtMs.takeIf { it > 0L } ?: updatedAtMs)
             put("updated_at", updatedAtMs)
             put("sync_id", syncId)
             put("sync_revision", revision)

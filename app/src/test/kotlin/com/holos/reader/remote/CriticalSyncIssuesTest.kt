@@ -177,22 +177,32 @@ class CriticalSyncIssuesTest {
             annotationSyncIds.remove(annotationId)
             return true
         }
-        override fun upsertSyncedAnnotation(
-            syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String, quote: String,
-            spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?, revision: Long, updatedAtMs: Long,
+        override fun upsertScopedAnnotation(
+            scope: String, syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String,
+            quote: String, spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?,
+            revision: Long, updatedAtMs: Long, createdAtMs: Long,
         ) {
-            val existingId = annotations[syncId]?.id
+            val existing = annotations[syncId]
+            val existingId = existing?.id
                 ?: annotationSyncIds.entries.firstOrNull { it.value == syncId }?.key
                 ?: ((annotations.values.maxOfOrNull { it.id } ?: 0L) + 1L)
+            val resolvedCreated = existing?.createdAtMs ?: createdAtMs.takeIf { it > 0L } ?: updatedAtMs
             annotations[syncId] = BookAnnotation(
                 id = existingId, bookId = bookId, kind = kind, colorHex = colorHex,
                 noteText = noteText, quote = quote, spineIndex = spineIndex, blockIndex = blockIndex,
                 startOffset = startOffset, endOffset = endOffset, locatorJson = locatorJson,
-                createdAtMs = updatedAtMs, updatedAtMs = updatedAtMs,
+                createdAtMs = resolvedCreated, updatedAtMs = updatedAtMs,
             )
             annotationSyncIds[existingId] = syncId
             annotationRevs[syncId] = revision
         }
+        override fun upsertSyncedAnnotation(
+            syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String, quote: String,
+            spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?, revision: Long, updatedAtMs: Long,
+        ) = upsertScopedAnnotation(
+            "default", syncId, bookId, kind, colorHex, noteText, quote, spineIndex, blockIndex,
+            startOffset, endOffset, locatorJson, revision, updatedAtMs, updatedAtMs,
+        )
         override fun deleteSyncedAnnotation(syncId: String) {
             val removed = annotations.remove(syncId)
             if (removed != null) annotationSyncIds.remove(removed.id)
@@ -1824,6 +1834,80 @@ class CriticalSyncIssuesTest {
         coordB2.syncNow()
         coordA2.syncNow()
         assertEquals(0 to 12, storeA2.getBookProgress(book.bookId))
+    }
+
+    @Test
+    fun r635_offlineCreatedAndEditedNotePreservesOriginalCreatedAtAcrossSync() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val t1 = 1_767_225_600_000L
+        val t2 = 1_767_312_000_000L
+        val t3 = 1_767_398_400_000L
+
+        // Device A creates a note offline at T1 and edits it offline at T2 before first sync.
+        val created = BookAnnotation(
+            id = 1L, bookId = book.bookId, kind = AnnotationKind.NOTE, colorHex = "#FDE047",
+            noteText = "Draft v1", quote = "Excerpt", spineIndex = 0, blockIndex = 1,
+            startOffset = 0, endOffset = 7, locatorJson = null, createdAtMs = t1, updatedAtMs = t1,
+        )
+        val ev1 = coordA.queueAnnotationUpsert(book, created, clientUpdatedAtMs = t1, destinationScope = "s1")
+        val edited = created.copy(noteText = "Edited offline v2", updatedAtMs = t2)
+        coordA.queueAnnotationUpsert(book, edited, clientUpdatedAtMs = t2, destinationScope = "s1")
+
+        // Coalesced outbox still carries createdAtMs = T1 and clientUpdatedAtMs = T2.
+        coordA.syncNow()
+        coordB.syncNow()
+
+        val syncedOnB = storeB.annotations[ev1.syncId]!!
+        assertEquals("Edited offline v2", syncedOnB.noteText)
+        assertEquals(t1, syncedOnB.createdAtMs)
+        assertEquals(t2, syncedOnB.updatedAtMs)
+
+        // Subsequent edit at T3 updates updatedAtMs while keeping createdAtMs = T1.
+        coordA.queueAnnotationUpsert(book, edited.copy(noteText = "Edited v3", updatedAtMs = t3), clientUpdatedAtMs = t3, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        val updatedOnB = storeB.annotations[ev1.syncId]!!
+        assertEquals("Edited v3", updatedOnB.noteText)
+        assertEquals(t1, updatedOnB.createdAtMs)
+        assertEquals(t3, updatedOnB.updatedAtMs)
+
+        // Legacy payload without createdAtMs still imports cleanly using updatedAtMs fallback.
+        val legacyPayload = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FDE047", "Legacy note", "Q", 0, 2, 0, 1, null, createdAtMs = null,
+        )
+        assertFalse(legacyPayload.contains("createdAtMs"))
+        server.pushEvents(
+            SyncWireCodec.encodePushBatch(
+                "dev-legacy", "Old",
+                listOf(
+                    SyncOutboxEvent(
+                        eventId = "ev-635-legacy", entityType = SyncEntityType.ANNOTATION, syncId = "ann-635-legacy",
+                        bookId = book.bookId, bookSha256 = book.contentSha256, editionGroupId = book.editionGroupId,
+                        baseRevision = 0L, op = SyncOp.UPSERT, payloadJson = legacyPayload,
+                        clientUpdatedAtMs = t2, destinationScope = "s1",
+                    ),
+                ),
+            ),
+        )
+        coordB.syncNow()
+        val legacyOnB = storeB.annotations["ann-635-legacy"]!!
+        assertEquals(t2, legacyOnB.createdAtMs)
+        assertEquals(t2, legacyOnB.updatedAtMs)
+
+        // Payload byte limit includes createdAtMs field.
+        val withCreated = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FDE047", "a", "Q", 0, 0, 0, 1, null, createdAtMs = t1,
+        )
+        val withoutCreated = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FDE047", "a", "Q", 0, 0, 0, 1, null, createdAtMs = null,
+        )
+        assertTrue(withCreated.toByteArray(Charsets.UTF_8).size > withoutCreated.toByteArray(Charsets.UTF_8).size)
     }
 
     private fun note(text: String) = BookAnnotation(

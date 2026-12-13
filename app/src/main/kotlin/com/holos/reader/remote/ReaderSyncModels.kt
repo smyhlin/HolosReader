@@ -451,6 +451,7 @@ object SyncWireCodec {
         startOffset: Int,
         endOffset: Int,
         locatorJson: String?,
+        createdAtMs: Long? = null,
     ): String = buildString(384) {
         append("{\"kind\":").append(jsonStr(kind))
         append(",\"colorHex\":").append(jsonStr(colorHex))
@@ -461,6 +462,7 @@ object SyncWireCodec {
         append(",\"startOffset\":").append(startOffset)
         append(",\"endOffset\":").append(endOffset)
         if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
+        if (createdAtMs != null && createdAtMs > 0L) append(",\"createdAtMs\":").append(createdAtMs)
         append('}')
     }
 
