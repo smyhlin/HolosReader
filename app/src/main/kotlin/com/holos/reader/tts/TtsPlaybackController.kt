@@ -1362,15 +1362,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             offerBlocking(queue, PlaybackPacket.BlockEnd(entry.blockIndex, entry.speechSamples), gen, sessionCancel)
                         }
 
-                        // True A-B loop check for offline WAV too!
-                        val loopA = abLoopStart
-                        val loopB = abLoopEnd
-                        if (loopA >= 0 && loopB >= loopA && entry.blockIndex >= loopB) {
-                            val targetPos = index.indexOfFirst { it.blockIndex >= loopA }
-                            entryPos = if (targetPos >= 0) targetPos else entryPos + 1
-                        } else {
-                            entryPos++
-                        }
+                        // True A-B loop check for offline WAV, bounded strictly to entries in [loopA..loopB].
+                        entryPos = OfflineWavAbLoopPlanner.nextEntryPos(
+                            entryBlockIndices = index.map { it.blockIndex },
+                            currentEntryPos = entryPos,
+                            loopStartBlock = abLoopStart,
+                            loopEndBlock = abLoopEnd,
+                        )
                     }
                     if (isCurrent(gen, sessionCancel)) {
                         offerBlocking(queue, PlaybackPacket.ChapterEnd, gen, sessionCancel)
