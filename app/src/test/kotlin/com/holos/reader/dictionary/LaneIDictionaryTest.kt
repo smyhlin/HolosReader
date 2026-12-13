@@ -409,4 +409,44 @@ class LaneIDictionaryTest {
         assertTrue(prefixLabels[0].endsWith("#1"))
         assertTrue(prefixLabels[1].endsWith("#2"))
     }
+
+    @Test
+    fun r608_sourceBadgePersistsAcrossSenseSwitchesAndResetsOnNewLookup() {
+        val engine = loadBundledEngine()
+        val zamokOffline = engine.lookup(DictionaryLookupRequest("замок", "uk", "en"))
+        assertEquals(2, zamokOffline.entries.size)
+
+        // 1. Cached Server Translate badge persists across repeated sense switches
+        val zamokServer = zamokOffline.copy(isOfflineLocal = false)
+        val cachedTranslateBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokServer,
+            explicitBadge = "Server · Translate (cached)",
+        )
+        var state = DictionaryLookupGuard.DisplayedSenseState(zamokServer, 0, cachedTranslateBadge)
+        state = state.switchSense(1)
+        assertEquals(1, state.selectedIndex)
+        assertEquals("Server · Translate (cached)", state.sourceBadge)
+        assertEquals(zamokServer.entries[1], state.result.entries[state.selectedIndex])
+        state = state.switchSense(0)
+        assertEquals(0, state.selectedIndex)
+        assertEquals("Server · Translate (cached)", state.sourceBadge)
+
+        // 2. Preserved local fallback badge persists across sense switches
+        val fallbackBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokOffline,
+            explicitBadge = "Offline · no server match",
+        )
+        var fallbackState = DictionaryLookupGuard.DisplayedSenseState(zamokOffline, 0, fallbackBadge)
+        fallbackState = fallbackState.switchSense(1)
+        assertEquals("Offline · no server match", fallbackState.sourceBadge)
+        fallbackState = fallbackState.switchSense(0)
+        assertEquals("Offline · no server match", fallbackState.sourceBadge)
+
+        // 3. New ordinary offline lookup clears the previous qualifier
+        val resetBadge = DictionaryLookupGuard.resolveSourceBadge(
+            result = zamokOffline,
+            explicitBadge = null,
+        )
+        assertEquals("Offline", resetBadge)
+    }
 }

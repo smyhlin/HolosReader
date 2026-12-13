@@ -124,6 +124,29 @@ internal object DictionaryLookupGuard {
         }
         return labels
     }
+
+    /**
+     * R608: Tracks the currently displayed result, selected sense index, and origin/mode badge
+     * so switching senses within the same response preserves Lookup/Translate, cached, and
+     * offline-fallback attribution while a fresh lookup replaces it cleanly.
+     */
+    data class DisplayedSenseState(
+        val result: DictionaryLookupResult,
+        val selectedIndex: Int,
+        val sourceBadge: String,
+    ) {
+        fun switchSense(newIndex: Int): DisplayedSenseState =
+            copy(selectedIndex = newIndex.coerceIn(0, (result.entries.size - 1).coerceAtLeast(0)))
+    }
+
+    fun resolveSourceBadge(
+        result: DictionaryLookupResult,
+        explicitBadge: String?,
+        offlineDefault: String = "Offline",
+        serverDefault: String = "Server",
+    ): String =
+        explicitBadge?.takeIf { it.isNotBlank() }
+            ?: if (result.isOfflineLocal) offlineDefault else serverDefault
 }
 
 object DictionaryLookupDialog {
@@ -331,6 +354,7 @@ object DictionaryLookupDialog {
         var currentResult: DictionaryLookupResult? = null
         var lastLocalResult: DictionaryLookupResult? = null
         var selectedEntryIndex = 0
+        var currentModeBadge: String? = null
         var activeServerCancel: AtomicBoolean? = null
         var lookupSeq = 0L
 
@@ -378,7 +402,13 @@ object DictionaryLookupDialog {
         ) {
             currentResult = res
             selectedEntryIndex = idx.coerceIn(0, (res.entries.size - 1).coerceAtLeast(0))
-            val sourceTag = modeBadge ?: if (res.isOfflineLocal) tr("Офлайн", "Offline") else tr("Сервер", "Server")
+            val sourceTag = DictionaryLookupGuard.resolveSourceBadge(
+                result = res,
+                explicitBadge = modeBadge,
+                offlineDefault = tr("Офлайн", "Offline"),
+                serverDefault = tr("Сервер", "Server"),
+            )
+            currentModeBadge = sourceTag
             val truncationSuffix = if (res.truncated) {
                 val note = res.totalMatches?.let { total ->
                     tr("показано ${res.entries.size} з $total", "showing ${res.entries.size} of $total")
@@ -407,7 +437,7 @@ object DictionaryLookupDialog {
                             setColor(if (i == selectedEntryIndex) p.accentBlue else p.cardBg)
                         }
                         tag = "dict_alt_chip_$i"
-                        setOnClickListener { renderSelectedEntry(res, i) }
+                        setOnClickListener { renderSelectedEntry(res, i, modeBadge = sourceTag) }
                     }
                     altChipsRow.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = d(6) })
                 }
