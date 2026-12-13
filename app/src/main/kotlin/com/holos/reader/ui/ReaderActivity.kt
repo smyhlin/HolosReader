@@ -2004,8 +2004,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         updateReaderCanvasAccessibilityForOverlays()
     }
 
-    private fun startPlaybackAt(blockIdx: Int, allowMeteredPcmFallbackOnce: Boolean = false) {
-        startPlaybackInternal(blockIdx, allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce)
+    private fun startPlaybackAt(
+        blockIdx: Int,
+        allowMeteredPcmFallbackOnce: Boolean = false,
+        isPlainIdleResume: Boolean = false,
+    ) {
+        startPlaybackInternal(
+            blockIdx,
+            allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
+            isPlainIdleResume = isPlainIdleResume,
+        )
     }
 
     private fun seekPlaybackAt(blockIdx: Int) {
@@ -2095,6 +2103,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         allowMeteredPcmFallbackOnce: Boolean = false,
         explicitOfflineWavFile: java.io.File? = null,
         offlineOnly: Boolean = false,
+        isPlainIdleResume: Boolean = false,
     ) {
         if (currentBlocks.isEmpty() || chapterLoadPending) return
         cancelDelayedChapterPlayback()
@@ -2107,17 +2116,25 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (!offlineOnly && prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && overlay != null) {
             controller.stop()
             val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
-            val matchingClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForBlock(
+            val clampedBlockIdx = blockIdx.coerceIn(0, currentBlocks.lastIndex)
+            val savedResume = if (isPlainIdleResume) {
+                book?.id?.let { com.holos.reader.tts.MediaOverlayResumeStore(this).load(it) }
+            } else null
+            val resolved = com.holos.reader.tts.MediaOverlayStartTargetResolver.resolveStartTarget(
                 doc = overlay,
                 chapter = chapterSnapshot,
-                blockIndex = blockIdx.coerceIn(0, currentBlocks.lastIndex),
-                includeSkippable = !prefs.mediaOverlaySkipNotes,
+                chapterIndex = chapterIndex,
+                blockIndex = clampedBlockIdx,
+                skipNotes = prefs.mediaOverlaySkipNotes,
+                isPlainIdleResume = isPlainIdleResume,
+                savedResume = savedResume,
             )
             startMediaOverlayPlayback(
-                clipIndex = matchingClip?.index ?: 0,
-                audioPositionMs = null,
+                clipIndex = resolved.clipIndex,
+                audioPositionMs = resolved.audioPositionMs,
                 skipNotes = prefs.mediaOverlaySkipNotes,
                 requireFocusGrant = true,
+                allowSkippableStart = resolved.allowSkippableStart,
             )
             return
         }
@@ -2201,7 +2218,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 activeBlockIndex = activeBlockIndex,
                 isResumingPaused = false,
             )
-            startPlaybackAt(target)
+            startPlaybackAt(target, isPlainIdleResume = true)
         }
     }
 
