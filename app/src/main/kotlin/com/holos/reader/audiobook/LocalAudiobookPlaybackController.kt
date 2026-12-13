@@ -911,6 +911,7 @@ class LocalAudiobookPlaybackController internal constructor(
         val nextTrack: Int?
         val skippedGap: Boolean
         val target: ResolvedPlaybackTarget?
+        var stoppedForSleep = false
         synchronized(lock) {
             if (player !== originPlayer || !isPrepared || !playingFlag.get() || pausedFlag.get() || commandSeq != expectedSeq) {
                 return
@@ -921,13 +922,35 @@ class LocalAudiobookPlaybackController internal constructor(
                 skippedGap = nextTrack > currentTrackIndex + 1
                 val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
                 val nextGlobal = starts[nextTrack]
-                target = ResolvedPlaybackTarget(
+                val candidate = ResolvedPlaybackTarget(
                     trackIndex = nextTrack,
                     trackLocalMs = 0L,
                     globalPositionMs = nextGlobal,
                     chapterIndex = AudiobookTimeline.chapterIndexAtPosition(manifest.chapters, nextTrack, 0L, nextGlobal),
                     skippedMissingTrack = skippedGap,
                 )
+                val sleepBoundaryHit =
+                    (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && candidate.chapterIndex != sleepAnchorChapterIndex) ||
+                        (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs)
+                if (sleepBoundaryHit) {
+                    stoppedForSleep = true
+                    target = null
+                    releasePlayerLocked()
+                    currentTrackIndex = candidate.trackIndex
+                    currentTrackLocalMs = candidate.trackLocalMs
+                    currentGlobalPositionMs = candidate.globalPositionMs
+                    currentChapterIndex = candidate.chapterIndex
+                    hasAudioFocus = false
+                    awaitingFocusGeneration = 0L
+                    sessionCounter.incrementAndGet()
+                    playingFlag.set(true)
+                    pausedFlag.set(true)
+                    sleepDeadlineElapsedMs = 0L
+                    sleepEndOfChapter = false
+                    sleepAnchorChapterIndex = -1
+                } else {
+                    target = candidate
+                }
             } else {
                 skippedGap = false
                 target = null
@@ -936,7 +959,13 @@ class LocalAudiobookPlaybackController internal constructor(
                 currentTrackLocalMs = manifest.tracks.getOrNull(currentTrackIndex)?.durationMs?.coerceAtLeast(0L) ?: currentTrackLocalMs
             }
         }
-        if (target != null) {
+        if (stoppedForSleep) {
+            scheduler.removeCallbacks(tickRunnable)
+            persistState(syncCommit = true)
+            refreshMediaService()
+            listener?.onWarning("Sleep timer paused playback.")
+            notifyListener()
+        } else if (target != null) {
             if (skippedGap) listener?.onWarning("Skipped missing track in audiobook manifest.")
             startAtTarget(target, requestService = false)
         } else {

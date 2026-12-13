@@ -1034,6 +1034,98 @@ class LocalAudiobookUnitTests {
         assertEquals("Late grant after Stop must not start player", 0, mp2.startCount)
     }
 
+    @Test
+    fun sleepEndOfChapterStopsAtChapterBoundaryBeforeNextPlayerAndContinuesSameChapterTracks() {
+        // 3 tracks of 1000ms each:
+        // Chapter 0 spans track 0 + track 1 (0..2000ms)
+        // Chapter 1 starts at track 2 (2000..3000ms)
+        val tracks = (0..2).map { i ->
+            AudiobookTrack(i, "OEBPS/media/track_00$i.mp3", "t$i.mp3", "audio/mpeg", 1_000L, false, "Track $i")
+        }
+        val chapters = listOf(
+            AudiobookChapter(0, "Chapter 1", 0, 0L, 2_000L, 0L, 2_000L, AudiobookChapterSource.W3C_TOC),
+            AudiobookChapter(1, "Chapter 2", 2, 0L, 1_000L, 2_000L, 3_000L, AudiobookChapterSource.W3C_TOC),
+        )
+        val manifest = AudiobookManifest(
+            originAudioKind = AudiobookOriginKind.AUTHORED_AUDIOBOOK,
+            sourceFormat = AudiobookSourceFormat.W3C_AUDIOBOOK_ZIP,
+            title = "Sleep Book",
+            author = "Author",
+            totalDurationMs = 3_000L,
+            hasEmbeddedChapters = true,
+            tracks = tracks,
+            chapters = chapters,
+        )
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val persistence = FakeStatePersistence()
+        val progress = FakeProgressRecorder()
+        val warnings = mutableListOf<String>()
+
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "sleep-r573",
+            bookFile = File("/tmp/sleep.epub"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = progress,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 10_000L },
+            wallClockMs = { 10_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) { warnings.add(message) }
+                override fun onError(message: String) {}
+            }
+        }
+
+        // Start on track 0 (Chapter 0) and arm End-of-Chapter sleep timer
+        ctrl.startOrResume()
+        assertEquals(1, created.size)
+        ctrl.setSleepEndOfChapter()
+        assertTrue(ctrl.snapshot().sleepEndOfChapter)
+
+        // Track 0 completes -> track 1 is STILL inside Chapter 0, so playback MUST continue!
+        created[0].fireCompletion()
+        scheduler.drainPosted()
+        assertEquals("Same-chapter track boundary must continue to track 1", 2, created.size)
+        assertEquals(1, created[1].trackIndex)
+        assertTrue(created[1].isPlaying)
+        assertTrue("Sleep timer must remain armed across same-chapter tracks", ctrl.snapshot().sleepEndOfChapter)
+        assertTrue(warnings.isEmpty())
+
+        // Track 1 completes -> track 2 enters Chapter 1 -> MUST stop BEFORE creating/starting track 2 player!
+        created[1].fireCompletion()
+        scheduler.drainPosted()
+        assertEquals("Must NOT create or start next chapter's MediaPlayer", 2, created.size)
+        assertTrue("Old player must be released", created[1].released)
+        assertTrue(ctrl.isPaused)
+        assertFalse("One-shot sleep timer must be cleared after firing", ctrl.snapshot().sleepEndOfChapter)
+        assertEquals("Resume point must be exact start of Chapter 2 (2000ms)", 2_000L, ctrl.snapshot().globalPositionMs)
+        assertEquals(2, ctrl.snapshot().trackIndex)
+        assertEquals(0L, ctrl.snapshot().trackLocalMs)
+        assertEquals(1, ctrl.snapshot().chapterIndex)
+        assertEquals(2_000L, persistence.states["sleep-r573"]!!.globalPositionMs)
+        assertEquals(1, warnings.size)
+
+        // Later resume starts cleanly on track 2 @ 0ms (2000ms global)
+        ctrl.resumeIfPaused()
+        assertEquals(3, created.size)
+        assertEquals(2, created[2].trackIndex)
+        assertEquals(0L, created[2].lastSeekMs)
+        assertTrue(created[2].isPlaying)
+    }
+
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
         // MPEG1 Layer III 128kbps 44.1kHz -> 16,000 bytes/sec
         val totalBytes = (durationSec * 16_000).coerceAtLeast(417)
