@@ -578,4 +578,83 @@ class MediaOverlayPlaybackControllerLifecycleTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun caseDistinctAudioFilesSwitchPlayersAtContiguousDiscontinuousAndNextBoundaries() {
+        val poster = FakeMainPoster()
+        val persistence = FakeResumePersistence()
+        val loadedFiles = mutableListOf<Pair<String, FakeOverlayAudioPlayer>>()
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { file, _ ->
+                FakeOverlayAudioPlayer(durationMs = 6_000L).also { loadedFiles.add(file.absolutePath to it) }
+            },
+            audioExtractor = { _, entry -> File("/tmp/case-cache/$entry") },
+        )
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "First paragraph.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Second paragraph.", anchorId = "p1"),
+                ReaderBlock(2, BlockType.PARAGRAPH, "Third paragraph.", anchorId = "p2"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1, "p2" to 2),
+        )
+
+        // 1. Discontinuous boundary (both 0-2s) + Next button: Audio/Part.wav -> Audio/part.wav.
+        val discDoc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "Audio/Part.wav", "Audio/Part.wav", 0L, 2_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "Audio/part.wav", "Audio/part.wav", 0L, 2_000L),
+                MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "Audio/part.wav", "Audio/part.wav", 2_000L, 4_000L),
+            ),
+        )
+        controller.startOverlay("book-case", File("/tmp/fake.epub"), discDoc, chapter, startClipIndex = 0)
+        assertEquals(1, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/Part.wav", loadedFiles[0].first)
+
+        // Advance via completion to Audio/part.wav -> must create a new player for the distinct file.
+        loadedFiles[0].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[1].first)
+        assertEquals(1, controller.currentClipIndex)
+
+        // Contiguous same exact file (Audio/part.wav 0-2s -> 2-4s) still reuses the player.
+        loadedFiles[1].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals(2, controller.currentClipIndex)
+
+        // Next jump from clip 0 to clip 1 also switches player.
+        assertTrue(controller.seekToClip(0))
+        assertEquals(3, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/Part.wav", loadedFiles[2].first)
+        assertTrue(controller.jumpClip(+1))
+        assertEquals(4, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[3].first)
+
+        // 2. Contiguous boundary (0-2s -> 2-4s) across case-distinct files must NOT reuse player.
+        val contDoc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "Audio/Part.wav", "Audio/Part.wav", 0L, 2_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "Audio/part.wav", "Audio/part.wav", 2_000L, 4_000L),
+            ),
+        )
+        loadedFiles.clear()
+        controller.startOverlay("book-case", File("/tmp/fake.epub"), contDoc, chapter, startClipIndex = 0)
+        assertEquals(1, loadedFiles.size)
+        loadedFiles[0].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[1].first)
+        assertEquals(2_000L, loadedFiles[1].second.currentPositionMs)
+    }
 }

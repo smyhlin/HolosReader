@@ -160,7 +160,7 @@ class MediaOverlayPlaybackController internal constructor(
     private val playerLock = Any()
 
     private var mediaPlayer: OverlayAudioPlayer? = null
-    private var loadedAudioPath: String? = null
+    private var loadedAudioFilePath: String? = null
     private var epubFile: File? = null
     private var bookId: String = ""
     private var overlayDoc: MediaOverlayDocument? = null
@@ -635,11 +635,12 @@ class MediaOverlayPlaybackController internal constructor(
             val attempt = playbackAttemptSeq.incrementAndGet()
             val contiguousSameFile = prev != null &&
                 explicitPositionMs == null &&
-                prev.audioPath.equals(audioPath, ignoreCase = true) &&
-                loadedAudioPath.equals(audioPath, ignoreCase = true) &&
+                prev.audioPath == audioPath &&
                 prev.clipEndMs != null &&
                 kotlin.math.abs(clip.clipBeginMs - prev.clipEndMs) <= CONTIGUOUS_TOLERANCE_MS &&
-                synchronized(playerLock) { mediaPlayer != null }
+                synchronized(playerLock) {
+                    mediaPlayer != null && loadedAudioFilePath == cachedAudio.absolutePath
+                }
 
             val prepareOk = if (contiguousSameFile) {
                 synchronized(playerLock) {
@@ -730,14 +731,14 @@ class MediaOverlayPlaybackController internal constructor(
         startPlaying: Boolean,
     ): Boolean = synchronized(playerLock) {
         try {
-            val reuseSame = loadedAudioPath.equals(audioEntryPath, ignoreCase = true) && mediaPlayer != null
+            val reuseSame = loadedAudioFilePath == audioFile.absolutePath && mediaPlayer != null
             val mp = if (reuseSame) {
                 mediaPlayer!!
             } else {
                 releasePlayerLocked()
                 createAudioPlayer(audioFile, audioEntryPath)?.also {
                     mediaPlayer = it
-                    loadedAudioPath = audioEntryPath
+                    loadedAudioFilePath = audioFile.absolutePath
                 } ?: return false
             }
 
@@ -835,7 +836,7 @@ class MediaOverlayPlaybackController internal constructor(
             } catch (_: Exception) {
             }
             mediaPlayer = null
-            loadedAudioPath = null
+            loadedAudioFilePath = null
         }
     }
 
