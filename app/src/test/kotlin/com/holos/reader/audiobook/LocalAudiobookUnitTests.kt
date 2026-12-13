@@ -1126,6 +1126,107 @@ class LocalAudiobookUnitTests {
         assertTrue(created[2].isPlaying)
     }
 
+    @Test
+    fun listeningTimeTracksOnlyActivePlaybackAndOnlyNaturalEndMarksFinished() {
+        // Track 0 playable (10s), Track 1 playable (10s), Track 2 missing -> Track 1 is last playable track
+        val tracks = listOf(
+            AudiobookTrack(0, "OEBPS/media/track_000.mp3", "t0.mp3", "audio/mpeg", 10_000L, false, "Ch 1"),
+            AudiobookTrack(1, "OEBPS/media/track_001.mp3", "t1.mp3", "audio/mpeg", 10_000L, false, "Ch 2"),
+            AudiobookTrack(2, "OEBPS/media/track_002.mp3", "t2.mp3", "audio/mpeg", 10_000L, true, "Ch 3"),
+        )
+        val chapters = listOf(
+            AudiobookChapter(0, "Ch 1", 0, 0L, 10_000L, 0L, 10_000L, AudiobookChapterSource.W3C_READING_ORDER),
+            AudiobookChapter(1, "Ch 2", 1, 0L, 10_000L, 10_000L, 20_000L, AudiobookChapterSource.W3C_READING_ORDER),
+            AudiobookChapter(2, "Ch 3", 2, 0L, 10_000L, 20_000L, 30_000L, AudiobookChapterSource.W3C_READING_ORDER, missingTrack = true),
+        )
+        val manifest = AudiobookManifest(
+            originAudioKind = AudiobookOriginKind.AUTHORED_AUDIOBOOK,
+            sourceFormat = AudiobookSourceFormat.W3C_AUDIOBOOK_ZIP,
+            title = "Stats Book",
+            author = "Author",
+            totalDurationMs = 30_000L,
+            hasEmbeddedChapters = true,
+            tracks = tracks,
+            chapters = chapters,
+        )
+        var nowMs = 1_000L
+        var trackingEnabled = true
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val persistence = FakeStatePersistence()
+        val progress = FakeProgressRecorder()
+
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "stats-r572",
+            bookFile = File("/tmp/stats.epub"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = progress,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { nowMs },
+            wallClockMs = { nowMs },
+            trackingEnabledProvider = { trackingEnabled },
+        )
+
+        // 1. Scrubbing/seeking to end while paused records NAVIGATION, 0s, reachedEnd=false
+        ctrl.seekToChapter(1, autoPlay = false)
+        ctrl.seekToGlobalMs(29_900L, autoPlay = false)
+        assertTrue(progress.records.isNotEmpty())
+        assertTrue(progress.records.all { it.event == ProgressEvent.NAVIGATION })
+        assertTrue(progress.records.all { it.addSeconds == 0L })
+        assertTrue(progress.records.all { !it.reachedEnd })
+        assertTrue(progress.records.all { it.modality == ActivityModality.LISTENING })
+
+        // 2. Active playback for 5s, paused for 60s -> only 5s added, never paused idle time
+        progress.records.clear()
+        ctrl.seekToChapter(0, autoPlay = false)
+        ctrl.startOrResume()
+        nowMs += 5_000L
+        ctrl.pauseIfPlaying(immediate = true)
+        nowMs += 60_000L
+        ctrl.stop()
+        assertEquals(5L, progress.records.sumOf { it.addSeconds })
+        assertTrue(progress.records.none { it.reachedEnd })
+
+        // 3. Respects tracking disabled setting
+        progress.records.clear()
+        trackingEnabled = false
+        ctrl.startOrResume()
+        nowMs += 12_000L
+        ctrl.pauseIfPlaying(immediate = true)
+        assertEquals(0L, progress.records.sumOf { it.addSeconds })
+
+        // 4. Natural completion of last playable track (track 1; track 2 is missing) marks Finished ONCE
+        progress.records.clear()
+        trackingEnabled = true
+        ctrl.seekToChapter(1, autoPlay = true)
+        nowMs += 7_000L
+        created.last().fireCompletion()
+        scheduler.drainPosted()
+
+        val finishEvents = progress.records.filter { it.reachedEnd }
+        assertEquals("Natural completion of last playable track must mark Finished exactly once", 1, finishEvents.size)
+        assertEquals(ProgressEvent.AUDIO_CHAPTER_COMPLETE, finishEvents[0].event)
+        assertEquals(ActivityModality.LISTENING, finishEvents[0].modality)
+        assertEquals(7L, finishEvents[0].addSeconds)
+
+        // Subsequent release must not duplicate reachedEnd or add idle time
+        nowMs += 30_000L
+        ctrl.release(stopService = true)
+        assertEquals(1, progress.records.count { it.reachedEnd })
+        assertEquals(7L, progress.records.sumOf { it.addSeconds })
+    }
+
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
         // MPEG1 Layer III 128kbps 44.1kHz -> 16,000 bytes/sec
         val totalBytes = (durationSec * 16_000).coerceAtLeast(417)

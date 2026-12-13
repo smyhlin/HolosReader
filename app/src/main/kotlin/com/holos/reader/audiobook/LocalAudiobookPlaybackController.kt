@@ -10,9 +10,11 @@ import android.os.SystemClock
 import android.util.Log
 import com.holos.reader.epub.BookDatabase
 import com.holos.reader.tts.ActivityModality
-import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.tts.MediaPlaybackController
+import com.holos.reader.tts.ProgressEvent
 import com.holos.reader.tts.ReaderAudioService
+import com.holos.reader.tts.ReaderPreferences
+import com.holos.reader.tts.ReadingSessionTracker
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -265,6 +267,7 @@ class LocalAudiobookPlaybackController internal constructor(
     private val serviceBridge: AudiobookServiceBridge,
     private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val trackingEnabledProvider: () -> Boolean = { true },
 ) : MediaPlaybackController {
 
     constructor(
@@ -297,6 +300,13 @@ class LocalAudiobookPlaybackController internal constructor(
         playerFactory = AndroidAudiobookPlayerFactory,
         scheduler = AndroidAudiobookScheduler(),
         serviceBridge = AndroidAudiobookServiceBridge(context.applicationContext),
+        trackingEnabledProvider = {
+            try {
+                ReaderPreferences(context.applicationContext).readingTimeTrackingEnabled
+            } catch (_: Throwable) {
+                true
+            }
+        },
     )
 
     interface Listener {
@@ -334,6 +344,8 @@ class LocalAudiobookPlaybackController internal constructor(
     private val playingFlag = AtomicBoolean(false)
     private val pausedFlag = AtomicBoolean(false)
     private val sessionCounter = AtomicLong(0L)
+    private val sessionTracker = ReadingSessionTracker(clockMs = elapsedRealtimeMs)
+    private var pendingTrackingSeconds: Long = 0L
 
     @Volatile
     private var currentTrackIndex: Int = 0
@@ -579,10 +591,12 @@ class LocalAudiobookPlaybackController internal constructor(
                         mp.start()
                         playingFlag.set(true)
                         pausedFlag.set(false)
+                        syncTrackingAndAudioStateLocked(true)
                         scheduleTick()
                     } else {
                         playingFlag.set(true)
                         pausedFlag.set(false)
+                        syncTrackingAndAudioStateLocked(false)
                         requestForegroundAndFocusLocked()
                     }
                 }
@@ -595,7 +609,7 @@ class LocalAudiobookPlaybackController internal constructor(
                 }
             }
         }
-        persistState(syncCommit = true)
+        persistState(syncCommit = true, event = ProgressEvent.NAVIGATION, reachedEnd = false, flushTime = false)
         refreshMediaService()
         notifyListener()
     }
@@ -666,9 +680,10 @@ class LocalAudiobookPlaybackController internal constructor(
                 }
             }
             if (playingFlag.get()) pausedFlag.set(true)
+            syncTrackingAndAudioStateLocked(false)
         }
         scheduler.removeCallbacks(tickRunnable)
-        persistState(syncCommit = true)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         refreshMediaService()
         notifyListener()
     }
@@ -686,9 +701,11 @@ class LocalAudiobookPlaybackController internal constructor(
                     applySpeedLocked(mp)
                     mp.start()
                     pausedFlag.set(false)
+                    syncTrackingAndAudioStateLocked(true)
                     true
                 } catch (e: Exception) {
                     hasAudioFocus = false
+                    syncTrackingAndAudioStateLocked(false)
                     logWarn("resumeIfPaused failed", e)
                     false
                 }
@@ -749,9 +766,10 @@ class LocalAudiobookPlaybackController internal constructor(
             releasePlayerLocked()
             playingFlag.set(false)
             pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
         }
         scheduler.removeCallbacks(tickRunnable)
-        persistState(syncCommit = true)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         notifyListener()
     }
 
@@ -772,9 +790,11 @@ class LocalAudiobookPlaybackController internal constructor(
                     applySpeedLocked(mp)
                     mp.start()
                 }
+                syncTrackingAndAudioStateLocked(true)
                 true
             } catch (e: Exception) {
                 hasAudioFocus = false
+                syncTrackingAndAudioStateLocked(false)
                 logWarn("start on focus grant failed", e)
                 false
             }
@@ -866,16 +886,18 @@ class LocalAudiobookPlaybackController internal constructor(
             val needFocus = requestService || !hasAudioFocus
             if (needFocus) {
                 // Defer playbackParams/speed and start() until foreground promotion + audio focus grant.
+                syncTrackingAndAudioStateLocked(false)
                 requestForegroundAndFocusLocked()
             } else {
                 awaitingFocusGeneration = 0L
                 applySpeedLocked(mp)
                 mp.start()
+                syncTrackingAndAudioStateLocked(true)
                 scheduleTick()
                 bindToMediaService()
                 refreshMediaService()
             }
-            persistState(syncCommit = false)
+            persistState(syncCommit = false, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
         } catch (e: Exception) {
             logError("Failed to prepare/start MediaPlayer for track ${track.index}", e)
             try { mp?.release() } catch (_: Exception) {}
@@ -886,6 +908,7 @@ class LocalAudiobookPlaybackController internal constructor(
             awaitingFocusGeneration = 0L
             playingFlag.set(false)
             pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
             listener?.onError("Unable to play audio track: ${e.message}")
         }
     }
@@ -948,6 +971,7 @@ class LocalAudiobookPlaybackController internal constructor(
                     sleepDeadlineElapsedMs = 0L
                     sleepEndOfChapter = false
                     sleepAnchorChapterIndex = -1
+                    syncTrackingAndAudioStateLocked(false)
                 } else {
                     target = candidate
                 }
@@ -957,11 +981,21 @@ class LocalAudiobookPlaybackController internal constructor(
                 val endMs = effectiveTotalDurationMs()
                 currentGlobalPositionMs = endMs
                 currentTrackLocalMs = manifest.tracks.getOrNull(currentTrackIndex)?.durationMs?.coerceAtLeast(0L) ?: currentTrackLocalMs
+                releasePlayerLocked()
+                hasAudioFocus = false
+                awaitingFocusGeneration = 0L
+                sessionCounter.incrementAndGet()
+                playingFlag.set(true)
+                pausedFlag.set(true)
+                sleepDeadlineElapsedMs = 0L
+                sleepEndOfChapter = false
+                sleepAnchorChapterIndex = -1
+                syncTrackingAndAudioStateLocked(false)
             }
         }
         if (stoppedForSleep) {
             scheduler.removeCallbacks(tickRunnable)
-            persistState(syncCommit = true)
+            persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
             refreshMediaService()
             listener?.onWarning("Sleep timer paused playback.")
             notifyListener()
@@ -969,9 +1003,14 @@ class LocalAudiobookPlaybackController internal constructor(
             if (skippedGap) listener?.onWarning("Skipped missing track in audiobook manifest.")
             startAtTarget(target, requestService = false)
         } else {
-            pauseIfPlaying(immediate = true)
-            clearSleepTimer()
-            persistState(syncCommit = true)
+            scheduler.removeCallbacks(tickRunnable)
+            persistState(
+                syncCommit = true,
+                event = ProgressEvent.AUDIO_CHAPTER_COMPLETE,
+                reachedEnd = true,
+                flushTime = true,
+            )
+            refreshMediaService()
             notifyListener()
         }
     }
@@ -1076,7 +1115,29 @@ class LocalAudiobookPlaybackController internal constructor(
         scheduler.postDelayed(tickRunnable, 400L)
     }
 
-    private fun persistState(syncCommit: Boolean) {
+    private fun syncTrackingAndAudioStateLocked(isActivelyPlaying: Boolean) {
+        val enabled = trackingEnabledProvider()
+        val drained = sessionTracker.setTrackingEnabled(enabled)
+        if (drained > 0L) pendingTrackingSeconds += drained
+        sessionTracker.setAudioPlaying(isActivelyPlaying)
+    }
+
+    private fun flushListeningSeconds(): Long = synchronized(lock) {
+        val enabled = trackingEnabledProvider()
+        val fromToggle = sessionTracker.setTrackingEnabled(enabled)
+        val fromFlush = if (enabled) sessionTracker.flushSeconds() else 0L
+        val total = pendingTrackingSeconds + fromToggle + fromFlush
+        pendingTrackingSeconds = 0L
+        total.coerceAtLeast(0L)
+    }
+
+    private fun persistState(
+        syncCommit: Boolean,
+        event: ProgressEvent = ProgressEvent.CHECKPOINT,
+        reachedEnd: Boolean = false,
+        flushTime: Boolean = true,
+    ) {
+        val addSec = if (flushTime) flushListeningSeconds() else 0L
         lastPersistedMs = currentGlobalPositionMs
         statePersistence.save(currentState(), syncCommit = syncCommit)
         try {
@@ -1085,9 +1146,9 @@ class LocalAudiobookPlaybackController internal constructor(
                 bookId = bookId,
                 chapterIndex = currentChapterIndex,
                 seconds = sec,
-                addSeconds = 0L,
-                reachedEnd = false,
-                event = ProgressEvent.CONSUMED_READING,
+                addSeconds = addSec,
+                reachedEnd = reachedEnd,
+                event = event,
                 modality = ActivityModality.LISTENING,
             )
         } catch (_: Exception) {}
