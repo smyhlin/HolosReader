@@ -6,6 +6,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -430,6 +431,276 @@ class ReaderPrivateLanTest {
         assertHeaderRejected("/v1/synthesize", "POST", HEADER_HOLOS_TRACE_ID, "invalid trace value")
         assertHeaderRejected("/v1/synthesize", "POST", HEADER_HOLOS_TRACE_ID, "a".repeat(65))
         assertHeaderRejected("/v1/capabilities", "GET", HEADER_HOLOS_TRACE_ID, traceId)
+    }
+
+    @Test fun lanErrorBodiesMatchHttpsForBusyRetriesSpoolAndTypedErrors() {
+        val lanOrigin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val tlsOrigin = ReaderOrigin.parse("https://books.example:8443")
+        val voice = ReaderVoice(
+            voice = "holos-uk",
+            recipe = "holos-fp32-speaker84-r4",
+            backend = "ort-cpu",
+            sampleRate = 24_000,
+            acceptsPreparedText = true,
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 24_000),
+        )
+        val caps = ReaderCapabilities(maxTextCodePoints = 2000, live = voice, offline = null)
+
+        val busyWire = buildHttpResponseBytes(
+            status = 503,
+            body = """{"error":"synthesis_busy"}""".toByteArray(Charsets.UTF_8),
+            extraHeaders = mapOf("Retry-After" to "1"),
+        )
+        val pcmWire = buildHttpResponseBytes(
+            status = 200,
+            body = ByteArray(480 * 2) { if (it % 2 == 0) 0x10 else 0x01 },
+            contentType = "audio/pcm",
+            extraHeaders = mapOf(
+                "X-Holos-Sample-Rate" to "24000",
+                "X-Holos-Channels" to "1",
+                "X-Holos-Audio-Format" to "pcm_s16le",
+                "X-Holos-Voice" to voice.voice,
+                "X-Holos-Recipe" to voice.recipe,
+                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+            ),
+        )
+        val opusWire = buildHttpResponseBytes(
+            status = 200,
+            body = buildSyntheticOggOpus(preSkip48k = 312, inputRate = 24_000, totalTargetFrames = 480),
+            contentType = "audio/ogg; codecs=opus",
+            extraHeaders = mapOf(
+                "X-Holos-Sample-Rate" to "24000",
+                "X-Holos-Channels" to "1",
+                "X-Holos-Audio-Format" to "ogg_opus",
+                "X-Holos-Voice" to voice.voice,
+                "X-Holos-Recipe" to voice.recipe,
+                "X-Holos-Text-Mode" to READER_PREPARED_TEXT_MODE,
+            ),
+        )
+
+        // 1. PCM over LAN: 503 synthesis_busy + Retry-After: 1 -> 200 retries once and emits audio once.
+        val pcmQueue = ArrayDeque<ByteArray>().apply { add(busyWire); add(pcmWire) }
+        var pcmSleptMs = 0L
+        var pcmAttempts = 0
+        val pcmLanApi = ReaderApiV1(
+            origin = lanOrigin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            sleepMillis = { pcmSleptMs += it },
+            lanSocketFactory = { pcmAttempts++; FixedBytes(pcmQueue.removeFirst()) },
+        )
+        var pcmFrames = 0L
+        pcmLanApi.streamBlock(
+            capabilities = caps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+            onPcm = { pcmFrames += it.size },
+        )
+        assertEquals(2, pcmAttempts)
+        assertEquals(1000L, pcmSleptMs)
+        assertEquals(480L, pcmFrames)
+
+        // 2. Opus over LAN: 503 synthesis_busy + Retry-After: 1 -> 200 retries once and emits audio once.
+        val opusQueue = ArrayDeque<ByteArray>().apply { add(busyWire); add(opusWire) }
+        var opusSleptMs = 0L
+        var opusAttempts = 0
+        val opusLanApi = ReaderApiV1(
+            origin = lanOrigin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            createOpusPacketDecoder = { syntheticOpusPacketDecoder() },
+            sleepMillis = { opusSleptMs += it },
+            lanSocketFactory = { opusAttempts++; FixedBytes(opusQueue.removeFirst()) },
+        )
+        var opusFrames = 0L
+        opusLanApi.streamBlock(
+            capabilities = caps,
+            text = "Привіт.",
+            speed = 1.0f,
+            cancel = ReaderRequestCancellation(),
+            stressify = { it },
+            awaitPlayback = { true },
+            maySendText = { true },
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            deviceHasOpusDecoder = { true },
+            onPcm = { opusFrames += it.size },
+        )
+        assertEquals(2, opusAttempts)
+        assertEquals(1000L, opusSleptMs)
+        assertEquals(480L, opusFrames)
+
+        // 3. Stop during Retry-After backoff cancels immediately without issuing a second LAN request.
+        var stopped = false
+        var cancelAttempts = 0
+        val cancelLanApi = ReaderApiV1(
+            origin = lanOrigin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            sleepMillis = { stopped = true },
+            lanSocketFactory = { cancelAttempts++; FixedBytes(busyWire) },
+        )
+        var emittedAfterStop = 0L
+        assertThrows(InterruptedIOException::class.java) {
+            cancelLanApi.streamBlock(
+                capabilities = caps,
+                text = "Привіт.",
+                speed = 1.0f,
+                cancel = ReaderRequestCancellation { stopped },
+                stressify = { it },
+                awaitPlayback = { true },
+                maySendText = { true },
+                liveTransportPolicy = LiveTransportPolicy.HIGH_QUALITY,
+                onPcm = { emittedAfterStop += it.size },
+            )
+        }
+        assertEquals(1, cancelAttempts)
+        assertEquals(0L, emittedAfterStop)
+
+        // 4. 503 job_spool_unavailable returns JOB_SPOOL_UNAVAILABLE without busy retry on both LAN and HTTPS.
+        val spoolBody = """{"error":"job_spool_unavailable"}""".toByteArray(Charsets.UTF_8)
+        var spoolAttempts = 0
+        val spoolLanApi = ReaderApiV1(
+            origin = lanOrigin,
+            token = "lan-token",
+            allowPrivateLanHttp = true,
+            sleepMillis = { error("Spool failure must not sleep/retry") },
+            lanSocketFactory = { spoolAttempts++; FixedBytes(buildHttpResponseBytes(503, spoolBody, extraHeaders = mapOf("Retry-After" to "1"))) },
+        )
+        val spoolLanErr = assertThrows(ReaderApiException::class.java) {
+            spoolLanApi.request("/v1/chapter-jobs/0123456789abcdef", "application/json", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }, method = "PUT", successCode = 202) { _, _ -> }
+        }
+        assertEquals(1, spoolAttempts)
+        assertEquals(ReaderApiProblem.JOB_SPOOL_UNAVAILABLE, spoolLanErr.problem)
+        assertEquals("job_spool_unavailable", spoolLanErr.errorCode)
+
+        val spoolTlsApi = ReaderApiV1(
+            origin = tlsOrigin,
+            token = "tls-token",
+            connect = { uri -> StubHttpsConnection(uri, 503, spoolBody, mapOf("Content-Type" to "application/json", "Retry-After" to "1")) },
+        )
+        val spoolTlsErr = assertThrows(ReaderApiException::class.java) {
+            spoolTlsApi.request("/v1/chapter-jobs/0123456789abcdef", "application/json", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }, method = "PUT", successCode = 202) { _, _ -> }
+        }
+        assertEquals(spoolTlsErr.problem, spoolLanErr.problem)
+        assertEquals(spoolTlsErr.errorCode, spoolLanErr.errorCode)
+
+        // 5. Typed 400, 422, and 507 errors decode identically on LAN and HTTPS.
+        val typedCases = listOf(
+            Triple(400, "invalid_narration_control", ReaderApiProblem.NARRATION_CONTROLS_INVALID),
+            Triple(400, "unsupported_narration_control", ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
+            Triple(422, "unsupported_audio_format", ReaderApiProblem.INCOMPATIBLE),
+            Triple(422, "contextual_stress_unavailable", ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE),
+            Triple(422, "emotion_unavailable", ReaderApiProblem.EMOTION_UNAVAILABLE),
+            Triple(422, "private_voice_unavailable", ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE),
+        )
+        for ((status, code, expectedProblem) in typedCases) {
+            val payload = """{"error":"$code"}""".toByteArray(Charsets.UTF_8)
+            val lanErr = assertThrows("$status/$code LAN", ReaderApiException::class.java) {
+                ReaderApiV1(
+                    origin = lanOrigin,
+                    token = "lan-token",
+                    allowPrivateLanHttp = true,
+                    lanSocketFactory = { FixedBytes(buildHttpResponseBytes(status, payload)) },
+                ).request("/v1/synthesize", "audio/pcm", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }) { _, _ -> }
+            }
+            val tlsErr = assertThrows("$status/$code HTTPS", ReaderApiException::class.java) {
+                ReaderApiV1(
+                    origin = tlsOrigin,
+                    token = "tls-token",
+                    connect = { uri -> StubHttpsConnection(uri, status, payload) },
+                ).request("/v1/synthesize", "audio/pcm", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }) { _, _ -> }
+            }
+            assertEquals(expectedProblem, lanErr.problem)
+            assertEquals(tlsErr.problem, lanErr.problem)
+            assertEquals(status, lanErr.httpStatus)
+        }
+
+        // 507 sync_storage_full remains identical on LAN and HTTPS.
+        val storageFullPayload = """{"error":"sync_storage_full"}""".toByteArray(Charsets.UTF_8)
+        val lan507 = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(
+                origin = lanOrigin,
+                token = "lan-token",
+                allowPrivateLanHttp = true,
+                lanSocketFactory = { FixedBytes(buildHttpResponseBytes(507, storageFullPayload)) },
+            ).pushSyncEvents("{}") { true }
+        }
+        val tls507 = assertThrows(ReaderApiException::class.java) {
+            ReaderApiV1(
+                origin = tlsOrigin,
+                token = "tls-token",
+                connect = { uri -> StubHttpsConnection(uri, 507, storageFullPayload) },
+            ).pushSyncEvents("{}") { true }
+        }
+        assertEquals(ReaderApiProblem.SYNC_STORAGE_FULL, lan507.problem)
+        assertEquals(tls507.problem, lan507.problem)
+    }
+
+    @Test fun lanAndHttpsErrorDecodingHandlesEmptyMalformedAndOverBudgetBodiesIdentically() {
+        val lanOrigin = ReaderOrigin.parsePrivateLanAddress("192.168.1.42:8010")
+        val tlsOrigin = ReaderOrigin.parse("https://books.example:8443")
+
+        val overBudgetJson = ("""{"error":"synthesis_busy","pad":"""" + "x".repeat(1200) + """"}""").toByteArray(Charsets.UTF_8)
+        val invalidUtf8 = byteArrayOf('{'.code.toByte(), '"'.code.toByte(), 0xFF.toByte(), 0xFE.toByte(), '}'.code.toByte())
+
+        data class BodyCase(val name: String, val body: ByteArray, val contentType: String = "application/json", val chunked: Boolean = false)
+        val cases = listOf(
+            BodyCase("empty", byteArrayOf()),
+            BodyCase("malformed_json", "{not-json".toByteArray(Charsets.UTF_8)),
+            BodyCase("non_json_mime", """{"error":"job_spool_unavailable"}""".toByteArray(Charsets.UTF_8), contentType = "text/plain"),
+            BodyCase("invalid_utf8", invalidUtf8),
+            BodyCase("over_budget_fixed", overBudgetJson),
+            BodyCase("over_budget_chunked", overBudgetJson, chunked = true),
+        )
+
+        fun buildChunkedWire(status: Int, body: ByteArray, contentType: String): ByteArray {
+            val head = "HTTP/1.1 $status Test\r\nContent-Type: $contentType\r\nTransfer-Encoding: chunked\r\n\r\n"
+            val chunkSize = body.size.toString(16)
+            return head.toByteArray(Charsets.US_ASCII) +
+                "$chunkSize\r\n".toByteArray(Charsets.US_ASCII) +
+                body +
+                "\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        }
+
+        for (status in listOf(400, 422, 503)) {
+            val expectedProblem = if (status == 503) ReaderApiProblem.BUSY else ReaderApiProblem.SERVER
+            for (c in cases) {
+                val lanWire = if (c.chunked) {
+                    buildChunkedWire(status, c.body, c.contentType)
+                } else {
+                    buildHttpResponseBytes(status, c.body, contentType = c.contentType)
+                }
+                val lanErr = assertThrows("$status/${c.name} LAN", ReaderApiException::class.java) {
+                    ReaderApiV1(
+                        origin = lanOrigin,
+                        token = "lan-token",
+                        allowPrivateLanHttp = true,
+                        lanSocketFactory = { FixedBytes(lanWire) },
+                    ).request("/v1/synthesize", "audio/pcm", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }) { _, _ -> }
+                }
+                val tlsHeaders = buildMap {
+                    put("Content-Type", c.contentType)
+                    if (c.chunked) put("Content-Length", "-1")
+                }
+                val tlsErr = assertThrows("$status/${c.name} HTTPS", ReaderApiException::class.java) {
+                    ReaderApiV1(
+                        origin = tlsOrigin,
+                        token = "tls-token",
+                        connect = { uri -> StubHttpsConnection(uri, status, c.body, tlsHeaders) },
+                    ).request("/v1/synthesize", "audio/pcm", "{}".toByteArray(), ReaderRequestCancellation(), maySendText = { true }) { _, _ -> }
+                }
+                assertEquals("$status/${c.name} problem", expectedProblem, lanErr.problem)
+                assertEquals("$status/${c.name} parity", tlsErr.problem, lanErr.problem)
+                assertNull("$status/${c.name} lan errorCode", lanErr.errorCode)
+                assertNull("$status/${c.name} tls errorCode", tlsErr.errorCode)
+            }
+        }
     }
 
     private fun buildHttpResponseBytes(

@@ -157,6 +157,9 @@ internal class LanReaderHttpConnection(
         return responseBody
     }
 
+    override fun getErrorStream(): InputStream? =
+        if (connected && responseCode >= 400) responseBody else null
+
     override fun disconnect() {
         val current = synchronized(lock) {
             closed = true

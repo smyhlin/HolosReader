@@ -1544,59 +1544,30 @@ internal class ReaderApiV1(
                     in 300..399 -> throw ReaderApiException(ReaderApiProblem.REDIRECT, status)
                     401, 403 -> throw ReaderApiException(ReaderApiProblem.AUTHENTICATION, status)
                     400 -> {
-                        val problem = if (connection.hasMime("application/json")) {
-                            val code = try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                            when (code) {
-                                "unsupported_narration_controls_version",
-                                "unsupported_narration_control",
-                                -> ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE
-                                "invalid_narration_control" -> ReaderApiProblem.NARRATION_CONTROLS_INVALID
-                                else -> ReaderApiProblem.SERVER
-                            }
-                        } else ReaderApiProblem.SERVER
+                        val problem = when (connection.readJsonErrorCode(cancel)) {
+                            "unsupported_narration_controls_version",
+                            "unsupported_narration_control",
+                            -> ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE
+                            "invalid_narration_control" -> ReaderApiProblem.NARRATION_CONTROLS_INVALID
+                            else -> ReaderApiProblem.SERVER
+                        }
                         throw ReaderApiException(problem, status)
                     }
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
                     422 -> {
-                        val problem = if (connection.hasMime("application/json")) {
-                            val code = try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                            when (code) {
-                                "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
-                                "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
-                                "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
-                                "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
-                                else -> ReaderApiProblem.SERVER
-                            }
-                        } else ReaderApiProblem.SERVER
+                        val problem = when (connection.readJsonErrorCode(cancel)) {
+                            "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
+                            "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
+                            "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
+                            "unsupported_audio_format" -> ReaderApiProblem.INCOMPATIBLE
+                            else -> ReaderApiProblem.SERVER
+                        }
                         throw ReaderApiException(problem, status)
                     }
                     503 -> {
                         val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
-                        val code = if (connection.hasMime("application/json")) {
-                            try {
-                                connection.errorStream?.use { BoundedJson(it.readLimited(1024).decodeToString()).read()["error"] as? String }
-                            } catch (_: IOException) {
-                                cancel.check()
-                                null
-                            } catch (_: IllegalArgumentException) {
-                                null
-                            }
-                        } else null
+                        val code = connection.readJsonErrorCode(cancel)
                         val problem = if (code == "job_spool_unavailable") {
                             ReaderApiProblem.JOB_SPOOL_UNAVAILABLE
                         } else {
@@ -1606,7 +1577,7 @@ internal class ReaderApiV1(
                     }
                     507 -> {
                         if (token != null && method == "POST" && path == "/v1/sync/events" &&
-                            connection.isSyncStorageFull(cancel)
+                            connection.readJsonErrorCode(cancel) == "sync_storage_full"
                         ) {
                             throw ReaderApiException(ReaderApiProblem.SYNC_STORAGE_FULL, status, errorCode = "sync_storage_full")
                         }
@@ -1640,24 +1611,22 @@ internal class ReaderApiV1(
     private fun HttpURLConnection.hasMime(type: String): Boolean =
         getHeaderField("Content-Type")?.substringBefore(';')?.trim().equals(type, ignoreCase = true)
 
-    private fun HttpURLConnection.isSyncStorageFull(cancel: ReaderRequestCancellation): Boolean {
+    private fun HttpURLConnection.readJsonErrorCode(cancel: ReaderRequestCancellation): String? {
         val maxBytes = 1024
-        if (!hasMime("application/json")) return false
+        if (!hasMime("application/json")) return null
         val length = contentLengthLong
-        if (length > maxBytes) return false
+        if (length > maxBytes) return null
         return try {
-            // The direct LAN connection exposes even non-success bodies on inputStream.
-            val stream = if (this is LanReaderHttpConnection) inputStream else errorStream
-            stream?.use {
+            errorStream?.use {
                 val bytes = it.readLimited(maxBytes)
-                (length < 0 || length == bytes.size.toLong()) &&
-                    BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()["error"] == "sync_storage_full"
-            } == true
+                if (length >= 0 && length != bytes.size.toLong()) return null
+                BoundedJson(bytes.decodeToString(throwOnInvalidSequence = true)).read()["error"] as? String
+            }
         } catch (_: IOException) {
             cancel.check()
-            false
+            null
         } catch (_: IllegalArgumentException) {
-            false
+            null
         }
     }
 
