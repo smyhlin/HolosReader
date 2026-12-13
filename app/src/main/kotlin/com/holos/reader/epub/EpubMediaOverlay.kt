@@ -585,21 +585,8 @@ object EpubMediaOverlayParser {
             .toSet()
     }
 
-    private fun splitHrefAndFragment(rawHref: String): Pair<String, String?> {
-        val hash = rawHref.indexOf('#')
-        val rawPath = if (hash >= 0) rawHref.substring(0, hash) else rawHref
-        val rawFrag = if (hash >= 0) rawHref.substring(hash + 1).trim().takeIf { it.isNotEmpty() } else null
-        return decodePercentSafe(rawPath.trim()) to rawFrag?.let { decodePercentSafe(it) }
-    }
-
-    private fun decodePercentSafe(s: String): String {
-        if (!s.contains('%')) return s
-        return try {
-            URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
-        } catch (_: Exception) {
-            s
-        }
-    }
+    private fun splitHrefAndFragment(rawHref: String): Pair<String, String?> =
+        EpubStreamingParser.splitRawHref(rawHref)
 
     private fun parentDir(path: String): String {
         val norm = normalizeZipPath(path)

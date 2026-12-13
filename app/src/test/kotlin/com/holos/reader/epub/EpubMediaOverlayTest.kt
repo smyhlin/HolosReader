@@ -109,6 +109,69 @@ class EpubMediaOverlayTest {
         }
     }
 
+    @Test
+    fun smilParserResolvesXmlEscapedAudioAndTextHrefsWithoutDoubleDecoding() {
+        val smilXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <smil xmlns="http://www.w3.org/ns/SMIL" version="3.0">
+              <body>
+                <seq>
+                  <par id="par1">
+                    <text src="Text/Ch&amp;1.xhtml#p1"/>
+                    <audio src="Audio/A&amp;B.mp3" clipBegin="0s" clipEnd="2s"/>
+                  </par>
+                  <par id="par2">
+                    <text src="Text/Ch&#38;1.xhtml#p2"/>
+                    <audio src="Audio/A&#38;B.mp3" clipBegin="2s" clipEnd="4s"/>
+                  </par>
+                  <par id="par3">
+                    <text src="Text/Ch%261.xhtml#p3"/>
+                    <audio src="Audio/A%26B.mp3" clipBegin="4s" clipEnd="6s"/>
+                  </par>
+                  <par id="par4">
+                    <text src="Text/A+B%231.xhtml#frag%234"/>
+                    <audio src="Audio/A+B%231.mp3" clipBegin="0s" clipEnd="1s"/>
+                  </par>
+                  <par id="par5">
+                    <text src="Text/Literal.xhtml#p5"/>
+                    <audio src="Audio/A&amp;amp;B.mp3" clipBegin="0s" clipEnd="1s"/>
+                  </par>
+                </seq>
+              </body>
+            </smil>
+        """.trimIndent()
+
+        val doc = EpubMediaOverlayParser.parseSmil(
+            smilXml = smilXml,
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "Text/Ch&1.xhtml",
+        )
+        assertEquals(5, doc.clips.size)
+
+        // Named entity, numeric entity, and percent-encoding all resolve to the same ZIP entry.
+        assertEquals("Audio/A&B.mp3", doc.clips[0].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[0].textPath)
+        assertEquals("p1", doc.clips[0].textFragment)
+
+        assertEquals("Audio/A&B.mp3", doc.clips[1].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[1].textPath)
+        assertEquals("p2", doc.clips[1].textFragment)
+
+        assertEquals("Audio/A&B.mp3", doc.clips[2].audioPath)
+        assertEquals("Text/Ch&1.xhtml", doc.clips[2].textPath)
+        assertEquals("p3", doc.clips[2].textFragment)
+
+        // Literal '+' and percent-encoded '#' are preserved in both path and fragment.
+        assertEquals("Audio/A+B#1.mp3", doc.clips[3].audioPath)
+        assertEquals("Text/A+B#1.xhtml", doc.clips[3].textPath)
+        assertEquals("frag#4", doc.clips[3].textFragment)
+
+        // Once-escaped literal entity string is decoded only once (no double decoding).
+        assertEquals("Audio/A&amp;B.mp3", doc.clips[4].audioPath)
+        assertEquals("p5", doc.clips[4].textFragment)
+    }
+
     companion object {
         fun synthPcmWav(durationMs: Int, freqHz: Double = 440.0, sampleRate: Int = 16000): ByteArray {
             val numSamples = (sampleRate * durationMs) / 1000
