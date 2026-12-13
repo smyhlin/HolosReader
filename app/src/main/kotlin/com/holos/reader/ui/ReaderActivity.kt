@@ -2582,12 +2582,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun jumpBlock(delta: Int) {
         if (currentBlocks.isEmpty()) return
-        var target = (activeBlockIndex.coerceAtLeast(0) + delta).coerceIn(0, currentBlocks.lastIndex)
-        while (target in currentBlocks.indices && !currentBlocks[target].isSpeakable) {
-            val next = target + if (delta >= 0) 1 else -1
-            if (next !in currentBlocks.indices) break
-            target = next
-        }
+        val target = com.holos.reader.tts.NarrationPlan.adjacentSpokenBlock(
+            blocks = currentBlocks,
+            currentBlockIndex = activeBlockIndex.coerceAtLeast(0),
+            delta = delta,
+        )
         seekPlaybackAt(target)
     }
 

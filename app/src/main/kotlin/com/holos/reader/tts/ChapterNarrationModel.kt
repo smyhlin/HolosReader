@@ -18,6 +18,29 @@ object NarrationPlan {
         PublisherNoteExtractor.filterSpeakableBlocks(blocks, includeFootnotesInQueue = includeFootnotes)
             .filter(::isSpoken)
             .map { it.index }
+
+    /**
+     * Steps to the previous or next block on the active spoken TTS queue (skipping images,
+     * silence-only breaks, and excluded inline footnotes in mixed chapters, while keeping
+     * dedicated notes chapters navigable).
+     */
+    fun adjacentSpokenBlock(
+        blocks: List<ReaderBlock>,
+        currentBlockIndex: Int,
+        delta: Int,
+        includeFootnotes: Boolean = false,
+    ): Int {
+        if (blocks.isEmpty()) return 0
+        val clamped = currentBlockIndex.coerceIn(0, blocks.lastIndex)
+        if (delta == 0) return clamped
+        val spokenIds = spokenBlockIds(blocks, includeFootnotes = includeFootnotes)
+        if (spokenIds.isEmpty()) return clamped
+        return if (delta > 0) {
+            spokenIds.firstOrNull { it > clamped } ?: spokenIds.last()
+        } else {
+            spokenIds.lastOrNull { it < clamped } ?: spokenIds.first()
+        }
+    }
 }
 
 /**
@@ -32,11 +55,12 @@ class ChapterTimeline(val blocks: List<ReaderBlock>) {
     val totalSpeakableChars: Long get() = prefixChars[blocks.size]
 
     init {
-        val speakables = ArrayList<Int>(blocks.size)
+        val spokenSet = NarrationPlan.spokenBlockIds(blocks).toHashSet()
+        val speakables = ArrayList<Int>(spokenSet.size)
         var acc = 0L
         for (i in blocks.indices) {
             val b = blocks[i]
-            val weight = if (b.isSpeakable) b.text.length.coerceAtLeast(1).toLong() else 0L
+            val weight = if (b.index in spokenSet) b.text.length.coerceAtLeast(1).toLong() else 0L
             if (weight > 0L) speakables.add(i)
             acc += weight
             prefixChars[i + 1] = acc
