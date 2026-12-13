@@ -207,7 +207,9 @@ object AdaptiveVoiceRouter {
             it.startsWith(CustomVoiceLoader.CUSTOM_PREFIX) || it in availableVoices
         }
 
-        val narrator = valid(selectedVoice) ?: availableVoices.firstOrNull()
+        val narrator = valid(selectedVoice)
+            ?: "Speaker_84".takeIf { it in availableVoices }
+            ?: availableVoices.firstOrNull()
         if (!adaptiveVoicesEnabled || role == VoiceRole.NARRATOR) return narrator
 
         return when (role) {

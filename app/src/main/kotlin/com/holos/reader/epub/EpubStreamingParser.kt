@@ -45,7 +45,7 @@ object EpubStreamingParser {
             val uniqueIdAttr = fastAttr(packageAttrs, "unique-identifier")?.trim()?.takeIf { it.isNotEmpty() }
 
             val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
-            val metaChunk = RE_COMMENT.replace(opfXml.substring(0, metaEnd), "")
+            val metaChunk = stripXmlCommentsOutsideCdata(opfXml.substring(0, metaEnd))
 
             // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata (#191),
             // OPF 2 <meta name="calibre:series" .../>, and EPUB Accessibility 1.1 metadata (#209)
@@ -180,15 +180,17 @@ object EpubStreamingParser {
             }
             fun toContributor(entry: Triple<String?, String, String>): ContributorEntry {
                 val (id, attrs, text) = entry
-                val role = fastAttr(attrs, "opf:role")
-                    ?: fastAttr(attrs, "role")
-                    ?: id?.let { refinesById[it]?.get("role") }
-                return ContributorEntry(name = text, role = role?.trim()?.takeIf { it.isNotEmpty() })
+                val role = fastAttr(attrs, "opf:role")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: fastAttr(attrs, "role")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: id?.let { refinesById[it]?.get("role") }?.trim()?.takeIf { it.isNotEmpty() }
+                return ContributorEntry(name = text, role = role)
             }
             val creators = creatorEntries.map(::toContributor)
             val contributors = creators + contributorEntries.map(::toContributor)
-            val author = creators.firstOrNull { it.role.equals("aut", ignoreCase = true) }?.name
-                ?: creators.firstOrNull()?.name
+            val author = creators.firstOrNull {
+                it.role.equals("aut", ignoreCase = true) || it.role.equals("author", ignoreCase = true)
+            }?.name
+                ?: creators.firstOrNull { it.role.isNullOrBlank() }?.name
                 ?: "Невідомий автор"
 
             val description = extractTagText(metaChunk, "dc:description")
@@ -2188,9 +2190,9 @@ object EpubStreamingParser {
                 pos = gt + 1
                 continue
             }
-            val close = xml.indexOf(closeNeedle, gt + 1, ignoreCase = true)
+            val close = findCloseTagOutsideSpecial(xml, gt + 1, closeNeedle)
             if (close < 0) break
-            val text = RE_WS.replace(decodeEntities(xml.substring(gt + 1, close)), " ").trim()
+            val text = extractXmlTextContent(xml.substring(gt + 1, close))
             if (text.isNotEmpty()) {
                 val id = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
                 out.add(Triple(id, attrs, text))
@@ -2223,9 +2225,9 @@ object EpubStreamingParser {
                 pos = gt + 1
                 continue
             }
-            val close = xml.indexOf(closeNeedle, gt + 1, ignoreCase = true)
+            val close = findCloseTagOutsideSpecial(xml, gt + 1, closeNeedle)
             if (close < 0) break
-            val text = RE_WS.replace(decodeEntities(xml.substring(gt + 1, close)), " ").trim()
+            val text = extractXmlTextContent(xml.substring(gt + 1, close))
             onElement(attrs, text)
             pos = close + closeNeedle.length
         }
@@ -2283,9 +2285,127 @@ object EpubStreamingParser {
         if (open < 0) return null
         val gt = xml.indexOf('>', open)
         if (gt < 0) return null
-        val close = xml.indexOf("</$tagName>", gt + 1, ignoreCase = true)
+        val close = findCloseTagOutsideSpecial(xml, gt + 1, "</$tagName>")
         if (close < 0) return null
-        return RE_WS.replace(decodeEntities(xml.substring(gt + 1, close)), " ").trim().takeIf { it.isNotEmpty() }
+        return extractXmlTextContent(xml.substring(gt + 1, close)).takeIf { it.isNotEmpty() }
+    }
+
+    /** Strips XML comments (`<!--...-->`) outside `<![CDATA[...]]>` sections so literal comment-like text inside CDATA is preserved. */
+    private fun stripXmlCommentsOutsideCdata(xml: String): String {
+        if ("<!--" !in xml) return xml
+        val sb = StringBuilder(xml.length)
+        var pos = 0
+        val len = xml.length
+        while (pos < len) {
+            val lt = xml.indexOf('<', pos)
+            if (lt < 0) {
+                sb.append(xml, pos, len)
+                break
+            }
+            sb.append(xml, pos, lt)
+            when {
+                xml.startsWith("<![CDATA[", lt) -> {
+                    val end = xml.indexOf("]]>", lt + 9)
+                    if (end < 0) {
+                        sb.append(xml, lt, len)
+                        break
+                    }
+                    sb.append(xml, lt, end + 3)
+                    pos = end + 3
+                }
+                xml.startsWith("<!--", lt) -> {
+                    val end = xml.indexOf("-->", lt + 4)
+                    if (end < 0) break
+                    pos = end + 3
+                }
+                else -> {
+                    sb.append('<')
+                    pos = lt + 1
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Finds [closeNeedle] starting at [from], skipping `<![CDATA[...]]>`, `<!--...-->`, and `<?...?>`. */
+    private fun findCloseTagOutsideSpecial(xml: String, from: Int, closeNeedle: String): Int {
+        var pos = from
+        val len = xml.length
+        while (pos < len) {
+            val lt = xml.indexOf('<', pos)
+            if (lt < 0) return -1
+            when {
+                xml.startsWith("<![CDATA[", lt) -> {
+                    val end = xml.indexOf("]]>", lt + 9)
+                    if (end < 0) return -1
+                    pos = end + 3
+                }
+                xml.startsWith("<!--", lt) -> {
+                    val end = xml.indexOf("-->", lt + 4)
+                    if (end < 0) return -1
+                    pos = end + 3
+                }
+                xml.startsWith("<?", lt) -> {
+                    val end = xml.indexOf("?>", lt + 2)
+                    if (end < 0) return -1
+                    pos = end + 2
+                }
+                xml.regionMatches(lt, closeNeedle, 0, closeNeedle.length, ignoreCase = true) -> return lt
+                else -> pos = lt + 1
+            }
+        }
+        return -1
+    }
+
+    /**
+     * Extracts XML character data from a metadata element body:
+     * - `<![CDATA[...]]>` text is kept verbatim (no entity decoding, no comment/PI stripping).
+     * - XML comments (`<!--...-->`) and processing instructions (`<?...?>`) are omitted.
+     * - Ordinary character data spans are single-pass entity-decoded.
+     */
+    private fun extractXmlTextContent(rawInner: String): String {
+        if ("<![CDATA[" !in rawInner && "<!--" !in rawInner && "<?" !in rawInner) {
+            return RE_WS.replace(decodeEntities(rawInner), " ").trim()
+        }
+        val sb = StringBuilder(rawInner.length)
+        var pos = 0
+        val len = rawInner.length
+        while (pos < len) {
+            val lt = rawInner.indexOf('<', pos)
+            if (lt < 0) {
+                sb.append(decodeEntities(rawInner.substring(pos, len)))
+                break
+            }
+            if (lt > pos) {
+                sb.append(decodeEntities(rawInner.substring(pos, lt)))
+            }
+            when {
+                rawInner.startsWith("<![CDATA[", lt) -> {
+                    val end = rawInner.indexOf("]]>", lt + 9)
+                    if (end < 0) {
+                        sb.append(rawInner, lt + 9, len)
+                        break
+                    }
+                    sb.append(rawInner, lt + 9, end)
+                    pos = end + 3
+                }
+                rawInner.startsWith("<!--", lt) -> {
+                    val end = rawInner.indexOf("-->", lt + 4)
+                    if (end < 0) break
+                    pos = end + 3
+                }
+                rawInner.startsWith("<?", lt) -> {
+                    val end = rawInner.indexOf("?>", lt + 2)
+                    if (end < 0) break
+                    pos = end + 2
+                }
+                else -> {
+                    sb.append('<')
+                    pos = lt + 1
+                }
+            }
+        }
+        return RE_WS.replace(sb.toString(), " ").trim()
     }
 
     private const val MAX_TEXT_ENTRY_BYTES = 16 * 1024 * 1024

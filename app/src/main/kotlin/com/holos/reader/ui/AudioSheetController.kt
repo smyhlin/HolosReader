@@ -90,6 +90,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Live interactive voice preview state (Play -> Stop + active border highlight)
  * - Role-based adaptive narration configuration directly in the voice picker
  */
+internal fun selectDefaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String> {
+    val selected = narrator?.takeIf { it in group }
+        ?: "holos-uk".takeIf { it in group }
+        ?: group.first()
+    val system = "holos-uk-speaker78".takeIf { it in group && it != selected }
+        ?: group.first { it != selected }
+    val dialogue = "holos-uk-speaker3".takeIf { it in group && it != selected && it != system }
+        ?: group.firstOrNull { it != selected && it != system }
+        ?: system
+    return listOf(selected, system, dialogue)
+}
+
 class AudioSheetController(
     private val activity: Activity,
     private val prefs: ReaderPreferences,
@@ -1488,9 +1500,7 @@ class AudioSheetController(
                             voiceChoiceError(tr("Для ролей потрібні два сумісні голоси.", "Adaptive roles need two compatible voices."))
                             return@setOnClickListener
                         }
-                        val selected = narrator?.takeIf { it in group } ?: group.first()
-                        val alternate = group.first { it != selected }
-                        listOf(selected, alternate, alternate)
+                        defaultRemoteAdaptiveVoices(narrator, group)
                     }
                     saveServerVoices(server, remote, ids)
                     return@setOnClickListener
@@ -1868,6 +1878,9 @@ class AudioSheetController(
         }
         refreshSleepSelection()
     }
+
+    internal fun defaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String> =
+        selectDefaultRemoteAdaptiveVoices(narrator, group)
 
     private fun displayedNarratorVoice(): String? {
         val model = prefs.roleModel(VoiceRole.NARRATOR)
