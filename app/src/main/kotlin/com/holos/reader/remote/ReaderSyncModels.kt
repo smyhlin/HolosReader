@@ -2,6 +2,7 @@ package com.holos.reader.remote
 
 import com.holos.reader.util.BoundedJson
 import java.io.IOException
+import java.text.Normalizer
 import java.util.Locale
 
 internal data class ReaderSyncCapability(
@@ -269,8 +270,29 @@ object SyncWireCodec {
      * boundaries never collide, and oversized strings truncate on a safe boundary with a SHA-256 suffix.
      */
     fun editionGroupId(title: String, author: String): String {
+        val normTitle = Normalizer.normalize(title, Normalizer.Form.NFC)
+            .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val normAuthor = Normalizer.normalize(author, Normalizer.Form.NFC)
+            .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return formatBoundedEditionGroupId(normTitle, normAuthor)
+    }
+
+    internal fun legacyUnnormalizedEditionGroupId(title: String, author: String): String {
         val normTitle = title.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         val normAuthor = author.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return formatBoundedEditionGroupId(normTitle, normAuthor)
+    }
+
+    internal fun editionGroupIdMatches(title: String, author: String, incomingEditionGroupId: String): Boolean {
+        if (incomingEditionGroupId.isBlank()) return false
+        val canonical = editionGroupId(title, author)
+        if (incomingEditionGroupId == canonical) return true
+        if (incomingEditionGroupId == legacyUnnormalizedEditionGroupId(title, author)) return true
+        val normalizedIncoming = Normalizer.normalize(incomingEditionGroupId, Normalizer.Form.NFC)
+        return normalizedIncoming == canonical
+    }
+
+    private fun formatBoundedEditionGroupId(normTitle: String, normAuthor: String): String {
         val full = if ('|' in normTitle || '|' in normAuthor) {
             "work2:${normTitle.length}:$normTitle|${normAuthor.length}:$normAuthor"
         } else {

@@ -1365,6 +1365,92 @@ class CriticalSyncIssuesTest {
         assertTrue(storeA.listOutbox(32, "s1").isEmpty())
     }
 
+    @Test
+    fun r551_editionGroupAndPositionIdUnifyNfcAndNfdUkrainianMetadataAndPipes() {
+        val composedTitle = "Їжак і гай" // U+0407, U+0439
+        val decomposedTitle = "І\u0308жак і гаи\u0306" // U+0406 U+0308, U+0438 U+0306
+        val caseSpacingTitle = "ЇЖАК  І ГАЙ"
+        val author = "Автор"
+
+        val gComposed = SyncWireCodec.editionGroupId(composedTitle, author)
+        val gDecomposed = SyncWireCodec.editionGroupId(decomposedTitle, author)
+        val gCaseSpace = SyncWireCodec.editionGroupId(caseSpacingTitle, author)
+        assertEquals(gComposed, gDecomposed)
+        assertEquals(gComposed, gCaseSpace)
+        assertEquals(SyncWireCodec.positionSyncId(gComposed), SyncWireCodec.positionSyncId(gDecomposed))
+        assertEquals(SyncWireCodec.positionSyncId(gComposed), SyncWireCodec.positionSyncId(gCaseSpace))
+
+        // Literal pipe in metadata with NFC/NFD Ukrainian characters
+        val gPipeNfc = SyncWireCodec.editionGroupId("Їжак | гай", "Автор | Ї")
+        val gPipeNfd = SyncWireCodec.editionGroupId("І\u0308жак | гаи\u0306", "Автор | І\u0308")
+        assertEquals(gPipeNfc, gPipeNfd)
+        assertTrue(gPipeNfc.startsWith("work2:"))
+
+        // UTF-8 byte bound retained for very long NFD strings
+        val longNfd = ("І\u0308жак і гаи\u0306 ").repeat(40)
+        val longNfc = ("Їжак і гай ").repeat(40)
+        val gLongNfd = SyncWireCodec.editionGroupId(longNfd, author)
+        val gLongNfc = SyncWireCodec.editionGroupId(longNfc, author)
+        assertEquals(gLongNfc, gLongNfd)
+        assertTrue(gLongNfd.toByteArray(Charsets.UTF_8).size <= 256)
+
+        // Distinct works remain distinct
+        assertFalse(gComposed == SyncWireCodec.editionGroupId("Їжак і ліс", author))
+
+        // Legacy NFD editionGroupId matches canonical NFC book metadata
+        val legacyNfdGroup = SyncWireCodec.legacyUnnormalizedEditionGroupId(decomposedTitle, author)
+        assertFalse(gComposed == legacyNfdGroup)
+        assertTrue(SyncWireCodec.editionGroupIdMatches(composedTitle, author, legacyNfdGroup))
+        assertTrue(SyncWireCodec.editionGroupIdMatches(decomposedTitle, author, legacyNfdGroup))
+    }
+
+    @Test
+    fun r551_legacyNfdJournalPositionCompetesWithNfcPositionAndSurfacesReview() {
+        val server = RecordingServerTransport()
+        val composedTitle = "Їжак і гай"
+        val decomposedTitle = "І\u0308жак і гаи\u0306"
+        val author = "Автор"
+        val book = SyncBookRef("b-nfc", "a".repeat(64), composedTitle, author, 0, 5)
+        val store = MemoryStore().apply { books[book.bookId] = book }
+        val coord = ReaderSyncCoordinator("dev-a", "A", store, { "s1" }) { server }
+
+        // Establish canonical NFC position at (0, 5), rev 1
+        coord.queuePositionUpdate(book, 0, 5, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coord.syncNow()
+
+        // Inject a competing legacy NFD position event at (0, 12) on the server
+        val legacyGroup = SyncWireCodec.legacyUnnormalizedEditionGroupId(decomposedTitle, author)
+        val legacyPosId = SyncWireCodec.positionSyncId(legacyGroup)
+        val legacyPush = SyncWireCodec.encodePushBatch(
+            "dev-old",
+            "OldReader",
+            listOf(
+                SyncOutboxEvent(
+                    eventId = "ev-legacy-nfd",
+                    entityType = SyncEntityType.POSITION,
+                    syncId = legacyPosId,
+                    bookId = book.bookId,
+                    bookSha256 = book.contentSha256,
+                    editionGroupId = legacyGroup,
+                    baseRevision = 0L,
+                    op = SyncOp.UPSERT,
+                    payloadJson = SyncWireCodec.encodePositionPayload(0, 12, null),
+                    clientUpdatedAtMs = 2000L,
+                    destinationScope = "s1",
+                ),
+            ),
+        )
+        server.pushEvents(legacyPush)
+
+        // Sync: because canonical NFC history already exists at (0, 5), the competing legacy NFD
+        // position at (0, 12) surfaces as a conflict for review instead of silently overwriting.
+        coord.syncNow()
+        assertEquals(0 to 5, store.getBookProgress(book.bookId))
+        val conflict = store.listUnresolvedConflicts().single()
+        assertEquals(SyncEntityType.POSITION, conflict.entityType)
+        assertEquals(legacyPosId, conflict.syncId)
+    }
+
     private fun note(text: String) = BookAnnotation(
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,

@@ -285,7 +285,7 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
                 return SyncBookRef(b.id, b.contentSha256, b.title, b.author, b.lastChapterIndex, b.lastBlockIndex)
             }
         }
-        return books.firstOrNull { SyncWireCodec.editionGroupId(it.title, it.author) == editionGroupId }?.let { b ->
+        return books.firstOrNull { SyncWireCodec.editionGroupIdMatches(it.title, it.author, editionGroupId) }?.let { b ->
             SyncBookRef(b.id, b.contentSha256, b.title, b.author, b.lastChapterIndex, b.lastBlockIndex)
         }
     }
@@ -1969,11 +1969,22 @@ class ReaderSyncCoordinator(
             store.setAnnotationOversizedBytes(scope, ev.syncId, null)
         }
         if (ev.entityType == SyncEntityType.POSITION && ev.op == SyncOp.UPSERT) {
+            val canonicalPosId = SyncWireCodec.positionSyncId(book.editionGroupId)
+            if (ev.syncId != canonicalPosId &&
+                store.hasPendingOutboxFor(SyncEntityType.POSITION, canonicalPosId, scope)
+            ) {
+                return RemoteOutcome.DEFERRED
+            }
             val resolved = resolvePosition(book, ev.bookSha256, payload) ?: return RemoteOutcome.DEFERRED
             val latest = store.findLatestConflict(ev.entityType, ev.syncId, scope)
             if (latest != null && ev.revision <= latest.serverRevision) return RemoteOutcome.HANDLED
             val (ch, blk) = store.getBookProgress(book.bookId)
-            if (resolved.spineIndex < ch || (resolved.spineIndex == ch && resolved.blockIndex < blk)) {
+            val competingLegacyHistory = ev.syncId != canonicalPosId &&
+                store.getEntityRevision(SyncEntityType.POSITION, book.bookId, canonicalPosId, scope) > 0L &&
+                (resolved.spineIndex != ch || resolved.blockIndex != blk)
+            if (competingLegacyHistory ||
+                resolved.spineIndex < ch || (resolved.spineIndex == ch && resolved.blockIndex < blk)
+            ) {
                 val locator = capturePositionLocator(book, ch, blk)
                 val local = SyncWireCodec.encodePositionPayload(ch, blk, locator?.toJson())
                 persistConflict(SyncConflictRecord(
