@@ -1868,7 +1868,7 @@ class LibraryActivity : Activity() {
             .setTitle(tr("Додати тег (${targetIds.size})", "Add Tag (${targetIds.size})"))
             .setView(et)
             .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
-                db.updateTags(targetIds, et.text.toString())
+                db.addTags(targetIds, et.text.toString())
                 exitSelectionMode()
                 refreshBooks()
             }

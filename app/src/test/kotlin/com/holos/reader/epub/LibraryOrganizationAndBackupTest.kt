@@ -381,4 +381,45 @@ class LibraryOrganizationAndBackupTest {
         assertEquals("col-2", restoredView.collectionId)
         assertEquals(LibrarySortMode.SERIES, restoredView.sortBy)
     }
+
+    @Test
+    fun bulkAddTagsUnionsNormalizedTagsPerBookAndIgnoresBlankInputs() {
+        val booksTags = linkedMapOf(
+            "a" to "Mystery",
+            "b" to "History",
+            "c" to "Sci-Fi",
+        )
+        // Blank, whitespace, and comma-only inputs must be strict no-ops
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", ""))
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", "   "))
+        assertNull(LibraryTagUtils.mergeAddedTags("Mystery", " , ,  , "))
+
+        // Bulk add "Classics" to books a and b, leaving untargeted book c untouched
+        for (id in listOf("a", "b")) {
+            LibraryTagUtils.mergeAddedTags(booksTags.getValue(id), "Classics")?.let { booksTags[id] = it }
+        }
+        assertEquals("Mystery, Classics", booksTags["a"])
+        assertEquals("History, Classics", booksTags["b"])
+        assertEquals("Sci-Fi", booksTags["c"])
+
+        // Adding "Classics, Mystery" twice creates no duplicates or empty tokens and preserves order
+        repeat(2) {
+            for (id in listOf("a", "b")) {
+                LibraryTagUtils.mergeAddedTags(booksTags.getValue(id), " Classics,  mystery , ")?.let { booksTags[id] = it }
+            }
+        }
+        assertEquals("Mystery, Classics", booksTags["a"])
+        assertEquals("History, Classics, mystery", booksTags["b"])
+
+        // Verify both original tags remain searchable via LibrarySortAndFilter
+        val records = listOf(
+            book(id = "a", title = "Book A").copy(tags = booksTags.getValue("a")),
+            book(id = "b", title = "Book B").copy(tags = booksTags.getValue("b")),
+            book(id = "c", title = "Book C").copy(tags = booksTags.getValue("c")),
+        )
+        assertEquals(listOf("a", "b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Mystery")).map { it.id })
+        assertEquals(listOf("b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "History")).map { it.id })
+        assertEquals(listOf("a", "b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Classics")).map { it.id })
+        assertEquals(listOf("c"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Sci-Fi")).map { it.id })
+    }
 }
