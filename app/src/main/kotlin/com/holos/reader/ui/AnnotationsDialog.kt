@@ -30,6 +30,8 @@ import com.holos.reader.epub.PublicationLocatorResolver
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpineItem
 import com.holos.reader.epub.SyncLocalStore
+import com.holos.reader.remote.AnnotationEditConflictReason
+import com.holos.reader.remote.AnnotationEditResult
 import com.holos.reader.remote.ReaderSyncCoordinator
 import com.holos.reader.remote.ReaderSyncController
 import com.holos.reader.remote.SyncConflictPresentation
@@ -466,20 +468,92 @@ object AnnotationsDialog {
         listView.setOnItemClickListener { _, _, pos, _ -> items.getOrNull(pos)?.let { dialog.dismiss(); onJump(it) } }
         listView.setOnItemLongClickListener { _, _, pos, _ ->
             val ann = items.getOrNull(pos) ?: return@setOnItemLongClickListener true
-            showEditor(activity, prefs, ann.quote, ann.colorHex, ann.noteText, isEditing = true,
+            val baseline = ReaderSyncController.captureAnnotationEditBaseline(activity.applicationContext, db, book, ann)
+            showEditor(
+                activity,
+                prefs,
+                baseline.annotation.quote,
+                baseline.annotation.colorHex,
+                baseline.annotation.noteText,
+                isEditing = true,
                 onSave = { hex, note ->
-                    if (hex != ann.colorHex || note != ann.noteText) {
-                        db.updateAnnotation(ann.id, hex, note)
-                        val updated = db.listAnnotations(book.id)
-                        updated.firstOrNull { it.id == ann.id }?.let {
-                            ReaderSyncController.onAnnotationSaved(activity.applicationContext, book, it)
+                    when (val res = ReaderSyncController.saveAnnotationEdit(activity.applicationContext, db, book, baseline, hex, note)) {
+                        is AnnotationEditResult.Saved -> {
+                            refreshAnnotations()
+                            if (res.mergedRemoteChanges) {
+                                Toast.makeText(
+                                    activity,
+                                    tr("Оновлено зі збереженням новіших синхронізованих змін.", "Updated with newer synced changes preserved."),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
                         }
-                        refreshAnnotations(updated)
+                        is AnnotationEditResult.Conflict -> {
+                            refreshAnnotations()
+                            if (res.conflictId != null) {
+                                showSyncConflictsDialog(activity, prefs.theme, book.id) { refreshAnnotations() }
+                            } else if (res.reason == AnnotationEditConflictReason.REMOTE_DELETED) {
+                                val draftText = res.draftNoteText.orEmpty()
+                                val draftColor = res.draftColorHex ?: baseline.annotation.colorHex
+                                UiTheme.showThemedDialog(
+                                    UiTheme.dialogBuilder(activity, prefs.theme)
+                                        .setTitle(tr("Нотатку змінено під час редагування", "Note changed while editing"))
+                                        .setMessage(
+                                            tr(
+                                                "Цю нотатку було видалено на іншому пристрої під час редагування. Вашу чернетку збережено — ви можете створити її як нову нотатку.",
+                                                "This note was deleted elsewhere while you were editing. Your draft was preserved so you can save it as a new note.",
+                                            ),
+                                        )
+                                        .setPositiveButton(tr("Зберегти чернетку як нову нотатку", "Save draft as new note")) { _, _ ->
+                                            val recreated = baseline.annotation.copy(
+                                                id = 0L,
+                                                kind = if (draftText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE,
+                                                colorHex = draftColor,
+                                                noteText = draftText,
+                                            )
+                                            val insertedId = db.addAnnotation(recreated)
+                                            if (insertedId > 0L) {
+                                                ReaderSyncController.onAnnotationSaved(
+                                                    activity.applicationContext, book, recreated.copy(id = insertedId),
+                                                )
+                                            }
+                                            refreshAnnotations()
+                                        }
+                                        .setNegativeButton(tr("Закрити", "Close"), null)
+                                        .create(),
+                                    prefs.theme,
+                                )
+                            } else {
+                                Toast.makeText(
+                                    activity,
+                                    tr("Нотатку змінено під час редагування", "Note changed while editing"),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                        is AnnotationEditResult.Deleted -> refreshAnnotations()
                     }
                 },
                 onDelete = {
-                    ReaderSyncController.deleteAnnotation(activity.applicationContext, db, book, ann.id)
-                    refreshAnnotations()
+                    when (val res = ReaderSyncController.deleteAnnotationEdit(activity.applicationContext, db, book, baseline)) {
+                        is AnnotationEditResult.Deleted -> refreshAnnotations()
+                        is AnnotationEditResult.Conflict -> {
+                            refreshAnnotations()
+                            if (res.conflictId != null) {
+                                showSyncConflictsDialog(activity, prefs.theme, book.id) { refreshAnnotations() }
+                            } else {
+                                Toast.makeText(
+                                    activity,
+                                    tr(
+                                        "Цю нотатку було оновлено, поки вона була відкрита. Перегляньте новішу версію перед видаленням.",
+                                        "This note was updated elsewhere while open. Review the newer version before deleting.",
+                                    ),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                        is AnnotationEditResult.Saved -> refreshAnnotations()
+                    }
                 },
             ); true
         }

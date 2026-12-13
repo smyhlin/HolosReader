@@ -236,6 +236,15 @@ interface SyncBookStore {
     fun deleteSyncedAnnotation(syncId: String)
     fun setAnnotationOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) = Unit
     fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? = null
+    fun getBoundEntityId(type: SyncEntityType, localId: Long, scope: String): String? = null
+    fun getAnnotationById(annotationId: Long): BookAnnotation? = null
+    fun updateAnnotationById(
+        annotationId: Long,
+        colorHex: String,
+        noteText: String,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): Boolean = false
+    fun deleteAnnotationById(annotationId: Long): Boolean = false
     fun hasScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): Boolean = when (entityType) {
         SyncEntityType.ANNOTATION -> getAnnotationBySyncId(syncId, scope) != null
         SyncEntityType.BOOKMARK -> false
@@ -385,6 +394,20 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
 
     override fun ensureScopedEntityId(type: SyncEntityType, localId: Long, scope: String): String? =
         SyncLocalStore.ensureScopedEntityId(bookDb.writableDatabase, type, localId, scope)
+    override fun getBoundEntityId(type: SyncEntityType, localId: Long, scope: String): String? =
+        SyncLocalStore.getBoundEntityId(bookDb.readableDatabase, type, localId, scope)
+    override fun getAnnotationById(annotationId: Long): BookAnnotation? =
+        com.holos.reader.epub.AnnotationStore.getById(bookDb.readableDatabase, annotationId)
+    override fun updateAnnotationById(
+        annotationId: Long,
+        colorHex: String,
+        noteText: String,
+        updatedAtMs: Long,
+    ): Boolean = com.holos.reader.epub.AnnotationStore.updateReturningCount(
+        bookDb.writableDatabase, annotationId, colorHex, noteText, updatedAtMs,
+    ) > 0
+    override fun deleteAnnotationById(annotationId: Long): Boolean =
+        com.holos.reader.epub.AnnotationStore.deleteReturningCount(bookDb.writableDatabase, annotationId) > 0
     override fun getEntityRevision(type: SyncEntityType, bookId: String, syncId: String, scope: String): Long =
         if (type == SyncEntityType.POSITION) getPositionRevisionForSyncId(bookId, syncId, scope)
         else SyncLocalStore.getScopedEntityRevision(bookDb.readableDatabase, type, syncId, scope)
@@ -776,6 +799,325 @@ class ReaderSyncCoordinator(
             store.setAnnotationOversizedBytes(scope, syncId, null)
             queueEvent(ev)
         }
+    }
+
+    /**
+     * Capture the exact annotation row and scoped sync revision shown when the editor opens.
+     */
+    fun captureAnnotationEditBaseline(
+        book: SyncBookRef,
+        annotation: BookAnnotation,
+        destinationScope: String? = null,
+    ): AnnotationEditBaseline {
+        val scope = destinationScope?.takeIf { it.isNotBlank() } ?: queueScope()
+        return store.inTransaction {
+            val current = store.getAnnotationById(annotation.id) ?: annotation
+            val syncId = store.getBoundEntityId(SyncEntityType.ANNOTATION, current.id, scope)
+            val baseRev = if (syncId != null) {
+                store.getEntityRevision(SyncEntityType.ANNOTATION, book.bookId, syncId, scope)
+            } else {
+                0L
+            }
+            AnnotationEditBaseline(
+                annotation = current,
+                syncId = syncId,
+                baseRevision = baseRev,
+                destinationScope = scope,
+            )
+        }
+    }
+
+    /**
+     * Transactionally validate the editor baseline, apply only edited fields (merging cleanly
+     * when an unseen remote update touched only a disjoint field), and queue the sync outbox
+     * event bound to the verified revision in the same transaction. Overlapping edits or a
+     * remote deletion are never silently overwritten; they surface a conflict preserving both
+     * versions for user review.
+     */
+    fun saveAnnotationEdit(
+        book: SyncBookRef,
+        baseline: AnnotationEditBaseline,
+        newColorHex: String,
+        newNoteText: String,
+        clientUpdatedAtMs: Long = System.currentTimeMillis(),
+        eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
+    ): AnnotationEditResult {
+        val colorChanged = newColorHex != baseline.annotation.colorHex
+        val textChanged = newNoteText != baseline.annotation.noteText
+        if (!colorChanged && !textChanged) {
+            return AnnotationEditResult.Saved(baseline.annotation)
+        }
+        val scope = baseline.destinationScope?.takeIf { it.isNotBlank() }
+            ?: destinationScope?.takeIf { it.isNotBlank() }
+            ?: queueScope()
+        return store.inTransaction {
+            val current = store.getAnnotationById(baseline.annotation.id)
+            val currentSyncId = current?.let { store.getBoundEntityId(SyncEntityType.ANNOTATION, it.id, scope) }
+                ?: baseline.syncId
+            val currentRev = if (currentSyncId != null) {
+                store.getEntityRevision(SyncEntityType.ANNOTATION, book.bookId, currentSyncId, scope)
+            } else {
+                0L
+            }
+            if (current == null) {
+                val draftKind = if (newNoteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                val draftAnn = baseline.annotation.copy(
+                    kind = draftKind,
+                    colorHex = newColorHex,
+                    noteText = newNoteText,
+                    updatedAtMs = clientUpdatedAtMs,
+                )
+                val draftPayload = encodeAnnotation(draftAnn)
+                val conflictId = currentSyncId?.let { sid ->
+                    recordLocalEditConflict(
+                        book = book,
+                        scope = scope,
+                        syncId = sid,
+                        serverRevision = maxOf(currentRev, baseline.baseRevision),
+                        localJson = localEnvelope(SyncOp.UPSERT, book.editionGroupId, book.contentSha256, draftPayload),
+                        remoteJson = remoteStateEnvelope(
+                            deleted = true,
+                            bookSha256 = book.contentSha256,
+                            payloadJson = "{}",
+                            updatedAtMs = clientUpdatedAtMs,
+                        ),
+                    )
+                }
+                return@inTransaction AnnotationEditResult.Conflict(
+                    reason = AnnotationEditConflictReason.REMOTE_DELETED,
+                    currentAnnotation = null,
+                    currentRevision = currentRev,
+                    conflictId = conflictId,
+                    draftColorHex = newColorHex,
+                    draftNoteText = newNoteText,
+                )
+            }
+
+            val remoteColorChanged = current.colorHex != baseline.annotation.colorHex
+            val remoteTextChanged = current.noteText != baseline.annotation.noteText
+            val revisionChanged = currentSyncId != null && currentRev != baseline.baseRevision
+            val contentChanged = remoteColorChanged || remoteTextChanged || current.updatedAtMs != baseline.annotation.updatedAtMs
+
+            val canMergeDisjoint = (colorChanged && !textChanged && !remoteColorChanged) ||
+                (textChanged && !colorChanged && !remoteTextChanged)
+
+            if ((revisionChanged || contentChanged) && !canMergeDisjoint) {
+                val reason = if (textChanged && (remoteTextChanged || revisionChanged)) {
+                    AnnotationEditConflictReason.CONCURRENT_TEXT_EDIT
+                } else {
+                    AnnotationEditConflictReason.CONCURRENT_COLOR_EDIT
+                }
+                val draftColor = if (colorChanged) newColorHex else current.colorHex
+                val draftText = if (textChanged) newNoteText else current.noteText
+                val draftKind = if (draftText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+                val draftAnn = current.copy(
+                    kind = draftKind,
+                    colorHex = draftColor,
+                    noteText = draftText,
+                    updatedAtMs = clientUpdatedAtMs,
+                )
+                val draftPayload = encodeAnnotation(draftAnn)
+                val remotePayload = encodeAnnotation(current)
+                val conflictId = currentSyncId?.let { sid ->
+                    recordLocalEditConflict(
+                        book = book,
+                        scope = scope,
+                        syncId = sid,
+                        serverRevision = maxOf(currentRev, baseline.baseRevision),
+                        localJson = localEnvelope(SyncOp.UPSERT, book.editionGroupId, book.contentSha256, draftPayload),
+                        remoteJson = remoteStateEnvelope(
+                            deleted = false,
+                            bookSha256 = book.contentSha256,
+                            payloadJson = remotePayload,
+                            updatedAtMs = current.updatedAtMs,
+                        ),
+                    )
+                }
+                return@inTransaction AnnotationEditResult.Conflict(
+                    reason = reason,
+                    currentAnnotation = current,
+                    currentRevision = currentRev,
+                    conflictId = conflictId,
+                    draftColorHex = draftColor,
+                    draftNoteText = draftText,
+                )
+            }
+
+            val mergedRemote = revisionChanged || contentChanged
+            val finalColor = if (colorChanged) newColorHex else current.colorHex
+            val finalText = if (textChanged) newNoteText else current.noteText
+            val finalKind = if (finalText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+            if (!store.updateAnnotationById(current.id, finalColor, finalText, clientUpdatedAtMs)) {
+                return@inTransaction AnnotationEditResult.Conflict(
+                    reason = AnnotationEditConflictReason.REMOTE_DELETED,
+                    currentAnnotation = null,
+                    currentRevision = currentRev,
+                    conflictId = null,
+                    draftColorHex = finalColor,
+                    draftNoteText = finalText,
+                )
+            }
+            val updated = current.copy(
+                kind = finalKind,
+                colorHex = finalColor,
+                noteText = finalText,
+                updatedAtMs = clientUpdatedAtMs,
+            )
+            val payload = encodeAnnotation(updated)
+            val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+            val oversized = payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES
+            val syncId = store.ensureScopedEntityId(SyncEntityType.ANNOTATION, updated.id, scope)
+            val outboxEvent = if (syncId != null) {
+                val verifiedBaseRev = if (mergedRemote) currentRev else baseline.baseRevision
+                val ev = SyncOutboxEvent(
+                    eventId = eventId,
+                    entityType = SyncEntityType.ANNOTATION,
+                    syncId = syncId,
+                    bookId = book.bookId,
+                    bookSha256 = book.contentSha256,
+                    editionGroupId = book.editionGroupId,
+                    baseRevision = verifiedBaseRev,
+                    op = SyncOp.UPSERT,
+                    payloadJson = payload,
+                    clientUpdatedAtMs = clientUpdatedAtMs,
+                    destinationScope = scope,
+                )
+                store.setAnnotationOversizedBytes(scope, syncId, payloadBytes.takeIf { oversized })
+                if (oversized) {
+                    val blocker = store.blockingConflictId(ev.entityType, syncId, scope)
+                    if (blocker != null) store.updateConflictLocalIntent(blocker, localEnvelope(ev))
+                    store.removeUnsubmittedOutboxFor(ev.entityType, syncId, scope)
+                    null
+                } else {
+                    queueEvent(ev)
+                }
+            } else {
+                null
+            }
+            AnnotationEditResult.Saved(
+                annotation = updated,
+                mergedRemoteChanges = mergedRemote,
+                outboxEvent = outboxEvent,
+                payloadTooLargeBytes = payloadBytes.takeIf { oversized },
+            )
+        }
+    }
+
+    /**
+     * Transactionally validate the editor baseline before deleting an annotation so a stale
+     * Delete action cannot silently erase an unseen remote or concurrent edit.
+     */
+    fun deleteAnnotationEdit(
+        book: SyncBookRef,
+        baseline: AnnotationEditBaseline,
+        clientUpdatedAtMs: Long = System.currentTimeMillis(),
+        eventId: String = "ev-" + UUID.randomUUID().toString(),
+        destinationScope: String? = null,
+    ): AnnotationEditResult {
+        val scope = baseline.destinationScope?.takeIf { it.isNotBlank() }
+            ?: destinationScope?.takeIf { it.isNotBlank() }
+            ?: queueScope()
+        return store.inTransaction {
+            val current = store.getAnnotationById(baseline.annotation.id)
+                ?: return@inTransaction AnnotationEditResult.Deleted(outboxEvent = null)
+            val currentSyncId = store.getBoundEntityId(SyncEntityType.ANNOTATION, current.id, scope)
+                ?: baseline.syncId
+            val currentRev = if (currentSyncId != null) {
+                store.getEntityRevision(SyncEntityType.ANNOTATION, book.bookId, currentSyncId, scope)
+            } else {
+                0L
+            }
+            val changed = (currentSyncId != null && currentRev != baseline.baseRevision) ||
+                current.colorHex != baseline.annotation.colorHex ||
+                current.noteText != baseline.annotation.noteText ||
+                current.updatedAtMs != baseline.annotation.updatedAtMs
+            if (changed) {
+                val remotePayload = encodeAnnotation(current)
+                val conflictId = currentSyncId?.let { sid ->
+                    recordLocalEditConflict(
+                        book = book,
+                        scope = scope,
+                        syncId = sid,
+                        serverRevision = maxOf(currentRev, baseline.baseRevision),
+                        localJson = localEnvelope(SyncOp.DELETE, book.editionGroupId, book.contentSha256, "{}"),
+                        remoteJson = remoteStateEnvelope(
+                            deleted = false,
+                            bookSha256 = book.contentSha256,
+                            payloadJson = remotePayload,
+                            updatedAtMs = current.updatedAtMs,
+                        ),
+                    )
+                }
+                return@inTransaction AnnotationEditResult.Conflict(
+                    reason = AnnotationEditConflictReason.STALE_DELETE,
+                    currentAnnotation = current,
+                    currentRevision = currentRev,
+                    conflictId = conflictId,
+                )
+            }
+            val outboxEvent = if (currentSyncId != null) {
+                store.setAnnotationOversizedBytes(scope, currentSyncId, null)
+                queueEvent(
+                    SyncOutboxEvent(
+                        eventId = eventId,
+                        entityType = SyncEntityType.ANNOTATION,
+                        syncId = currentSyncId,
+                        bookId = book.bookId,
+                        bookSha256 = book.contentSha256,
+                        editionGroupId = book.editionGroupId,
+                        baseRevision = baseline.baseRevision,
+                        op = SyncOp.DELETE,
+                        payloadJson = "{}",
+                        clientUpdatedAtMs = clientUpdatedAtMs,
+                        destinationScope = scope,
+                    ),
+                )
+            } else {
+                null
+            }
+            store.deleteAnnotationById(current.id)
+            AnnotationEditResult.Deleted(outboxEvent = outboxEvent)
+        }
+    }
+
+    private fun recordLocalEditConflict(
+        book: SyncBookRef,
+        scope: String,
+        syncId: String,
+        serverRevision: Long,
+        localJson: String,
+        remoteJson: String,
+    ): Long {
+        val existingId = store.blockingConflictId(SyncEntityType.ANNOTATION, syncId, scope)
+        if (existingId != null) {
+            store.markConflictResolved(existingId)
+        }
+        return store.recordConflict(
+            SyncConflictRecord(
+                entityType = SyncEntityType.ANNOTATION,
+                syncId = syncId,
+                bookId = book.bookId,
+                destinationScope = scope,
+                serverRevision = serverRevision,
+                localJson = localJson,
+                remoteJson = remoteJson,
+                blocksPush = true,
+            ),
+        )
+    }
+
+    private fun remoteStateEnvelope(
+        deleted: Boolean,
+        bookSha256: String?,
+        payloadJson: String,
+        updatedAtMs: Long,
+    ): String = buildString {
+        append("{\"deleted\":").append(deleted)
+        append(",\"deviceLabel\":\"\"")
+        append(",\"clientUpdatedAtMs\":").append(updatedAtMs)
+        if (!bookSha256.isNullOrBlank()) append(",\"bookSha256\":").append(SyncWireCodec.jsonStr(bookSha256))
+        append(",\"payload\":").append(payloadJson).append('}')
     }
 
     private fun queueEvent(event: SyncOutboxEvent): SyncOutboxEvent = store.inTransaction {

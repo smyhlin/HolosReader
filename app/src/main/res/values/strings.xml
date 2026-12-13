@@ -10,4 +10,9 @@
     <string name="toc_remove_bookmark_sync_off">Reading Sync is off. This will remove the unplaced bookmark only on this device.</string>
     <string name="toc_remove_bookmark_confirm">Remove</string>
     <string name="toc_remove_bookmark_cancel">Cancel</string>
+    <string name="annotation_edit_merged_remote">Updated with newer synced changes preserved.</string>
+    <string name="annotation_edit_conflict_title">Note changed while editing</string>
+    <string name="annotation_edit_remote_deleted_message">This note was deleted elsewhere while you were editing. Your draft was preserved so you can save it as a new note.</string>
+    <string name="annotation_edit_stale_delete_message">This note was updated elsewhere while open. Review the newer version before deleting.</string>
+    <string name="annotation_edit_save_as_new">Save draft as new note</string>
 </resources>

@@ -1649,6 +1649,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private data class PendingPosition(val chapter: Int, val block: Int, val recordedAtMs: Long)
 
     fun addAnnotation(ann: BookAnnotation): Long = AnnotationStore.insert(writableDatabase, ann)
+    fun getAnnotation(id: Long): BookAnnotation? = AnnotationStore.getById(readableDatabase, id)
     fun updateAnnotation(id: Long, colorHex: String, noteText: String) = AnnotationStore.update(writableDatabase, id, colorHex, noteText)
     fun deleteAnnotation(id: Long) = AnnotationStore.delete(writableDatabase, id)
     fun listAnnotations(bookId: String): List<BookAnnotation> = AnnotationStore.listForBook(readableDatabase, bookId)

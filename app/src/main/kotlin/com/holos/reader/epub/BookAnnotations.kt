@@ -306,9 +306,22 @@ object AnnotationStore {
         put("updated_at", updatedAtMs)
     }
 
+    fun getById(db: SQLiteDatabase, id: Long): BookAnnotation? =
+        query(db, "SELECT $COLUMNS FROM annotations WHERE id=? LIMIT 1", arrayOf(id.toString())).firstOrNull()
+
     fun update(db: SQLiteDatabase, id: Long, colorHex: String, noteText: String, updatedAtMs: Long = System.currentTimeMillis()) {
+        updateReturningCount(db, id, colorHex, noteText, updatedAtMs)
+    }
+
+    fun updateReturningCount(
+        db: SQLiteDatabase,
+        id: Long,
+        colorHex: String,
+        noteText: String,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): Int {
         val kind = if (noteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-        db.update("annotations", ContentValues().apply {
+        return db.update("annotations", ContentValues().apply {
             put("kind", kind.code)
             put("color_hex", colorHex)
             put("note_text", noteText)
@@ -316,7 +329,8 @@ object AnnotationStore {
         }, "id=?", arrayOf(id.toString()))
     }
 
-    fun delete(db: SQLiteDatabase, id: Long) { db.delete("annotations", "id=?", arrayOf(id.toString())) }
+    fun delete(db: SQLiteDatabase, id: Long) { deleteReturningCount(db, id) }
+    fun deleteReturningCount(db: SQLiteDatabase, id: Long): Int = db.delete("annotations", "id=?", arrayOf(id.toString()))
     fun clearForBook(db: SQLiteDatabase, bookId: String) { db.delete("annotations", "book_id=?", arrayOf(bookId)) }
 
     fun listAll(db: SQLiteDatabase): List<BookAnnotation> = query(

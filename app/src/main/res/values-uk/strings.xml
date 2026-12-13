@@ -10,4 +10,9 @@
     <string name="toc_remove_bookmark_sync_off">Синхронізацію читання вимкнено. Нерозміщену закладку буде видалено лише на цьому пристрої.</string>
     <string name="toc_remove_bookmark_confirm">Видалити</string>
     <string name="toc_remove_bookmark_cancel">Скасувати</string>
+    <string name="annotation_edit_merged_remote">Оновлено зі збереженням новіших синхронізованих змін.</string>
+    <string name="annotation_edit_conflict_title">Нотатку змінено під час редагування</string>
+    <string name="annotation_edit_remote_deleted_message">Цю нотатку було видалено на іншому пристрої під час редагування. Вашу чернетку збережено — ви можете створити її як нову нотатку.</string>
+    <string name="annotation_edit_stale_delete_message">Цю нотатку було оновлено, поки вона була відкрита. Перегляньте новішу версію перед видаленням.</string>
+    <string name="annotation_edit_save_as_new">Зберегти чернетку як нову нотатку</string>
 </resources>
