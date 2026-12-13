@@ -177,3 +177,28 @@ object ExplicitStartEligibility {
         return cachedBlockIndices.any { it >= startIdx }
     }
 }
+
+/**
+ * Ensures Android MediaSession playback rate matches the clock domain of the reported
+ * position/duration so narration speed is never applied twice (#624).
+ *
+ * - Synthesized TTS and saved chapter WAV publish wall-clock-scaled [ChapterTimeline.estimateTimingMs]
+ *   values (already divided by speech speed), so MediaSession must advance at 1.0x real time.
+ * - Authored Audio (EPUB Media Overlay) publishes recorded audio-file timestamps, so MediaSession
+ *   advances at the active Media Overlay playback speed.
+ */
+object MediaSessionClockPolicy {
+    const val TTS_WALL_CLOCK_RATE: Float = 1.0f
+
+    fun ttsMediaSessionRate(isPlaying: Boolean, isPaused: Boolean): Float =
+        if (isPlaying && !isPaused) TTS_WALL_CLOCK_RATE else 0f
+
+    fun mediaOverlayMediaSessionRate(isPlaying: Boolean, isPaused: Boolean, playbackSpeed: Float): Float =
+        if (isPlaying && !isPaused) playbackSpeed.coerceIn(0.5f, 2.5f) else 0f
+
+    fun extrapolatePositionMs(positionMs: Long, durationMs: Long, rate: Float, elapsedWallMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        val delta = (elapsedWallMs.coerceAtLeast(0L).toDouble() * rate.toDouble()).roundToLong()
+        return (positionMs + delta).coerceIn(0L, durationMs)
+    }
+}

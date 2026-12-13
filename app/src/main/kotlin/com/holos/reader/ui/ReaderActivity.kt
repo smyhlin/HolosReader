@@ -2125,7 +2125,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         subtitle = chapterTitle,
                         positionMs = posMs,
                         durationMs = durMs,
-                        speed = prefs.speechSpeed,
+                        speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
                     )
                     if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                         audioSheet.updateState(idx, isPlaying = true, isPaused = true)
@@ -2224,7 +2224,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 album = book?.title,
                 positionMs = posMs,
                 durationMs = durMs,
-                speed = prefs.speechSpeed,
+                speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
                 sessionGen = gen,
             )
         }
@@ -2846,7 +2846,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     album = book?.title,
                     positionMs = posMs,
                     durationMs = durMs,
-                    speed = prefs.speechSpeed,
+                    speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
                 )
             } else if (!isPlaying) {
                 ReaderAudioService.stopIfOwner(this, controller)
