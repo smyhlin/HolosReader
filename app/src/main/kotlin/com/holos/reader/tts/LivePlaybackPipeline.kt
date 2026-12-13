@@ -650,6 +650,7 @@ internal class PcmConsumerEngine(
     private val trackOwner: TrackOwnershipCoordinator<PcmAudioSink>? = null,
     private val beforeTrackPublish: (() -> Unit)? = null,
     private val syncWorkerFactory: ((() -> Boolean) -> Thread)? = null,
+    private val onOutputFailure: (() -> Unit)? = null,
 ) {
     private val trackLock: Any = trackOwner?.lock ?: Any()
     private val framePosition = AudioTrackFramePosition()
@@ -662,6 +663,8 @@ internal class PcmConsumerEngine(
     @Volatile var transientEmptyQueueCount: Int = 0
         private set
     @Volatile var drainResult = AudioDrainResult.STOPPED
+        private set
+    @Volatile var outputWriteFailed: Boolean = false
         private set
     @Volatile var trackWaitingForPcm: Boolean = false
         private set
@@ -723,6 +726,16 @@ internal class PcmConsumerEngine(
         true
     }
 
+    private fun recordOutputWriteFailure() {
+        if (isCurrent()) {
+            drainResult = AudioDrainResult.OUTPUT_ERROR
+            outputWriteFailed = true
+            sessionCancel.set(true)
+            queue.clear()
+            onOutputFailure?.invoke()
+        }
+    }
+
     private fun writeAudioPacket(ap: PlaybackPacket.Audio): Boolean {
         if (!isCurrent()) return false
         if (ap.blockIndex != lastEnqueuedBlock) {
@@ -734,8 +747,18 @@ internal class PcmConsumerEngine(
             if (!awaitUnpaused()) return false
             if (!isCurrent()) return false
             if (!ensureTrackStarted()) continue
-            val w = sink.write(ap.samples, offset, total - offset)
-            if (w < 0) return false
+            val w = try {
+                sink.write(ap.samples, offset, total - offset)
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (_: Exception) {
+                recordOutputWriteFailure()
+                return false
+            }
+            if (w < 0) {
+                recordOutputWriteFailure()
+                return false
+            }
             if (w == 0) {
                 Thread.sleep(5)
             } else {
@@ -851,6 +874,11 @@ internal class PcmConsumerEngine(
         } catch (_: InterruptedException) {
             // Cancelled cleanly.
         } finally {
+            if (drainResult == AudioDrainResult.OUTPUT_ERROR) {
+                sessionCancel.set(true)
+                queue.clear()
+                onOutputFailure?.invoke()
+            }
             syncRunning.set(false)
             startedSync?.let { worker ->
                 worker.interrupt()

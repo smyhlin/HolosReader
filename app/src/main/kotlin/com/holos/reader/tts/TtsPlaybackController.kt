@@ -1484,6 +1484,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             var lastEnqueuedBlock = -1
             var totalFramesWritten = 0L
             var drainResult = AudioDrainResult.STOPPED
+            var outputWriteFailed = false
             var legacyUnderruns = 0
             var lastLoggedUnderruns = 0
             var firstWrite = true
@@ -1717,12 +1718,28 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         traceTts(TtsTraceStage.TRACK_WRITE) {
                             track.write(ap.samples, offset, total - offset, AudioTrack.WRITE_BLOCKING)
                         }
+                    } catch (e: InterruptedException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "AudioTrack.write failed", e)
+                        if (isCurrent(gen, sessionCancel)) {
+                            drainResult = AudioDrainResult.OUTPUT_ERROR
+                            outputWriteFailed = true
+                            sessionCancel.set(true)
+                            queue.clear()
+                            producer.interrupt()
+                        }
                         return false
                     }
                     if (w < 0) {
                         Log.w(TAG, "AudioTrack.write returned error code $w")
+                        if (isCurrent(gen, sessionCancel)) {
+                            drainResult = AudioDrainResult.OUTPUT_ERROR
+                            outputWriteFailed = true
+                            sessionCancel.set(true)
+                            queue.clear()
+                            producer.interrupt()
+                        }
                         return false
                     }
                     if (w == 0) {
@@ -1756,10 +1773,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         is PlaybackPacket.Audio -> {
                             if (TtsDiagnostics.ENABLED) laterPrefillFrames -= packet.samples.size
                             if (!writeAudioPacket(packet, laterPrefillFrames)) {
-                                if (isCurrent(gen, sessionCancel)) {
-                                    listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
-                                    sessionCancel.set(true)
-                                }
                                 return false
                             }
                         }
@@ -1898,6 +1911,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     )
                 }
             } finally {
+                if (drainResult == AudioDrainResult.OUTPUT_ERROR) {
+                    sessionCancel.set(true)
+                    queue.clear()
+                    producer.interrupt()
+                }
                 onConsumerStopped?.invoke()
                 syncRunning.set(false)
                 if (syncStarted) {
@@ -1918,7 +1936,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     pausedFlag.set(false)
                     queuedNextBlockAtomic.set(-1)
                     drainResult.dispatch(
-                        cancelled = !isCurrent(gen, sessionCancel),
+                        cancelled = !isCurrent(gen, sessionCancel) && !outputWriteFailed,
                         timer = sleepTracker,
                         onComplete = { finishChapter(gen, sessionCancel, it) },
                         onStopped = { outputError ->
@@ -1927,7 +1945,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 false,
                                 AppStrings.t(appContext, "Зупинено", "Stopped"),
                             )
-                            if (outputError && isCurrent(gen, sessionCancel)) {
+                            if (outputError && sessionGen.get() == gen) {
                                 listener?.onError(AppStrings.t(appContext, "Помилка аудіовиходу", "Audio output error"))
                             }
                         },

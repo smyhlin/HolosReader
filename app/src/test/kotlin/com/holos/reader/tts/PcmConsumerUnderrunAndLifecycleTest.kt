@@ -32,6 +32,8 @@ class PcmConsumerUnderrunAndLifecycleTest {
         private val writeDelayMs: Long = 0L,
         private val playThroughAt: Int? = null,
         private val onWriteAttempt: ((Int) -> Unit)? = null,
+        private val failAfterWrites: Int? = null,
+        private val failWithException: Boolean = false,
     ) : PcmAudioSink {
         private val lock = Any()
         private var state = AudioTrack.PLAYSTATE_STOPPED
@@ -41,6 +43,7 @@ class PcmConsumerUnderrunAndLifecycleTest {
         val playTransitions = AtomicInteger(0)
         val pauseTransitions = AtomicInteger(0)
         val releaseCount = AtomicInteger(0)
+        private val writeCalls = AtomicInteger(0)
 
         override val playState: Int get() = synchronized(lock) { state }
         override val playbackHeadPosition: Int get() = synchronized(lock) { (headFrames and 0xFFFF_FFFFL).toInt() }
@@ -91,6 +94,11 @@ class PcmConsumerUnderrunAndLifecycleTest {
         override fun write(samples: FloatArray, offset: Int, count: Int): Int {
             if (writeDelayMs > 0L) Thread.sleep(writeDelayMs)
             onWriteAttempt?.invoke(count)
+            val callNum = writeCalls.incrementAndGet()
+            if (failAfterWrites != null && callNum > failAfterWrites) {
+                if (failWithException) throw IllegalStateException("Injected AudioTrack write failure")
+                return AudioTrack.ERROR_DEAD_OBJECT
+            }
             return synchronized(lock) {
                 val toWrite = minOf(count, maxWriteChunk)
                 for (i in 0 until toWrite) {
@@ -809,5 +817,157 @@ class PcmConsumerUnderrunAndLifecycleTest {
         assertEquals(0, syncStarted.get())
         assertEquals(null, trackOwner.currentTrack)
         assertEquals(null, trackOwner.syncWorker)
+    }
+
+    private fun runSteadyStateWriteFailureScenario(failWithException: Boolean) {
+        val sampleRate = 24_000
+        val tempWav = java.io.File.createTempFile("r539-wav-", ".wav")
+        try {
+            val readLease = OfflineStorageManager.acquireRead(tempWav)
+            assertTrue("Expected initial read lease", readLease != null)
+            val fileClosed = AtomicBoolean(false)
+            val queue = LinkedBlockingQueue<PlaybackPacket>(48)
+            val activeGen = AtomicLong(1L)
+            val sessionCancel = AtomicBoolean(false)
+            val pauseLock = ReentrantLock()
+            val counters = GenerationCounters()
+            lateinit var producerThread: Thread
+
+            // First write flushes the 200ms prebuffer (1 chunk of 8,192 frames > 4,800 frames);
+            // the second write (steady-state) injects a negative return or exception.
+            val sink = FakeAudioTrackSink(
+                failAfterWrites = 1,
+                failWithException = failWithException,
+            )
+            val consumer = PcmConsumerEngine(
+                sink = sink,
+                sampleRate = sampleRate,
+                prebufferMs = 200,
+                recoverFromStarvation = false,
+                queue = queue,
+                gen = 1L,
+                activeGen = activeGen,
+                sessionCancel = sessionCancel,
+                pausedFlag = AtomicBoolean(false),
+                pauseLock = pauseLock,
+                pauseChanged = pauseLock.newCondition(),
+                counters = counters,
+                onOutputFailure = { producerThread.interrupt() },
+            )
+            producerThread = Thread({
+                try {
+                    for (chunk in 0 until 120) {
+                        if (sessionCancel.get() || activeGen.get() != 1L) break
+                        val pkt = PlaybackPacket.Audio(0, FloatArray(8_192))
+                        while (!sessionCancel.get() && activeGen.get() == 1L) {
+                            try {
+                                if (queue.offer(pkt, 100, TimeUnit.MILLISECONDS)) break
+                            } catch (_: InterruptedException) {
+                                return@Thread
+                            }
+                        }
+                    }
+                    if (!sessionCancel.get() && activeGen.get() == 1L) {
+                        queue.offer(PlaybackPacket.ChapterEnd, 100, TimeUnit.MILLISECONDS)
+                    }
+                } finally {
+                    fileClosed.set(true)
+                    readLease!!.close()
+                }
+            }, "R539OfflineProducer")
+
+            val consumerThread = Thread({ consumer.runLoop() }, "R539Consumer")
+            producerThread.start()
+            consumerThread.start()
+
+            consumerThread.join(5_000)
+            producerThread.join(5_000)
+            assertFalse("Consumer must exit promptly after steady-state write failure", consumerThread.isAlive)
+            assertFalse("Producer must exit promptly instead of retrying a full queue forever", producerThread.isAlive)
+            assertTrue("Offline WAV handle must be closed", fileClosed.get())
+            assertTrue("Session must be cancelled on write failure", sessionCancel.get())
+            assertTrue("outputWriteFailed must be captured before cancel", consumer.outputWriteFailed)
+            assertEquals(AudioDrainResult.OUTPUT_ERROR, consumer.drainResult)
+
+            // Write lease must be acquirable immediately without pressing Stop again.
+            val writeLease = OfflineStorageManager.acquireWrite(tempWav)
+            assertTrue("Write lease must be available once producer releases read lease", writeLease != null)
+            writeLease!!.close()
+
+            // Cleanup dispatch must report exactly one output error, preserve END_OF_CHAPTER timer, and never complete.
+            val timer = SleepDeadlineTracker().apply { setChapterEnd(true) }
+            val errors = AtomicInteger(0)
+            val completions = AtomicInteger(0)
+            consumer.drainResult.dispatch(
+                cancelled = !(!sessionCancel.get() && activeGen.get() == 1L) && !consumer.outputWriteFailed,
+                timer = timer,
+                onComplete = { completions.incrementAndGet() },
+                onStopped = { isError -> if (isError) errors.incrementAndGet() },
+            )
+            assertEquals(1, errors.get())
+            assertEquals(0, completions.get())
+            assertEquals(SleepDeadlineTracker.END_OF_CHAPTER, timer.selectedPreset)
+        } finally {
+            tempWav.delete()
+        }
+    }
+
+    @Test
+    fun steadyStateNegativeWriteCancelsProducerReleasesLeaseAndReportsSingleError() {
+        runSteadyStateWriteFailureScenario(failWithException = false)
+    }
+
+    @Test
+    fun steadyStateWriteExceptionCancelsProducerReleasesLeaseAndReportsSingleError() {
+        runSteadyStateWriteFailureScenario(failWithException = true)
+    }
+
+    @Test
+    fun normalStopAndSupersedingSeekStaySilentOnWriteFailure() {
+        val sampleRate = 24_000
+        val activeGen = AtomicLong(1L)
+        val cancelA = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val queueA = LinkedBlockingQueue<PlaybackPacket>().apply {
+            add(PlaybackPacket.Audio(0, FloatArray(8_192)))
+            add(PlaybackPacket.Audio(0, FloatArray(8_192)))
+        }
+        // Cancel A right before the second write returns negative (simulating stop/flush during write).
+        val writeCount = AtomicInteger(0)
+        val sinkA = FakeAudioTrackSink(
+            onWriteAttempt = {
+                if (writeCount.incrementAndGet() == 2) {
+                    cancelA.set(true)
+                    activeGen.set(2L)
+                }
+            },
+            failAfterWrites = 1,
+            failWithException = false,
+        )
+        val consumerA = PcmConsumerEngine(
+            sink = sinkA,
+            sampleRate = sampleRate,
+            prebufferMs = 200,
+            recoverFromStarvation = false,
+            queue = queueA,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = cancelA,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+        )
+        consumerA.runLoop()
+        assertFalse("Cancelled session must not record an output write failure", consumerA.outputWriteFailed)
+        assertEquals(AudioDrainResult.STOPPED, consumerA.drainResult)
+        val errors = AtomicInteger(0)
+        consumerA.drainResult.dispatch(
+            cancelled = true,
+            timer = SleepDeadlineTracker(),
+            onComplete = { error("Must not complete") },
+            onStopped = { if (it) errors.incrementAndGet() },
+        )
+        assertEquals(0, errors.get())
     }
 }
