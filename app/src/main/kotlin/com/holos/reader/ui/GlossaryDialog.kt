@@ -1101,61 +1101,23 @@ object GlossaryDialog {
             val aliases = aliasesEt.text.toString().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             val factText = factEt.text.toString().trim()
 
-            // All details use the original authoring location, including after a failed Save.
-            val aliasEvidences = aliases.map { alias ->
-                GlossaryAliasEvidence(
-                    entryId = 0L,
-                    bookId = book.id,
-                    editionKey = editionKey,
-                    aliasText = alias,
-                    evidenceLocation = currentLocation,
-                    evidenceLocatorJson = locatorJson,
-                    sourceKind = GlossarySourceKind.SELECTION,
-                )
-            }
-            val metaEvidences = buildList {
-                if (disambig.isNotEmpty()) {
-                    add(
-                        GlossaryMetadataEvidence(
-                            entryId = 0L,
-                            bookId = book.id,
-                            editionKey = editionKey,
-                            claimKind = GlossaryMetadataClaimKind.DISAMBIGUATOR,
-                            claimValue = disambig,
-                            evidenceLocation = currentLocation,
-                            evidenceLocatorJson = locatorJson,
-                            sourceKind = GlossarySourceKind.SELECTION,
-                        )
-                    )
-                }
-            }
-            val initialFactObj = if (factText.isNotEmpty()) {
-                GlossaryFact(
-                    entryId = 0L,
-                    bookId = book.id,
-                    editionKey = editionKey,
-                    factText = factText,
-                    location = currentLocation,
-                    locatorJson = locatorJson,
-                )
-            } else null
+            val bundle = buildCreateEntryBundle(
+                bookId = book.id,
+                editionKey = editionKey,
+                canonicalName = name,
+                disambiguator = disambig,
+                aliases = aliases,
+                factText = factText,
+                evidenceLocation = currentLocation,
+                evidenceLocatorJson = locatorJson,
+            )
 
             try {
                 db.addGlossaryEntryAtomic(
-                    entry = GlossaryEntry(
-                        bookId = book.id,
-                        editionKey = editionKey,
-                        canonicalName = name,
-                        disambiguator = "",
-                        category = GlossaryCategory.CHARACTER,
-                        aliases = emptyList(),
-                        firstLocation = currentLocation,
-                        firstLocatorJson = locatorJson,
-                        sourceKind = GlossarySourceKind.SELECTION,
-                    ),
-                    initialFact = initialFactObj,
-                    aliasEvidences = aliasEvidences,
-                    metadataEvidences = metaEvidences,
+                    entry = bundle.entry,
+                    initialFact = bundle.initialFact,
+                    aliasEvidences = bundle.aliasEvidences,
+                    metadataEvidences = bundle.metadataEvidences,
                 )
             } catch (_: SQLiteException) {
                 Toast.makeText(activity, tr("Не вдалося зберегти запис", "Could not save entry"), Toast.LENGTH_LONG).show()
@@ -1165,6 +1127,85 @@ object GlossaryDialog {
             Toast.makeText(activity, tr("Додано в глосарій", "Added to glossary"), Toast.LENGTH_SHORT).show()
             onSaved()
         }
+    }
+
+    internal data class CreateEntryBundle(
+        val entry: GlossaryEntry,
+        val initialFact: GlossaryFact?,
+        val aliasEvidences: List<GlossaryAliasEvidence>,
+        val metadataEvidences: List<GlossaryMetadataEvidence>,
+    )
+
+    internal fun buildCreateEntryBundle(
+        bookId: String,
+        editionKey: String,
+        canonicalName: String,
+        disambiguator: String,
+        aliases: List<String>,
+        factText: String,
+        evidenceLocation: BookLocation,
+        evidenceLocatorJson: String?,
+    ): CreateEntryBundle {
+        // Keep entry, fact, alias, and disambiguator bound to one immutable evidence pair.
+        val parsedLoc = com.holos.reader.epub.PublicationLocator.fromJson(evidenceLocatorJson)
+        val canonicalLocation = if (parsedLoc != null && parsedLoc.spineIndex >= 0 && parsedLoc.blockIndex >= 0) {
+            BookLocation(parsedLoc.spineIndex, parsedLoc.blockIndex)
+        } else {
+            evidenceLocation
+        }
+        val aliasEvidences = aliases.map { alias ->
+            GlossaryAliasEvidence(
+                entryId = 0L,
+                bookId = bookId,
+                editionKey = editionKey,
+                aliasText = alias,
+                evidenceLocation = canonicalLocation,
+                evidenceLocatorJson = evidenceLocatorJson,
+                sourceKind = GlossarySourceKind.SELECTION,
+            )
+        }
+        val metaEvidences = buildList {
+            if (disambiguator.isNotEmpty()) {
+                add(
+                    GlossaryMetadataEvidence(
+                        entryId = 0L,
+                        bookId = bookId,
+                        editionKey = editionKey,
+                        claimKind = GlossaryMetadataClaimKind.DISAMBIGUATOR,
+                        claimValue = disambiguator,
+                        evidenceLocation = canonicalLocation,
+                        evidenceLocatorJson = evidenceLocatorJson,
+                        sourceKind = GlossarySourceKind.SELECTION,
+                    ),
+                )
+            }
+        }
+        val initialFactObj = if (factText.isNotEmpty()) {
+            GlossaryFact(
+                entryId = 0L,
+                bookId = bookId,
+                editionKey = editionKey,
+                factText = factText,
+                location = canonicalLocation,
+                locatorJson = evidenceLocatorJson,
+            )
+        } else null
+        return CreateEntryBundle(
+            entry = GlossaryEntry(
+                bookId = bookId,
+                editionKey = editionKey,
+                canonicalName = canonicalName,
+                disambiguator = "",
+                category = GlossaryCategory.CHARACTER,
+                aliases = emptyList(),
+                firstLocation = canonicalLocation,
+                firstLocatorJson = evidenceLocatorJson,
+                sourceKind = GlossarySourceKind.SELECTION,
+            ),
+            initialFact = initialFactObj,
+            aliasEvidences = aliasEvidences,
+            metadataEvidences = metaEvidences,
+        )
     }
 
     private fun showAddFactDialog(

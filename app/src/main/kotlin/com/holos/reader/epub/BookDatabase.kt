@@ -1648,9 +1648,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun findBookmarkId(bookId: String, chapterIndex: Int, blockIndex: Int): Long? {
+        if (chapterIndex < 0 || blockIndex < 0) return null
+        val blk = blockIndex.toString()
         readableDatabase.rawQuery(
-            "SELECT id FROM bookmarks WHERE book_id=? AND chapter_idx=? AND ABS(block_idx - ?) <= 3 ORDER BY created_at DESC LIMIT 1",
-            arrayOf(bookId, chapterIndex.toString(), blockIndex.toString())
+            BOOKMARK_LOOKUP_SQL,
+            arrayOf(bookId, chapterIndex.toString(), blk, blk)
         ).use { c ->
             if (c.moveToFirst()) return c.getLong(0)
         }
@@ -1753,6 +1755,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     private data class PendingPosition(val chapter: Int, val block: Int, val recordedAtMs: Long)
 
     fun addAnnotation(ann: BookAnnotation): Long = AnnotationStore.insert(writableDatabase, ann)
+    fun getAnnotation(id: Long): BookAnnotation? = AnnotationStore.getById(readableDatabase, id)
     fun updateAnnotation(id: Long, colorHex: String, noteText: String) = AnnotationStore.update(writableDatabase, id, colorHex, noteText)
     fun deleteAnnotation(id: Long) = AnnotationStore.delete(writableDatabase, id)
     fun listAnnotations(bookId: String): List<BookAnnotation> = AnnotationStore.listForBook(readableDatabase, bookId)
@@ -1939,6 +1942,32 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         private const val MAX_IMPORT_BYTES = 512L * 1024L * 1024L
         const val CURRENT_PARSER_VERSION = 4
         private val importIndexLock = Any()
+        internal const val BOOKMARK_NEARBY_BLOCK_DISTANCE = 3
+        internal const val BOOKMARK_LOOKUP_SQL =
+            "SELECT id FROM bookmarks WHERE book_id=? AND chapter_idx=? AND block_idx >= 0 AND ABS(block_idx - ?) <= 3 ORDER BY ABS(block_idx - ?) ASC, created_at DESC, id DESC LIMIT 1"
+
+        internal fun selectBookmarkIdForBlock(
+            bookmarks: List<BookmarkRecord>,
+            bookId: String,
+            chapterIndex: Int,
+            blockIndex: Int,
+        ): Long? {
+            if (chapterIndex < 0 || blockIndex < 0) return null
+            return bookmarks.asSequence()
+                .filter {
+                    it.bookId == bookId &&
+                        it.chapterIndex == chapterIndex &&
+                        it.blockIndex >= 0 &&
+                        kotlin.math.abs(it.blockIndex - blockIndex) <= BOOKMARK_NEARBY_BLOCK_DISTANCE
+                }
+                .sortedWith(
+                    compareBy<BookmarkRecord> { kotlin.math.abs(it.blockIndex - blockIndex) }
+                        .thenByDescending { it.createdAtMs }
+                        .thenByDescending { it.id }
+                )
+                .firstOrNull()
+                ?.id
+        }
 
         private fun xmlText(value: String): String = buildString {
             value.codePoints().forEachOrdered { code ->

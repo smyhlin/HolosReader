@@ -1419,6 +1419,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onSelectBookmark = { bm ->
                 navigateWithLocator(bm.locatorJson, bm.chapterIndex, bm.blockIndex, bm.excerpt)
             },
+            onDeleteBookmark = { bm ->
+                val b = book ?: return@TocSheetController
+                ReaderSyncController.deleteBookmark(applicationContext, db, b, bm.id)
+                updateBookmarkIcon()
+                Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
+            },
             onOpenBookSearch = {
                 val b = book ?: return@TocSheetController
                 BookSearchDialog.show(
@@ -4429,6 +4435,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (b == null || block.text.isBlank()) {
                         startPlaybackAt(position)
                     } else {
+                        val capturedSpine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+                            SpineItem(i, "s$i", h, "application/xhtml+xml")
+                        }
+                        val capturedNoteTarget = AnnotationsDialog.captureNoteTarget(
+                            book = b,
+                            spine = capturedSpine,
+                            spineIndex = chapterIndex,
+                            blocks = currentBlocks.toList(),
+                            block = block,
+                        )
                         UiTheme.showIconMenuDialog(
                             activity = this@ReaderActivity,
                             p = UiTheme.readerPalette(prefs),
@@ -4446,7 +4462,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                     title = tr("Словник / Переклад", "Dictionary / Translate"),
                                     subtitle = tr("Значення або переклад слова", "Look up a word or translate"),
                                 ) {
-                                    openDictionaryForBlock(block, initialWord = "")
+                                    openDictionaryForBlock(
+                                        block = block,
+                                        initialWord = "",
+                                        preCapturedLocator = capturedNoteTarget.locator,
+                                    )
                                 },
                                 IconMenuItem(
                                     iconRes = R.drawable.ic_book,
@@ -4467,26 +4487,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                     title = tr("Виділити / додати нотатку", "Highlight / add note"),
                                     subtitle = tr("Зберегти цитату або власну примітку", "Save a highlight or personal note"),
                                 ) {
-                                    val quote = block.text.take(200)
                                     AnnotationsDialog.showEditor(
                                         activity = this@ReaderActivity,
                                         prefs = prefs,
-                                        quote = quote,
+                                        quote = capturedNoteTarget.quote,
                                         onSave = { hex, note ->
-                                            val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-                                            val loc = PublicationLocatorResolver.capture(
-                                                b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, quote.length,
-                                            )
-                                            val kind = if (note.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
-                                            val created = BookAnnotation(
-                                                bookId = b.id, kind = kind, colorHex = hex, noteText = note,
-                                                quote = loc.quote, spineIndex = chapterIndex, blockIndex = block.index,
-                                                startOffset = loc.startOffset, endOffset = loc.endOffset, locatorJson = loc.toJson(),
-                                            )
+                                            val created = capturedNoteTarget.buildAnnotation(hex, note)
                                             val insertedId = db.addAnnotation(created)
                                             if (insertedId > 0L) {
                                                 ReaderSyncController.onAnnotationSaved(
-                                                    applicationContext, b, created.copy(id = insertedId),
+                                                    applicationContext, capturedNoteTarget.book, created.copy(id = insertedId),
                                                 )
                                             }
                                             refreshChapterAnnotations()
@@ -6385,34 +6395,43 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     internal fun getBlocksListViewForTest(): ListView = blocksListView
 
-    private fun openDictionaryForBlock(block: ReaderBlock, initialWord: String): AlertDialog? {
+    private fun openDictionaryForBlock(
+        block: ReaderBlock,
+        initialWord: String,
+        preCapturedLocator: PublicationLocator? = null,
+    ): AlertDialog? {
         val b = book ?: return null
         val spine = db.getAllSpineHrefs(b.id).mapIndexed { i, h -> SpineItem(i, "s$i", h, "application/xhtml+xml") }
-        val loc = PublicationLocatorResolver.capture(
-            b.id, b.contentSha256, spine, chapterIndex, currentBlocks, block.index, 0, block.text.length.coerceAtMost(200),
+        val evidence = DictionaryLookupGuard.captureLookupEvidence(
+            book = b,
+            spine = spine,
+            spineIndex = chapterIndex,
+            blocks = currentBlocks.toList(),
+            block = block,
+            preCapturedLocator = preCapturedLocator,
         )
         return DictionaryLookupDialog.show(
             activity = this,
             db = db,
             prefs = prefs,
-            book = b,
+            book = evidence.book,
             engine = localDictionaryEngine,
             initialWord = initialWord,
             paragraphText = block.text,
-            spineIndex = chapterIndex,
-            blockIndex = block.index,
-            locatorJson = loc.toJson(),
+            spineIndex = evidence.location.spineIndex,
+            blockIndex = evidence.location.blockIndex,
+            locatorJson = evidence.locatorJson,
             onOpenVocabulary = { openVocabularyReviewDialog() },
             onAddToGlossary = { selectedWord, defHint ->
                 GlossaryDialog.showCreateEntryDialog(
                     activity = this,
                     db = db,
                     prefs = prefs,
-                    book = b,
+                    book = evidence.book,
                     initialName = selectedWord,
                     initialFact = defHint,
-                    currentLocation = com.holos.reader.glossary.BookLocation(chapterIndex, block.index),
-                    locatorJson = loc.toJson(),
+                    currentLocation = evidence.location,
+                    locatorJson = evidence.locatorJson,
                     onSaved = {},
                 )
             },

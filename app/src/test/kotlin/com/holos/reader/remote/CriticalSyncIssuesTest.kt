@@ -2,8 +2,11 @@ package com.holos.reader.remote
 
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.BookDatabase
+import com.holos.reader.epub.BookmarkRecord
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpineItem
+import com.holos.reader.ui.TocSheetController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -45,7 +48,7 @@ class CriticalSyncIssuesTest {
         val oversizedAnnBytes = HashMap<Pair<String, String>, Int>()
         private var nextConflictId = 1L
         private val bookmarkSyncIds = HashMap<Long, String>()
-        private val annotationSyncIds = HashMap<Long, String>()
+        val annotationSyncIds = HashMap<Long, String>()
 
         override fun findBookForSync(bookSha256: String?, editionGroupId: String): SyncBookRef? {
             if (!bookSha256.isNullOrBlank()) {
@@ -53,6 +56,8 @@ class CriticalSyncIssuesTest {
             }
             return books.values.firstOrNull { it.editionGroupId == editionGroupId }
         }
+
+        override fun findBookById(bookId: String): SyncBookRef? = books[bookId]
 
         override fun loadSpine(bookId: String): List<SpineItem> = emptyList()
         override fun loadChapterBlocks(bookId: String, spineIndex: Int): List<ReaderBlock> = emptyList()
@@ -128,21 +133,54 @@ class CriticalSyncIssuesTest {
         override fun getAnnotationRevision(syncId: String): Long = annotationRevs[syncId] ?: 0L
         override fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? = annotations[syncId]
         override fun updateAnnotationRevision(syncId: String, revision: Long) { annotationRevs[syncId] = revision }
+        override fun getBoundEntityId(type: SyncEntityType, localId: Long, scope: String): String? = when (type) {
+            SyncEntityType.ANNOTATION -> annotationSyncIds[localId]
+            SyncEntityType.BOOKMARK -> bookmarkSyncIds[localId]
+            SyncEntityType.POSITION -> null
+        }
+        override fun getAnnotationById(annotationId: Long): BookAnnotation? =
+            annotations.values.firstOrNull { it.id == annotationId }
+        override fun updateAnnotationById(
+            annotationId: Long,
+            colorHex: String,
+            noteText: String,
+            updatedAtMs: Long,
+        ): Boolean {
+            val entry = annotations.entries.firstOrNull { it.value.id == annotationId } ?: return false
+            val kind = if (noteText.isBlank()) AnnotationKind.HIGHLIGHT else AnnotationKind.NOTE
+            annotations[entry.key] = entry.value.copy(
+                kind = kind,
+                colorHex = colorHex,
+                noteText = noteText,
+                updatedAtMs = updatedAtMs,
+            )
+            return true
+        }
+        override fun deleteAnnotationById(annotationId: Long): Boolean {
+            val entry = annotations.entries.firstOrNull { it.value.id == annotationId } ?: return false
+            annotations.remove(entry.key)
+            annotationSyncIds.remove(annotationId)
+            return true
+        }
         override fun upsertSyncedAnnotation(
             syncId: String, bookId: String, kind: AnnotationKind, colorHex: String, noteText: String, quote: String,
             spineIndex: Int, blockIndex: Int, startOffset: Int, endOffset: Int, locatorJson: String?, revision: Long, updatedAtMs: Long,
         ) {
+            val existingId = annotations[syncId]?.id
+                ?: annotationSyncIds.entries.firstOrNull { it.value == syncId }?.key
+                ?: ((annotations.values.maxOfOrNull { it.id } ?: 0L) + 1L)
             annotations[syncId] = BookAnnotation(
-                id = annotations.size + 1L, bookId = bookId, kind = kind, colorHex = colorHex,
+                id = existingId, bookId = bookId, kind = kind, colorHex = colorHex,
                 noteText = noteText, quote = quote, spineIndex = spineIndex, blockIndex = blockIndex,
                 startOffset = startOffset, endOffset = endOffset, locatorJson = locatorJson,
                 createdAtMs = updatedAtMs, updatedAtMs = updatedAtMs,
             )
-            annotationSyncIds[annotations[syncId]!!.id] = syncId
+            annotationSyncIds[existingId] = syncId
             annotationRevs[syncId] = revision
         }
         override fun deleteSyncedAnnotation(syncId: String) {
-            annotations.remove(syncId)
+            val removed = annotations.remove(syncId)
+            if (removed != null) annotationSyncIds.remove(removed.id)
             annotationRevs.remove(syncId)
         }
         override fun setAnnotationOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) {
@@ -852,6 +890,479 @@ class CriticalSyncIssuesTest {
         assertEquals(1, server.pushedBodies.size)
         checkpointAt(2, 13)
         assertEquals(2, server.pushedBodies.size)
+    }
+
+    @Test
+    fun r556_oversizedLocalDraftInEditionASurvivesPeerEditAndDeleteFromEditionBWhenBothInstalled() {
+        val server = RecordingServerTransport()
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Книга R556", "Автор R556", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Книга R556", "Автор R556", 0, 0)
+        val store1 = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            books[bookB.bookId] = bookB
+        }
+        val store2 = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coord1 = ReaderSyncCoordinator("dev-1", "Phone 1", store1, { "s1" }) { server }
+        val coord2 = ReaderSyncCoordinator("dev-2", "Phone 2", store2, { "s1" }) { server }
+
+        val initial = BookAnnotation(
+            id = 556L, bookId = bookA.bookId, kind = AnnotationKind.NOTE, colorHex = "#FDE047",
+            noteText = "Short", quote = "Passage", spineIndex = 0, blockIndex = 0,
+            startOffset = 0, endOffset = 7, locatorJson = null, createdAtMs = 100L, updatedAtMs = 100L,
+        )
+        coord1.queueAnnotationUpsert(bookA, initial, destinationScope = "s1")
+        coord1.syncNow()
+        coord2.syncNow()
+
+        val syncId = store2.annotations.keys.single()
+        assertEquals(bookB.bookId, store2.annotations[syncId]?.bookId)
+
+        // Phone 1 writes a 34,004-byte oversized local-only draft in edition A.
+        val hugeDraft = "ї".repeat(17_000) + "-END"
+        val oversizedAnn = initial.copy(noteText = hugeDraft)
+        store1.annotations[syncId] = oversizedAnn
+        assertThrows(SyncPayloadTooLargeException::class.java) {
+            coord1.queueAnnotationUpsert(bookA, oversizedAnn, destinationScope = "s1")
+        }
+        val expectedOversizedBytes = store1.getAnnotationOversizedBytes(syncId, "s1")!!
+        assertTrue(expectedOversizedBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES)
+
+        // Phone 2 edits the note in edition B -> Phone 1 pulls.
+        val peerNote = store2.annotations[syncId]!!.copy(noteText = "peer")
+        coord2.queueAnnotationUpsert(bookB, peerNote, destinationScope = "s1")
+        coord2.syncNow()
+
+        val pullEdit = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(1, pullEdit.conflicts)
+        assertEquals(bookA.bookId, store1.annotations[syncId]?.bookId)
+        assertEquals(hugeDraft, store1.annotations[syncId]?.noteText)
+        assertEquals(expectedOversizedBytes, store1.getAnnotationOversizedBytes(syncId, "s1"))
+        val editConflict = store1.findLatestConflict(SyncEntityType.ANNOTATION, syncId, "s1")!!
+        assertEquals(bookA.bookId, editConflict.bookId)
+        assertEquals(2L, editConflict.serverRevision)
+        assertTrue(editConflict.localJson.contains(bookA.contentSha256!!))
+        assertTrue(editConflict.localJson.contains("-END"))
+
+        // Repeated pull does not discard draft or duplicate the conflict.
+        val repeatPull = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(0, repeatPull.conflicts)
+        assertEquals(1, store1.listUnresolvedConflicts().size)
+        assertEquals(hugeDraft, store1.annotations[syncId]?.noteText)
+
+        // Phone 2 deletes the note in edition B -> Phone 1 pulls.
+        coord2.queueAnnotationDelete(bookB, syncId, store2.getAnnotationRevision(syncId), destinationScope = "s1")
+        coord2.syncNow()
+        val pullDelete = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(1, pullDelete.conflicts)
+        assertEquals(bookA.bookId, store1.annotations[syncId]?.bookId)
+        assertEquals(hugeDraft, store1.annotations[syncId]?.noteText)
+        assertEquals(expectedOversizedBytes, store1.getAnnotationOversizedBytes(syncId, "s1"))
+        val deleteConflict = store1.findLatestConflict(SyncEntityType.ANNOTATION, syncId, "s1")!!
+        assertEquals(bookA.bookId, deleteConflict.bookId)
+        assertEquals(3L, deleteConflict.serverRevision)
+        assertTrue(SyncConflictPresentation.describeAnnotationConflict(deleteConflict).remoteDeleted)
+
+        // Shortening the draft to fit the wire limit allows deliberate reconciliation.
+        val shortened = oversizedAnn.copy(noteText = "Shortened local draft")
+        store1.annotations[syncId] = shortened
+        coord1.queueAnnotationUpsert(bookA, shortened, destinationScope = "s1")
+        assertNull(store1.getAnnotationOversizedBytes(syncId, "s1"))
+        val refreshedConflict = store1.findLatestConflict(SyncEntityType.ANNOTATION, syncId, "s1")!!
+        assertTrue(coord1.resolveConflict(refreshedConflict, SyncConflictResolution.KEEP_LOCAL_AS_NEW_REVISION))
+        assertTrue(store1.listUnresolvedConflicts().isEmpty())
+        val finalSync = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(1, finalSync.applied)
+        assertEquals(0, finalSync.conflicts)
+        assertEquals("Shortened local draft", store1.annotations[syncId]?.noteText)
+        assertEquals(bookA.bookId, store1.annotations[syncId]?.bookId)
+    }
+
+    @Test
+    fun r556_oversizedLocalDraftSurvivesPeerDeleteWhenOnlyEditionAInstalled() {
+        val server = RecordingServerTransport()
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Книга R556 Single", "Автор R556", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Книга R556 Single", "Автор R556", 0, 0)
+        val store1 = MemoryStore().apply { books[bookA.bookId] = bookA }
+        val store2 = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coord1 = ReaderSyncCoordinator("dev-1", "Phone 1", store1, { "s1" }) { server }
+        val coord2 = ReaderSyncCoordinator("dev-2", "Phone 2", store2, { "s1" }) { server }
+
+        val initial = BookAnnotation(
+            id = 557L, bookId = bookA.bookId, kind = AnnotationKind.NOTE, colorHex = "#FDE047",
+            noteText = "Initial", quote = "Passage", spineIndex = 0, blockIndex = 0,
+            startOffset = 0, endOffset = 7, locatorJson = null, createdAtMs = 100L, updatedAtMs = 100L,
+        )
+        coord1.queueAnnotationUpsert(bookA, initial, destinationScope = "s1")
+        coord1.syncNow()
+        coord2.syncNow()
+        val syncId = store2.annotations.keys.single()
+
+        val hugeDraft = "ї".repeat(17_000) + "-END"
+        store1.annotations[syncId] = initial.copy(noteText = hugeDraft)
+        assertThrows(SyncPayloadTooLargeException::class.java) {
+            coord1.queueAnnotationUpsert(bookA, initial.copy(noteText = hugeDraft), destinationScope = "s1")
+        }
+
+        coord2.queueAnnotationDelete(bookB, syncId, store2.getAnnotationRevision(syncId), destinationScope = "s1")
+        coord2.syncNow()
+        val pull = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(1, pull.conflicts)
+        assertEquals(bookA.bookId, store1.annotations[syncId]?.bookId)
+        assertEquals(hugeDraft, store1.annotations[syncId]?.noteText)
+        assertNotNull(store1.getAnnotationOversizedBytes(syncId, "s1"))
+    }
+
+    @Test
+    fun r556_normalPeerChangeWithoutOversizedDraftStillAppliesAcrossEditions() {
+        val server = RecordingServerTransport()
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Книга R556 Normal", "Автор R556", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Книга R556 Normal", "Автор R556", 0, 0)
+        val store1 = MemoryStore().apply {
+            books[bookA.bookId] = bookA
+            books[bookB.bookId] = bookB
+        }
+        val store2 = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coord1 = ReaderSyncCoordinator("dev-1", "Phone 1", store1, { "s1" }) { server }
+        val coord2 = ReaderSyncCoordinator("dev-2", "Phone 2", store2, { "s1" }) { server }
+
+        val initial = BookAnnotation(
+            id = 558L, bookId = bookA.bookId, kind = AnnotationKind.NOTE, colorHex = "#FDE047",
+            noteText = "Initial", quote = "Passage", spineIndex = 0, blockIndex = 0,
+            startOffset = 0, endOffset = 7, locatorJson = null, createdAtMs = 100L, updatedAtMs = 100L,
+        )
+        coord1.queueAnnotationUpsert(bookA, initial, destinationScope = "s1")
+        coord1.syncNow()
+        coord2.syncNow()
+        val syncId = store2.annotations.keys.single()
+
+        coord2.queueAnnotationUpsert(bookB, store2.annotations[syncId]!!.copy(noteText = "peer"), destinationScope = "s1")
+        coord2.syncNow()
+        val pull = coord1.syncNow() as SyncRunResult.Synced
+        assertEquals(0, pull.conflicts)
+        assertEquals("peer", store1.annotations[syncId]?.noteText)
+    }
+
+    @Test
+    fun r580_bookmarkLookupPrefersExactBlockMatchAndStableDistanceTieBreakers() {
+        assertTrue(BookDatabase.BOOKMARK_LOOKUP_SQL.contains("ORDER BY ABS(block_idx - ?) ASC, created_at DESC, id DESC LIMIT 1"))
+
+        // Older exact match at block 10 vs newer nearby match at block 12
+        val olderAt10NewerAt12 = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 1000L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 2000L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 12))
+        // Midpoint block 11 has distance 1 to both -> newer timestamp wins
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(olderAt10NewerAt12, "b1", 2, 11))
+
+        // Reversed timestamps: exact match still wins at both 10 and 12
+        val newerAt10OlderAt12 = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 2000L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 1000L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 12))
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(newerAt10OlderAt12, "b1", 2, 11))
+
+        // Equal timestamps: exact match wins, midpoint breaks tie deterministically by id DESC
+        val equalTimestamps = listOf(
+            BookmarkRecord(1L, "b1", 2, 10, "Block ten", 1500L, null),
+            BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 1500L, null),
+        )
+        assertEquals(1L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 10))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 12))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(equalTimestamps, "b1", 2, 11))
+
+        // Single nearby mark within 3 blocks still matches; beyond 3 blocks does not
+        val singleNearby = listOf(BookmarkRecord(2L, "b1", 2, 12, "Block twelve", 2000L, null))
+        assertEquals(2L, BookDatabase.selectBookmarkIdForBlock(singleNearby, "b1", 2, 10))
+        assertNull(BookDatabase.selectBookmarkIdForBlock(singleNearby, "b1", 2, 8))
+
+        // Chapter boundaries and unplaced bookmarks (-1, -1) never cross-match
+        val withOtherChapterAndUnplaced = listOf(
+            BookmarkRecord(1L, "b1", 1, 10, "Other chapter", 3000L, null),
+            BookmarkRecord(2L, "b1", -1, -1, "Unplaced", 4000L, null),
+        )
+        assertNull(BookDatabase.selectBookmarkIdForBlock(withOtherChapterAndUnplaced, "b1", 2, 10))
+        assertNull(BookDatabase.selectBookmarkIdForBlock(withOtherChapterAndUnplaced, "b1", -1, -1))
+    }
+
+    @Test
+    fun r580_removingExactBookmarkQueuesTombstoneForThatExactSyncIdOnly() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val evA = coordA.queueBookmarkUpsert(book, 1L, 2, 10, "Block ten", clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val evB = coordB.queueBookmarkUpsert(book, 2L, 2, 12, "Block twelve", clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        coordA.syncNow()
+
+        val localBookmarks = listOf(
+            BookmarkRecord(1L, book.bookId, 2, 10, "Block ten", 1000L, null),
+            BookmarkRecord(2L, book.bookId, 2, 12, "Block twelve", 2000L, null),
+        )
+        val selectedPk = BookDatabase.selectBookmarkIdForBlock(localBookmarks, book.bookId, 2, 10)
+        assertEquals(1L, selectedPk)
+
+        val deleteEv = coordA.queueBookmarkDelete(book, evA.syncId, storeA.getBookmarkRevision(evA.syncId), destinationScope = "s1")
+        assertEquals(evA.syncId, deleteEv.syncId)
+        assertEquals(SyncOp.DELETE, deleteEv.op)
+        coordA.syncNow()
+        coordB.syncNow()
+
+        assertEquals(2L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evA.syncId))
+        assertEquals(0L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evB.syncId))
+        assertEquals(1L, storeB.getBookmarkRevision(evB.syncId))
+    }
+
+    @Test
+    fun r636_unplacedBookmarkDetectionAndBilingualConfirmationMessages() {
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(1L, "b1", -1, -1, "Missing passage", 100L, null)))
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(2L, "b1", -1, 0, "Missing chapter", 100L, null)))
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(3L, "b1", 0, -1, "Missing block", 100L, null)))
+        assertFalse(TocSheetController.isUnplacedBookmark(BookmarkRecord(4L, "b1", 0, 0, "Placed passage", 100L, null)))
+
+        val enSyncOn = TocSheetController.bookmarkDeleteConfirmationMessage(english = true, syncEnabled = true, excerpt = "Same excerpt")
+        assertTrue(enSyncOn.contains("other synced devices"))
+        assertTrue(enSyncOn.contains("Same excerpt"))
+
+        val enSyncOff = TocSheetController.bookmarkDeleteConfirmationMessage(english = true, syncEnabled = false, excerpt = "Same excerpt")
+        assertTrue(enSyncOff.contains("only on this device"))
+
+        val ukSyncOn = TocSheetController.bookmarkDeleteConfirmationMessage(english = false, syncEnabled = true, excerpt = "Уривок")
+        assertTrue(ukSyncOn.contains("інших синхронізованих пристроях"))
+        assertTrue(ukSyncOn.contains("Уривок"))
+
+        val ukSyncOff = TocSheetController.bookmarkDeleteConfirmationMessage(english = false, syncEnabled = false, excerpt = "Уривок")
+        assertTrue(ukSyncOff.contains("лише на цьому пристрої"))
+    }
+
+    @Test
+    fun r636_deletingUnplacedBookmarkByIdQueuesExactTombstoneLeavingIdenticalExcerptUntouched() {
+        val server = RecordingServerTransport()
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Книга R636", "Автор R636", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Книга R636", "Автор R636", 0, 0)
+        val storeA = MemoryStore().apply { books[bookA.bookId] = bookA }
+        val storeB = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        // Two bookmarks with identical excerpts synced from A to B (unplaced on B at -1, -1).
+        val ev1 = coordA.queueBookmarkUpsert(bookA, 1L, 0, 1, "Identical excerpt", clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val ev2 = coordA.queueBookmarkUpsert(bookA, 2L, 0, 5, "Identical excerpt", clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Confirming deletion of ID 1 on B queues exactly one tombstone for ev1.syncId only.
+        val delEv = coordB.queueBookmarkDelete(bookB, ev1.syncId, storeB.getBookmarkRevision(ev1.syncId), destinationScope = "s1")
+        assertEquals(ev1.syncId, delEv.syncId)
+        assertEquals(1, storeB.listOutbox(64, "s1").size)
+        coordB.syncNow()
+        coordA.syncNow()
+
+        assertEquals(2L, storeA.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev1.syncId))
+        assertEquals(0L, storeA.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev2.syncId))
+        assertEquals(1L, storeA.getBookmarkRevision(ev2.syncId))
+    }
+
+    @Test
+    fun r581_colorOnlyEditPreservesUnseenRemoteTextEditWithoutSilentOverwrite() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val initial = note("First").copy(colorHex = "#FDE047", updatedAtMs = 1000L)
+        storeA.annotations["ann-1"] = initial
+        storeA.annotationSyncIds[1L] = "ann-1"
+        coordA.queueAnnotationUpsert(book, initial, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Device A opens editor on rev 1 ("First", yellow)
+        val baselineA = coordA.captureAnnotationEditBaseline(book, initial, destinationScope = "s1")
+        assertEquals(1L, baselineA.baseRevision)
+
+        // Device B edits text to "First plus B" (rev 2) and Device A foreground-syncs while editor is open
+        val annOnB = storeB.getAnnotationBySyncId("ann-1", "s1")!!
+        val updatedOnB = annOnB.copy(noteText = "First plus B", updatedAtMs = 2000L)
+        storeB.annotations["ann-1"] = updatedOnB
+        coordB.queueAnnotationUpsert(book, updatedOnB, clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordB.syncNow()
+        coordA.syncNow()
+        assertEquals("First plus B", storeA.getAnnotationById(1L)?.noteText)
+        assertEquals(2L, storeA.getAnnotationRevision("ann-1"))
+
+        // Device A changes only color to green (#86EFAC), keeping old editor text "First"
+        val res = coordA.saveAnnotationEdit(
+            book = book,
+            baseline = baselineA,
+            newColorHex = "#86EFAC",
+            newNoteText = "First",
+            clientUpdatedAtMs = 3000L,
+            destinationScope = "s1",
+        )
+        assertTrue(res is AnnotationEditResult.Saved)
+        val saved = res as AnnotationEditResult.Saved
+        assertTrue(saved.mergedRemoteChanges)
+        assertEquals("#86EFAC", saved.annotation.colorHex)
+        assertEquals("First plus B", saved.annotation.noteText)
+        assertEquals(2L, saved.outboxEvent?.baseRevision)
+
+        // Sync back to B: B receives rev 3 with both green color and "First plus B"
+        coordA.syncNow()
+        coordB.syncNow()
+        assertEquals("First plus B", storeB.getAnnotationBySyncId("ann-1", "s1")?.noteText)
+        assertEquals("#86EFAC", storeB.getAnnotationBySyncId("ann-1", "s1")?.colorHex)
+    }
+
+    @Test
+    fun r581_concurrentTextEditSurfacesConflictAndPreservesBothDrafts() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val initial = note("First").copy(colorHex = "#FDE047", updatedAtMs = 1000L)
+        storeA.annotations["ann-1"] = initial
+        storeA.annotationSyncIds[1L] = "ann-1"
+        coordA.queueAnnotationUpsert(book, initial, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        val baselineA = coordA.captureAnnotationEditBaseline(book, initial, destinationScope = "s1")
+
+        // Remote edit arrives on Device A while editor is open
+        val annOnB = storeB.getAnnotationBySyncId("ann-1", "s1")!!
+        val updatedOnB = annOnB.copy(noteText = "First plus B", updatedAtMs = 2000L)
+        storeB.annotations["ann-1"] = updatedOnB
+        coordB.queueAnnotationUpsert(book, updatedOnB, clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordB.syncNow()
+        coordA.syncNow()
+
+        // Device A saves a conflicting text edit "First plus A"
+        val res = coordA.saveAnnotationEdit(
+            book = book,
+            baseline = baselineA,
+            newColorHex = "#FDE047",
+            newNoteText = "First plus A",
+            clientUpdatedAtMs = 3000L,
+            destinationScope = "s1",
+        )
+        assertTrue(res is AnnotationEditResult.Conflict)
+        val conflict = res as AnnotationEditResult.Conflict
+        assertEquals(AnnotationEditConflictReason.CONCURRENT_TEXT_EDIT, conflict.reason)
+        assertNotNull(conflict.conflictId)
+        assertEquals("First plus A", conflict.draftNoteText)
+        assertEquals("First plus B", storeA.getAnnotationById(1L)?.noteText)
+        assertTrue(storeA.listOutbox(32, "s1").isEmpty())
+
+        val storedConflict = storeA.listUnresolvedConflicts().single()
+        assertTrue(storedConflict.localJson.contains("First plus A"))
+        assertTrue(storedConflict.remoteJson.contains("First plus B"))
+    }
+
+    @Test
+    fun r581_remoteDeleteWhileEditingPreservesDraftAsConflict() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val initial = note("First").copy(updatedAtMs = 1000L)
+        storeA.annotations["ann-1"] = initial
+        storeA.annotationSyncIds[1L] = "ann-1"
+        coordA.queueAnnotationUpsert(book, initial, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        val baselineA = coordA.captureAnnotationEditBaseline(book, initial, destinationScope = "s1")
+
+        // Device B deletes the annotation and Device A syncs while editor is open
+        coordB.queueAnnotationDelete(book, "ann-1", storeB.getAnnotationRevision("ann-1"), destinationScope = "s1")
+        coordB.syncNow()
+        coordA.syncNow()
+        assertNull(storeA.getAnnotationById(1L))
+
+        val res = coordA.saveAnnotationEdit(
+            book = book,
+            baseline = baselineA,
+            newColorHex = "#93C5FD",
+            newNoteText = "Long unsaved draft on A",
+            clientUpdatedAtMs = 3000L,
+            destinationScope = "s1",
+        )
+        assertTrue(res is AnnotationEditResult.Conflict)
+        val conflict = res as AnnotationEditResult.Conflict
+        assertEquals(AnnotationEditConflictReason.REMOTE_DELETED, conflict.reason)
+        assertEquals("Long unsaved draft on A", conflict.draftNoteText)
+        assertNotNull(conflict.conflictId)
+        val storedConflict = storeA.listUnresolvedConflicts().single()
+        assertTrue(storedConflict.localJson.contains("Long unsaved draft on A"))
+        assertTrue(storedConflict.remoteJson.contains("\"deleted\":true"))
+    }
+
+    @Test
+    fun r581_staleDeleteRefusesToEraseUnseenRemoteEditAndUnchangedBaselineSavesNormally() {
+        val server = RecordingServerTransport()
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        val initial = note("First").copy(updatedAtMs = 1000L)
+        storeA.annotations["ann-1"] = initial
+        storeA.annotationSyncIds[1L] = "ann-1"
+        coordA.queueAnnotationUpsert(book, initial, clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Control: unchanged baseline saves cleanly and syncs once with exact baseRevision = 1
+        val freshBaseline = coordA.captureAnnotationEditBaseline(book, initial, destinationScope = "s1")
+        val saveRes = coordA.saveAnnotationEdit(
+            book = book,
+            baseline = freshBaseline,
+            newColorHex = "#FDE047",
+            newNoteText = "First updated cleanly",
+            clientUpdatedAtMs = 1500L,
+            destinationScope = "s1",
+        )
+        assertTrue(saveRes is AnnotationEditResult.Saved)
+        assertFalse((saveRes as AnnotationEditResult.Saved).mergedRemoteChanges)
+        assertEquals(1L, saveRes.outboxEvent?.baseRevision)
+        assertEquals(1, storeA.listOutbox(32, "s1").size)
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Now capture baseline at rev 2, let B update to rev 3, then A tries stale Delete
+        val staleBaseline = coordA.captureAnnotationEditBaseline(book, storeA.getAnnotationById(1L)!!, destinationScope = "s1")
+        assertEquals(2L, staleBaseline.baseRevision)
+
+        val annOnB = storeB.getAnnotationBySyncId("ann-1", "s1")!!
+        val updatedOnB = annOnB.copy(noteText = "Important unseen edit from B", updatedAtMs = 2500L)
+        storeB.annotations["ann-1"] = updatedOnB
+        coordB.queueAnnotationUpsert(book, updatedOnB, clientUpdatedAtMs = 2500L, destinationScope = "s1")
+        coordB.syncNow()
+        coordA.syncNow()
+
+        val deleteRes = coordA.deleteAnnotationEdit(book, staleBaseline, clientUpdatedAtMs = 3000L, destinationScope = "s1")
+        assertTrue(deleteRes is AnnotationEditResult.Conflict)
+        assertEquals(AnnotationEditConflictReason.STALE_DELETE, (deleteRes as AnnotationEditResult.Conflict).reason)
+        assertEquals("Important unseen edit from B", storeA.getAnnotationById(1L)?.noteText)
+        assertTrue(storeA.listOutbox(32, "s1").isEmpty())
     }
 
     private fun note(text: String) = BookAnnotation(

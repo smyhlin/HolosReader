@@ -508,3 +508,37 @@ object SyncWireCodec {
         )
     }
 }
+
+data class AnnotationEditBaseline(
+    val annotation: com.holos.reader.epub.BookAnnotation,
+    val syncId: String?,
+    val baseRevision: Long,
+    val destinationScope: String?,
+)
+
+enum class AnnotationEditConflictReason {
+    CONCURRENT_TEXT_EDIT,
+    CONCURRENT_COLOR_EDIT,
+    REMOTE_DELETED,
+    STALE_DELETE,
+}
+
+sealed class AnnotationEditResult {
+    data class Saved(
+        val annotation: com.holos.reader.epub.BookAnnotation,
+        val mergedRemoteChanges: Boolean = false,
+        val outboxEvent: SyncOutboxEvent? = null,
+        val payloadTooLargeBytes: Int? = null,
+    ) : AnnotationEditResult()
+
+    data class Deleted(val outboxEvent: SyncOutboxEvent? = null) : AnnotationEditResult()
+
+    data class Conflict(
+        val reason: AnnotationEditConflictReason,
+        val currentAnnotation: com.holos.reader.epub.BookAnnotation?,
+        val currentRevision: Long,
+        val conflictId: Long? = null,
+        val draftColorHex: String? = null,
+        val draftNoteText: String? = null,
+    ) : AnnotationEditResult()
+}
