@@ -2326,6 +2326,25 @@ object EpubStreamingParser {
         if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
             return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
         }
+        // R659: Detect BOM-less UTF-16LE/BE XML declaration signatures ("<?xml") before single-byte scan
+        if (bytes.size >= 10 && (bytes.size and 1) == 0) {
+            if (bytes[0] == '<'.code.toByte() && bytes[1] == 0.toByte() &&
+                bytes[2] == '?'.code.toByte() && bytes[3] == 0.toByte() &&
+                bytes[4] == 'x'.code.toByte() && bytes[5] == 0.toByte() &&
+                bytes[6] == 'm'.code.toByte() && bytes[7] == 0.toByte() &&
+                bytes[8] == 'l'.code.toByte() && bytes[9] == 0.toByte()
+            ) {
+                return String(bytes, Charsets.UTF_16LE)
+            }
+            if (bytes[0] == 0.toByte() && bytes[1] == '<'.code.toByte() &&
+                bytes[2] == 0.toByte() && bytes[3] == '?'.code.toByte() &&
+                bytes[4] == 0.toByte() && bytes[5] == 'x'.code.toByte() &&
+                bytes[6] == 0.toByte() && bytes[7] == 'm'.code.toByte() &&
+                bytes[8] == 0.toByte() && bytes[9] == 'l'.code.toByte()
+            ) {
+                return String(bytes, Charsets.UTF_16BE)
+            }
+        }
         val head = String(bytes, 0, minOf(bytes.size, 512), Charsets.ISO_8859_1)
         val declared = RE_DECLARED_CHARSET.find(head)?.groupValues?.getOrNull(1)?.trim()
         if (!declared.isNullOrEmpty() && !declared.equals("utf-8", ignoreCase = true)) {

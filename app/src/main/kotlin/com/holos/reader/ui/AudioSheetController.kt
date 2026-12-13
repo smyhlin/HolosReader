@@ -2713,6 +2713,7 @@ class AudioSheetController(
                         dataBytes = totalPcmBytes,
                         targetWav = outFile,
                         contentDigest = renderContentDigest.takeIf { it.isNotEmpty() },
+                        baseRecipeHex = snapshot.recipe.cacheKeyHex(),
                         publishEligibility = {
                             if (offlineRenderCancel.get()) {
                                 false

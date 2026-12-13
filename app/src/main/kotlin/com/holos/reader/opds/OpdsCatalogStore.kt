@@ -165,13 +165,14 @@ private fun hashIdentityFields(fields: List<String>): String {
         .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
+private val HOLOS_OPDS_TERMINAL_ROUTE_RE = Regex(
+    """/v1/opds(?:/|/catalog(?:\.xml)?|/books/[0-9a-f]{32}/(?:download|cover))?$"""
+)
+
 internal fun holosOpdsMountPrefix(url: URI): String? {
     val rawPath = url.rawPath.orEmpty()
-    val marker = "/v1/opds"
-    val idx = rawPath.indexOf(marker)
-    if (idx < 0) return ""
-    val after = idx + marker.length
-    if (after < rawPath.length && rawPath[after] != '/') return ""
+    val match = HOLOS_OPDS_TERMINAL_ROUTE_RE.find(rawPath) ?: return ""
+    val idx = match.range.first
     if (idx == 0) return ""
     val prefix = rawPath.substring(0, idx)
     return prefix.takeIf(::isValidHolosMountPrefix)

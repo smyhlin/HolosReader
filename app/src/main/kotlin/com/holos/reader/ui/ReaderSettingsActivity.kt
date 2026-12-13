@@ -2385,9 +2385,10 @@ class ReaderSettingsActivity : Activity() {
 
     private fun showOfflineStorageDialog(dirs: List<File>) {
         val en = AppStrings.isEnglish(this)
-        val currentRecipeHex = com.holos.reader.tts.TtsPlaybackController.resolveOfflineSnapshot(this, prefs).recipe.cacheKeyHex()
+        val currentRecipe = com.holos.reader.tts.TtsPlaybackController.resolveOfflineSnapshot(this, prefs).recipe
+        val currentRecipeHex = currentRecipe.cacheKeyHex()
         Thread({
-            val summaries = com.holos.reader.tts.OfflineStorageManager.scan(dirs, currentRecipeHex)
+            val summaries = com.holos.reader.tts.OfflineStorageManager.scan(dirs, currentRecipeHex, currentRecipe)
             val db = com.holos.reader.epub.BookDatabase(this)
             val titles = summaries.associate { sum ->
                 val t = if (sum.bookId == "__orphan__") tr("Інші/неповні файли", "Orphan/partial files")
@@ -2455,7 +2456,11 @@ class ReaderSettingsActivity : Activity() {
                         )
                     ) { _, _ ->
                         Thread({
-                            val res = com.holos.reader.tts.OfflineStorageManager.pruneStale(dirs, currentRecipeHex)
+                            val res = com.holos.reader.tts.OfflineStorageManager.pruneStale(
+                                dirs,
+                                currentRecipeHex,
+                                currentRecipe = currentRecipe,
+                            )
                             runOnUiThread {
                                 val freedMb = res.freedBytes / (1024.0 * 1024.0)
                                 Toast.makeText(

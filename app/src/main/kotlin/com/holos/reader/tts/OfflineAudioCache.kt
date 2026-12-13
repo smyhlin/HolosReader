@@ -24,6 +24,8 @@ object OfflineAudioCache {
         val sampleRate: Int,
         val totalSamples: Long,
         val entries: List<BlockEntry>,
+        val contentDigest: String? = null,
+        val baseRecipeHex: String? = null,
     )
 
     fun indexFileFor(wavFile: File): File = File(wavFile.path + ".idx")
@@ -43,6 +45,7 @@ object OfflineAudioCache {
         dataBytes: Long,
         targetWav: File,
         contentDigest: String? = null,
+        baseRecipeHex: String? = null,
         publishEligibility: () -> Boolean = { true },
     ): Boolean = publishAtomicallyInternal(
         tmpWav = tmpWav,
@@ -51,6 +54,7 @@ object OfflineAudioCache {
         dataBytes = dataBytes,
         targetWav = targetWav,
         contentDigest = contentDigest,
+        baseRecipeHex = baseRecipeHex,
         publishEligibility = publishEligibility,
     )
 
@@ -61,6 +65,7 @@ object OfflineAudioCache {
         dataBytes: Long,
         targetWav: File,
         contentDigest: String? = null,
+        baseRecipeHex: String? = null,
         publishEligibility: () -> Boolean = { true },
         writeTextFile: (File, String) -> Unit = { f, text -> f.writeText(text, Charsets.UTF_8) },
         moveFile: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
@@ -97,6 +102,9 @@ object OfflineAudioCache {
                 append("blockCount=").append(entries.size).append('\n')
                 if (!contentDigest.isNullOrBlank()) {
                     append("contentDigest=").append(contentDigest).append('\n')
+                }
+                if (!baseRecipeHex.isNullOrBlank()) {
+                    append("baseRecipeHex=").append(baseRecipeHex.lowercase()).append('\n')
                 }
             }
             writeTextFile(tmpReady, manifest)
@@ -214,6 +222,8 @@ object OfflineAudioCache {
             sampleRate = header.sampleRate,
             totalSamples = totalSamples,
             entries = entries,
+            contentDigest = manifest.contentDigest,
+            baseRecipeHex = manifest.baseRecipeHex,
         )
     }
 
@@ -223,6 +233,7 @@ object OfflineAudioCache {
         val dataBytes: Long,
         val blockCount: Int,
         val contentDigest: String? = null,
+        val baseRecipeHex: String? = null,
     )
 
     private fun parseManifest(file: File): ReadyManifest? {
@@ -237,7 +248,13 @@ object OfflineAudioCache {
             val db = map["dataBytes"]?.toLongOrNull() ?: return null
             val bc = map["blockCount"]?.toIntOrNull() ?: return null
             if (sr !in 8000..96000 || db <= 0L || bc <= 0) return null
-            ReadyManifest(sr, db, bc, map["contentDigest"]?.takeIf { it.isNotBlank() })
+            ReadyManifest(
+                sampleRate = sr,
+                dataBytes = db,
+                blockCount = bc,
+                contentDigest = map["contentDigest"]?.takeIf { it.isNotBlank() },
+                baseRecipeHex = map["baseRecipeHex"]?.takeIf { it.isNotBlank() },
+            )
         } catch (_: Exception) {
             null
         }

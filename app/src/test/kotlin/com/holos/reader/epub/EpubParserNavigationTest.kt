@@ -159,4 +159,82 @@ class EpubParserNavigationTest {
             ordinaryFile.delete()
         }
     }
+
+    @Test
+    fun r659_importsEpubsWithBomlessUtf16LeAndBeContainerXmlAndRejectsTruncated() {
+        fun buildEpub(containerBytes: ByteArray): File {
+            val tmp = File.createTempFile("r659_", ".epub")
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun putBytes(name: String, bytes: ByteArray) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+                putBytes("mimetype", "application/epub+zip".toByteArray(Charsets.US_ASCII))
+                putBytes("META-INF/container.xml", containerBytes)
+                putBytes(
+                    "book.opf",
+                    """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:title>Їжак</dc:title>
+                        <dc:creator>Леся</dc:creator>
+                        <dc:language>uk</dc:language>
+                      </metadata>
+                      <manifest>
+                        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine><itemref idref="ch1"/></spine>
+                    </package>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                )
+                putBytes(
+                    "ch1.xhtml",
+                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Перший абзац.</p></body></html>".toByteArray(Charsets.UTF_8),
+                )
+            }
+            return tmp
+        }
+
+        val containerBody = "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">" +
+            "<rootfiles><rootfile full-path=\"book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        val utf8Bytes = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>$containerBody").toByteArray(Charsets.UTF_8)
+        val leNoBom = ("<?xml version=\"1.0\" encoding=\"UTF-16LE\"?>$containerBody").toByteArray(Charsets.UTF_16LE)
+        val beNoBom = ("<?xml version=\"1.0\" encoding=\"UTF-16BE\"?>$containerBody").toByteArray(Charsets.UTF_16BE)
+        val leWithBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + leNoBom
+        val beWithBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + beNoBom
+
+        for ((label, bytes) in listOf(
+            "utf8" to utf8Bytes,
+            "utf16le_bom" to leWithBom,
+            "utf16be_bom" to beWithBom,
+            "utf16le_nobom" to leNoBom,
+            "utf16be_nobom" to beNoBom,
+        )) {
+            val f = buildEpub(bytes)
+            try {
+                val pkg = EpubStreamingParser.parsePackage(f)
+                assertEquals("title for $label", "Їжак", pkg.title)
+                assertEquals("author for $label", "Леся", pkg.author)
+                assertEquals("spine for $label", 1, pkg.spine.size)
+            } finally {
+                f.delete()
+            }
+        }
+
+        // Truncated odd-byte UTF-16LE container fails cleanly
+        val truncated = buildEpub(leNoBom.copyOf(leNoBom.size - 1))
+        try {
+            var threw = false
+            try {
+                EpubStreamingParser.parsePackage(truncated)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Truncated BOM-less UTF-16LE container.xml must fail cleanly", threw)
+        } finally {
+            truncated.delete()
+        }
+    }
 }

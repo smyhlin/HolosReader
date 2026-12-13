@@ -595,6 +595,58 @@ class OpdsOverhaulTest {
     }
 
     @Test
+    fun r657_holosOpdsMountPrefixRecognizesTerminalRouteAcrossOverlappingMounts() {
+        val bookId = "a".repeat(32)
+        val sha = "b".repeat(64)
+        val cases = listOf(
+            "https://lib.example/v1/opds/catalog.xml" to "",
+            "https://lib.example/shelf/v1/opds/catalog.xml" to "/shelf",
+            "https://lib.example/tenant/v1/opds-archive/v1/opds/catalog.xml" to "/tenant/v1/opds-archive",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds/catalog.xml" to "/tenant/v1/opds/archive",
+            "https://lib.example/v1/opds/shelf/v1/opds/catalog.xml" to "/v1/opds/shelf",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds" to "/tenant/v1/opds/archive",
+            "https://lib.example/tenant/v1/opds/archive/v1/opds/" to "/tenant/v1/opds/archive",
+        )
+        for ((catalogUrlStr, expectedPrefix) in cases) {
+            val catalogUrl = URI(catalogUrlStr)
+            assertEquals("mount for $catalogUrlStr", expectedPrefix, holosOpdsMountPrefix(catalogUrl))
+
+            val acqUrl = URI("https://lib.example$expectedPrefix/v1/opds/books/$bookId/download?sha256=$sha")
+            val entry = OpdsEntry(
+                title = "Original Title",
+                authors = listOf("Author"),
+                summary = null,
+                catalog = null,
+                epub = acqUrl,
+                id = "urn:holos:opds:book:$bookId",
+            )
+            assertEquals(sha, entry.selectedHolosEditionDigest(catalogUrl, catalogUrl))
+
+            // Explicit Refresh on page 2 drops `rev` while keeping `page` and `page_size`
+            val page2 = URI("https://lib.example$expectedPrefix/v1/opds/catalog.xml?page=2&page_size=20&rev=abc123")
+            val feed = OpdsFeed(
+                title = "Holos Library",
+                entries = listOf(entry),
+                next = null,
+                search = null,
+                start = URI("https://lib.example$expectedPrefix/v1/opds/catalog.xml"),
+            )
+            val refreshed = resolveHolosRefreshUrl(catalogUrl, page2, feed)
+            assertEquals("https://lib.example$expectedPrefix/v1/opds/catalog.xml?page=2&page_size=20", refreshed.toASCIIString())
+
+            // History lookup survives a display-title-only change when edition SHA matches
+            val renamed = entry.copy(title = "Updated Display Title")
+            assertEquals(sha, renamed.selectedHolosEditionDigest(catalogUrl, catalogUrl))
+        }
+
+        // Third-party feed Refresh remains unchanged
+        val thirdPartyOrigin = URI("https://third.example/opds/catalog.xml")
+        val thirdPartyPage = URI("https://third.example/opds/catalog.xml?page=2&rev=keepme")
+        val thirdPartyFeed = OpdsFeed(title = "Other", entries = emptyList(), next = null, search = null)
+        assertEquals(thirdPartyPage, resolveHolosRefreshUrl(thirdPartyOrigin, thirdPartyPage, thirdPartyFeed))
+    }
+
+    @Test
     fun coverInSampleSizeDownsamplesLargeImagesSafely() {
         assertEquals(1, OpdsCoverLoader.computeInSampleSize(120, 180, 144, 210))
         assertEquals(8, OpdsCoverLoader.computeInSampleSize(1600, 2400, 144, 210))
