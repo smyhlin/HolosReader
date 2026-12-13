@@ -6,6 +6,7 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookmarkRecord
 import com.holos.reader.epub.ReaderBlock
 import com.holos.reader.epub.SpineItem
+import com.holos.reader.ui.TocSheetController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1085,6 +1086,56 @@ class CriticalSyncIssuesTest {
         assertEquals(2L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evA.syncId))
         assertEquals(0L, storeB.getDeletedEntityRevision(SyncEntityType.BOOKMARK, evB.syncId))
         assertEquals(1L, storeB.getBookmarkRevision(evB.syncId))
+    }
+
+    @Test
+    fun r636_unplacedBookmarkDetectionAndBilingualConfirmationMessages() {
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(1L, "b1", -1, -1, "Missing passage", 100L, null)))
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(2L, "b1", -1, 0, "Missing chapter", 100L, null)))
+        assertTrue(TocSheetController.isUnplacedBookmark(BookmarkRecord(3L, "b1", 0, -1, "Missing block", 100L, null)))
+        assertFalse(TocSheetController.isUnplacedBookmark(BookmarkRecord(4L, "b1", 0, 0, "Placed passage", 100L, null)))
+
+        val enSyncOn = TocSheetController.bookmarkDeleteConfirmationMessage(english = true, syncEnabled = true, excerpt = "Same excerpt")
+        assertTrue(enSyncOn.contains("other synced devices"))
+        assertTrue(enSyncOn.contains("Same excerpt"))
+
+        val enSyncOff = TocSheetController.bookmarkDeleteConfirmationMessage(english = true, syncEnabled = false, excerpt = "Same excerpt")
+        assertTrue(enSyncOff.contains("only on this device"))
+
+        val ukSyncOn = TocSheetController.bookmarkDeleteConfirmationMessage(english = false, syncEnabled = true, excerpt = "Уривок")
+        assertTrue(ukSyncOn.contains("інших синхронізованих пристроях"))
+        assertTrue(ukSyncOn.contains("Уривок"))
+
+        val ukSyncOff = TocSheetController.bookmarkDeleteConfirmationMessage(english = false, syncEnabled = false, excerpt = "Уривок")
+        assertTrue(ukSyncOff.contains("лише на цьому пристрої"))
+    }
+
+    @Test
+    fun r636_deletingUnplacedBookmarkByIdQueuesExactTombstoneLeavingIdenticalExcerptUntouched() {
+        val server = RecordingServerTransport()
+        val bookA = SyncBookRef("book-a", "a".repeat(64), "Книга R636", "Автор R636", 0, 0)
+        val bookB = SyncBookRef("book-b", "b".repeat(64), "Книга R636", "Автор R636", 0, 0)
+        val storeA = MemoryStore().apply { books[bookA.bookId] = bookA }
+        val storeB = MemoryStore().apply { books[bookB.bookId] = bookB }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        // Two bookmarks with identical excerpts synced from A to B (unplaced on B at -1, -1).
+        val ev1 = coordA.queueBookmarkUpsert(bookA, 1L, 0, 1, "Identical excerpt", clientUpdatedAtMs = 1000L, destinationScope = "s1")
+        val ev2 = coordA.queueBookmarkUpsert(bookA, 2L, 0, 5, "Identical excerpt", clientUpdatedAtMs = 2000L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+
+        // Confirming deletion of ID 1 on B queues exactly one tombstone for ev1.syncId only.
+        val delEv = coordB.queueBookmarkDelete(bookB, ev1.syncId, storeB.getBookmarkRevision(ev1.syncId), destinationScope = "s1")
+        assertEquals(ev1.syncId, delEv.syncId)
+        assertEquals(1, storeB.listOutbox(64, "s1").size)
+        coordB.syncNow()
+        coordA.syncNow()
+
+        assertEquals(2L, storeA.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev1.syncId))
+        assertEquals(0L, storeA.getDeletedEntityRevision(SyncEntityType.BOOKMARK, ev2.syncId))
+        assertEquals(1L, storeA.getBookmarkRevision(ev2.syncId))
     }
 
     private fun note(text: String) = BookAnnotation(

@@ -1419,6 +1419,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onSelectBookmark = { bm ->
                 navigateWithLocator(bm.locatorJson, bm.chapterIndex, bm.blockIndex, bm.excerpt)
             },
+            onDeleteBookmark = { bm ->
+                val b = book ?: return@TocSheetController
+                ReaderSyncController.deleteBookmark(applicationContext, db, b, bm.id)
+                updateBookmarkIcon()
+                Toast.makeText(this, tr("Закладку видалено", "Bookmark removed"), Toast.LENGTH_SHORT).show()
+            },
             onOpenBookSearch = {
                 val b = book ?: return@TocSheetController
                 BookSearchDialog.show(

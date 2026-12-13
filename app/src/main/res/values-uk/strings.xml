@@ -4,4 +4,10 @@
     <string name="title_stress_editor">Власні наголоси</string>
     <string name="title_statistics">Статистика читання</string>
     <string name="title_settings">Налаштування</string>
+    <string name="toc_remove_unplaced_bookmark">Видалити нерозміщену закладку</string>
+    <string name="toc_remove_bookmark_title">Видалити закладку?</string>
+    <string name="toc_remove_bookmark_sync_on">Синхронізацію читання увімкнено. Видалення цієї нерозміщеної закладки також прибере її на інших синхронізованих пристроях.</string>
+    <string name="toc_remove_bookmark_sync_off">Синхронізацію читання вимкнено. Нерозміщену закладку буде видалено лише на цьому пристрої.</string>
+    <string name="toc_remove_bookmark_confirm">Видалити</string>
+    <string name="toc_remove_bookmark_cancel">Скасувати</string>
 </resources>

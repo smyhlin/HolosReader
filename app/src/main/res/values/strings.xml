@@ -4,4 +4,10 @@
     <string name="title_stress_editor">Custom Stress Dictionary</string>
     <string name="title_statistics">Reading Statistics</string>
     <string name="title_settings">Settings</string>
+    <string name="toc_remove_unplaced_bookmark">Remove unplaced bookmark</string>
+    <string name="toc_remove_bookmark_title">Remove bookmark?</string>
+    <string name="toc_remove_bookmark_sync_on">Reading Sync is enabled. Removing this unplaced bookmark will also remove it from your other synced devices.</string>
+    <string name="toc_remove_bookmark_sync_off">Reading Sync is off. This will remove the unplaced bookmark only on this device.</string>
+    <string name="toc_remove_bookmark_confirm">Remove</string>
+    <string name="toc_remove_bookmark_cancel">Cancel</string>
 </resources>
