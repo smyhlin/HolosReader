@@ -47,6 +47,12 @@ internal class LibraryImportSession(context: Context) {
         fun cleanup() { runCatching { stagedRawFile.delete() } }
     }
 
+    data class TxtRelinkEncodingRetry(
+        val bookId: String,
+        val uri: Uri,
+        val errorMessage: String,
+    )
+
     data class Progress(val completed: Int = 0, val total: Int? = null, val name: String? = null)
     data class Outcome(
         val attemptId: Long = 0,
@@ -59,6 +65,7 @@ internal class LibraryImportSession(context: Context) {
         val rtfPreview: RtfDraft? = null,
         val webError: WebImportException? = null,
         val txtPreview: TxtImportDraft? = null,
+        val txtRelinkEncodingRetry: TxtRelinkEncodingRetry? = null,
     )
     data class State(
         val running: Boolean = false,
@@ -314,9 +321,24 @@ internal class LibraryImportSession(context: Context) {
         return started
     }
 
-    fun relink(bookId: String, uri: Uri, confirmedLegacy: Boolean = false): Boolean = start {
+    fun relink(
+        bookId: String,
+        uri: Uri,
+        confirmedLegacy: Boolean = false,
+        charsetOverride: String? = null,
+    ): Boolean = start {
         progress(Progress(0, 1, displayName(uri)))
-        Outcome(book = db.relinkBookFile(bookId, uri, confirmedLegacy))
+        try {
+            Outcome(book = db.relinkBookFile(bookId, uri, confirmedLegacy, charsetOverride))
+        } catch (e: BookDatabase.TxtRelinkEncodingMismatchException) {
+            Outcome(
+                txtRelinkEncodingRetry = TxtRelinkEncodingRetry(
+                    bookId = bookId,
+                    uri = uri,
+                    errorMessage = e.localizedMessage?.take(300) ?: e.javaClass.simpleName,
+                ),
+            )
+        }
     }
 
     fun retry(expectedAttempt: Long): Boolean {

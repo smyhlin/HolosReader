@@ -274,6 +274,11 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         } ?: throw IllegalStateException("Не вдалося відкрити файл для експорту")
     }
 
+    class TxtRelinkEncodingMismatchException(
+        val bookId: String,
+        message: String,
+    ) : IllegalArgumentException(message)
+
     fun relinkBookFile(
         bookId: String,
         uri: Uri,
@@ -308,8 +313,20 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                     val matchesLegacyRawTxt = existing.sourceCharset.isNullOrBlank() &&
                         prepared.format == BookImportRegistry.Format.TXT &&
                         originalHash.equals(prepared.sourceSha256, ignoreCase = true)
-                    require(matchesDerived || matchesLegacyRawTxt) {
-                        "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)"
+                    if (!matchesDerived && !matchesLegacyRawTxt) {
+                        if (prepared.format == BookImportRegistry.Format.TXT &&
+                            existing.sourceCharset.isNullOrBlank() &&
+                            charsetOverride == null
+                        ) {
+                            throw TxtRelinkEncodingMismatchException(
+                                bookId = bookId,
+                                message = "Обраний TXT-файл не збігається з оригінальною книгою (SHA-256 mismatch). " +
+                                    "Якщо файл було імпортовано в іншому кодуванні, оберіть кодування вручну.",
+                            )
+                        }
+                        throw IllegalArgumentException(
+                            "Обраний файл не збігається з оригінальною книгою (SHA-256 mismatch)",
+                        )
                     }
                 }
                 val meta = EpubStreamingParser.parsePackage(staged)

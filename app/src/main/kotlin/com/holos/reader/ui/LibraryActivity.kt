@@ -2425,6 +2425,22 @@ class LibraryActivity : Activity() {
         }, "HolosBackupRestore").start()
     }
 
+    private fun showTxtRelinkEncodingDialog(retry: LibraryImportSession.TxtRelinkEncodingRetry) {
+        val options = com.holos.reader.epub.TxtImporter.PREVIEW_CHARSET_OPTIONS.filter { it.charsetName != null }
+        val en = AppStrings.isEnglish(this)
+        val labels = options.map { it.label(en) }.toTypedArray()
+        importErrorDialog = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("Оберіть кодування TXT для перевірки", "Select TXT encoding to verify"))
+            .setItems(labels) { _, which ->
+                val chosen = options.getOrNull(which)?.charsetName ?: return@setItems
+                if (!importSession.relink(retry.bookId, retry.uri, charsetOverride = chosen)) {
+                    showImportBusy()
+                }
+            }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .showThemed()
+    }
+
     private fun confirmRelink(bookId: String, uri: Uri) {
         val book = db.getBook(bookId) ?: return
         if (!book.contentSha256.isNullOrBlank()) {
@@ -2490,6 +2506,7 @@ class LibraryActivity : Activity() {
         externalOpenPending = false
         refreshBooks()
         when {
+            outcome.txtRelinkEncodingRetry != null && !outcome.cancelled -> showTxtRelinkEncodingDialog(outcome.txtRelinkEncodingRetry)
             outcome.txtPreview != null && !outcome.cancelled -> showTxtPreview(outcome.txtPreview)
             outcome.article != null && !outcome.cancelled -> showArticleReview(importSession.reviewArticle(outcome.article))
             outcome.rtfPreview != null && !outcome.cancelled -> showRtfImportPreview(importSession.reviewRtf(outcome.rtfPreview))

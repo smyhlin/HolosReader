@@ -69,6 +69,8 @@ class SqliteLibraryBackupStore internal constructor(
                 addedAtMs = b.addedAtMs,
                 lastReadAtMs = b.lastReadAtMs,
                 spineHrefs = bookDb.getAllSpineHrefs(b.id),
+                sourceSha256 = b.sourceSha256,
+                sourceCharset = b.sourceCharset?.let { TxtImporter.resolveCanonicalCharset(it) ?: it },
             )
         }
     }
@@ -293,9 +295,9 @@ class SqliteLibraryBackupStore internal constructor(
 
         override fun findBookBySha256OrId(contentSha256: String?, id: String): BackupBookEntry? {
             if (!contentSha256.isNullOrBlank()) {
-                queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE LOWER(content_sha256)=LOWER(?) LIMIT 1", arrayOf(contentSha256))?.let { return it }
+                queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at, source_sha256, source_charset FROM books WHERE LOWER(content_sha256)=LOWER(?) LIMIT 1", arrayOf(contentSha256))?.let { return it }
             }
-            return queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at FROM books WHERE id=? LIMIT 1", arrayOf(id))
+            return queryBook("SELECT id, content_sha256, title, author, description, language, file_name, chapter_count, last_chapter, last_block, status, tags, reading_time_sec, added_at, last_read_at, source_sha256, source_charset FROM books WHERE id=? LIMIT 1", arrayOf(id))
         }
 
         override fun insertBook(entry: BackupBookEntry) {
@@ -322,6 +324,10 @@ class SqliteLibraryBackupStore internal constructor(
                 put("reading_time_sec", entry.readingTimeSec)
                 put("last_read_at", entry.lastReadAtMs)
                 if (!entry.contentSha256.isNullOrBlank()) put("content_sha256", entry.contentSha256)
+                if (!entry.sourceSha256.isNullOrBlank()) put("source_sha256", entry.sourceSha256)
+                entry.sourceCharset?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    put("source_charset", TxtImporter.resolveCanonicalCharset(raw) ?: raw)
+                }
             }, "id=?", arrayOf(entry.id))
         }
 
@@ -557,6 +563,8 @@ class SqliteLibraryBackupStore internal constructor(
                     addedAtMs = c.getLong(13),
                     lastReadAtMs = c.getLong(14),
                     spineHrefs = spine,
+                    sourceSha256 = if (c.isNull(15)) null else c.getString(15),
+                    sourceCharset = if (c.isNull(16)) null else c.getString(16),
                 )
             }
         }
@@ -577,6 +585,10 @@ class SqliteLibraryBackupStore internal constructor(
             put("added_at", e.addedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis())
             put("last_read_at", e.lastReadAtMs)
             if (!e.contentSha256.isNullOrBlank()) put("content_sha256", e.contentSha256)
+            if (!e.sourceSha256.isNullOrBlank()) put("source_sha256", e.sourceSha256)
+            e.sourceCharset?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                put("source_charset", TxtImporter.resolveCanonicalCharset(raw) ?: raw)
+            }
         }
     }
 

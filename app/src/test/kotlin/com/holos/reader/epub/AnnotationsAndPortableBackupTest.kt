@@ -668,6 +668,136 @@ class AnnotationsAndPortableBackupTest {
         assertEquals("book-target", parsed.annotations[0].locator()?.publicationId)
     }
 
+    @Test
+    fun metadataOnlyBackupPreservesCanonicalTxtSourceCharsetForRelinkIdentity() {
+        val rawBytes = "Привіт, світе! Це тестовий текст українською мовою для перевірки кодування.\n\nДругий абзац."
+            .toByteArray(java.nio.charset.Charset.forName("KOI8-U"))
+        val rawFile = tmp.newFile("story.txt").apply { writeBytes(rawBytes) }
+        val rawSha = PortableLibraryBackup.sha256Hex(rawBytes)
+
+        val pkgKoi8 = tmp.newFile("pkg-koi8.epub")
+        val prepKoi8 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = pkgKoi8,
+            mimeType = "text/plain",
+            charsetOverride = "KOI8-U",
+        )
+        val pkgWin1251 = tmp.newFile("pkg-win1251.epub")
+        val prepWin1251 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = pkgWin1251,
+            mimeType = "text/plain",
+            charsetOverride = "windows-1251",
+        )
+        assertEquals("KOI8-U", prepKoi8.sourceCharset)
+        assertEquals("windows-1251", prepWin1251.sourceCharset)
+        assertEquals(rawSha, prepKoi8.sourceSha256)
+        assertEquals(rawSha, prepWin1251.sourceSha256)
+        org.junit.Assert.assertNotEquals(prepKoi8.contentSha256, prepWin1251.contentSha256)
+
+        // Export metadata-only backup with non-canonical alias casings to verify canonicalization
+        val src = InMemoryBackupStore()
+        src.books["b-koi8"] = BackupBookEntry(
+            id = "b-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "b-koi8.epub",
+            sourceSha256 = prepKoi8.sourceSha256,
+            sourceCharset = "koi8-u",
+        )
+        src.books["b-1251"] = BackupBookEntry(
+            id = "b-1251",
+            contentSha256 = prepWin1251.contentSha256,
+            title = "Story (1251)",
+            author = "Author",
+            fileName = "b-1251.epub",
+            sourceSha256 = prepWin1251.sourceSha256,
+            sourceCharset = "cp1251",
+        )
+        val archive = tmp.newFile("r621-metadata-only.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+
+        // 1. REPLACE restore keeps both books distinct and restores canonical sourceCharset + sourceSha256
+        val dstReplace = InMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.REPLACE)
+        assertEquals(2, dstReplace.books.size)
+        val restoredKoi8 = dstReplace.books.getValue("b-koi8")
+        val restored1251 = dstReplace.books.getValue("b-1251")
+        assertEquals("KOI8-U", restoredKoi8.sourceCharset)
+        assertEquals("windows-1251", restored1251.sourceCharset)
+        assertEquals(rawSha, restoredKoi8.sourceSha256)
+        assertEquals(rawSha, restored1251.sourceSha256)
+
+        // Locate / relink using restored sourceCharset reproduces each book's exact derived contentSha256
+        val relinkKoi8 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = tmp.newFile("relink-koi8.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restoredKoi8.sourceCharset,
+        )
+        assertEquals(restoredKoi8.contentSha256, relinkKoi8.contentSha256)
+        val relink1251 = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = rawFile,
+            rawSha256 = rawSha,
+            displayName = "story.txt",
+            packagedEpubTarget = tmp.newFile("relink-1251.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restored1251.sourceCharset,
+        )
+        assertEquals(restored1251.contentSha256, relink1251.contentSha256)
+
+        // Modified TXT file still fails identity check even with restored sourceCharset
+        val modifiedBytes = rawBytes + "\nExtra line".toByteArray(Charsets.UTF_8)
+        val modifiedFile = tmp.newFile("story-modified.txt").apply { writeBytes(modifiedBytes) }
+        val relinkModified = BookImportRegistry.prepareStagedFile(
+            stagedRawFile = modifiedFile,
+            rawSha256 = PortableLibraryBackup.sha256Hex(modifiedBytes),
+            displayName = "story-modified.txt",
+            packagedEpubTarget = tmp.newFile("relink-mod.epub"),
+            mimeType = "text/plain",
+            charsetOverride = restoredKoi8.sourceCharset,
+        )
+        org.junit.Assert.assertNotEquals(restoredKoi8.contentSha256, relinkModified.contentSha256)
+
+        // 2. MERGE backfills missing sourceCharset/sourceSha256 on an existing detached book
+        val dstMerge = InMemoryBackupStore()
+        dstMerge.books["local-koi8"] = BackupBookEntry(
+            id = "local-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "local-koi8.epub",
+            sourceSha256 = null,
+            sourceCharset = null,
+        )
+        PortableLibraryBackup.restoreArchive(dstMerge, archive, RestoreMode.MERGE)
+        assertEquals("KOI8-U", dstMerge.books.getValue("local-koi8").sourceCharset)
+        assertEquals(rawSha, dstMerge.books.getValue("local-koi8").sourceSha256)
+
+        // 3. Older archive omitting sourceCharset does not erase existing local sourceCharset on MERGE
+        val legacySrc = InMemoryBackupStore()
+        legacySrc.books["b-koi8"] = BackupBookEntry(
+            id = "b-koi8",
+            contentSha256 = prepKoi8.contentSha256,
+            title = "Story (KOI8-U)",
+            author = "Author",
+            fileName = "b-koi8.epub",
+            sourceSha256 = null,
+            sourceCharset = null,
+        )
+        val legacyArchive = tmp.newFile("r621-legacy.zip")
+        legacyArchive.outputStream().use { PortableLibraryBackup.exportArchive(legacySrc, it, includePublications = false) }
+        PortableLibraryBackup.restoreArchive(dstMerge, legacyArchive, RestoreMode.MERGE)
+        assertEquals("KOI8-U", dstMerge.books.getValue("local-koi8").sourceCharset)
+    }
+
     private fun assertValidationFails(block: () -> Unit) {
         try { block(); fail("Expected BackupValidationException") } catch (_: BackupValidationException) {}
     }

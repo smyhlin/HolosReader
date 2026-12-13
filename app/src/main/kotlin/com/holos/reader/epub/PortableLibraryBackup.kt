@@ -104,6 +104,8 @@ data class BackupBookEntry(
     val addedAtMs: Long = 0L,
     val lastReadAtMs: Long = 0L,
     val spineHrefs: List<String> = emptyList(),
+    val sourceSha256: String? = null,
+    val sourceCharset: String? = null,
 )
 
 data class BackupBookmarkEntry(
@@ -947,7 +949,14 @@ object PortableLibraryBackup {
             tags = mergedTags,
             status = mergedStatus,
             contentSha256 = existing.contentSha256 ?: incoming.contentSha256,
+            sourceSha256 = existing.sourceSha256 ?: incoming.sourceSha256,
+            sourceCharset = normalizeSourceCharset(existing.sourceCharset) ?: normalizeSourceCharset(incoming.sourceCharset),
         )
+    }
+
+    private fun normalizeSourceCharset(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return TxtImporter.resolveCanonicalCharset(trimmed) ?: trimmed
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1207,6 +1216,8 @@ object PortableLibraryBackup {
             addedAtMs = (m["addedAtMs"] as? Number)?.toLong() ?: 0L,
             lastReadAtMs = (m["lastReadAtMs"] as? Number)?.toLong() ?: 0L,
             spineHrefs = (m["spineHrefs"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList(),
+            sourceSha256 = (m["sourceSha256"] as? String)?.takeIf { it.isNotBlank() },
+            sourceCharset = normalizeSourceCharset(m["sourceCharset"] as? String),
         )
     }
 
@@ -1398,6 +1409,10 @@ object PortableLibraryBackup {
             append(", \"addedAtMs\": ").append(b.addedAtMs)
             append(", \"lastReadAtMs\": ").append(b.lastReadAtMs)
             append(", \"spineHrefs\": [").append(b.spineHrefs.joinToString(", ") { jStr(it) }).append("]")
+            if (!b.sourceSha256.isNullOrBlank()) append(", \"sourceSha256\": ").append(jStr(b.sourceSha256))
+            normalizeSourceCharset(b.sourceCharset)?.let { cs ->
+                append(", \"sourceCharset\": ").append(jStr(cs))
+            }
             append("}")
         }
         if (books.isNotEmpty()) append("\n  ")
