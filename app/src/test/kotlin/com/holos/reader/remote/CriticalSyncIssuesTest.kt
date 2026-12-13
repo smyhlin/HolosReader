@@ -1910,6 +1910,43 @@ class CriticalSyncIssuesTest {
         assertTrue(withCreated.toByteArray(Charsets.UTF_8).size > withoutCreated.toByteArray(Charsets.UTF_8).size)
     }
 
+    @Test
+    fun r600_idleLifecycleCheckpointPreservesForegroundSyncedPositionWhileDeliberateMoveSaves() {
+        val server = RecordingServerTransport()
+        val book = sampleBook().copy(lastChapter = 0, lastBlock = 2)
+        val storeA = MemoryStore().apply { books[book.bookId] = book.copy(lastChapter = 0, lastBlock = 20) }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val coordA = ReaderSyncCoordinator("dev-a", "A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "B", storeB, { "s1" }) { server }
+
+        // 1. Reader opens at (0, 2) and establishes its checkpoint.
+        val checkpoint = ReadingSyncCheckpoint()
+        checkpoint.restore(0, 2)
+
+        // 2. While ReaderActivity sits idle at (0, 2), Device A syncs forward to (0, 20) and B pulls it.
+        coordA.queuePositionUpdate(storeA.books[book.bookId]!!, 0, 20, clientUpdatedAtMs = 100L, destinationScope = "s1")
+        coordA.syncNow()
+        coordB.syncNow()
+        assertEquals(0 to 20, storeB.getBookProgress(book.bookId))
+
+        // 3. Idle onPause/onStop checkpoints at (0, 2) classify as RECORD_TIME_ONLY (no stale coord write or sync).
+        assertEquals(PositionSaveAction.RECORD_TIME_ONLY, checkpoint.classifySave(0, 2))
+        assertEquals(PositionSaveAction.RECORD_TIME_ONLY, checkpoint.classifySave(0, 2))
+        assertEquals(0 to 20, storeB.getBookProgress(book.bookId))
+        assertTrue(storeB.outbox.isEmpty())
+
+        // 4. Deliberate navigation (either backward to (0, 1) or forward to (0, 9)) classifies as SAVE_AND_SYNC
+        //    and pushes against the accepted remote revision.
+        assertEquals(PositionSaveAction.SAVE_AND_SYNC, checkpoint.classifySave(0, 1))
+        coordB.queuePositionUpdate(storeB.books[book.bookId]!!, 0, 1, clientUpdatedAtMs = 200L, destinationScope = "s1")
+        assertEquals(1, storeB.outbox.size)
+        assertEquals(1L, storeB.outbox.values.single().baseRevision)
+
+        // 5. Subsequent idle checkpoint at (0, 1) is again RECORD_TIME_ONLY.
+        assertEquals(PositionSaveAction.RECORD_TIME_ONLY, checkpoint.classifySave(0, 1))
+        assertEquals(PositionSaveAction.SAVE_AND_SYNC, checkpoint.classifySave(0, 9))
+    }
+
     private fun note(text: String) = BookAnnotation(
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,
