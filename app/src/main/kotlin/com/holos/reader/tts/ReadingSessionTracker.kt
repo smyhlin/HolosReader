@@ -157,8 +157,23 @@ class ReadingSessionTracker(
     private fun drainAccruedLocked(): Long = drainAccruedDeltaLocked().totalSeconds
 
     private fun drainAccruedDeltaLocked(): SessionTimeDelta {
-        val rawReadSec = accruedReadingMs / 1000L
-        val rawListenSec = accruedListeningMs / 1000L
+        var rawReadSec = accruedReadingMs / 1000L
+        var rawListenSec = accruedListeningMs / 1000L
+        var readRem = accruedReadingMs % 1000L
+        var listenRem = accruedListeningMs % 1000L
+        val combinedRem = readRem + listenRem
+        if (combinedRem >= 1000L) {
+            val carry = combinedRem - 1000L
+            if (listenRem >= readRem) {
+                rawListenSec += 1L
+                listenRem = carry
+                readRem = 0L
+            } else {
+                rawReadSec += 1L
+                readRem = carry
+                listenRem = 0L
+            }
+        }
         val totalRawSec = rawReadSec + rawListenSec
         if (totalRawSec <= 0L) return SessionTimeDelta()
         return if (totalRawSec > maxSingleFlushSec) {
@@ -168,8 +183,8 @@ class ReadingSessionTracker(
             val cappedRead = rawReadSec.coerceAtMost((maxSingleFlushSec - cappedListen).coerceAtLeast(0L))
             SessionTimeDelta(readingSeconds = cappedRead, listeningSeconds = cappedListen)
         } else {
-            accruedReadingMs %= 1000L
-            accruedListeningMs %= 1000L
+            accruedReadingMs = readRem
+            accruedListeningMs = listenRem
             SessionTimeDelta(readingSeconds = rawReadSec, listeningSeconds = rawListenSec)
         }
     }

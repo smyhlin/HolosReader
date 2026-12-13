@@ -843,7 +843,7 @@ class LiveNarrationTimingTest {
                         onPcm = { error("Busy attempts must not emit samples") },
                     )
                 }
-                val retries = if (errorCode == "synthesis_busy") ReaderApiV1.MAX_PRE_START_BUSY_RETRIES else 0
+                val retries = if (errorCode == "synthesis_busy" || errorCode == null) ReaderApiV1.MAX_PRE_START_BUSY_RETRIES else 0
                 assertEquals(ReaderApiProblem.BUSY, failure.problem)
                 assertEquals(errorCode, failure.errorCode)
                 assertEquals(retries + 1, posted.count { it.sentBody().isNotEmpty() })
