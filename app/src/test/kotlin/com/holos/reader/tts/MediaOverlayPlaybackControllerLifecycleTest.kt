@@ -11,6 +11,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.Executor
 
 class MediaOverlayPlaybackControllerLifecycleTest {
 
@@ -26,6 +27,7 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         val speedHistory = mutableListOf<Pair<Float, Boolean>>()
         var rejectSpeed: Boolean = false
         private var completionListener: (() -> Unit)? = null
+        private var errorListener: ((Int, Int) -> Boolean)? = null
 
         override fun seekToMs(positionMs: Long) {
             currentPositionMs = positionMs
@@ -51,15 +53,23 @@ class MediaOverlayPlaybackControllerLifecycleTest {
             completionListener = listener
         }
 
+        override fun setOnErrorListener(listener: ((what: Int, extra: Int) -> Boolean)?) {
+            errorListener = listener
+        }
+
         override fun release() {
             isPlaying = false
             releaseCount++
             completionListener = null
+            errorListener = null
         }
 
         fun fireCompletion() {
             completionListener?.invoke()
         }
+
+        fun fireError(what: Int = 1, extra: Int = -1004): Boolean =
+            errorListener?.invoke(what, extra) ?: false
     }
 
     private class FakeMainPoster : OverlayMainPoster {
@@ -592,5 +602,357 @@ class MediaOverlayPlaybackControllerLifecycleTest {
         assertTrue(h.controller.resumeIfPaused())
         assertEquals(1.5f to false, player.speedHistory.last())
         assertEquals(Triple(true, false, "Playing Media Overlay"), h.listener.stateEvents.last())
+    }
+
+    @Test
+    fun extractAudioAllowsConsecutiveDotsInFilenameAndRejectsParentTraversal() {
+        val tempDir = java.nio.file.Files.createTempDirectory("holos_r555_").toFile()
+        try {
+            val epub = File(tempDir, "dots.epub")
+            val cacheDir = File(tempDir, "cache")
+            val payloadA = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+            val payloadB = byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2)
+
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(epub)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("Audio/Part..01.mp3"))
+                zos.write(payloadA)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("Audio/Part.01.mp3"))
+                zos.write(payloadB)
+                zos.closeEntry()
+            }
+
+            assertTrue(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/Part..01.mp3"))
+            assertTrue(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/Part.01.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath(""))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("../secret.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/../secret.mp3"))
+            assertFalse(MediaOverlayPlaybackController.isSafeEpubAudioEntryPath("Audio/./Part.01.mp3"))
+
+            val twoDotFile = MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Part..01.mp3", cacheDir)
+            val oneDotFile = MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Part.01.mp3", cacheDir)
+            assertTrue(twoDotFile != null && twoDotFile.exists())
+            assertTrue(oneDotFile != null && oneDotFile.exists())
+            assertTrue(twoDotFile!!.readBytes().contentEquals(payloadA))
+            assertTrue(oneDotFile!!.readBytes().contentEquals(payloadB))
+            assertTrue(twoDotFile.absolutePath != oneDotFile.absolutePath)
+
+            // Traversal and missing entries remain rejected.
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "../Audio/Part.01.mp3", cacheDir))
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/../Part.01.mp3", cacheDir))
+            assertEquals(null, MediaOverlayPlaybackController.extractAudioEntryFromZip(epub, "Audio/Missing.mp3", cacheDir))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun caseDistinctAudioFilesSwitchPlayersAtContiguousDiscontinuousAndNextBoundaries() {
+        val poster = FakeMainPoster()
+        val persistence = FakeResumePersistence()
+        val loadedFiles = mutableListOf<Pair<String, FakeOverlayAudioPlayer>>()
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { file, _ ->
+                FakeOverlayAudioPlayer(durationMs = 6_000L).also { loadedFiles.add(file.absolutePath to it) }
+            },
+            audioExtractor = { _, entry -> File("/tmp/case-cache/$entry") },
+        )
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "First paragraph.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Second paragraph.", anchorId = "p1"),
+                ReaderBlock(2, BlockType.PARAGRAPH, "Third paragraph.", anchorId = "p2"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1, "p2" to 2),
+        )
+
+        // 1. Discontinuous boundary (both 0-2s) + Next button: Audio/Part.wav -> Audio/part.wav.
+        val discDoc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "Audio/Part.wav", "Audio/Part.wav", 0L, 2_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "Audio/part.wav", "Audio/part.wav", 0L, 2_000L),
+                MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "Audio/part.wav", "Audio/part.wav", 2_000L, 4_000L),
+            ),
+        )
+        controller.startOverlay("book-case", File("/tmp/fake.epub"), discDoc, chapter, startClipIndex = 0)
+        assertEquals(1, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/Part.wav", loadedFiles[0].first)
+
+        // Advance via completion to Audio/part.wav -> must create a new player for the distinct file.
+        loadedFiles[0].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[1].first)
+        assertEquals(1, controller.currentClipIndex)
+
+        // Contiguous same exact file (Audio/part.wav 0-2s -> 2-4s) still reuses the player.
+        loadedFiles[1].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals(2, controller.currentClipIndex)
+
+        // Next jump from clip 0 to clip 1 also switches player.
+        assertTrue(controller.seekToClip(0))
+        assertEquals(3, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/Part.wav", loadedFiles[2].first)
+        assertTrue(controller.jumpClip(+1))
+        assertEquals(4, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[3].first)
+
+        // 2. Contiguous boundary (0-2s -> 2-4s) across case-distinct files must NOT reuse player.
+        val contDoc = MediaOverlayDocument(
+            smilPath = "ch1.smil",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            clips = listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "Audio/Part.wav", "Audio/Part.wav", 0L, 2_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "Audio/part.wav", "Audio/part.wav", 2_000L, 4_000L),
+            ),
+        )
+        loadedFiles.clear()
+        controller.startOverlay("book-case", File("/tmp/fake.epub"), contDoc, chapter, startClipIndex = 0)
+        assertEquals(1, loadedFiles.size)
+        loadedFiles[0].second.fireCompletion()
+        poster.drainPosted()
+        assertEquals(2, loadedFiles.size)
+        assertEquals("/tmp/case-cache/Audio/part.wav", loadedFiles[1].first)
+        assertEquals(2_000L, loadedFiles[1].second.currentPositionMs)
+    }
+
+    @Test
+    fun asyncDecodeErrorRecoversToNextPlayableClipOnceWithoutStalePoller() {
+        val h = createHarness()
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "audio/bad.mp3", "audio/bad.mp3", 0L, null),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "audio/good.mp3", "audio/good.mp3", 0L, 10_000L),
+        )
+        val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Unbounded bad clip.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Good second clip.", anchorId = "p1"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1),
+        )
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val failedPlayer = h.players.single()
+        assertTrue(failedPlayer.isPlaying)
+
+        // Inject async decode error + stale queued completion; only one recovery should happen.
+        assertTrue(failedPlayer.fireError(1, -1004))
+        failedPlayer.fireCompletion()
+        h.poster.drainPosted()
+
+        assertEquals(1, failedPlayer.releaseCount)
+        assertEquals(2, h.players.size)
+        assertTrue(h.players[1].isPlaying)
+        assertEquals(1, h.controller.currentClipIndex)
+        assertEquals(1, h.controller.recordedFallbacks.size)
+        assertTrue(h.controller.recordedFallbacks.single().recoveredBySkipping)
+        assertEquals(0, h.listener.chapterFinishedCount)
+        assertTrue(h.listener.errors.isEmpty())
+    }
+
+    @Test
+    fun asyncDecodeErrorOnFinalClipStopsWithFallbackErrorWithoutChapterCompletion() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 2)
+        val player = h.players.single()
+        assertTrue(player.fireError(1, -1004))
+        h.poster.drainPosted()
+
+        assertFalse(h.controller.isPlaying)
+        assertFalse(h.controller.isPaused)
+        assertEquals(1, player.releaseCount)
+        assertEquals(0, h.listener.chapterFinishedCount)
+        assertEquals(1, h.listener.errors.size)
+        assertEquals(1, h.controller.recordedFallbacks.size)
+        assertFalse(h.controller.recordedFallbacks.single().recoveredBySkipping)
+    }
+
+    @Test
+    fun asyncDecodeErrorWhilePausedNeverResumesAndStalePlayerErrorIsIgnored() {
+        val h = createHarness()
+        val (doc, chapter) = sampleDocument()
+
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val firstPlayer = h.players.single()
+
+        // Pause, then inject decode error on active player: must stop cleanly, never resume playing.
+        h.controller.pauseIfPlaying(immediate = true)
+        assertTrue(firstPlayer.fireError(1, -1004))
+        h.poster.drainPosted()
+        assertFalse(h.controller.isPlaying)
+        assertEquals(1, h.players.size)
+        assertEquals(1, h.listener.errors.size)
+
+        // Start a fresh session; a stale error from firstPlayer must not disturb the new player.
+        h.controller.startOverlay("book-err", File("/tmp/fake.epub"), doc, chapter, startClipIndex = 0)
+        val secondPlayer = h.players[1]
+        assertTrue(secondPlayer.isPlaying)
+        firstPlayer.fireError(1, -1004)
+        h.poster.drainPosted()
+        assertTrue(h.controller.isPlaying)
+        assertTrue(secondPlayer.isPlaying)
+    }
+
+    private class QueuedExecutor : Executor {
+        val queue = ArrayDeque<Runnable>()
+        override fun execute(command: Runnable) {
+            queue.addLast(command)
+        }
+        fun drainAll() {
+            while (queue.isNotEmpty()) {
+                queue.removeFirst().run()
+            }
+        }
+    }
+
+    @Test
+    fun asyncExtractionAllowsPauseAndStopBeforeLoadCompletesWithoutStaleStart() {
+        val poster = FakeMainPoster()
+        val io = QueuedExecutor()
+        val persistence = FakeResumePersistence()
+        val listener = RecordingListener()
+        val createdPlayers = mutableListOf<FakeOverlayAudioPlayer>()
+
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { _, _ -> FakeOverlayAudioPlayer(durationMs = 20_000L).also(createdPlayers::add) },
+            audioExtractor = { _, audioPath -> File("/virtual/async/$audioPath") },
+            ioExecutor = io,
+        )
+        controller.setListener(listener)
+
+        val (doc, chapter) = sampleDocument()
+
+        // 1. Stop while extraction is queued -> no player created/started, no highlight emitted.
+        val gen1 = controller.startOverlay(
+            bookId = "book-async",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 0L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertTrue(gen1 > 0L)
+        assertEquals(1, io.queue.size)
+        assertTrue(createdPlayers.isEmpty())
+
+        controller.stop()
+        io.drainAll()
+        poster.drainPosted()
+        assertFalse(controller.isPlaying)
+        assertTrue(createdPlayers.isEmpty())
+        assertTrue(listener.clipEvents.isEmpty())
+
+        // 2. Pause while extraction is in-flight -> prepared player stays paused until resume().
+        val gen2 = controller.startOverlay(
+            bookId = "book-async",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 1_200L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertTrue(gen2 > gen1)
+        assertEquals(1, io.queue.size)
+
+        controller.pauseIfPlaying(immediate = true)
+        io.drainAll()
+        poster.drainPosted()
+
+        assertEquals(1, createdPlayers.size)
+        val player = createdPlayers.single()
+        assertEquals(0, player.startCount)
+        assertFalse(player.isPlaying)
+        assertTrue(controller.isPaused)
+        assertEquals(1_200L, player.currentPositionMs)
+
+        controller.resumeIfPaused()
+        assertEquals(1, player.startCount)
+        assertTrue(player.isPlaying)
+        assertFalse(controller.isPaused)
+    }
+
+    @Test
+    fun asyncExtractionSupersededBySeekReleasesUnusedPlayerWithoutCorruptingHighlight() {
+        val poster = FakeMainPoster()
+        val io = QueuedExecutor()
+        val persistence = FakeResumePersistence()
+        val listener = RecordingListener()
+        val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = persistence,
+            mainPoster = poster,
+            playerFactory = { _, audioPath ->
+                FakeOverlayAudioPlayer(durationMs = 20_000L).also { createdByPath[audioPath] = it }
+            },
+            audioExtractor = { _, audioPath -> File("/virtual/async/$audioPath") },
+            ioExecutor = io,
+        )
+        controller.setListener(listener)
+
+        val clips = listOf(
+            MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/a.mp3", "OEBPS/audio/a.mp3", 0L, 5_000L),
+            MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/b.mp3", "OEBPS/audio/b.mp3", 0L, 5_000L),
+        )
+        val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "First paragraph.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Second paragraph.", anchorId = "p1"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1),
+        )
+
+        controller.startOverlay(
+            bookId = "book-async-seek",
+            epubFile = File("/virtual/book.epub"),
+            doc = doc,
+            chapter = chapter,
+            startClipIndex = 0,
+            initialAudioPositionMs = 0L,
+            skipNotes = true,
+            speed = 1.0f,
+            requireFocusGrant = false,
+        )
+        assertEquals(1, io.queue.size)
+        // Run clip 0's IO work (creates player A and posts publication to mainPoster),
+        // then before mainPoster drains, seek to clip 1 (audio B).
+        io.queue.removeFirst().run()
+        val playerA = createdByPath["OEBPS/audio/a.mp3"]!!
+        assertEquals(0, playerA.startCount)
+
+        assertTrue(controller.seekToClip(1, audioPositionMs = 500L))
+        io.drainAll()
+        poster.drainPosted()
+
+        val playerB = createdByPath["OEBPS/audio/b.mp3"]!!
+        assertEquals(1, playerA.releaseCount)
+        assertEquals(0, playerA.startCount)
+        assertEquals(1, playerB.startCount)
+        assertTrue(playerB.isPlaying)
+        assertEquals(1, controller.currentClipIndex)
+        assertEquals(listOf(1), listener.clipEvents.map { it.first })
     }
 }

@@ -410,8 +410,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val prefs = ReaderPreferences(appContext)
             val speed = prefs.speechSpeed
 
-            val spokenIds = NarrationPlan.spokenBlockIds(blocks)
-            if (spokenIds.isEmpty() || spokenIds.none { it >= startIdx }) {
+            val startDecision = ExplicitStartEligibility.resolve(blocks, startIdx)
+            val spokenIds = startDecision.baseSpokenIds
+            if (startDecision.route == ExplicitStartEligibility.Route.NOTHING_TO_READ) {
                 if (isCurrent(gen, sessionCancel)) {
                     playingFlag.set(false)
                     listener?.onPlaybackStateChanged(false, false, AppStrings.t(appContext, "Немає тексту для озвучення", "No text to read"))
@@ -419,16 +420,20 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 return@Thread
             }
             if (offlineOnly) {
+                var validatedOfflineMissingExplicitNote = false
                 if (offlineWavFile != null) {
                     val readLease = OfflineStorageManager.acquireRead(offlineWavFile)
                     if (readLease != null) {
                         var handedOff = false
                         try {
                             val validated = OfflineAudioCache.validate(offlineWavFile, spokenIds, expectedContentDigest)
-                            if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
+                            val cachedIndices = validated?.entries?.mapTo(HashSet()) { it.blockIndex } ?: emptySet()
+                            if (validated != null && ExplicitStartEligibility.canUseCachedWav(startDecision, startIdx, cachedIndices)) {
                                 startOfflineWavPipeline(gen, genCounters, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession, diagnosticTraceId)
                                 handedOff = true
                                 return@Thread
+                            } else if (validated != null && startDecision.isExplicitExcludedNote) {
+                                validatedOfflineMissingExplicitNote = true
                             }
                         } finally {
                             if (!handedOff) readLease.close()
@@ -437,11 +442,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 }
                 failOfflinePlayback(
                     gen, sessionCancel,
-                    AppStrings.t(
-                        appContext,
-                        "Збережене аудіо недоступне або пошкоджене. Завантажте розділ знову.",
-                        "Saved audio is unavailable or corrupted. Please download the chapter again.",
-                    ),
+                    if (validatedOfflineMissingExplicitNote) {
+                        AppStrings.t(
+                            appContext,
+                            "Ця виноска відсутня у збереженому офлайн-аудіо.",
+                            "This footnote is not included in the saved offline audio.",
+                        )
+                    } else {
+                        AppStrings.t(
+                            appContext,
+                            "Збережене аудіо недоступне або пошкоджене. Завантажте розділ знову.",
+                            "Saved audio is unavailable or corrupted. Please download the chapter again.",
+                        )
+                    },
                 )
                 return@Thread
             }
@@ -522,7 +535,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     try {
                         val localDigest = if (remote == null) expectedContentDigest else null
                         val validated = OfflineAudioCache.validate(cachedFile, spokenIds, localDigest)
-                        if (validated != null && validated.entries.any { it.blockIndex >= startIdx }) {
+                        val cachedIndices = validated?.entries?.mapTo(HashSet()) { it.blockIndex } ?: emptySet()
+                        if (validated != null && ExplicitStartEligibility.canUseCachedWav(startDecision, startIdx, cachedIndices)) {
                             startOfflineWavPipeline(gen, genCounters, sessionCancel, blocks, startIdx, speed, validated, readLease, diagnosticSession, diagnosticTraceId)
                             handedOff = true
                             return@Thread
@@ -1324,15 +1338,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             offerBlocking(queue, PlaybackPacket.BlockEnd(entry.blockIndex, entry.speechSamples), gen, sessionCancel)
                         }
 
-                        // True A-B loop check for offline WAV too!
-                        val loopA = abLoopStart
-                        val loopB = abLoopEnd
-                        if (loopA >= 0 && loopB >= loopA && entry.blockIndex >= loopB) {
-                            val targetPos = index.indexOfFirst { it.blockIndex >= loopA }
-                            entryPos = if (targetPos >= 0) targetPos else entryPos + 1
-                        } else {
-                            entryPos++
-                        }
+                        // True A-B loop check for offline WAV, bounded strictly to entries in [loopA..loopB].
+                        entryPos = OfflineWavAbLoopPlanner.nextEntryPos(
+                            entryBlockIndices = index.map { it.blockIndex },
+                            currentEntryPos = entryPos,
+                            loopStartBlock = abLoopStart,
+                            loopEndBlock = abLoopEnd,
+                        )
                     }
                     if (isCurrent(gen, sessionCancel)) {
                         offerBlocking(queue, PlaybackPacket.ChapterEnd, gen, sessionCancel)

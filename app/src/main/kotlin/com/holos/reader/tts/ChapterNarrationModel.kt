@@ -18,6 +18,29 @@ object NarrationPlan {
         PublisherNoteExtractor.filterSpeakableBlocks(blocks, includeFootnotesInQueue = includeFootnotes)
             .filter(::isSpoken)
             .map { it.index }
+
+    /**
+     * Steps to the previous or next block on the active spoken TTS queue (skipping images,
+     * silence-only breaks, and excluded inline footnotes in mixed chapters, while keeping
+     * dedicated notes chapters navigable).
+     */
+    fun adjacentSpokenBlock(
+        blocks: List<ReaderBlock>,
+        currentBlockIndex: Int,
+        delta: Int,
+        includeFootnotes: Boolean = false,
+    ): Int {
+        if (blocks.isEmpty()) return 0
+        val clamped = currentBlockIndex.coerceIn(0, blocks.lastIndex)
+        if (delta == 0) return clamped
+        val spokenIds = spokenBlockIds(blocks, includeFootnotes = includeFootnotes)
+        if (spokenIds.isEmpty()) return clamped
+        return if (delta > 0) {
+            spokenIds.firstOrNull { it > clamped } ?: spokenIds.last()
+        } else {
+            spokenIds.lastOrNull { it < clamped } ?: spokenIds.first()
+        }
+    }
 }
 
 /**
@@ -32,11 +55,12 @@ class ChapterTimeline(val blocks: List<ReaderBlock>) {
     val totalSpeakableChars: Long get() = prefixChars[blocks.size]
 
     init {
-        val speakables = ArrayList<Int>(blocks.size)
+        val spokenSet = NarrationPlan.spokenBlockIds(blocks).toHashSet()
+        val speakables = ArrayList<Int>(spokenSet.size)
         var acc = 0L
         for (i in blocks.indices) {
             val b = blocks[i]
-            val weight = if (b.isSpeakable) b.text.length.coerceAtLeast(1).toLong() else 0L
+            val weight = if (b.index in spokenSet) b.text.length.coerceAtLeast(1).toLong() else 0L
             if (weight > 0L) speakables.add(i)
             acc += weight
             prefixChars[i + 1] = acc
@@ -90,5 +114,91 @@ class ChapterTimeline(val blocks: List<ReaderBlock>) {
             }
         }
         return ans
+    }
+}
+
+/**
+ * Determines whether an explicit start at [startIdx] targets a speakable inline footnote
+ * excluded from normal continuous narration, and whether a cached WAV covers that start block.
+ */
+object ExplicitStartEligibility {
+    enum class Route {
+        NORMAL_SPOKEN,
+        EXPLICIT_INLINE_NOTE,
+        NOTHING_TO_READ,
+    }
+
+    data class Decision(
+        val route: Route,
+        val baseSpokenIds: List<Int>,
+        val effectiveSpokenIds: List<Int>,
+        val isExplicitExcludedNote: Boolean,
+    )
+
+    fun resolve(blocks: List<ReaderBlock>, startIdx: Int): Decision {
+        val baseSpokenIds = NarrationPlan.spokenBlockIds(blocks)
+        val startBlock = blocks.getOrNull(startIdx)
+        val isExplicitExcludedNote = startBlock != null &&
+            startBlock.isSpeakable &&
+            startBlock.index !in baseSpokenIds
+        if (isExplicitExcludedNote) {
+            val combined = (baseSpokenIds + startBlock.index).distinct().sorted()
+            return Decision(
+                route = Route.EXPLICIT_INLINE_NOTE,
+                baseSpokenIds = baseSpokenIds,
+                effectiveSpokenIds = combined,
+                isExplicitExcludedNote = true,
+            )
+        }
+        if (baseSpokenIds.isEmpty() || baseSpokenIds.none { it >= startIdx }) {
+            return Decision(
+                route = Route.NOTHING_TO_READ,
+                baseSpokenIds = baseSpokenIds,
+                effectiveSpokenIds = baseSpokenIds,
+                isExplicitExcludedNote = false,
+            )
+        }
+        return Decision(
+            route = Route.NORMAL_SPOKEN,
+            baseSpokenIds = baseSpokenIds,
+            effectiveSpokenIds = baseSpokenIds,
+            isExplicitExcludedNote = false,
+        )
+    }
+
+    fun canUseCachedWav(
+        decision: Decision,
+        startIdx: Int,
+        cachedBlockIndices: Set<Int>,
+    ): Boolean {
+        if (decision.isExplicitExcludedNote) {
+            return startIdx in cachedBlockIndices
+        }
+        return cachedBlockIndices.any { it >= startIdx }
+    }
+}
+
+/**
+ * Ensures Android MediaSession playback rate matches the clock domain of the reported
+ * position/duration so narration speed is never applied twice (#624).
+ *
+ * - Synthesized TTS and saved chapter WAV publish wall-clock-scaled [ChapterTimeline.estimateTimingMs]
+ *   values (already divided by speech speed), so MediaSession must advance at 1.0x real time.
+ * - Authored Audio (EPUB Media Overlay) publishes recorded audio-file timestamps, so MediaSession
+ *   advances at the active Media Overlay playback speed.
+ */
+object MediaSessionClockPolicy {
+    const val TTS_WALL_CLOCK_RATE: Float = 1.0f
+
+    fun ttsMediaSessionRate(isPlaying: Boolean, isPaused: Boolean): Float =
+        if (isPlaying && !isPaused) TTS_WALL_CLOCK_RATE else 0f
+
+    fun mediaOverlayMediaSessionRate(isPlaying: Boolean, isPaused: Boolean, playbackSpeed: Float): Float =
+        if (isPlaying && !isPaused) playbackSpeed.coerceIn(0.5f, 2.5f) else 0f
+
+    fun extrapolatePositionMs(positionMs: Long, durationMs: Long, rate: Float, elapsedWallMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        val delta = (elapsedWallMs.coerceAtLeast(0L).toDouble() * rate.toDouble()).roundToLong()
+        return (positionMs + delta).coerceIn(0L, durationMs)
     }
 }
