@@ -29,9 +29,10 @@ internal class LanReaderHttpConnection(
     private lateinit var responseBody: InputStream
 
     init {
-        require(uri.scheme == "http" && uri.userInfo == null && uri.fragment == null && uri.rawQuery == null &&
+        require(uri.scheme == "http" && uri.userInfo == null && uri.fragment == null &&
             (uri.port in 1..65535 || uri.port == -1))
         require(uri.rawPath.startsWith("/v1/") && uri.rawPath.all { it in '!'..'~' })
+        require(uri.rawQuery == null || (uri.rawPath == SYNC_EVENTS_PATH && isValidSyncPullQuery(uri.rawQuery)))
     }
 
     override fun usingProxy(): Boolean = false
@@ -56,6 +57,7 @@ internal class LanReaderHttpConnection(
         if (connected) return
         if (closed) throw InterruptedIOException()
         require(requestMethod in setOf("GET", "POST", "PUT", "DELETE"))
+        require(uri.rawQuery == null || requestMethod == "GET")
         val headersBeforeConnect = requestProperties
         val body = requestBody.toByteArray()
         if (doOutput) {
@@ -85,11 +87,17 @@ internal class LanReaderHttpConnection(
             ReaderLanDiagnostics.transport("connect_denied", family)
             throw ReaderApiException(ReaderApiProblem.LAN_POLICY_DENIED)
         }
+        val requestTarget = if (uri.rawQuery != null) "${uri.rawPath}?${uri.rawQuery}" else uri.rawPath
+        val seenHeaders = HashSet<String>()
         val head = buildString {
-            append(requestMethod).append(' ').append(uri.rawPath).append(" HTTP/1.1\r\n")
+            append(requestMethod).append(' ').append(requestTarget).append(" HTTP/1.1\r\n")
             append("Host: ").append(uri.rawAuthority).append("\r\nConnection: close\r\n")
             for ((name, values) in headersBeforeConnect) {
-                require(name.lowercase(Locale.ROOT) in REQUEST_HEADERS && values.size == 1 && values[0].all { it in ' '..'~' })
+                val lowerName = name.lowercase(Locale.ROOT)
+                require(lowerName in REQUEST_HEADERS && seenHeaders.add(lowerName) && values.size == 1 && values[0].all { it in ' '..'~' })
+                if (lowerName == TRACE_ID_HEADER) {
+                    require(requestMethod == "POST" && uri.rawPath == SYNTHESIZE_PATH && sanitizeTraceId(values[0]) == values[0])
+                }
                 append(name).append(": ").append(values[0]).append("\r\n")
             }
             if (doOutput) append("Content-Length: ").append(body.size).append("\r\n")
@@ -148,6 +156,9 @@ internal class LanReaderHttpConnection(
         connect()
         return responseBody
     }
+
+    override fun getErrorStream(): InputStream? =
+        if (connected && responseCode >= 400) responseBody else null
 
     override fun disconnect() {
         val current = synchronized(lock) {
@@ -212,7 +223,15 @@ internal class LanReaderHttpConnection(
     }
 
     private companion object {
-        val REQUEST_HEADERS = setOf("accept", "accept-encoding", "authorization", "content-type", "x-holos-voice-catalog")
+        const val SYNC_EVENTS_PATH = "/v1/sync/events"
+        const val SYNTHESIZE_PATH = "/v1/synthesize"
+        val TRACE_ID_HEADER = HEADER_HOLOS_TRACE_ID.lowercase(Locale.ROOT)
+        val SYNC_NON_NEGATIVE_INT = Regex("0|[1-9][0-9]{0,18}")
+        val SYNC_POSITIVE_INT = Regex("[1-9][0-9]{0,2}")
+        val REQUEST_HEADERS = setOf(
+            "accept", "accept-encoding", "authorization", "content-type",
+            "x-holos-voice-catalog", TRACE_ID_HEADER,
+        )
         val STATUS = Regex("HTTP/1\\.[01] ([0-9]{3})(?: .*)?")
         val HEADER_NAME = Regex("[a-z0-9!#$%&'*+.^_`|~-]+")
         val DECIMAL_LENGTH = Regex("[0-9]{1,12}")
@@ -220,6 +239,25 @@ internal class LanReaderHttpConnection(
         const val MAX_HEADERS = 32 * 1024
         const val MAX_UPLOAD = 2L * 1024 * 1024
         const val MAX_DOWNLOAD = 256L * 1024 * 1024 + 44
+
+        fun isValidSyncPullQuery(query: String): Boolean {
+            if (query.isEmpty() || !query.all { it in '!'..'~' }) return false
+            val params = mutableMapOf<String, String>()
+            for (part in query.split('&')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0 || eq == part.lastIndex) return false
+                val key = part.substring(0, eq)
+                val value = part.substring(eq + 1)
+                if (key in params) return false
+                params[key] = value
+            }
+            if (params.keys != setOf("since", "limit")) return false
+            val since = params["since"] ?: return false
+            val limit = params["limit"] ?: return false
+            if (!SYNC_NON_NEGATIVE_INT.matches(since) || since.toLongOrNull()?.let { it >= 0L } != true) return false
+            if (!SYNC_POSITIVE_INT.matches(limit) || limit.toIntOrNull()?.let { it in 1..256 } != true) return false
+            return true
+        }
 
         fun malformed(): Nothing = throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
 
