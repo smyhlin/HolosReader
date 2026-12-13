@@ -608,4 +608,100 @@ class LibraryOrganizationAndBackupTest {
         assertFalse(otherDevice.userMetadata.getValue("b-noseries").hasUserEdits())
         assertEquals(200L, otherDevice.userMetadata.getValue("b-noseries").updatedAtMs)
     }
+
+    @Test
+    fun seriesIndexInputValidationRejectsInvalidNumbersWithoutErasingSavedOverride() {
+        // Invalid, negative, and non-finite inputs must return Invalid (distinct from Blank)
+        for (bad in listOf("2..5", "-1", "-0.5", "abc", "NaN", "Infinity", "-Infinity", "1e999")) {
+            assertEquals(
+                "Expected Invalid for '$bad'",
+                SeriesIndexFormatter.ParseResult.Invalid,
+                SeriesIndexFormatter.parseInput(bad),
+            )
+        }
+        // Blank/whitespace input returns Blank (intentional clear)
+        assertEquals(SeriesIndexFormatter.ParseResult.Blank, SeriesIndexFormatter.parseInput(""))
+        assertEquals(SeriesIndexFormatter.ParseResult.Blank, SeriesIndexFormatter.parseInput("   "))
+        assertEquals(SeriesIndexFormatter.ParseResult.Blank, SeriesIndexFormatter.parseInput(null))
+
+        // Both decimal dot and decimal comma parse to 2.5
+        assertEquals(SeriesIndexFormatter.ParseResult.Valid(2.5), SeriesIndexFormatter.parseInput("2.5"))
+        assertEquals(SeriesIndexFormatter.ParseResult.Valid(2.5), SeriesIndexFormatter.parseInput("2,5"))
+        assertEquals(SeriesIndexFormatter.ParseResult.Valid(0.0), SeriesIndexFormatter.parseInput("0"))
+
+        // Simulate editor save guard: invalid input leaves saved override 2.0 intact
+        var stored = BookUserMetadata(
+            bookId = "b1",
+            seriesName = "Saga",
+            seriesIndex = 2.0,
+            importedSeriesName = "Saga",
+            importedSeriesIndex = 1.0,
+            updatedAtMs = 100L,
+        )
+        fun trySaveVolume(rawVol: String): Boolean {
+            val parsed = SeriesIndexFormatter.parseInput(rawVol)
+            if (parsed is SeriesIndexFormatter.ParseResult.Invalid) return false
+            stored = stored.copy(
+                seriesIndex = (parsed as? SeriesIndexFormatter.ParseResult.Valid)?.value,
+                seriesIndexCleared = parsed is SeriesIndexFormatter.ParseResult.Blank && stored.importedSeriesIndex != null,
+                updatedAtMs = 200L,
+            )
+            return true
+        }
+
+        assertFalse(trySaveVolume("2..5"))
+        assertEquals(2.0, stored.effectiveSeriesIndex()!!, 1e-6)
+        assertFalse(trySaveVolume("-1"))
+        assertEquals(2.0, stored.effectiveSeriesIndex()!!, 1e-6)
+
+        // Valid decimal comma updates to 2.5
+        assertTrue(trySaveVolume("2,5"))
+        assertEquals(2.5, stored.effectiveSeriesIndex()!!, 1e-6)
+
+        // Intentional blank clears effective volume (distinct from Reset to imported which restores 1.0)
+        assertTrue(trySaveVolume(""))
+        assertNull(stored.effectiveSeriesIndex())
+        assertTrue(stored.seriesIndexCleared)
+        assertEquals(1.0, stored.clearUserOverrides(300L).effectiveSeriesIndex()!!, 1e-6)
+    }
+
+    @Test
+    fun savedViewActiveCheckmarkClearsWhenQueryOrFiltersDiverge() {
+        val alphaView = SavedLibraryView(
+            id = "v-alpha",
+            name = "Alpha titles",
+            searchQuery = "Alpha",
+            statusFilter = "READING",
+            collectionId = "col-1",
+            seriesFilter = "Saga",
+            sortBy = LibrarySortMode.TITLE,
+        )
+        val views = listOf(alphaView)
+        val exactQuery = LibraryQuerySpec(
+            searchQuery = "Alpha",
+            sortBy = LibrarySortMode.TITLE,
+            statusFilter = "READING",
+            collectionId = "col-1",
+            seriesFilter = "Saga",
+        )
+
+        // Exact match keeps checkmark active
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery))
+        // Whitespace-padded search text still matches
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = " Alpha ")))
+
+        // Clearing search (e.g. Back button or fresh launch) removes stale checkmark
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = "")))
+        // Changing search query, status, sort, collection, or series removes stale checkmark
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(searchQuery = "Beta")))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(statusFilter = "ALL")))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(sortBy = LibrarySortMode.RECENT)))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(collectionId = null)))
+        assertNull(SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery.copy(seriesFilter = null)))
+
+        // Reapplying the saved view restores exact match and checkmark without modifying the saved view
+        assertEquals("v-alpha", SavedLibraryView.resolveActiveId(views, "v-alpha", exactQuery))
+        assertEquals("Alpha", alphaView.searchQuery)
+        assertEquals("READING", alphaView.statusFilter)
+    }
 }

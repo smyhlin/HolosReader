@@ -83,7 +83,26 @@ data class SavedLibraryView(
     val sortBy: String = LibrarySortMode.RECENT,
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
-)
+) {
+    fun matchesQuery(query: LibraryQuerySpec): Boolean =
+        searchQuery.trim() == query.searchQuery.trim() &&
+            statusFilter == query.statusFilter &&
+            collectionId == query.collectionId &&
+            seriesFilter == query.seriesFilter &&
+            sortBy == query.sortBy
+
+    companion object {
+        fun resolveActiveId(
+            views: List<SavedLibraryView>,
+            persistedActiveId: String?,
+            currentQuery: LibraryQuerySpec,
+        ): String? {
+            if (persistedActiveId.isNullOrBlank()) return null
+            val active = views.firstOrNull { it.id == persistedActiveId } ?: return null
+            return if (active.matchesQuery(currentQuery)) active.id else null
+        }
+    }
+}
 
 data class LibraryQuerySpec(
     val searchQuery: String = "",
@@ -147,6 +166,19 @@ object LibraryTagUtils {
 }
 
 object SeriesIndexFormatter {
+    sealed class ParseResult {
+        data object Blank : ParseResult()
+        data class Valid(val value: Double) : ParseResult()
+        data object Invalid : ParseResult()
+    }
+
+    fun parseInput(raw: String?): ParseResult {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ParseResult.Blank
+        val value = parse(trimmed)
+        return if (value != null) ParseResult.Valid(value) else ParseResult.Invalid
+    }
+
     fun parse(raw: String?): Double? {
         val cleaned = raw?.trim()?.replace(',', '.')?.takeIf { it.isNotEmpty() } ?: return null
         val value = cleaned.toDoubleOrNull() ?: return null

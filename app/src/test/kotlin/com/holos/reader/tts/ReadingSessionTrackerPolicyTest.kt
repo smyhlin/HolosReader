@@ -100,4 +100,96 @@ class ReadingSessionTrackerPolicyTest {
         now += 10_000L
         assertEquals(30L, tracker.flushSeconds())
     }
+
+    @Test
+    fun lockedScreenNarrationWithCheckpointsMatchesUninterruptedListeningTotals() {
+        var nowCheckpointed = 0L
+        val checkpointed = ReadingSessionTracker(clockMs = { nowCheckpointed }, inactivityTimeoutMs = 300_000L)
+        checkpointed.setForeground(false)
+        checkpointed.setAudioPlaying(true)
+
+        var totalRead = 0L
+        var totalListen = 0L
+        // Block checkpoints at 60s, 120s, 180s, then chapter completion at 240s
+        repeat(3) {
+            nowCheckpointed += 60_000L
+            val delta = checkpointed.flushDelta()
+            assertEquals(0L, delta.readingSeconds)
+            assertEquals(60L, delta.listeningSeconds)
+            totalRead += delta.readingSeconds
+            totalListen += delta.listeningSeconds
+        }
+        nowCheckpointed += 60_000L
+        checkpointed.setAudioPlaying(false)
+        val finalDelta = checkpointed.flushDelta()
+        totalRead += finalDelta.readingSeconds
+        totalListen += finalDelta.listeningSeconds
+
+        var nowSingle = 0L
+        val uninterrupted = ReadingSessionTracker(clockMs = { nowSingle }, inactivityTimeoutMs = 300_000L)
+        uninterrupted.setForeground(false)
+        uninterrupted.setAudioPlaying(true)
+        nowSingle += 240_000L
+        uninterrupted.setAudioPlaying(false)
+        val singleDelta = uninterrupted.flushDelta()
+
+        assertEquals(0L, totalRead)
+        assertEquals(240L, totalListen)
+        assertEquals(singleDelta.readingSeconds, totalRead)
+        assertEquals(singleDelta.listeningSeconds, totalListen)
+    }
+
+    @Test
+    fun mixedVisualReadingAndNarrationTransitionsCreditEachModalityOnce() {
+        var now = 10_000L
+        val tracker = ReadingSessionTracker(clockMs = { now }, inactivityTimeoutMs = 300_000L)
+
+        // 45s visual reading in foreground
+        tracker.setForeground(true)
+        now += 45_000L
+
+        // Start narration while foreground (90s listening, never double-counted as reading)
+        tracker.setAudioPlaying(true)
+        now += 90_000L
+
+        // Screen locks while narration continues (30s more listening)
+        tracker.setForeground(false)
+        now += 30_000L
+
+        // Buffering in background (20s -> 0s)
+        tracker.setAudioBuffering(true)
+        now += 20_000L
+        tracker.setAudioBuffering(false)
+
+        // Stop narration mid-chapter while backgrounded, then pause 15s (0s)
+        tracker.setAudioPlaying(false)
+        now += 15_000L
+
+        // Return to foreground for 25s visual reading
+        tracker.setForeground(true)
+        now += 25_000L
+
+        val delta = tracker.flushDelta()
+        assertEquals(70L, delta.readingSeconds)
+        assertEquals(120L, delta.listeningSeconds)
+        assertEquals(190L, delta.totalSeconds)
+    }
+
+    @Test
+    fun disablingTrackingMidMixedSessionDrainsSplitAndRecordsZeroAfterward() {
+        var now = 5_000L
+        val tracker = ReadingSessionTracker(clockMs = { now }, inactivityTimeoutMs = 300_000L)
+        tracker.setForeground(true)
+        now += 15_000L
+        tracker.setAudioPlaying(true)
+        now += 25_000L
+
+        val drained = tracker.setTrackingEnabledDelta(false)
+        assertEquals(15L, drained.readingSeconds)
+        assertEquals(25L, drained.listeningSeconds)
+        assertFalse(tracker.isAccountingActive)
+
+        now += 60_000L
+        assertEquals(SessionTimeDelta(0L, 0L), tracker.flushDelta())
+    }
 }

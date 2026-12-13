@@ -686,10 +686,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun syncReadingTimePolicy() {
         sessionTracker.setInactivityTimeoutMs(prefs.readingInactivityTimeoutSec * 1000L)
-        val drained = sessionTracker.setTrackingEnabled(prefs.readingTimeTrackingEnabled)
+        val drained = sessionTracker.setTrackingEnabledDelta(prefs.readingTimeTrackingEnabled)
         val b = book
-        if (drained > 0L && b != null) {
-            db.updateProgress(b.id, chapterIndex, viewportBlockIndex, addSeconds = drained, reachedEnd = false, event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+        if (!drained.isEmpty && b != null) {
+            db.updateProgress(
+                b.id,
+                chapterIndex,
+                viewportBlockIndex,
+                addSeconds = drained.totalSeconds,
+                reachedEnd = false,
+                event = com.holos.reader.tts.ProgressEvent.CHECKPOINT,
+                addReadingSeconds = drained.readingSeconds,
+                addListeningSeconds = drained.listeningSeconds,
+            )
             syncMovedPosition(b, viewportBlockIndex)
         }
     }
@@ -2721,7 +2730,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ) {
         val b = book ?: return
         if (!contentCommitted) return
-        val deltaSec = sessionTracker.flushSeconds()
+        val delta = sessionTracker.flushDelta()
         val isFinalLinear = currentChapterIsLinear && nextLinearChapterIndex == null
         val reachedEnd = com.holos.reader.tts.ReadingProgressPolicy.shouldMarkFinished(
             event = event,
@@ -2731,7 +2740,16 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             lastBlockIndex = currentBlocks.lastIndex,
             isFinalLinearChapter = isFinalLinear,
         )
-        db.enqueueProgress(b.id, chapterIndex, blockIdx, addSeconds = deltaSec, reachedEnd = reachedEnd, event = event)
+        db.enqueueProgress(
+            b.id,
+            chapterIndex,
+            blockIdx,
+            addSeconds = delta.totalSeconds,
+            reachedEnd = reachedEnd,
+            event = event,
+            addReadingSeconds = delta.readingSeconds,
+            addListeningSeconds = delta.listeningSeconds,
+        )
         syncMovedPosition(b, blockIdx)
     }
 
@@ -3950,13 +3968,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         override fun getCount(): Int = blocks.size + if (preview) 0 else 1
         override fun getItem(position: Int): Any = blocks.getOrNull(position) ?: "NEXT_CHAPTER"
         override fun getItemId(position: Int): Long = position.toLong()
-        override fun getViewTypeCount(): Int = 4
-        override fun getItemViewType(position: Int): Int = when {
-            position >= blocks.size -> 2
-            blocks[position].type == BlockType.IMAGE -> 1
-            blocks[position].type == BlockType.TABLE_ROW && blocks[position].tableCells.isNotEmpty() -> 3
-            else -> 0
-        }
+        override fun getViewTypeCount(): Int = BLOCK_VIEW_TYPE_COUNT
+        override fun getItemViewType(position: Int): Int = resolveBlockViewType(blocks.getOrNull(position))
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val p = UiTheme.readerPalette(prefs)
@@ -4397,6 +4410,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 tv.setAnnotationHighlights(emptyList())
                 tv.setParagraphHighlight(false)
                 tv.clearWordHighlight()
+                tv.setOnLongClickListener(null)
+                tv.isLongClickable = false
                 tv.text = "•  •  •"
                 tv.gravity = Gravity.CENTER
                 tv.textSize = 14f
@@ -4406,7 +4421,11 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (!preview) {
                     paintContinuePulse(tv, position, keepBackground = false)
                     tv.setOnTouchListener { _, ev -> when (ev.actionMasked) { android.view.MotionEvent.ACTION_DOWN -> { val loc = IntArray(2); blocksListView.getLocationOnScreen(loc); lastTapX = ev.rawX - loc[0]; lastTapY = ev.rawY - loc[1]; hasValidTouchTap = true }; android.view.MotionEvent.ACTION_CANCEL -> { hasValidTouchTap = false } }; false }
-                tv.setOnClickListener { handleReaderTap() }
+                    tv.setOnClickListener { handleReaderTap() }
+                } else {
+                    tv.setOnTouchListener(null)
+                    tv.setOnClickListener(null)
+                    tv.isClickable = false
                 }
                 return tv
             }
@@ -6850,5 +6869,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002
+
+        internal const val BLOCK_VIEW_TYPE_TEXT = 0
+        internal const val BLOCK_VIEW_TYPE_IMAGE = 1
+        internal const val BLOCK_VIEW_TYPE_NEXT_CHAPTER = 2
+        internal const val BLOCK_VIEW_TYPE_TABLE_ROW = 3
+        internal const val BLOCK_VIEW_TYPE_HR = 4
+        internal const val BLOCK_VIEW_TYPE_COUNT = 5
+
+        internal fun resolveBlockViewType(block: ReaderBlock?): Int = when {
+            block == null -> BLOCK_VIEW_TYPE_NEXT_CHAPTER
+            block.type == BlockType.IMAGE -> BLOCK_VIEW_TYPE_IMAGE
+            block.type == BlockType.TABLE_ROW && block.tableCells.isNotEmpty() -> BLOCK_VIEW_TYPE_TABLE_ROW
+            block.type == BlockType.HR -> BLOCK_VIEW_TYPE_HR
+            else -> BLOCK_VIEW_TYPE_TEXT
+        }
     }
 }

@@ -50,6 +50,7 @@ import com.holos.reader.epub.BookDatabase
 import com.holos.reader.epub.BookRecord
 import com.holos.reader.epub.LibrarySortAndFilter
 import com.holos.reader.epub.LibrarySortMode
+import com.holos.reader.epub.LibraryQuerySpec
 import com.holos.reader.epub.SavedLibraryView
 import com.holos.reader.epub.SeriesIndexFormatter
 import com.holos.reader.epub.PortableLibraryBackup
@@ -861,6 +862,24 @@ class LibraryActivity : Activity() {
             val resolvedColId = activeCol?.id
             if (colFilter != null && resolvedColId == null) {
                 prefs.collectionFilter = null
+            }
+            val persistedViewId = prefs.activeSavedViewId
+            if (!persistedViewId.isNullOrBlank()) {
+                val effectiveQuery = LibraryQuerySpec(
+                    searchQuery = q,
+                    sortBy = sort,
+                    statusFilter = filter,
+                    collectionId = resolvedColId,
+                    seriesFilter = serFilter,
+                )
+                val validatedViewId = SavedLibraryView.resolveActiveId(
+                    db.listSavedViews(),
+                    persistedViewId,
+                    effectiveQuery,
+                )
+                if (validatedViewId != persistedViewId) {
+                    prefs.activeSavedViewId = validatedViewId
+                }
             }
             val result = runCatching { db.listBooks(q, sort, filter, resolvedColId, serFilter) }
             val loaded = result.getOrNull()
@@ -1738,11 +1757,23 @@ class LibraryActivity : Activity() {
             .showThemed()
     }
 
+    private fun currentLibraryQuerySpec(): LibraryQuerySpec = LibraryQuerySpec(
+        searchQuery = searchQuery,
+        sortBy = prefs.sortBy,
+        statusFilter = prefs.statusFilter,
+        collectionId = prefs.collectionFilter,
+        seriesFilter = prefs.seriesFilter,
+    )
+
     private fun showSavedViewsDialog() {
         val views = db.listSavedViews()
+        val activeViewId = SavedLibraryView.resolveActiveId(views, prefs.activeSavedViewId, currentLibraryQuerySpec())
+        if (prefs.activeSavedViewId != activeViewId) {
+            prefs.activeSavedViewId = activeViewId
+        }
         val labels = ArrayList<String>()
         for (v in views) {
-            val mark = if (prefs.activeSavedViewId == v.id) "✓ " else ""
+            val mark = if (activeViewId == v.id) "✓ " else ""
             labels.add("$mark${v.name}")
         }
         labels.add(tr("+ Зберегти поточний вигляд", "+ Save current view"))
@@ -1947,7 +1978,13 @@ class LibraryActivity : Activity() {
         val titleEt = field(tr("Назва", "Title"), book.title)
         val authorEt = field(tr("Автор", "Author"), book.author)
         val seriesEt = field(tr("Серія", "Series"), book.seriesName.orEmpty())
-        val volEt = field(tr("Номер у серії (напр. 1, 1.5, 10)", "Volume number (e.g. 1, 1.5, 10)"), SeriesIndexFormatter.format(book.seriesIndex).orEmpty())
+        val volEt = field(tr("Номер у серії (напр. 1, 1.5, 10)", "Volume number (e.g. 1, 1.5, 10)"), SeriesIndexFormatter.format(book.seriesIndex).orEmpty()).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { error = null }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
         val descEt = field(tr("Опис", "Description"), book.description).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             maxLines = 4
@@ -1961,7 +1998,7 @@ class LibraryActivity : Activity() {
             addView(volEt)
             addView(descEt)
         }
-        UiTheme.dialogBuilder(this, prefs.theme)
+        val dialog = UiTheme.dialogBuilder(this, prefs.theme)
             .setTitle(tr("Редагувати метадані", "Edit Metadata"))
             .setView(ScrollView(this).apply { addView(box) })
             .setNeutralButton(tr("Скинути до імпортованих", "Reset to imported")) { _, _ ->
@@ -1969,27 +2006,40 @@ class LibraryActivity : Activity() {
                 exitSelectionMode()
                 refreshBooks()
             }
-            .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
-                val newTitle = titleEt.text.toString().trim()
-                val newAuthor = authorEt.text.toString().trim()
-                val newSeries = seriesEt.text.toString().trim()
-                val rawVol = volEt.text.toString().trim()
-                val parsedVol = SeriesIndexFormatter.parse(rawVol)
-                val newDesc = descEt.text.toString()
-                db.updateBookUserMetadata(
-                    bookId = book.id,
-                    titleOverride = newTitle.takeIf { it != book.importedTitle },
-                    authorOverride = newAuthor.takeIf { it != book.importedAuthor },
-                    descriptionOverride = newDesc.takeIf { it != book.importedDescription },
-                    seriesName = newSeries.takeIf { it != (book.importedSeriesName ?: "") },
-                    seriesIndex = parsedVol,
-                    seriesIndexCleared = rawVol.isEmpty() && book.importedSeriesIndex != null,
-                )
-                exitSelectionMode()
-                refreshBooks()
-            }
+            .setPositiveButton(tr("Зберегти", "Save"), null)
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .showThemed()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val volResult = SeriesIndexFormatter.parseInput(volEt.text.toString())
+            if (volResult is SeriesIndexFormatter.ParseResult.Invalid) {
+                val errMsg = tr(
+                    "Введіть коректний невід’ємний номер тому (напр. 1 або 2.5)",
+                    "Enter a valid non-negative volume number (e.g. 1 or 2.5)",
+                )
+                volEt.error = errMsg
+                volEt.requestFocus()
+                volEt.announceForAccessibility(errMsg)
+                return@setOnClickListener
+            }
+            val newTitle = titleEt.text.toString().trim()
+            val newAuthor = authorEt.text.toString().trim()
+            val newSeries = seriesEt.text.toString().trim()
+            val parsedVol = (volResult as? SeriesIndexFormatter.ParseResult.Valid)?.value
+            val clearedVol = volResult is SeriesIndexFormatter.ParseResult.Blank && book.importedSeriesIndex != null
+            val newDesc = descEt.text.toString()
+            db.updateBookUserMetadata(
+                bookId = book.id,
+                titleOverride = newTitle.takeIf { it != book.importedTitle },
+                authorOverride = newAuthor.takeIf { it != book.importedAuthor },
+                descriptionOverride = newDesc.takeIf { it != book.importedDescription },
+                seriesName = newSeries.takeIf { it != (book.importedSeriesName ?: "") },
+                seriesIndex = parsedVol,
+                seriesIndexCleared = clearedVol,
+            )
+            dialog.dismiss()
+            exitSelectionMode()
+            refreshBooks()
+        }
     }
 
     private fun deleteSelectedBooks() {
