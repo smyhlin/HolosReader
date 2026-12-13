@@ -57,8 +57,9 @@ import com.holos.reader.opds.OpdsTask
 import com.holos.reader.opds.OpdsUnsupportedEntry
 import com.holos.reader.opds.OpdsUnsupportedReason
 import com.holos.reader.opds.computeOpdsAcquisitionKey
-import com.holos.reader.opds.filterOpdsEntries
+import com.holos.reader.opds.filterOpdsFeedPage
 import com.holos.reader.opds.formatOpdsUpdatedDate
+import com.holos.reader.opds.opdsVisibleListingCount
 import com.holos.reader.opds.requireHttps
 import com.holos.reader.opds.selectedHolosEditionDigest
 import com.holos.reader.tts.ReaderTheme
@@ -818,7 +819,7 @@ internal class OpdsLibraryDialog(
             activeCatalog?.name?.takeIf { it.isNotBlank() && it != displayTitle }?.let {
                 append(it).append(" · ")
             }
-            val count = feed.entries.size
+            val count = opdsVisibleListingCount(feed)
             append(
                 if (feed.total != null && feed.total > count) {
                     tr("$count із ${feed.total}", "$count of ${feed.total}")
@@ -1117,13 +1118,11 @@ internal class OpdsLibraryDialog(
 
         fun applyFilter(query: String) {
             val trimmed = query.trim()
-            val matchedEntries = filterOpdsEntries(feed.entries, trimmed)
+            val filtered = filterOpdsFeedPage(feed, trimmed)
             val list = mutableListOf<RowItem>()
-            matchedEntries.forEach { list += RowItem.Entry(it) }
-            if (trimmed.isEmpty()) {
-                feed.unsupported.forEach { list += RowItem.Unsupported(it) }
-            }
-            if (list.isEmpty()) {
+            filtered.entries.forEach { list += RowItem.Entry(it) }
+            filtered.unsupported.forEach { list += RowItem.Unsupported(it) }
+            if (filtered.isEmpty) {
                 list += RowItem.Empty(filtered = trimmed.isNotEmpty())
             }
             rows = list
