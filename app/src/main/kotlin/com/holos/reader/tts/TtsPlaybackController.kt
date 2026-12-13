@@ -153,6 +153,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }
     }
 
+    val isPinnedOfflinePlayback: Boolean
+        get() {
+            val source = explicitLocalSource ?: return false
+            return playingFlag.get() && source.generation == sessionGen.get()
+        }
+
+    fun effectiveMediaSessionSpeed(preferredSpeed: Float): Float =
+        resolveEffectivePlaybackSpeed(isPinnedOfflinePlayback, preferredSpeed)
+
     @Volatile private var diagnosticSystemSession = 0L
     @Volatile private var activeCounters = GenerationCounters()
     private val producedSamplesAtomic = AtomicLong(0L)
@@ -526,6 +535,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     legacyAdaptiveFingerprint = if (privateCache == null) remoteSettings.legacyAdaptiveFingerprint(remote) else null,
                     narrationControl = if (privateCache != null) privateCache.narrationControl else remoteNarrationControl,
                     singleVoiceProfile = singleVoiceProfile,
+                    legacyFlashSrCacheKey = if (privateCache == null) remoteSettings.legacyFlashSrCacheKey(remote) else null,
                 )
             } else null
             for (cachedFile in if (remote != null) listOfNotNull(remoteFile) else listOfNotNull(offlineWavFile)) {
@@ -1069,9 +1079,19 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         val queue = LinkedBlockingQueue<PlaybackPacket>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
         val liveBlockTimings = ConcurrentHashMap<Int, BlockTimingTrack>()
+        val effectiveLivePlan = if (paced != null) adaptivePlan else resolveLiveAdaptivePlanForTransport(
+            capabilities = capabilities,
+            adaptivePlan = adaptivePlan,
+            flashSr = flashSr,
+            narrationControl = narrationControl,
+            liveTransportPolicy = settings.liveTransportPolicy(),
+            networkCost = api.networkCost(),
+            deviceHasOpusDecoder = com.holos.reader.remote.OggOpusLiveDecoder.isOpusDecoderAvailable(),
+            allowMeteredPcmFallback = allowMeteredPcmFallbackOnce,
+        )
         val rate = if (paced != null) EMOTION_LAB_RATE else
-            if (flashSr != null) READER_FLASH_SR_RATE else adaptivePlan?.liveRate ?: capabilities.live.sampleRate
-        effectiveVoiceLabel = adaptivePlan?.voiceIds?.firstOrNull() ?: capabilities.live.voice
+            if (flashSr != null) READER_FLASH_SR_RATE else effectiveLivePlan?.liveRate ?: capabilities.live.sampleRate
+        effectiveVoiceLabel = effectiveLivePlan?.voiceIds?.firstOrNull() ?: capabilities.live.voice
         effectiveSampleRate = rate
         perfModeTag = "REMOTE"
         perfEmotionOn = emotion != null
@@ -1112,7 +1132,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             }
                             val prepared = ReaderEmotionBlock.prepareReaderBlock(
                                 checkNotNull(chapter), block.index, emotionSpeedMilli(speed), emotion, block.text,
-                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints, resolve,
+                                adaptivePlan, capabilities.live.voice, stressifier, capabilities.maxTextCodePoints,
+                                resolveStress = resolve,
                             )
                             var reportedTransport = false
                             paced.play(
@@ -1142,13 +1163,13 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                             val contextualSegments = contextualSession?.let {
                                 if (!awaitUnpaused(gen, sessionCancel)) return@block false
                                 it.resolve(block.index, block.text, capabilities.maxTextCodePoints,
-                                    flashSr?.combinedPlan ?: adaptivePlan, request, ::consentStillCurrent)
+                                    flashSr?.combinedPlan ?: effectiveLivePlan, request, ::consentStillCurrent)
                             }
                             api.streamBlock(
                                 capabilities, block.text, speed, request, stressify = { stressifier.stressify(it) },
                                 awaitPlayback = { awaitUnpaused(gen, sessionCancel) },
                                 maySendText = ::consentStillCurrent,
-                                adaptivePlan = adaptivePlan.takeIf { flashSr == null },
+                                adaptivePlan = effectiveLivePlan.takeIf { flashSr == null },
                                 flashSr = flashSr,
                                 contextualSegments = contextualSegments,
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
@@ -2426,6 +2447,7 @@ internal fun resolveRemoteOfflineChapterFile(
     legacyAdaptiveFingerprint: String? = null,
     narrationControl: ReaderNarrationControl? = null,
     singleVoiceProfile: ReaderSingleVoiceProfile? = null,
+    legacyFlashSrCacheKey: String? = null,
 ): File? = runCatching {
     val effectivePronRev = contextualPronunciationRevision(pronunciationRevision, contextualStress)
     if (emotion != null && !emotion.paragraphPacing) {
@@ -2457,6 +2479,7 @@ internal fun resolveRemoteOfflineChapterFile(
             legacyAdaptiveFingerprint = legacyAdaptiveFingerprint.takeIf { flashSr == null },
             narrationControl = narrationControl,
             singleVoiceProfile = singleVoiceProfile.takeIf { adaptivePlan == null && flashSr == null },
+            legacyFlashSrCacheKey = legacyFlashSrCacheKey.takeIf { flashSr?.combinedPlan != null },
         ).find()
     }
 }.getOrNull()
@@ -2550,6 +2573,62 @@ internal fun resolveMeteredPcmConsentResumeBlock(
     confirmedAudibleBlock: Int,
 ): Int = if (confirmedAudibleBlock >= 0) confirmedAudibleBlock else startBlock
 
+/**
+ * R622: Under metered Data Saver, when the selected native live profile does not support Ogg Opus
+ * (e.g. Supertonic 44.1 kHz) but the server advertises a verified 48 kHz Opus-capable mixedVoiceCatalog
+ * covering every selected role, prefer the Opus-capable mixed profile for live chapter Play so it
+ * streams Opus instead of failing with OPUS_DATA_SAVER_BLOCKED.
+ */
+internal fun resolveLiveAdaptivePlanForTransport(
+    capabilities: com.holos.reader.remote.ReaderCapabilities,
+    adaptivePlan: ReaderAdaptivePlan?,
+    flashSr: ReaderFlashSrProfile?,
+    narrationControl: ReaderNarrationControl? = null,
+    liveTransportPolicy: LiveTransportPolicy,
+    networkCost: NetworkCost,
+    deviceHasOpusDecoder: Boolean,
+    allowMeteredPcmFallback: Boolean,
+): ReaderAdaptivePlan? {
+    if (flashSr != null) return adaptivePlan
+    if (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER ||
+        networkCost != NetworkCost.METERED ||
+        allowMeteredPcmFallback ||
+        !deviceHasOpusDecoder
+    ) {
+        return adaptivePlan
+    }
+    fun supportsOpus(voice: com.holos.reader.remote.ReaderVoice?): Boolean =
+        voice != null && voice.supportsOggOpus && (voice.sampleRate == 24000 || voice.sampleRate == 48000)
+
+    val currentAllOpus = if (adaptivePlan != null) {
+        val currentCatalog = adaptivePlan.catalog(capabilities, flash = false, offline = false)
+        currentCatalog != null && adaptivePlan.voiceIds.all { id -> supportsOpus(currentCatalog.live[id]) }
+    } else {
+        supportsOpus(capabilities.live)
+    }
+    if (currentAllOpus) return adaptivePlan
+
+    val mixed = capabilities.mixedVoices ?: return adaptivePlan
+    val targetIds = adaptivePlan?.voiceIds ?: List(3) { capabilities.live.voice }
+    val mixedPlan = mixed.choices()?.plan(targetIds) ?: return adaptivePlan
+    if (!targetIds.all { id ->
+            val v = mixed.live[id]
+            v != null && v.acceptsPreparedText && supportsOpus(v)
+        }
+    ) {
+        return adaptivePlan
+    }
+    if (narrationControl?.isActive == true) {
+        val controlCap = com.holos.reader.remote.effectiveNarrationControlsCapability(
+            capabilities, mixedPlan, flashSr = null, includeOffline = false,
+        )
+        if (controlCap == null || controlCap.recipe != narrationControl.recipe || !controlCap.supports(narrationControl)) {
+            return adaptivePlan
+        }
+    }
+    return mixedPlan
+}
+
 internal fun resolveEmotionPcmLiveTransport(
     policy: LiveTransportPolicy,
     networkCost: NetworkCost,
@@ -2576,3 +2655,29 @@ internal fun resolveEmotionPcmLiveTransport(
         userApprovedMeteredFallback = selected.userApprovedMeteredFallback,
     )
 }
+
+internal enum class TtsSpeedChangeAction {
+    APPLY_MEDIA_OVERLAY_SPEED,
+    KEEP_FIXED_RATE_PLAYBACK,
+    RESTART_LIVE_AT_ACTIVE_BLOCK,
+    STOP_PAUSED_LIVE_TTS,
+    IDLE_NO_PLAYBACK,
+}
+
+internal fun resolveTtsSpeedChangeAction(
+    isMediaOverlayPlaying: Boolean,
+    isTtsPlaying: Boolean,
+    isTtsPaused: Boolean,
+    isPinnedOfflinePlayback: Boolean,
+): TtsSpeedChangeAction = when {
+    isMediaOverlayPlaying -> TtsSpeedChangeAction.APPLY_MEDIA_OVERLAY_SPEED
+    isTtsPlaying && isPinnedOfflinePlayback -> TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK
+    isTtsPlaying && !isTtsPaused -> TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK
+    isTtsPlaying && isTtsPaused -> TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS
+    else -> TtsSpeedChangeAction.IDLE_NO_PLAYBACK
+}
+
+internal fun resolveEffectivePlaybackSpeed(
+    isPinnedFixedRate: Boolean,
+    preferredSpeed: Float,
+): Float = if (isPinnedFixedRate) 1.0f else preferredSpeed

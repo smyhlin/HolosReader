@@ -45,6 +45,7 @@ class RemoteSaveService : Service() {
         val primary: String?,
         val contextualStress: ReaderContextualStressProfile?,
         val narrationControl: ReaderNarrationControl? = null,
+        val singleVoiceProfile: ReaderSingleVoiceProfile? = null,
     )
 
     private data class ActiveRun(
@@ -137,6 +138,7 @@ class RemoteSaveService : Service() {
                     settings.emotionFor(req.endpoint) == req.emotion &&
                     settings.contextualStressMatches(req.endpoint, req.contextualStress) &&
                     settings.narrationControlMatches(req.endpoint, req.narrationControl) &&
+                    (req.singleVoiceProfile == null || settings.verifiedSingleVoiceProfile(req.endpoint) == req.singleVoiceProfile) &&
                     (req.emotion == null || settings.overview()?.voice?.name == req.primary)
             }
             if (!stillAllowed()) {
@@ -227,6 +229,7 @@ class RemoteSaveService : Service() {
                     revision,
                     emotionPacing = req.emotion?.takeIf { it.paragraphPacing },
                     narrationControl = req.narrationControl,
+                    singleVoiceProfile = req.singleVoiceProfile,
                 )
                 ReaderChapterRender(api, collectDiagnostics = true, contextualStress = contextualSession) {
                     stressifier.stressify(it)

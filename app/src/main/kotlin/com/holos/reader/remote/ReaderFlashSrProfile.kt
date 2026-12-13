@@ -39,6 +39,18 @@ internal data class ReaderFlashSrProfile(val voice: String, val liveRecipe: Stri
     }
 
     fun encode(): String = combinedPlan?.let { "combined-v1\t" + it.encode() } ?: listOf(voice, liveRecipe, offlineRecipe).joinToString("\t")
+
+    /**
+     * R552: Offline playback cache key for combined FlashSR, bound only to selected per-role
+     * voice IDs, offline recipes, sample rate, and the FlashSR add-on identity (independent of
+     * aggregate catalog offlineRecipe churn when unrelated server voices are added/removed).
+     */
+    val cacheKey: String
+        get() = combinedPlan?.let { "combined-v2\t$READER_FLASH_SR\t${it.cacheFingerprint}" } ?: encode()
+
+    /** Pre-R552 legacy cache key (includes aggregate catalog offlineRecipe) for backward-compatible WAV lookup. */
+    val legacyCacheKey: String
+        get() = encode()
     fun liveDescriptor(capabilities: ReaderCapabilities): ReaderVoice {
         val advertised = if (combinedPlan == null) capabilities.flashSrLiveVoice
             else combinedPlan.catalog(capabilities, flash = true, offline = false)?.live?.get(voice)

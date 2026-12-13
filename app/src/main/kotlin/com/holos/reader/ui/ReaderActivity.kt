@@ -613,11 +613,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         contentCommitted = false
-        val restoredCh = savedInstanceState?.getInt(STATE_CHAPTER_IDX, loaded.lastChapterIndex) ?: loaded.lastChapterIndex
-        val restoredBlock = savedInstanceState?.getInt(STATE_BLOCK_IDX, loaded.lastBlockIndex) ?: loaded.lastBlockIndex
+        val restoreSameBookState = shouldRestoreSavedReaderState(
+            hasSavedState = savedInstanceState != null,
+            savedBookId = savedInstanceState?.getString(STATE_BOOK_ID),
+            loadedBookId = loaded.id,
+        )
+        val restoredCh = if (restoreSameBookState) {
+            savedInstanceState!!.getInt(STATE_CHAPTER_IDX, loaded.lastChapterIndex)
+        } else {
+            loaded.lastChapterIndex
+        }
+        val restoredBlock = if (restoreSameBookState) {
+            savedInstanceState!!.getInt(STATE_BLOCK_IDX, loaded.lastBlockIndex)
+        } else {
+            loaded.lastBlockIndex
+        }
         chapterIndex = restoredCh.coerceIn(0, (loaded.chapterCount - 1).coerceAtLeast(0))
-        if (savedInstanceState != null) {
-            val backChapters = savedInstanceState.getIntArray(STATE_NAV_BACK_CHAPTERS)
+        if (restoreSameBookState) {
+            val backChapters = savedInstanceState!!.getIntArray(STATE_NAV_BACK_CHAPTERS)
             val backBlocks = savedInstanceState.getIntArray(STATE_NAV_BACK_BLOCKS)
             if (backChapters != null && backBlocks != null && backChapters.size == backBlocks.size && backChapters.isNotEmpty()) {
                 val entries = backChapters.indices.map { i -> backChapters[i] to backBlocks[i] }
@@ -667,6 +680,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private var syncNetworkCallback: Any? = null
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val incomingBookId = intent.getStringExtra(EXTRA_BOOK_ID)
+        when (resolveReaderNewIntentAction(book?.id, incomingBookId)) {
+            NewIntentBookAction.KEEP_CURRENT -> {
+                setIntent(intent)
+            }
+            NewIntentBookAction.SWITCH_BOOK -> {
+                val targetId = incomingBookId?.trim().orEmpty()
+                if (db.getBookForReader(targetId) == null) {
+                    Toast.makeText(this, tr("Книгу не знайдено", "Book not found"), Toast.LENGTH_SHORT).show()
+                    return
+                }
+                finishScrubberPreview()
+                saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
+                setIntent(intent)
+                recreate()
+            }
+        }
+    }
 
     override fun onStart() {
         super.onStart()
@@ -851,6 +885,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        book?.id?.let { outState.putString(STATE_BOOK_ID, it) }
         outState.putInt(STATE_CHAPTER_IDX, chapterIndex)
         outState.putInt(STATE_BLOCK_IDX, currentAnchorBlock())
         val backSnap = navigationHistory.snapshotBack()
@@ -1403,16 +1438,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/wav", "audio/x-wav", "audio/wave", "application/octet-stream"))
                 }, REQ_PRIVATE_VOICE_SAMPLE)
             }
+            override fun isPinnedOfflinePlayback(): Boolean =
+                ::controller.isInitialized && controller.isPinnedOfflinePlayback
+
             override fun onSpeedCycle() = showSpeedDialog()
             override fun onSpeedChanged(speed: Float) {
-                prefs.speechSpeed = speed
-                if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
-                    mediaOverlayController.setPlaybackSpeed(speed)
-                } else if (controller.isPlaying && !controller.isPaused) {
-                    seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
-                } else if (controller.isPlaying && controller.isPaused) {
-                    controller.stop()
-                }
+                applyReaderSpeedSelection(speed)
             }
             override fun onSleepTimerClick() = showSleepDialog()
             override fun sleepTimerPreset(): Int = sleepAndLoopCoordinator.sleepTimerPreset
@@ -3699,15 +3730,65 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             .showThemed()
     }
 
+    private fun applyReaderSpeedSelection(speed: Float) {
+        val pinnedFixedRate = ::controller.isInitialized && controller.isPinnedOfflinePlayback
+        if (!pinnedFixedRate) {
+            prefs.speechSpeed = speed
+        }
+        when (
+            com.holos.reader.tts.resolveTtsSpeedChangeAction(
+                isMediaOverlayPlaying = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying,
+                isTtsPlaying = ::controller.isInitialized && controller.isPlaying,
+                isTtsPaused = ::controller.isInitialized && controller.isPaused,
+                isPinnedOfflinePlayback = pinnedFixedRate,
+            )
+        ) {
+            com.holos.reader.tts.TtsSpeedChangeAction.APPLY_MEDIA_OVERLAY_SPEED -> {
+                mediaOverlayController.setPlaybackSpeed(speed)
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.KEEP_FIXED_RATE_PLAYBACK -> {
+                val (posMs, durMs) = estimateChapterAudioTiming(activeBlockIndex.coerceAtLeast(0))
+                val snippet = currentBlocks.getOrNull(activeBlockIndex)?.text?.trim()?.take(90)
+                    ?.ifBlank { book?.title ?: "HolosReader" } ?: (book?.title ?: "HolosReader")
+                ReaderAudioService.refresh(
+                    context = this,
+                    title = snippet,
+                    subtitle = chapterTitle,
+                    album = book?.title,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
+                )
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK -> {
+                seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS -> {
+                controller.stop()
+            }
+            com.holos.reader.tts.TtsSpeedChangeAction.IDLE_NO_PLAYBACK -> Unit
+        }
+        if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+            audioSheet.updateState(
+                activeIdx = activeBlockIndex.coerceAtLeast(0),
+                isPlaying = (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) ||
+                    (::controller.isInitialized && controller.isPlaying),
+                isPaused = if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                    mediaOverlayController.isPaused
+                } else {
+                    ::controller.isInitialized && controller.isPaused
+                },
+            )
+        }
+    }
+
     private fun showSpeedDialog() {
         val speeds = floatArrayOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
         val labels = speeds.map { String.format(Locale.US, "%.2f×", it) }.toTypedArray()
         UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
             .setTitle(tr("Швидкість озвучення", "Speech Speed"))
             .setItems(labels) { _, which ->
-                prefs.speechSpeed = speeds[which]
-                audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
-                if (controller.isPlaying && !controller.isPaused) seekPlaybackAt(activeBlockIndex.coerceAtLeast(0)) else if (controller.isPlaying && controller.isPaused) controller.stop()
+                applyReaderSpeedSelection(speeds[which])
             }
             .showThemed()
     }
@@ -5196,6 +5277,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val remoteLegacyFp = if (remoteEndpoint != null && remotePrivateCache == null) {
                 remoteSettings.legacyAdaptiveFingerprint(remoteEndpoint)
             } else null
+            val remoteLegacyFlashSrKey = if (remoteEndpoint != null && remotePrivateCache == null) {
+                remoteSettings.legacyFlashSrCacheKey(remoteEndpoint)
+            } else null
             val profile = if (remoteEndpoint != null) {
                 com.holos.reader.tts.NarrationExportCoordinator.resolveRemoteProfile(
                     speechSpeed = prefs.speechSpeed,
@@ -5232,6 +5316,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         legacyAdaptiveFingerprint = remoteLegacyFp,
                         narrationControl = if (remotePrivateCache != null) remotePrivateCache.narrationControl else requestedControl,
                         singleVoiceProfile = remoteSingleVoice,
+                        legacyFlashSrCacheKey = remoteLegacyFlashSrKey,
                     ) ?: java.io.File(offlineDir, "${b.id}_ch${idx}_remote_missing.wav")
                 } else {
                     val chDigest = com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(chBlocks)
@@ -7095,6 +7180,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val REQ_EXPORT_VOCAB_MD = 9218
         private const val REQ_EXPORT_VOCAB_CSV = 9219
         const val EXTRA_BOOK_ID = "book_id"
+        private const val STATE_BOOK_ID = "state_book_id"
         private const val STATE_CHAPTER_IDX = "state_chapter_idx"
         private const val STATE_BLOCK_IDX = "state_block_idx"
         private const val STATE_NAV_BACK_CHAPTERS = "state_nav_back_chapters"
@@ -7129,3 +7215,31 @@ internal fun shouldApplyMeteredPcmConsent(
     dialogGeneration: Long,
     currentGeneration: Long,
 ): Boolean = dialogChapter == currentChapter && dialogGeneration == currentGeneration
+
+internal enum class NewIntentBookAction {
+    KEEP_CURRENT,
+    SWITCH_BOOK,
+}
+
+internal fun resolveReaderNewIntentAction(
+    currentBookId: String?,
+    incomingBookId: String?,
+): NewIntentBookAction {
+    val normalizedIncoming = incomingBookId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return NewIntentBookAction.KEEP_CURRENT
+    val normalizedCurrent = currentBookId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (normalizedIncoming == normalizedCurrent) {
+        NewIntentBookAction.KEEP_CURRENT
+    } else {
+        NewIntentBookAction.SWITCH_BOOK
+    }
+}
+
+internal fun shouldRestoreSavedReaderState(
+    hasSavedState: Boolean,
+    savedBookId: String?,
+    loadedBookId: String,
+): Boolean {
+    if (!hasSavedState) return false
+    return savedBookId == null || savedBookId == loadedBookId
+}

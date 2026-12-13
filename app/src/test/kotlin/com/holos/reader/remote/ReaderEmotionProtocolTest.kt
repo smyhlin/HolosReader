@@ -403,6 +403,105 @@ class ReaderEmotionProtocolTest {
         assertEquals(ReaderApiProblem.PREPARATION_FAILED, rejected?.problem)
     }
 
+    @Test fun operatorLocalV2DiscoversConfirmsAndUsesAdaptiveOfflineRecipes() {
+        val v2 = ReaderEmotionProfile.operatorLocalV2
+        assertEquals(2, v2.version)
+        assertEquals(EMOTION_LAB_RECIPE_V2, v2.recipe)
+        val capsJson = """
+            {
+              "apiVersion": 1,
+              "maxTextCodePoints": 2000,
+              "live": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r4",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"],
+                "recipePrecondition": true
+              },
+              "offline": {
+                "voice": "holos-uk",
+                "recipe": "holos-fp32-speaker84-r4",
+                "backend": "ort-cpu",
+                "sampleRate": 24000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "textModes": ["$READER_PREPARED_TEXT_MODE"],
+                "cacheVersion": 2,
+                "pauseMs": 260,
+                "maxRequestBytes": 2097152,
+                "maxChapters": 16,
+                "maxBlocksPerChapter": 64,
+                "maxSegmentsPerBlock": 8
+              },
+              "emotionPreparedBlock": {
+                "profile": "operator-local-f16-v2",
+                "scope": "reader-prepared-block",
+                "modelPrecision": "float16",
+                "qualityLimitations": ["anger", "disgust", "surprise"],
+                "emotionPreparedBlockVersion": 2,
+                "option": "emotion-pacing-f16-block-v2",
+                "emotionRecipe": "$EMOTION_LAB_RECIPE_V2",
+                "textMode": "$READER_PREPARED_TEXT_MODE",
+                "sampleRate": 24000,
+                "format": "pcm_s16le",
+                "channels": 1,
+                "voiceTransitionPauseMs": 135,
+                "maxTokensIncludingSpecials": 128,
+                "maxSegmentsPerBlock": 8,
+                "maxLiveRequestBytes": 16384,
+                "maxJobBlocks": 64,
+                "maxJobChapters": 16,
+                "maxJobRequestBytes": 2097152,
+                "maxReadyReceiptBytes": 65536,
+                "voices": [
+                  {
+                    "voice": "holos-uk",
+                    "recipe": "holos-fp32-speaker84-r4",
+                    "offlineRecipe": "holos-fp32-speaker84-r4",
+                    "adaptiveOfflineRecipe": "holos-fp32-speaker84-r4-vt135",
+                    "speaker": 84,
+                    "backend": "ort-cpu"
+                  },
+                  {
+                    "voice": "holos-uk-speaker43",
+                    "recipe": "holos-fp32-speaker43-r4",
+                    "offlineRecipe": "holos-fp32-speaker43-r4",
+                    "adaptiveOfflineRecipe": "holos-fp32-speaker43-r4-vt135",
+                    "speaker": 43,
+                    "backend": "ort-cpu"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val api = ReaderApiV1(ReaderOrigin.parse("https://reader.example"), "tok") { uri ->
+            Reply(uri, capsJson.toByteArray(), mapOf("Content-Type" to "application/json"))
+        }
+        val caps = api.discover(ReaderRequestCancellation { false })
+        assertTrue(caps.live.recipePrecondition)
+        assertEquals(v2, caps.emotion)
+
+        val adaptivePlan = ReaderAdaptivePlan(
+            voiceIds = listOf("holos-uk", "holos-uk-speaker43", "holos-uk"),
+            liveRecipes = listOf("holos-fp32-speaker84-r4", "holos-fp32-speaker43-r4", "holos-fp32-speaker84-r4"),
+            offlineRecipes = listOf("holos-fp32-speaker84-r4-vt135", "holos-fp32-speaker43-r4-vt135", "holos-fp32-speaker84-r4-vt135"),
+            offlineRecipe = "holos-adaptive-r4-vt135",
+            liveRate = 24000,
+            offlineRate = 24000,
+        )
+        assertTrue(v2.acceptsSelection(adaptivePlan, "holos-uk"))
+        val accents = UkrainianStressifier(null)
+        val liveBlock = ReaderEmotionBlock.prepareReaderBlock(0, 1, 1000, v2, "Він сказав: «Привіт!»", adaptivePlan, "holos-uk", accents, forOffline = false)
+        assertTrue(liveBlock.config().contains(""""emotionPreparedBlockVersion":2"""))
+        assertTrue(liveBlock.segments.all { it.recipe.endsWith("-r4") })
+
+        val offlineBlock = ReaderEmotionBlock.prepareReaderBlock(0, 1, 1000, v2, "Він сказав: «Привіт!»", adaptivePlan, "holos-uk", accents, forOffline = true)
+        assertTrue(offlineBlock.segments.all { it.recipe.endsWith("-r4-vt135") })
+    }
+
     private fun encode(value: Any?): String = when (value) {
         is Map<*, *> -> value.entries.joinToString(",", "{", "}") { readerJsonQuote(it.key as String) + ":" + encode(it.value) }
         is List<*> -> value.joinToString(",", "[", "]") { encode(it) }

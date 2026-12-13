@@ -105,6 +105,7 @@ internal data class ReaderVoice(
     val opusProfile: ReaderOpusProfile? = null,
     val timing: TimingCapability = TimingCapability.BLOCK_LEGACY,
     val narrationControls: ReaderNarrationControlsCapability? = null,
+    val recipePrecondition: Boolean = false,
 )
 
 internal data class ReaderOfflineVoice(
@@ -986,7 +987,7 @@ internal class ReaderApiV1(
         val extension = buildString {
             if (adaptive) append(""","adaptiveVoiceVersion":$READER_ADAPTIVE_VOICE_VERSION""")
             if (flash) append(""","audioAddonVersion":$READER_AUDIO_ADDON_VERSION,"audioAddons":["$READER_FLASH_SR"]""")
-            if (adaptive || flash) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
+            if (adaptive || flash || voice.recipePrecondition) append(""","recipe":${readerJsonQuote(voice.recipe)}""")
             if (useOpus) append(""","audioFormat":"ogg_opus"""")
             if (activeControl != null) {
                 append(""","narrationControlsVersion":$READER_NARRATION_CONTROLS_VERSION,"narrationControl":${activeControl.toJsonObject()}""")
@@ -1714,12 +1715,20 @@ internal class ReaderApiV1(
                 live.acceptsPreparedText && offline.voice.acceptsPreparedText &&
                 live.sampleRate == EMOTION_LAB_RATE && offline.voice.sampleRate == EMOTION_LAB_RATE &&
                 live.voice == offline.voice.voice && live.backend == "ort-cpu" && offline.voice.backend == "ort-cpu"
-            ) runCatching {
-                ReaderEmotionProfile.research.takeIf {
-                    it.confirm(data.obj("emotionPreparedBlock"), ordinary = true)
-                    it.voices[live.voice] == live.recipe && it.voices[offline.voice.voice] == offline.voice.recipe
-                }
-            }.getOrNull() else null
+            ) {
+                val descriptor = runCatching { data.obj("emotionPreparedBlock") }.getOrNull()
+                if (descriptor != null) {
+                    listOf(ReaderEmotionProfile.operatorLocalV2, ReaderEmotionProfile.research).firstNotNullOfOrNull { candidate ->
+                        runCatching {
+                            candidate.confirm(descriptor, ordinary = true)
+                            candidate.takeIf {
+                                it.voices[live.voice] == live.recipe &&
+                                    it.offlineVoices[offline.voice.voice] == offline.voice.recipe
+                            }
+                        }.getOrNull()
+                    }
+                } else null
+            } else null
             val stress = if (!origin.isPrivateLanHttp &&
                 token != null && offline?.voice?.acceptsPreparedText == true && live.acceptsPreparedText
             ) runCatching {
@@ -1796,9 +1805,11 @@ internal class ReaderApiV1(
             this["narrationControls"] as? Map<*, *>,
             expectedOperation = expectedOperation,
         )
+        val recipePrecondition = this["recipePrecondition"] == true
         return ReaderVoice(
             text("voice"), text("recipe"), text("backend"), sampleRate, mode,
             this["model"]?.let { text("model") }, hasOpus, opusProfile, timing, narrationControls,
+            recipePrecondition,
         )
     }
 
