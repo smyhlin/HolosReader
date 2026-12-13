@@ -127,10 +127,19 @@ internal class OpdsRetainedSession {
     var activeCatalog: OpdsSavedCatalog? = null
     var activeClient: OpdsClient? = null
     var currentUsername: String = ""
+    var coverRefreshEpoch: Long = 0L
+    var undatedCoverRefreshToken: String? = null
     val history: ArrayDeque<OpdsRetainedPage> = ArrayDeque()
     val downloadRequests: ConcurrentHashMap<String, OpdsRequest> = ConcurrentHashMap()
     val generation = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile var closed: Boolean = false
+
+    fun advanceUndatedCoverRefreshToken(): String {
+        val nextEpoch = ++coverRefreshEpoch
+        val token = "r$nextEpoch-${java.util.UUID.randomUUID()}"
+        undatedCoverRefreshToken = token
+        return token
+    }
 
     private val outcomeLock = Any()
     private val pendingOutcomes = ArrayDeque<OpdsDownloadOutcome>()
@@ -229,7 +238,6 @@ internal class OpdsLibraryDialog(
     private var activeClient: OpdsClient?
         get() = retainedSession.activeClient
         set(value) { retainedSession.activeClient = value }
-    private var coverRefreshEpoch: Long = 0L
     private var currentUsername: String
         get() = retainedSession.currentUsername
         set(value) { retainedSession.currentUsername = value }
@@ -847,6 +855,7 @@ internal class OpdsLibraryDialog(
                 recoverExpiredPageFrom = feed,
             ) { refreshedClient, feed ->
                 activeClient = refreshedClient
+                retainedSession.advanceUndatedCoverRefreshToken()
                 val refreshed = page.copy(feed = feed)
                 if (history.lastOrNull() === page) {
                     history.removeLast()
@@ -1216,13 +1225,14 @@ internal class OpdsLibraryDialog(
             val isBook = entry.epub != null
             val coverW = dp(48)
             val coverH = dp(70)
-            coverLoader.loadInto(
+            coverLoader.loadEntryCover(
                 imageView = holder.coverIv,
-                url = entry.cover,
+                entry = entry,
+                detail = false,
                 client = client,
                 targetWidthPx = coverW,
                 targetHeightPx = coverH,
-                revision = "${entry.updated.orEmpty()}|${entry.title.trim()}|$coverRefreshEpoch",
+                undatedRefreshToken = retainedSession.undatedCoverRefreshToken,
                 onBitmap = { iv, bmp ->
                     iv.clearColorFilter()
                     iv.setPadding(0, 0, 0, 0)
@@ -1432,12 +1442,14 @@ internal class OpdsLibraryDialog(
         coverFrame.addView(coverIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         header.addView(coverFrame, LinearLayout.LayoutParams(dp(88), dp(128)).apply { marginEnd = dp(14) })
 
-        coverLoader.loadInto(
+        coverLoader.loadEntryCover(
             imageView = coverIv,
-            url = entry.detailCover,
+            entry = entry,
+            detail = true,
             client = client,
             targetWidthPx = dp(88),
             targetHeightPx = dp(128),
+            undatedRefreshToken = retainedSession.undatedCoverRefreshToken,
             onBitmap = { iv, bmp ->
                 iv.clearColorFilter()
                 iv.setPadding(0, 0, 0, 0)
