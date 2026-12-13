@@ -401,8 +401,13 @@ object AnnotationExporter {
         append('\n')
         if (annotations.isEmpty()) { append("_No highlights or notes._\n"); return@buildString }
         for (ann in annotations) {
-            val ch = chapterTitles[ann.spineIndex] ?: "Chapter ${ann.spineIndex + 1}"
-            append("## ").append(ch).append(" (Block ").append(ann.blockIndex).append(")\n")
+            val unplaced = ann.spineIndex < 0 || ann.blockIndex < 0
+            if (unplaced) {
+                append("## Unplaced note\n")
+            } else {
+                val ch = chapterTitles[ann.spineIndex] ?: "Chapter ${ann.spineIndex + 1}"
+                append("## ").append(ch).append(" (Block ").append(ann.blockIndex).append(")\n")
+            }
             append("- **Type:** ").append(ann.kind.code.lowercase(Locale.US))
             append(" · **Color:** `").append(ann.colorHex).append("` · **Date:** ").append(isoUtc(ann.createdAtMs)).append('\n')
             append("\n> ").append(ann.quote.replace('\n', ' ').trim()).append("\n\n")
@@ -421,24 +426,30 @@ object AnnotationExporter {
         append("\n  },\n  \"annotations\": [")
         annotations.forEachIndexed { idx, ann ->
             val loc = ann.locator()
+            val unplaced = ann.spineIndex < 0 || ann.blockIndex < 0
             if (idx > 0) append(',')
             append("\n    {\n      \"kind\": ").append(jStr(ann.kind.code))
             append(",\n      \"color\": ").append(jStr(ann.colorHex))
             append(",\n      \"quote\": ").append(jStr(ann.quote))
             append(",\n      \"note\": ").append(jStr(ann.noteText))
-            append(",\n      \"spineIndex\": ").append(ann.spineIndex)
-            append(",\n      \"blockIndex\": ").append(ann.blockIndex)
-            append(",\n      \"startOffset\": ").append(ann.startOffset)
-            append(",\n      \"endOffset\": ").append(ann.endOffset)
+            if (unplaced) append(",\n      \"placement\": \"unplaced\"")
+            append(",\n      \"spineIndex\": ").append(if (unplaced) -1 else ann.spineIndex)
+            append(",\n      \"blockIndex\": ").append(if (unplaced) -1 else ann.blockIndex)
+            append(",\n      \"startOffset\": ").append(if (unplaced) 0 else ann.startOffset)
+            append(",\n      \"endOffset\": ").append(if (unplaced) 0 else ann.endOffset)
             append(",\n      \"createdAt\": ").append(jStr(isoUtc(ann.createdAtMs)))
             append(",\n      \"updatedAt\": ").append(jStr(isoUtc(ann.updatedAtMs)))
             append(",\n      \"selectors\": {")
             append("\n        \"textQuote\": { \"type\": \"TextQuoteSelector\", \"exact\": ").append(jStr(ann.quote))
             loc?.prefixContext?.takeIf { it.isNotEmpty() }?.let { append(", \"prefix\": ").append(jStr(it)) }
             loc?.suffixContext?.takeIf { it.isNotEmpty() }?.let { append(", \"suffix\": ").append(jStr(it)) }
-            append(" },")
-            append("\n        \"textPosition\": { \"type\": \"TextPositionSelector\", \"start\": ").append(ann.startOffset)
-            append(", \"end\": ").append(ann.endOffset).append(" }")
+            if (unplaced) {
+                append(" }")
+            } else {
+                append(" },")
+                append("\n        \"textPosition\": { \"type\": \"TextPositionSelector\", \"start\": ").append(ann.startOffset)
+                append(", \"end\": ").append(ann.endOffset).append(" }")
+            }
             append("\n      }")
             if (!ann.locatorJson.isNullOrBlank()) append(",\n      \"locator\": ").append(ann.locatorJson)
             append("\n    }")
@@ -465,17 +476,20 @@ object AnnotationExporter {
             val note = (map["note"] as? String).orEmpty()
             val kind = AnnotationKind.fromCode(map["kind"] as? String)
             val color = AnnotationColor.fromHex(map["color"] as? String).hex
-            val si = (map["spineIndex"] as? Number)?.toInt() ?: 0
-            val bi = (map["blockIndex"] as? Number)?.toInt() ?: 0
-            val st = (map["startOffset"] as? Number)?.toInt() ?: 0
-            val en = (map["endOffset"] as? Number)?.toInt() ?: st
+            val rawSi = (map["spineIndex"] as? Number)?.toInt() ?: 0
+            val rawBi = (map["blockIndex"] as? Number)?.toInt() ?: 0
+            val unplaced = map["placement"] == "unplaced" || rawSi < 0 || rawBi < 0
+            val si = if (unplaced) -1 else rawSi
+            val bi = if (unplaced) -1 else rawBi
+            val st = if (unplaced) 0 else (map["startOffset"] as? Number)?.toInt() ?: 0
+            val en = if (unplaced) 0 else (map["endOffset"] as? Number)?.toInt() ?: st
             val createdMs = parseIsoUtc(map["createdAt"] as? String)
             val updatedMs = parseIsoUtc(map["updatedAt"] as? String).takeIf { it > 0L } ?: createdMs
             val locMap = map["locator"] as? Map<String, Any?>
             val locatorJson = locMap?.let { rawLoc ->
                 val serialized = serializeLocatorMap(rawLoc)
                 val parsedLoc = PublicationLocator.fromJson(serialized)
-                if (parsedLoc != null && parsedLoc.publicationId != targetBookId) {
+                if (!unplaced && parsedLoc != null && parsedLoc.publicationId != targetBookId) {
                     parsedLoc.copy(publicationId = targetBookId).toJson()
                 } else {
                     serialized

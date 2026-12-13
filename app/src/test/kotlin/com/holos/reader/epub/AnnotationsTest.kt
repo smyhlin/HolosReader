@@ -112,4 +112,73 @@ class AnnotationsTest {
         assertEquals("Alpha secret passage in chapter A for note.", highlightOnly.quote)
         assertEquals("Text/ch01.xhtml", PublicationLocator.fromJson(highlightOnly.locatorJson)!!.spineHref)
     }
+
+    @Test
+    fun r612_unplacedAnnotationsExportClearlyInMarkdownAndRoundTripVersionedJson() {
+        val foreignLoc = PublicationLocator(
+            publicationId = "other-edition",
+            contentSha256 = "f".repeat(64),
+            spineHref = "Text/ch03.xhtml",
+            spineIndex = 2,
+            blockIndex = 5,
+            startOffset = 0,
+            endOffset = 14,
+            quote = "Unplaced quote",
+            prefixContext = "before ",
+            suffixContext = " after",
+        )
+        val unplaced = BookAnnotation(
+            id = 1L, bookId = "book-1", kind = AnnotationKind.NOTE, colorHex = AnnotationColor.BLUE.hex,
+            noteText = "Moved across edition", quote = "Unplaced quote",
+            spineIndex = -1, blockIndex = -1, startOffset = 0, endOffset = 0,
+            locatorJson = foreignLoc.toJson(), createdAtMs = 1_767_225_600_000L, updatedAtMs = 1_767_225_600_000L,
+        )
+        val placedCh0 = BookAnnotation(
+            id = 2L, bookId = "book-1", kind = AnnotationKind.HIGHLIGHT, colorHex = AnnotationColor.YELLOW.hex,
+            noteText = "", quote = "Opening line",
+            spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 12,
+            locatorJson = null, createdAtMs = 1_767_225_600_000L, updatedAtMs = 1_767_225_600_000L,
+        )
+
+        // Markdown must never emit "Chapter 0 (Block -1)" or match a bogus -1 chapterTitles key.
+        val md = AnnotationExporter.toMarkdown(
+            bookTitle = "Test Book",
+            bookAuthor = "Author",
+            annotations = listOf(unplaced, placedCh0),
+            chapterTitles = mapOf(-1 to "Broken link", 0 to "Prologue"),
+        )
+        assertTrue(md.contains("## Unplaced note\n"))
+        assertFalse(md.contains("Chapter 0"))
+        assertFalse(md.contains("Block -1"))
+        assertFalse(md.contains("Broken link"))
+        assertTrue(md.contains("## Prologue (Block 0)\n"))
+
+        // Versioned JSON marks unplaced placement, omits bogus TextPositionSelector for unplaced,
+        // keeps TextPositionSelector for placed, and round-trips schemaVersion 1 cleanly.
+        val json = AnnotationExporter.toVersionedJson("Test Book", "Author", "a".repeat(64), listOf(unplaced, placedCh0))
+        assertTrue(json.contains("\"placement\": \"unplaced\""))
+        val unplacedSlice = json.substringBefore("\"quote\": \"Opening line\"")
+        assertFalse("Unplaced annotation must omit bogus TextPositionSelector", unplacedSlice.contains("TextPositionSelector"))
+        assertTrue(unplacedSlice.contains("TextQuoteSelector"))
+        val placedSlice = json.substringAfter("\"quote\": \"Opening line\"")
+        assertTrue(placedSlice.contains("TextPositionSelector"))
+
+        val imported = AnnotationExporter.fromVersionedJson(json, targetBookId = "book-2")
+        assertEquals(1, imported.schemaVersion)
+        assertEquals(2, imported.annotations.size)
+        val reUnplaced = imported.annotations[0]
+        assertEquals(-1, reUnplaced.spineIndex)
+        assertEquals(-1, reUnplaced.blockIndex)
+        assertEquals(0, reUnplaced.startOffset)
+        assertEquals(0, reUnplaced.endOffset)
+        assertEquals("Unplaced quote", reUnplaced.quote)
+        assertEquals("Moved across edition", reUnplaced.noteText)
+        assertEquals("other-edition", PublicationLocator.fromJson(reUnplaced.locatorJson)!!.publicationId)
+
+        val rePlaced = imported.annotations[1]
+        assertEquals(0, rePlaced.spineIndex)
+        assertEquals(0, rePlaced.blockIndex)
+        assertEquals(0, rePlaced.startOffset)
+        assertEquals(12, rePlaced.endOffset)
+    }
 }
