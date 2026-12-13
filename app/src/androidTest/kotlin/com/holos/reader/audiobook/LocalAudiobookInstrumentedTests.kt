@@ -384,7 +384,8 @@ object LocalAudiobookInstrumentedTests {
                 inst.onMain { ctrl.seekToGlobalMs(6_000, autoPlay = true) }
                 // Inspect the actual decoder, not the controller's frozen paused snapshot.
                 val player = inst.onMain {
-                    ctrl.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(ctrl) as MediaPlayer
+                    val raw = checkNotNull(ctrl.javaClass.getDeclaredField("player").apply { isAccessible = true }.get(ctrl))
+                    if (raw is MediaPlayer) raw else raw.javaClass.getDeclaredField("mp").apply { isAccessible = true }.get(raw) as MediaPlayer
                 }
                 waitUntil(5_000) {
                     ReaderAudioService.activeSessionToken != null &&
