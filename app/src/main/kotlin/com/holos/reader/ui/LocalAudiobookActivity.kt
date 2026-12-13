@@ -96,17 +96,21 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
         buildUi(rec, loadedManifest)
 
-        val ctrl = LocalAudiobookPlaybackController(
-            context = this,
-            bookId = rec.id,
-            bookFile = bookFile,
-            initialManifest = loadedManifest,
-            db = db,
-        )
+        val (ctrl, reattached) = LocalAudiobookPlaybackController.acquireOrCreate(rec.id) {
+            LocalAudiobookPlaybackController(
+                context = this,
+                bookId = rec.id,
+                bookFile = bookFile,
+                initialManifest = loadedManifest,
+                db = db,
+            )
+        }
         ctrl.listener = this
         controller = ctrl
-        ctrl.restoreSavedState()
-        ctrl.bindToMediaService()
+        if (!reattached) {
+            ctrl.restoreSavedState()
+            ctrl.bindToMediaService()
+        }
         renderSnapshot(ctrl.snapshot())
 
         if (ctrl.manifest.tracks.any { !it.missing && it.durationMs <= 0L }) {
@@ -139,7 +143,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
     override fun onDestroy() {
         val ctrl = controller
-        ctrl?.listener = null
+        ctrl?.detachListener(this)
         if (isFinishing) {
             ctrl?.release(stopService = true)
         }

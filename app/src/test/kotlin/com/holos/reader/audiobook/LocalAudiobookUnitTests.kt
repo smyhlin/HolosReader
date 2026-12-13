@@ -684,6 +684,10 @@ class LocalAudiobookUnitTests {
             onSkipPrev: () -> Unit,
             onSeekFraction: (Float) -> Unit,
         ) {
+            val prev = boundController
+            if (prev != null && prev !== controller) {
+                prev.retireAsSuperseded()
+            }
             bindCount++
             boundController = controller
         }
@@ -1225,6 +1229,97 @@ class LocalAudiobookUnitTests {
         ctrl.release(stopService = true)
         assertEquals(1, progress.records.count { it.reachedEnd })
         assertEquals(7L, progress.records.sumOf { it.addSeconds })
+    }
+
+    @Test
+    fun activityRecreationReattachesSingleAudiblePlayerAndHandoverRetiresOldOwner() {
+        LocalAudiobookPlaybackController.clearRetainedForTest()
+        try {
+            val manifest = buildThreeTrackManifest(10_000L)
+            val created = mutableListOf<FakePlayerBackend>()
+            val factory = object : AudiobookPlayerFactory {
+                override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                    val p = FakePlayerBackend(track.index, track.durationMs)
+                    created.add(p)
+                    return p
+                }
+            }
+            val scheduler = FakeScheduler()
+            val service = FakeServiceBridge().apply { autoGrantFocus = true }
+            val persistence = FakeStatePersistence()
+            val progress = FakeProgressRecorder()
+
+            fun newCtrl(id: String): LocalAudiobookPlaybackController = LocalAudiobookPlaybackController(
+                bookId = id,
+                bookFile = File("/tmp/$id.epub"),
+                initialManifest = manifest,
+                statePersistence = persistence,
+                progressRecorder = progress,
+                playerFactory = factory,
+                scheduler = scheduler,
+                serviceBridge = service,
+                elapsedRealtimeMs = { 1_000L },
+                wallClockMs = { 1_000L },
+            )
+
+            // 1. First Activity opens book-A and starts playing
+            val (ctrl1, reattached1) = LocalAudiobookPlaybackController.acquireOrCreate("book-A") { newCtrl("book-A") }
+            assertFalse(reattached1)
+            val ui1Snapshots = mutableListOf<LocalAudiobookPlaybackController.Snapshot>()
+            val ui1Listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) { ui1Snapshots.add(snapshot) }
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) {}
+            }
+            ctrl1.listener = ui1Listener
+            ctrl1.restoreSavedState()
+            ctrl1.bindToMediaService()
+            ctrl1.startOrResume()
+            assertEquals(1, created.size)
+            assertTrue(created[0].isPlaying)
+            created[0].currentPositionMs = 4_200L
+
+            // 2. Activity recreates (config change): acquires SAME controller, attaches ui2, old ui1 destroys
+            val (ctrl2, reattached2) = LocalAudiobookPlaybackController.acquireOrCreate("book-A") { newCtrl("book-A") }
+            assertTrue("Recreation for same book must reattach to active owner", reattached2)
+            assertTrue(ctrl1 === ctrl2)
+            val ui2Snapshots = mutableListOf<LocalAudiobookPlaybackController.Snapshot>()
+            val ui2Listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) { ui2Snapshots.add(snapshot) }
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) {}
+            }
+            ctrl2.listener = ui2Listener
+            // Old Activity's onDestroy calls detachListener(ui1Listener) — must NOT clear ui2Listener!
+            ctrl1.detachListener(ui1Listener)
+            assertTrue(ctrl2.listener === ui2Listener)
+            // Single audible MediaPlayer still playing; no duplicate created
+            assertEquals(1, created.count { it.isPlaying })
+            assertEquals(1, created.size)
+            assertEquals(4_200L, ctrl2.getCurrentGlobalPositionMs())
+
+            // 3. Handover to a different book retires book-A's player BEFORE book-B plays
+            val (ctrlB, reattachedB) = LocalAudiobookPlaybackController.acquireOrCreate("book-B") { newCtrl("book-B") }
+            assertFalse(reattachedB)
+            assertTrue("Old controller's MediaPlayer must be released on handover", created[0].released)
+            assertFalse(created[0].isPlaying)
+            assertFalse(ctrl1.isPlaying)
+            assertEquals("Service must NOT be stopped during controller handover", 0, service.stopServiceCount)
+            ctrlB.bindToMediaService()
+            ctrlB.startOrResume()
+            assertEquals("Only book-B's MediaPlayer may be audible", 1, created.count { it.isPlaying })
+            assertTrue(created[1].isPlaying)
+
+            // 4. Finishing Activity releases & clears retention so reopening creates a fresh controller
+            ctrlB.release(stopService = true)
+            assertEquals(1, service.stopServiceCount)
+            assertEquals(0, created.count { it.isPlaying })
+            val (ctrlB2, reattachedB2) = LocalAudiobookPlaybackController.acquireOrCreate("book-B") { newCtrl("book-B") }
+            assertFalse("Reopening after finish must create fresh controller", reattachedB2)
+            assertFalse(ctrlB === ctrlB2)
+        } finally {
+            LocalAudiobookPlaybackController.clearRetainedForTest()
+        }
     }
 
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {

@@ -183,6 +183,14 @@ private class AndroidAudiobookServiceBridge(private val appCtx: Context) : Audio
         onSkipPrev: () -> Unit,
         onSeekFraction: (Float) -> Unit,
     ) {
+        val previous = ReaderAudioService.activeController
+        if (previous != null && previous !== controller) {
+            if (previous is LocalAudiobookPlaybackController) {
+                previous.retireAsSuperseded()
+            } else {
+                previous.stop()
+            }
+        }
         ReaderAudioService.activeController = controller
         ReaderAudioService.activeNotificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java
         ReaderAudioService.onSkipNextAction = onSkipNext
@@ -814,7 +822,55 @@ class LocalAudiobookPlaybackController internal constructor(
         pauseIfPlaying(immediate = true)
     }
 
+    fun detachListener(expected: Listener) {
+        synchronized(lock) {
+            if (listener === expected) {
+                listener = null
+            }
+        }
+    }
+
+    /**
+     * Retires this controller when another controller takes ownership of playback/service:
+     * stops and releases the active player, invalidates pending callbacks/focus tokens,
+     * detaches UI callbacks, and persists state without stopping the foreground service.
+     */
+    fun retireAsSuperseded() {
+        synchronized(lock) {
+            commandSeq++
+            sessionCounter.incrementAndGet()
+            hasAudioFocus = false
+            awaitingFocusGeneration = 0L
+            val mp = player
+            if (mp != null && isPrepared && !pausedFlag.get()) {
+                try {
+                    val localMs = mp.currentPositionMs.coerceAtLeast(0L)
+                    currentTrackLocalMs = localMs
+                    currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, localMs)
+                    currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                        manifest.chapters,
+                        currentTrackIndex,
+                        localMs,
+                        currentGlobalPositionMs,
+                    )
+                } catch (_: Exception) {}
+            }
+            releasePlayerLocked()
+            playingFlag.set(false)
+            pausedFlag.set(false)
+            syncTrackingAndAudioStateLocked(false)
+            listener = null
+        }
+        clearRetainedIfSame(this)
+        scheduler.removeCallbacks(tickRunnable)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+    }
+
     fun release(stopService: Boolean) {
+        synchronized(lock) {
+            listener = null
+        }
+        clearRetainedIfSame(this)
         stop()
         serviceBridge.releaseIfOwner(this, stopService)
     }
@@ -1206,5 +1262,46 @@ class LocalAudiobookPlaybackController internal constructor(
 
     companion object {
         private const val TAG = "LocalAudiobookCtrl"
+        private val retentionLock = Any()
+
+        @Volatile
+        private var retainedController: LocalAudiobookPlaybackController? = null
+
+        /**
+         * Returns the active retained controller when recreating an Activity for the same book,
+         * or retires any controller owned by a different book and retains a newly created one.
+         */
+        fun acquireOrCreate(
+            bookId: String,
+            create: () -> LocalAudiobookPlaybackController,
+        ): Pair<LocalAudiobookPlaybackController, Boolean> {
+            synchronized(retentionLock) {
+                val existing = retainedController
+                if (existing != null && existing.bookId == bookId) {
+                    return existing to true
+                }
+                if (existing != null) {
+                    existing.retireAsSuperseded()
+                    retainedController = null
+                }
+                val created = create()
+                retainedController = created
+                return created to false
+            }
+        }
+
+        private fun clearRetainedIfSame(controller: LocalAudiobookPlaybackController) {
+            synchronized(retentionLock) {
+                if (retainedController === controller) {
+                    retainedController = null
+                }
+            }
+        }
+
+        internal fun clearRetainedForTest() {
+            synchronized(retentionLock) {
+                retainedController = null
+            }
+        }
     }
 }
