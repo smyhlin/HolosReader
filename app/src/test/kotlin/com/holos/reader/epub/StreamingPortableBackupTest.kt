@@ -111,11 +111,40 @@ class StreamingPortableBackupTest {
                     ) {
                         val stage = File.createTempFile("restore-", ".stage", stageDirectory(bookId))
                         created.add(stage)
-                        openStream().use { input -> stage.outputStream().use { input.copyTo(it, 64 * 1024) } }
+                        val md = MessageDigest.getInstance("SHA-256")
+                        var written = 0L
+                        val buf = ByteArray(64 * 1024)
+                        openStream().use { input ->
+                            stage.outputStream().use { out ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    written += n
+                                    if (written > expectedSizeBytes) {
+                                        throw IOException("Publication stream exceeded expected size for $bookId")
+                                    }
+                                    out.write(buf, 0, n)
+                                    md.update(buf, 0, n)
+                                }
+                            }
+                        }
+                        val streamSha = PortableLibraryBackup.digestToHex(md.digest())
+                        if (written != expectedSizeBytes || !streamSha.equals(expectedSha256, ignoreCase = true)) {
+                            throw IOException("Publication stream verification failed for $bookId")
+                        }
                         val dest = File(root, "${stage.nameWithoutExtension}.epub")
                         if (!stage.renameTo(dest)) throw IOException("Cannot install $bookId")
                         created.add(dest)
                         files[bookId] = dest
+                        books[bookId]?.let { existing ->
+                            books[bookId] = existing.copy(
+                                fileName = dest.name,
+                                contentSha256 = SqliteLibraryBackupStore.resolveInstalledContentSha256(
+                                    existing.contentSha256,
+                                    streamSha,
+                                ),
+                            )
+                        }
                     }
 
                     override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> = emptyList()
@@ -471,6 +500,97 @@ class StreamingPortableBackupTest {
                 zip.closeEntry()
             }
         }
+    }
+
+    @Test
+    fun restorePreservesLogicalTxtAndFb2ContentShaAcrossReplaceAndMerge() {
+        val wrappedTxtEpub = tmp.newFile("wrapped-txt.epub").apply { writeBytes("PK\u0003\u0004wrapped-txt-epub".toByteArray()) }
+        val wrappedFb2Epub = tmp.newFile("wrapped-fb2.epub").apply { writeBytes("PK\u0003\u0004wrapped-fb2-epub".toByteArray()) }
+        val nativeEpub = tmp.newFile("native.epub").apply { writeBytes("PK\u0003\u0004native-epub".toByteArray()) }
+        val wrappedTxtSha = sha256(wrappedTxtEpub)
+        val wrappedFb2Sha = sha256(wrappedFb2Epub)
+        val nativeEpubSha = sha256(nativeEpub)
+        val logicalTxtSha = "1111111111111111111111111111111111111111111111111111111111111111"
+        val logicalFb2Sha = "2222222222222222222222222222222222222222222222222222222222222222"
+
+        // Direct unit check on the SQLite helper
+        assertEquals(logicalTxtSha, SqliteLibraryBackupStore.resolveInstalledContentSha256(logicalTxtSha, wrappedTxtSha))
+        assertEquals(wrappedTxtSha, SqliteLibraryBackupStore.resolveInstalledContentSha256(null, wrappedTxtSha))
+        assertEquals(wrappedTxtSha, SqliteLibraryBackupStore.resolveInstalledContentSha256("   ", wrappedTxtSha))
+
+        // 1. Export a library containing a converted TXT book, a converted FB2 book, and a native EPUB
+        val src = StreamingFileStore(tmp.newFolder("src-r620"))
+        src.books["txt-1"] = BackupBookEntry("txt-1", logicalTxtSha, "Converted TXT", "Author", fileName = "txt-1.epub")
+        src.files["txt-1"] = wrappedTxtEpub
+        src.books["fb2-1"] = BackupBookEntry("fb2-1", logicalFb2Sha, "Converted FB2", "Author", fileName = "fb2-1.epub")
+        src.files["fb2-1"] = wrappedFb2Epub
+        src.books["epub-1"] = BackupBookEntry("epub-1", nativeEpubSha, "Native EPUB", "Author", fileName = "epub-1.epub")
+        src.files["epub-1"] = nativeEpub
+
+        val archive = tmp.newFile("r620-backup.zip")
+        archive.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = true) }
+
+        // 2. REPLACE restore must preserve logical TXT/FB2 digests (not overwrite with wrapped EPUB SHAs)
+        val dstReplace = StreamingFileStore(tmp.newFolder("dst-replace-r620"))
+        PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.REPLACE)
+        assertEquals(logicalTxtSha, dstReplace.books["txt-1"]?.contentSha256)
+        assertEquals(logicalFb2Sha, dstReplace.books["fb2-1"]?.contentSha256)
+        assertEquals(nativeEpubSha, dstReplace.books["epub-1"]?.contentSha256)
+        assertEquals(wrappedTxtSha, sha256(dstReplace.files.getValue("txt-1")))
+        assertEquals(wrappedFb2Sha, sha256(dstReplace.files.getValue("fb2-1")))
+
+        // Re-merging the same archive must match existing logical digests without creating duplicates
+        val repeatMerge = PortableLibraryBackup.restoreArchive(dstReplace, archive, RestoreMode.MERGE)
+        assertEquals(0, repeatMerge.booksCreated)
+        assertEquals(3, repeatMerge.booksMerged)
+        assertEquals(logicalTxtSha, dstReplace.books["txt-1"]?.contentSha256)
+
+        // 3. MERGE into a detached FB2 book reattaches the wrapped EPUB while preserving logicalFb2Sha
+        val dstDetached = StreamingFileStore(tmp.newFolder("dst-detached-r620"))
+        dstDetached.books["local-fb2"] = BackupBookEntry("local-fb2", logicalFb2Sha, "Converted FB2", "Author", fileName = "")
+        val mergeReport = PortableLibraryBackup.restoreArchive(dstDetached, archive, RestoreMode.MERGE)
+        assertEquals(1, mergeReport.booksMerged)
+        assertEquals(3, mergeReport.booksReattached)
+        assertEquals(logicalFb2Sha, dstDetached.books["local-fb2"]?.contentSha256)
+        assertEquals(wrappedFb2Sha, sha256(dstDetached.files.getValue("local-fb2")))
+
+        // 4. Legacy archive omitting contentSha256 still falls back to installed publication SHA-256
+        val legacyArchive = legacyArchive(nativeEpub, nativeEpubSha)
+        val dstLegacy = StreamingFileStore(tmp.newFolder("dst-legacy-r620"))
+        PortableLibraryBackup.restoreArchive(dstLegacy, legacyArchive, RestoreMode.REPLACE)
+        assertEquals(nativeEpubSha, dstLegacy.books["archived-id"]?.contentSha256)
+
+        // 5. Corrupted publication member still fails verification and rolls back cleanly
+        val corruptedArchive = tmp.newFile("r620-corrupt.zip")
+        ZipOutputStream(corruptedArchive.outputStream()).use { zos ->
+            java.util.zip.ZipFile(archive).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    zos.putNextEntry(ZipEntry(entry.name))
+                    if (entry.name == "publications/txt-1.epub") {
+                        val tampered = wrappedTxtEpub.readBytes().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+                        zos.write(tampered)
+                    } else {
+                        zf.getInputStream(entry).use { it.copyTo(zos) }
+                    }
+                    zos.closeEntry()
+                }
+            }
+        }
+        val rollbackRoot = tmp.newFolder("dst-rollback-r620")
+        val dstRollback = StreamingFileStore(rollbackRoot)
+        val localFile = File(rollbackRoot, "existing.epub").apply { writeBytes("local-only".toByteArray()) }
+        val localEntry = BackupBookEntry("local-1", sha256(localFile), "Local", "Author", fileName = localFile.name)
+        dstRollback.books["local-1"] = localEntry
+        dstRollback.files["local-1"] = localFile
+        try {
+            PortableLibraryBackup.restoreArchive(dstRollback, corruptedArchive, RestoreMode.REPLACE)
+            org.junit.Assert.fail("Corrupted publication member should fail verification")
+        } catch (_: Exception) {
+            // expected
+        }
+        assertLocalLibraryIntact(rollbackRoot, dstRollback, localEntry, localFile)
     }
 
     @Test

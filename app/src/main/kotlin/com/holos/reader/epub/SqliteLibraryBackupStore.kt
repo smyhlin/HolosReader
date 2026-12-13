@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -385,9 +386,14 @@ class SqliteLibraryBackupStore internal constructor(
             createdGenFiles.add(dest)
             faultHook.afterStagePublication(idx, bookId, dest)
 
+            val existingContentSha = db.rawQuery(
+                "SELECT content_sha256 FROM books WHERE id=?",
+                arrayOf(bookId),
+            ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+
             db.update("books", ContentValues().apply {
                 put("file_name", immutableName)
-                put("content_sha256", streamSha)
+                put("content_sha256", resolveInstalledContentSha256(existingContentSha, streamSha))
             }, "id=?", arrayOf(bookId))
 
             // Keep the archived spine if the EPUB package cannot be parsed. Database
@@ -724,6 +730,14 @@ class SqliteLibraryBackupStore internal constructor(
             } else {
                 cleanupOrphanedRestoreFiles(db, booksDir)
             }
+        }
+
+        internal fun resolveInstalledContentSha256(
+            existingContentSha: String?,
+            installedPublicationSha: String,
+        ): String {
+            val existing = existingContentSha?.trim()?.takeIf { it.isNotEmpty() }
+            return existing ?: installedPublicationSha.lowercase(Locale.US)
         }
     }
 }
