@@ -775,33 +775,77 @@ object PortableLibraryBackup {
                 activityDaysMerged++
             }
 
-            // Restore collections (#191)
+            // Restore collections (#191, #626): reserve unambiguous ID matches before name fallback
             val collectionIdMap = HashMap<String, String>()
-            val existingCollections = if (mode == RestoreMode.MERGE) txn.listCollections() else emptyList()
-            val existingColById = existingCollections.associateBy { it.id }.toMutableMap()
-            val existingColByName = existingCollections.associateBy { it.name.trim().lowercase(Locale.ROOT) }.toMutableMap()
-            for (col in parsed.collections) {
-                if (isCancelled()) throw BackupCancelledException()
-                val match = if (mode == RestoreMode.MERGE) {
-                    existingColById[col.id] ?: existingColByName[col.name.trim().lowercase(Locale.ROOT)]
-                } else null
-                if (match == null) {
+            if (mode == RestoreMode.REPLACE) {
+                for (col in parsed.collections) {
+                    if (isCancelled()) throw BackupCancelledException()
                     txn.upsertCollection(col)
                     collectionIdMap[col.id] = col.id
-                    existingColById[col.id] = col
-                    existingColByName[col.name.trim().lowercase(Locale.ROOT)] = col
                     collectionsRestored++
                     outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.CREATED))
-                } else {
-                    collectionIdMap[col.id] = match.id
-                    if (col.updatedAtMs > match.updatedAtMs) {
-                        val updated = match.copy(name = col.name, updatedAtMs = col.updatedAtMs)
-                        txn.upsertCollection(updated)
-                        existingColById[match.id] = updated
-                        collectionsRestored++
-                        outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                }
+            } else {
+                val existingCollections = txn.listCollections()
+                val existingColById = existingCollections.associateBy { it.id }.toMutableMap()
+                val matchedLocalIds = HashSet<String>()
+                val unmatchedIncoming = ArrayList<LibraryCollection>()
+
+                // Pass 1: Match incoming collections by stable ID first so renamed collections
+                // reserve their local record and cannot be hijacked by a new same-name collection.
+                for (col in parsed.collections) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val idMatch = existingColById[col.id]
+                    if (idMatch != null) {
+                        collectionIdMap[col.id] = idMatch.id
+                        matchedLocalIds.add(idMatch.id)
+                        if (col.updatedAtMs > idMatch.updatedAtMs) {
+                            val updated = idMatch.copy(name = col.name, updatedAtMs = col.updatedAtMs)
+                            txn.upsertCollection(updated)
+                            existingColById[idMatch.id] = updated
+                            collectionsRestored++
+                            outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("collection", idMatch.name, RestoreItemStatus.MERGED))
+                        }
                     } else {
-                        outcomes.add(RestoreItemOutcome("collection", match.name, RestoreItemStatus.MERGED))
+                        unmatchedIncoming.add(col)
+                    }
+                }
+
+                // Pass 2: Fall back to case-insensitive name matching only against remaining
+                // unmatched local collections when the name resolves unambiguously.
+                val unmatchedLocalByName = HashMap<String, MutableList<LibraryCollection>>()
+                for (local in existingColById.values) {
+                    if (local.id in matchedLocalIds) continue
+                    val key = local.name.trim().lowercase(Locale.ROOT)
+                    unmatchedLocalByName.getOrPut(key) { ArrayList() }.add(local)
+                }
+                for (col in unmatchedIncoming) {
+                    if (isCancelled()) throw BackupCancelledException()
+                    val key = col.name.trim().lowercase(Locale.ROOT)
+                    val candidates = unmatchedLocalByName[key]
+                    val nameMatch = if (candidates != null && candidates.size == 1) candidates[0] else null
+                    if (nameMatch != null) {
+                        collectionIdMap[col.id] = nameMatch.id
+                        matchedLocalIds.add(nameMatch.id)
+                        unmatchedLocalByName.remove(key)
+                        if (col.updatedAtMs > nameMatch.updatedAtMs) {
+                            val updated = nameMatch.copy(name = col.name, updatedAtMs = col.updatedAtMs)
+                            txn.upsertCollection(updated)
+                            existingColById[nameMatch.id] = updated
+                            collectionsRestored++
+                            outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.UPDATED_FROM_BACKUP))
+                        } else {
+                            outcomes.add(RestoreItemOutcome("collection", nameMatch.name, RestoreItemStatus.MERGED))
+                        }
+                    } else {
+                        txn.upsertCollection(col)
+                        collectionIdMap[col.id] = col.id
+                        matchedLocalIds.add(col.id)
+                        existingColById[col.id] = col
+                        collectionsRestored++
+                        outcomes.add(RestoreItemOutcome("collection", col.name, RestoreItemStatus.CREATED))
                     }
                 }
             }

@@ -422,4 +422,82 @@ class LibraryOrganizationAndBackupTest {
         assertEquals(listOf("a", "b"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Classics")).map { it.id })
         assertEquals(listOf("c"), LibrarySortAndFilter.filterAndSort(records, LibraryQuerySpec(searchQuery = "Sci-Fi")).map { it.id })
     }
+
+    @Test
+    fun mergeBackupReservesIdMatchesBeforeNameFallbackSoRenamedAndNewSameNameCollectionsStayDistinct() {
+        fun buildArchive(collections: List<LibraryCollection>, fileName: String): File {
+            val src = FullInMemoryBackupStore()
+            src.books["b1"] = BackupBookEntry("b1", "sha-b1", "Book 1", "Author", fileName = "b1.epub")
+            src.books["b2"] = BackupBookEntry("b2", "sha-b2", "Book 2", "Author", fileName = "b2.epub")
+            for (c in collections) src.collections[c.id] = c
+            src.bookCollections.add("c1" to "b1")
+            src.bookCollections.add("c2" to "b2")
+            src.savedViews["v-zulu"] = SavedLibraryView(
+                id = "v-zulu",
+                name = "Zulu View",
+                collectionId = "c2",
+                updatedAtMs = 2000L,
+            )
+            return tmp.newFile(fileName).also { f ->
+                f.outputStream().use { PortableLibraryBackup.exportArchive(src, it, includePublications = false) }
+            }
+        }
+
+        val c1Renamed = LibraryCollection("c1", "Alpha", createdAtMs = 100L, updatedAtMs = 200L)
+        val c2NewZulu = LibraryCollection("c2", "Zulu", createdAtMs = 150L, updatedAtMs = 200L)
+        val forwardArchive = buildArchive(listOf(c1Renamed, c2NewZulu), "r626-forward.zip")
+        val reversedArchive = buildArchive(listOf(c2NewZulu, c1Renamed), "r626-reversed.zip")
+
+        // 1 & 2. Both forward [c1, c2] and reversed [c2, c1] order keep c1 (Alpha) and c2 (Zulu) distinct
+        for (archive in listOf(forwardArchive, reversedArchive)) {
+            val dst = FullInMemoryBackupStore()
+            dst.books["b1"] = BackupBookEntry("b1", "sha-b1", "Book 1", "Author", fileName = "b1.epub")
+            dst.collections["c1"] = LibraryCollection("c1", "Zulu", createdAtMs = 100L, updatedAtMs = 100L)
+            dst.bookCollections.add("c1" to "b1")
+
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.MERGE)
+            assertEquals(2, dst.collections.size)
+            assertEquals("Alpha", dst.collections["c1"]?.name)
+            assertEquals("Zulu", dst.collections["c2"]?.name)
+            assertEquals(setOf("b1"), dst.bookCollections.filter { it.first == "c1" }.map { it.second }.toSet())
+            assertEquals(setOf("b2"), dst.bookCollections.filter { it.first == "c2" }.map { it.second }.toSet())
+            assertEquals("c2", dst.savedViews["v-zulu"]?.collectionId)
+
+            // 3. Repeat MERGE is idempotent with zero duplicates
+            PortableLibraryBackup.restoreArchive(dst, archive, RestoreMode.MERGE)
+            assertEquals(2, dst.collections.size)
+            assertEquals("Alpha", dst.collections["c1"]?.name)
+            assertEquals("Zulu", dst.collections["c2"]?.name)
+        }
+
+        // 4. REPLACE mode restores both collections cleanly
+        val dstReplace = FullInMemoryBackupStore()
+        PortableLibraryBackup.restoreArchive(dstReplace, reversedArchive, RestoreMode.REPLACE)
+        assertEquals(2, dstReplace.collections.size)
+        assertEquals("Alpha", dstReplace.collections["c1"]?.name)
+        assertEquals("Zulu", dstReplace.collections["c2"]?.name)
+
+        // 5. Independent libraries with different IDs sharing an unambiguous name still merge by name
+        val dstIndep = FullInMemoryBackupStore()
+        dstIndep.collections["local-zulu"] = LibraryCollection("local-zulu", "Zulu", createdAtMs = 50L, updatedAtMs = 50L)
+        val singleSrc = FullInMemoryBackupStore()
+        singleSrc.books["b2"] = BackupBookEntry("b2", "sha-b2", "Book 2", "Author", fileName = "b2.epub")
+        singleSrc.collections["backup-zulu"] = LibraryCollection("backup-zulu", "Zulu", createdAtMs = 100L, updatedAtMs = 150L)
+        singleSrc.bookCollections.add("backup-zulu" to "b2")
+        val indepArchive = tmp.newFile("r626-indep.zip").also { f ->
+            f.outputStream().use { PortableLibraryBackup.exportArchive(singleSrc, it, includePublications = false) }
+        }
+        PortableLibraryBackup.restoreArchive(dstIndep, indepArchive, RestoreMode.MERGE)
+        assertEquals(1, dstIndep.collections.size)
+        assertEquals("local-zulu", dstIndep.collections.keys.single())
+        assertEquals(setOf("b2"), dstIndep.bookCollections.filter { it.first == "local-zulu" }.map { it.second }.toSet())
+
+        // 6. Newer local rename survives older archive while archive's distinct same-name collection stays separate
+        val dstNewerLocal = FullInMemoryBackupStore()
+        dstNewerLocal.collections["c1"] = LibraryCollection("c1", "Zulu", createdAtMs = 100L, updatedAtMs = 500L)
+        PortableLibraryBackup.restoreArchive(dstNewerLocal, reversedArchive, RestoreMode.MERGE)
+        assertEquals(2, dstNewerLocal.collections.size)
+        assertEquals("Zulu", dstNewerLocal.collections["c1"]?.name) // local newer (500 > 200) survived
+        assertEquals("Zulu", dstNewerLocal.collections["c2"]?.name) // c2 stayed separate, did not hijack c1
+    }
 }
