@@ -2029,13 +2029,24 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val overlay = currentChapterOverlay
                 if (overlay != null) {
                     val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
-                    val matchingClip = com.holos.reader.epub.EpubMediaOverlayParser.findClipForBlock(
+                    val resolvedSeek = com.holos.reader.tts.MediaOverlayStartTargetResolver.resolveStartTarget(
                         doc = overlay,
                         chapter = chapterSnapshot,
+                        chapterIndex = chapterIndex,
                         blockIndex = idx,
-                        includeSkippable = !prefs.mediaOverlaySkipNotes,
+                        skipNotes = prefs.mediaOverlaySkipNotes,
+                        isPlainIdleResume = false,
+                        savedResume = null,
                     )
-                    if (mediaOverlayController.seekToClip(matchingClip?.index ?: 0, allowSkippable = true)) {
+                    if (resolvedSeek !is com.holos.reader.tts.MediaOverlayStartTargetResolver.Resolution.Play) {
+                        Toast.makeText(
+                            this,
+                            tr("Для цього абзацу немає авторського аудіо.", "No authored audio is available for this paragraph."),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        return
+                    }
+                    if (mediaOverlayController.seekToClip(resolvedSeek.clipIndex, allowSkippable = resolvedSeek.allowSkippableStart)) {
                         activeBlockIndex = idx
                         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
                         val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
@@ -2114,13 +2125,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         val overlay = currentChapterOverlay
         if (!offlineOnly && prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && overlay != null) {
-            controller.stop()
             val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
             val clampedBlockIdx = blockIdx.coerceIn(0, currentBlocks.lastIndex)
             val savedResume = if (isPlainIdleResume) {
                 book?.id?.let { com.holos.reader.tts.MediaOverlayResumeStore(this).load(it) }
             } else null
-            val resolved = com.holos.reader.tts.MediaOverlayStartTargetResolver.resolveStartTarget(
+            when (val resolved = com.holos.reader.tts.MediaOverlayStartTargetResolver.resolveStartTarget(
                 doc = overlay,
                 chapter = chapterSnapshot,
                 chapterIndex = chapterIndex,
@@ -2128,14 +2138,27 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 skipNotes = prefs.mediaOverlaySkipNotes,
                 isPlainIdleResume = isPlainIdleResume,
                 savedResume = savedResume,
-            )
-            startMediaOverlayPlayback(
-                clipIndex = resolved.clipIndex,
-                audioPositionMs = resolved.audioPositionMs,
-                skipNotes = prefs.mediaOverlaySkipNotes,
-                requireFocusGrant = true,
-                allowSkippableStart = resolved.allowSkippableStart,
-            )
+            )) {
+                is com.holos.reader.tts.MediaOverlayStartTargetResolver.Resolution.Play -> {
+                    controller.stop()
+                    startMediaOverlayPlayback(
+                        clipIndex = resolved.clipIndex,
+                        audioPositionMs = resolved.audioPositionMs,
+                        skipNotes = prefs.mediaOverlaySkipNotes,
+                        requireFocusGrant = true,
+                        allowSkippableStart = resolved.allowSkippableStart,
+                    )
+                }
+                is com.holos.reader.tts.MediaOverlayStartTargetResolver.Resolution.Unavailable -> {
+                    val msg = when (resolved.reason) {
+                        com.holos.reader.tts.MediaOverlayStartTargetResolver.UnavailableReason.UNMAPPED_BLOCK ->
+                            tr("Для цього абзацу немає авторського аудіо.", "No authored audio is available for this paragraph.")
+                        com.holos.reader.tts.MediaOverlayStartTargetResolver.UnavailableReason.NO_PLAYABLE_CLIPS ->
+                            tr("У цьому розділі немає доступних фрагментів авторського аудіо.", "No playable authored audio clips are available in this chapter.")
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
             return
         }
         if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()

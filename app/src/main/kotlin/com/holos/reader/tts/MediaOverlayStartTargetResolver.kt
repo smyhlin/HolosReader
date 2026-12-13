@@ -9,22 +9,40 @@ import com.holos.reader.epub.ParsedChapter
  */
 object MediaOverlayStartTargetResolver {
 
-    data class StartTarget(
-        val clipIndex: Int,
-        val audioPositionMs: Long?,
-        val allowSkippableStart: Boolean = false,
-        val usedResumeCheckpoint: Boolean = false,
-    )
+    enum class UnavailableReason {
+        UNMAPPED_BLOCK,
+        NO_PLAYABLE_CLIPS,
+    }
+
+    sealed class Resolution {
+        data class Play(
+            val clipIndex: Int,
+            val audioPositionMs: Long?,
+            val allowSkippableStart: Boolean = false,
+            val usedResumeCheckpoint: Boolean = false,
+        ) : Resolution()
+
+        data class Unavailable(
+            val reason: UnavailableReason,
+            val nextEligibleClipIndex: Int? = null,
+        ) : Resolution()
+    }
 
     /**
      * Resolves the start clip and optional audio offset for an idle Play tap or explicit block start.
      *
-     * When [isPlainIdleResume] is true and [savedResume] matches [chapterIndex], points to a valid
-     * clip in [doc], and corresponds to the unchanged reading block [blockIndex], the saved clip
-     * and audio offset are preserved instead of collapsing back to the first clip of the paragraph.
-     *
-     * Intentional navigation (explicit "Play from here", seek, scrolled viewport to a different
-     * block, different chapter, or stale/out-of-range checkpoint) bypasses the checkpoint.
+     * - When [isPlainIdleResume] is true and [savedResume] matches [chapterIndex], points to a valid
+     *   playable clip in [doc], and corresponds to the unchanged reading block [blockIndex], the saved
+     *   clip and audio offset are preserved instead of collapsing back to the first clip of the paragraph.
+     * - When [isPlainIdleResume] is false (explicit "Play from here" or block seek):
+     *   - If the selected block has a recorded clip (including a skippable note), plays that clip
+     *     (with `allowSkippableStart = true` for an explicitly selected note).
+     *   - If the selected block has no recorded clip (bridge or trailing unmapped paragraph), returns
+     *     [Resolution.Unavailable] with [UnavailableReason.UNMAPPED_BLOCK] and the optional next eligible
+     *     clip strictly after [blockIndex], NEVER rewinding to clip 0.
+     * - When [isPlainIdleResume] is true and no saved checkpoint applies, finds the matching clip for
+     *   [blockIndex] or the first eligible clip in [doc]; if all clips are excluded (note-only overlay
+     *   with [skipNotes] enabled), returns [Resolution.Unavailable] with [UnavailableReason.NO_PLAYABLE_CLIPS].
      */
     fun resolveStartTarget(
         doc: MediaOverlayDocument,
@@ -34,15 +52,24 @@ object MediaOverlayStartTargetResolver {
         skipNotes: Boolean,
         isPlainIdleResume: Boolean,
         savedResume: MediaOverlayResumeState?,
-    ): StartTarget {
+    ): Resolution {
+        if (doc.clips.isEmpty()) {
+            return Resolution.Unavailable(UnavailableReason.NO_PLAYABLE_CLIPS)
+        }
+
         if (isPlainIdleResume && savedResume != null && savedResume.chapterIndex == chapterIndex) {
             val savedClip = doc.clips.getOrNull(savedResume.clipIndex)
             if (savedClip != null && (!skipNotes || !savedClip.isSkippable)) {
-                val resolvedTarget = EpubMediaOverlayParser.resolveClipInChapter(savedClip, chapter, doc.spineIndex, doc.spineHref)
+                val resolvedTarget = EpubMediaOverlayParser.resolveClipInChapter(
+                    savedClip,
+                    chapter,
+                    doc.spineIndex,
+                    doc.spineHref,
+                )
                 val unchangedReadingPosition = resolvedTarget == null || resolvedTarget.blockIndex == blockIndex
                 if (unchangedReadingPosition) {
                     val clampedPos = savedResume.audioPositionMs.takeIf { it >= 0L }
-                    return StartTarget(
+                    return Resolution.Play(
                         clipIndex = savedClip.index,
                         audioPositionMs = clampedPos,
                         allowSkippableStart = savedClip.isSkippable,
@@ -52,14 +79,61 @@ object MediaOverlayStartTargetResolver {
             }
         }
 
+        if (!isPlainIdleResume) {
+            // Explicit paragraph selection ("Play from here" / block seek).
+            val exactClip = EpubMediaOverlayParser.findClipForBlock(
+                doc = doc,
+                chapter = chapter,
+                blockIndex = blockIndex,
+                includeSkippable = true,
+            )
+            if (exactClip != null) {
+                return Resolution.Play(
+                    clipIndex = exactClip.index,
+                    audioPositionMs = null,
+                    allowSkippableStart = exactClip.isSkippable,
+                    usedResumeCheckpoint = false,
+                )
+            }
+            val nextEligibleAfter = doc.clips.firstOrNull { clip ->
+                if (skipNotes && clip.isSkippable) return@firstOrNull false
+                val target = EpubMediaOverlayParser.resolveClipInChapter(clip, chapter, doc.spineIndex, doc.spineHref)
+                target != null && target.blockIndex > blockIndex
+            }?.index
+            return Resolution.Unavailable(
+                reason = UnavailableReason.UNMAPPED_BLOCK,
+                nextEligibleClipIndex = nextEligibleAfter,
+            )
+        }
+
+        // Plain idle Play without a matching checkpoint: honor the current block if mapped,
+        // otherwise advance to the next eligible clip or the first playable clip in the chapter.
         val matchingClip = EpubMediaOverlayParser.findClipForBlock(
             doc = doc,
             chapter = chapter,
             blockIndex = blockIndex,
             includeSkippable = !skipNotes,
         )
-        return StartTarget(
-            clipIndex = matchingClip?.index ?: 0,
+        if (matchingClip != null) {
+            return Resolution.Play(
+                clipIndex = matchingClip.index,
+                audioPositionMs = null,
+                allowSkippableStart = false,
+                usedResumeCheckpoint = false,
+            )
+        }
+
+        val forwardClip = doc.clips.firstOrNull { clip ->
+            if (skipNotes && clip.isSkippable) return@firstOrNull false
+            val target = EpubMediaOverlayParser.resolveClipInChapter(clip, chapter, doc.spineIndex, doc.spineHref)
+            target != null && target.blockIndex >= blockIndex
+        }?.index
+        val fallbackIdx = forwardClip
+            ?: EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, 0, skipNotes)
+            ?: return Resolution.Unavailable(UnavailableReason.NO_PLAYABLE_CLIPS)
+
+        return Resolution.Play(
+            clipIndex = fallbackIdx,
             audioPositionMs = null,
             allowSkippableStart = false,
             usedResumeCheckpoint = false,

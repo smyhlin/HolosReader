@@ -57,6 +57,8 @@ class MediaOverlayStartTargetResolverTest {
             isPlainIdleResume = true,
             savedResume = saved,
         )
+        assertTrue(target is MediaOverlayStartTargetResolver.Resolution.Play)
+        target as MediaOverlayStartTargetResolver.Resolution.Play
         assertTrue(target.usedResumeCheckpoint)
         assertEquals(1, target.clipIndex)
         assertEquals(950L, target.audioPositionMs)
@@ -166,6 +168,8 @@ class MediaOverlayStartTargetResolverTest {
             isPlainIdleResume = false,
             savedResume = saved,
         )
+        assertTrue(explicit is MediaOverlayStartTargetResolver.Resolution.Play)
+        explicit as MediaOverlayStartTargetResolver.Resolution.Play
         assertFalse(explicit.usedResumeCheckpoint)
         assertEquals(0, explicit.clipIndex)
         assertNull(explicit.audioPositionMs)
@@ -180,6 +184,8 @@ class MediaOverlayStartTargetResolverTest {
             isPlainIdleResume = true,
             savedResume = saved,
         )
+        assertTrue(scrolled is MediaOverlayStartTargetResolver.Resolution.Play)
+        scrolled as MediaOverlayStartTargetResolver.Resolution.Play
         assertFalse(scrolled.usedResumeCheckpoint)
         assertEquals(2, scrolled.clipIndex)
         assertNull(scrolled.audioPositionMs)
@@ -194,6 +200,8 @@ class MediaOverlayStartTargetResolverTest {
             isPlainIdleResume = true,
             savedResume = saved,
         )
+        assertTrue(otherChapter is MediaOverlayStartTargetResolver.Resolution.Play)
+        otherChapter as MediaOverlayStartTargetResolver.Resolution.Play
         assertFalse(otherChapter.usedResumeCheckpoint)
         assertEquals(0, otherChapter.clipIndex)
 
@@ -207,7 +215,146 @@ class MediaOverlayStartTargetResolverTest {
             isPlainIdleResume = true,
             savedResume = MediaOverlayResumeState(chapterIndex = 0, clipIndex = 99, audioPositionMs = 950L),
         )
+        assertTrue(stale is MediaOverlayStartTargetResolver.Resolution.Play)
+        stale as MediaOverlayStartTargetResolver.Resolution.Play
         assertFalse(stale.usedResumeCheckpoint)
         assertEquals(0, stale.clipIndex)
+    }
+
+    @Test
+    fun playFromHereOnUnmappedBridgeOrTrailingParagraphNeverRewindsToClipZero() {
+        val clips = listOf(
+            MediaOverlayClip(0, "opening", "ch1.xhtml#opening", "ch1.xhtml", "opening", "audio/ch1.mp3", "audio/ch1.mp3", 0L, 1_000L),
+            MediaOverlayClip(1, "note", "ch1.xhtml#note", "ch1.xhtml", "note", "audio/ch1.mp3", "audio/ch1.mp3", 1_000L, 2_000L, epubTypes = setOf("footnote"), isSkippable = true),
+            MediaOverlayClip(2, "later", "ch1.xhtml#later", "ch1.xhtml", "later", "audio/ch1.mp3", "audio/ch1.mp3", 2_000L, 3_000L),
+        )
+        val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Opening.", anchorId = "opening"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Unmapped bridge.", anchorId = "bridge"),
+                ReaderBlock(2, BlockType.FOOTNOTE, "Footnote text.", anchorId = "note"),
+                ReaderBlock(3, BlockType.PARAGRAPH, "Later.", anchorId = "later"),
+                ReaderBlock(4, BlockType.PARAGRAPH, "Trailing unmapped.", anchorId = "trailing"),
+            ),
+            anchorToBlock = mapOf("opening" to 0, "bridge" to 1, "note" to 2, "later" to 3, "trailing" to 4),
+        )
+
+        // Bridge paragraph with skipNotes=true and skipNotes=false -> Unavailable (never clip 0), nextEligible=later(2).
+        for (skip in listOf(true, false)) {
+            val bridgeRes = MediaOverlayStartTargetResolver.resolveStartTarget(
+                doc = doc,
+                chapter = chapter,
+                chapterIndex = 0,
+                blockIndex = 1,
+                skipNotes = skip,
+                isPlainIdleResume = false,
+                savedResume = null,
+            )
+            assertTrue(bridgeRes is MediaOverlayStartTargetResolver.Resolution.Unavailable)
+            bridgeRes as MediaOverlayStartTargetResolver.Resolution.Unavailable
+            assertEquals(MediaOverlayStartTargetResolver.UnavailableReason.UNMAPPED_BLOCK, bridgeRes.reason)
+            assertEquals(if (skip) 2 else 1, bridgeRes.nextEligibleClipIndex)
+        }
+
+        // Trailing unmapped paragraph -> Unavailable with no next eligible clip (never clip 0).
+        val trailingRes = MediaOverlayStartTargetResolver.resolveStartTarget(
+            doc = doc,
+            chapter = chapter,
+            chapterIndex = 0,
+            blockIndex = 4,
+            skipNotes = true,
+            isPlainIdleResume = false,
+            savedResume = null,
+        )
+        assertTrue(trailingRes is MediaOverlayStartTargetResolver.Resolution.Unavailable)
+        trailingRes as MediaOverlayStartTargetResolver.Resolution.Unavailable
+        assertEquals(MediaOverlayStartTargetResolver.UnavailableReason.UNMAPPED_BLOCK, trailingRes.reason)
+        assertNull(trailingRes.nextEligibleClipIndex)
+
+        // Mapped paragraphs still resolve directly to their own clips.
+        val laterRes = MediaOverlayStartTargetResolver.resolveStartTarget(
+            doc = doc,
+            chapter = chapter,
+            chapterIndex = 0,
+            blockIndex = 3,
+            skipNotes = true,
+            isPlainIdleResume = false,
+            savedResume = null,
+        )
+        assertTrue(laterRes is MediaOverlayStartTargetResolver.Resolution.Play)
+        laterRes as MediaOverlayStartTargetResolver.Resolution.Play
+        assertEquals(2, laterRes.clipIndex)
+        assertFalse(laterRes.allowSkippableStart)
+    }
+
+    @Test
+    fun explicitPlayFromHereOnNotePlaysNoteWhileNoteOnlyOverlayWithSkipNotesNeverStartsExcludedClip() {
+        val noteClip = MediaOverlayClip(
+            0, "note", "ch1.xhtml#note", "ch1.xhtml", "note",
+            "audio/ch1.mp3", "audio/ch1.mp3", 0L, 1_000L, epubTypes = setOf("footnote"), isSkippable = true,
+        )
+        val noteOnlyDoc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", listOf(noteClip))
+        val chapter = ParsedChapter(
+            blocks = listOf(ReaderBlock(0, BlockType.FOOTNOTE, "Only a footnote.", anchorId = "note")),
+            anchorToBlock = mapOf("note" to 0),
+        )
+
+        // Explicit "Play from here" on note with skipNotes=true intentionally plays the note.
+        val explicitNote = MediaOverlayStartTargetResolver.resolveStartTarget(
+            doc = noteOnlyDoc,
+            chapter = chapter,
+            chapterIndex = 0,
+            blockIndex = 0,
+            skipNotes = true,
+            isPlainIdleResume = false,
+            savedResume = null,
+        )
+        assertTrue(explicitNote is MediaOverlayStartTargetResolver.Resolution.Play)
+        explicitNote as MediaOverlayStartTargetResolver.Resolution.Play
+        assertEquals(0, explicitNote.clipIndex)
+        assertTrue(explicitNote.allowSkippableStart)
+
+        // Normal idle Play on note-only overlay with skipNotes=true returns NO_PLAYABLE_CLIPS.
+        val idleNoteOnly = MediaOverlayStartTargetResolver.resolveStartTarget(
+            doc = noteOnlyDoc,
+            chapter = chapter,
+            chapterIndex = 0,
+            blockIndex = 0,
+            skipNotes = true,
+            isPlainIdleResume = true,
+            savedResume = null,
+        )
+        assertTrue(idleNoteOnly is MediaOverlayStartTargetResolver.Resolution.Unavailable)
+        idleNoteOnly as MediaOverlayStartTargetResolver.Resolution.Unavailable
+        assertEquals(MediaOverlayStartTargetResolver.UnavailableReason.NO_PLAYABLE_CLIPS, idleNoteOnly.reason)
+
+        // And MediaOverlayPlaybackController.startOverlay itself refuses to start an excluded clip when allowSkippableStart=false.
+        var playerCreated = 0
+        val controller = MediaOverlayPlaybackController(
+            appContext = null,
+            resumePersistence = object : OverlayResumePersistence {
+                override fun save(bookId: String, chapterIndex: Int, clipIndex: Int, audioPositionMs: Long) = Unit
+            },
+            mainPoster = object : OverlayMainPoster {
+                override fun post(runnable: Runnable) = runnable.run()
+                override fun postDelayed(runnable: Runnable, delayMs: Long) = Unit
+                override fun removeCallbacks(runnable: Runnable) = Unit
+            },
+            playerFactory = { _, _ -> playerCreated++; null },
+            audioExtractor = { _, path -> File("/virtual/$path") },
+        )
+        val gen = controller.startOverlay(
+            bookId = "book-note-only",
+            epubFile = File("/virtual/book.epub"),
+            doc = noteOnlyDoc,
+            chapter = chapter,
+            startClipIndex = 0,
+            skipNotes = true,
+            allowSkippableStart = false,
+        )
+        assertEquals(0L, gen)
+        assertEquals(0, playerCreated)
+        assertFalse(controller.isPlaying)
     }
 }

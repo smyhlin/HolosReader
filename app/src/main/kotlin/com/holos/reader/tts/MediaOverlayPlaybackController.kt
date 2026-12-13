@@ -324,7 +324,6 @@ class MediaOverlayPlaybackController internal constructor(
             startClipIndex
         } else {
             EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, startClipIndex, skipNotes)
-                ?: doc.clips.indices.firstOrNull()
                 ?: return 0L
         }
 
