@@ -411,6 +411,165 @@ class LocalAudiobookUnitTests {
         return out
     }
 
+    @Test
+    fun unknownTrackDurationsProbeAtImportAndResolveUnambiguouslyAcrossLegacyImports() {
+        val dir = java.nio.file.Files.createTempDirectory("holos-r568-durations").toFile()
+        try {
+            val mp3_2s = buildSyntheticMp3Frames(2)
+            val mp3_3s = buildSyntheticMp3Frames(3)
+            val mp3_4s = buildSyntheticMp3Frames(4)
+
+            // 1. Plain 3-track MP3 ZIP (no manifest)
+            val plainZip = File(dir, "plain.zip")
+            ZipOutputStream(plainZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("01_track.mp3")); zos.write(mp3_2s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("02_track.mp3")); zos.write(mp3_3s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("03_track.mp3")); zos.write(mp3_4s); zos.closeEntry()
+            }
+            val plainRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+                sourceZipFile = plainZip,
+                sourceSha256 = "r568-plain",
+                displayName = "Plain Book.zip",
+                outputEpubFile = File(dir, "plain.epub"),
+            )
+            assertTrue("Plain ZIP tracks must probe real durations", plainRes.manifest.tracks.all { it.durationMs > 0L })
+            assertEquals(0, AudiobookTimeline.resolveTarget(plainRes.manifest, 0L)!!.trackIndex)
+            for (i in 0..2) {
+                assertEquals(i, AudiobookTimeline.resolveChapterTarget(plainRes.manifest, i)!!.trackIndex)
+            }
+
+            // 2. W3C string URLs (no durations in manifest)
+            val w3cStrZip = File(dir, "w3c_strings.zip")
+            val w3cStrManifest = """
+                {
+                  "name": "W3C String URLs",
+                  "readingOrder": ["audio/t1.mp3", "audio/t2.mp3", "audio/t3.mp3"]
+                }
+            """.trimIndent()
+            ZipOutputStream(w3cStrZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("manifest.json")); zos.write(w3cStrManifest.toByteArray()); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("audio/t1.mp3")); zos.write(mp3_2s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("audio/t2.mp3")); zos.write(mp3_3s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("audio/t3.mp3")); zos.write(mp3_4s); zos.closeEntry()
+            }
+            val w3cStrRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+                sourceZipFile = w3cStrZip,
+                sourceSha256 = "r568-w3c-str",
+                displayName = "W3C Strings.zip",
+                outputEpubFile = File(dir, "w3c_strings.epub"),
+            )
+            assertTrue("W3C string URL tracks must probe real durations", w3cStrRes.manifest.tracks.all { it.durationMs > 0L })
+            assertEquals(0, AudiobookTimeline.resolveTarget(w3cStrRes.manifest, 0L)!!.trackIndex)
+            for (i in 0..2) {
+                assertEquals(i, AudiobookTimeline.resolveChapterTarget(w3cStrRes.manifest, i)!!.trackIndex)
+            }
+
+            // 3. W3C with first track missing duration, tracks 1-2 having durations
+            val w3cPartialZip = File(dir, "w3c_partial.zip")
+            val w3cPartialManifest = """
+                {
+                  "name": "W3C Partial Durations",
+                  "readingOrder": [
+                    { "url": "t1.mp3", "name": "Ch 1" },
+                    { "url": "t2.mp3", "name": "Ch 2", "duration": "PT3S" },
+                    { "url": "t3.mp3", "name": "Ch 3", "duration": "PT4S" }
+                  ]
+                }
+            """.trimIndent()
+            ZipOutputStream(w3cPartialZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("manifest.json")); zos.write(w3cPartialManifest.toByteArray()); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t1.mp3")); zos.write(mp3_2s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t2.mp3")); zos.write(mp3_3s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t3.mp3")); zos.write(mp3_4s); zos.closeEntry()
+            }
+            val w3cPartialRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+                sourceZipFile = w3cPartialZip,
+                sourceSha256 = "r568-w3c-partial",
+                displayName = "W3C Partial.zip",
+                outputEpubFile = File(dir, "w3c_partial.epub"),
+            )
+            assertTrue("First track missing duration must be probed", w3cPartialRes.manifest.tracks[0].durationMs > 0L)
+            assertEquals(3_000L, w3cPartialRes.manifest.tracks[1].durationMs)
+            assertEquals(4_000L, w3cPartialRes.manifest.tracks[2].durationMs)
+            assertEquals(0, AudiobookTimeline.resolveTarget(w3cPartialRes.manifest, 0L)!!.trackIndex)
+            for (i in 0..2) {
+                assertEquals(i, AudiobookTimeline.resolveChapterTarget(w3cPartialRes.manifest, i)!!.trackIndex)
+            }
+
+            // 4. W3C with all durations supplied
+            val w3cFullZip = File(dir, "w3c_full.zip")
+            val w3cFullManifest = """
+                {
+                  "name": "W3C Full Durations",
+                  "readingOrder": [
+                    { "url": "t1.mp3", "name": "Ch 1", "duration": "PT10S" },
+                    { "url": "t2.mp3", "name": "Ch 2", "duration": "PT20S" },
+                    { "url": "t3.mp3", "name": "Ch 3", "duration": "PT30S" }
+                  ]
+                }
+            """.trimIndent()
+            ZipOutputStream(w3cFullZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("manifest.json")); zos.write(w3cFullManifest.toByteArray()); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t1.mp3")); zos.write(mp3_2s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t2.mp3")); zos.write(mp3_3s); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("t3.mp3")); zos.write(mp3_4s); zos.closeEntry()
+            }
+            val w3cFullRes = LocalAudiobookImporter.packageZipAudiobookToEpub(
+                sourceZipFile = w3cFullZip,
+                sourceSha256 = "r568-w3c-full",
+                displayName = "W3C Full.zip",
+                outputEpubFile = File(dir, "w3c_full.epub"),
+            )
+            assertEquals(listOf(10_000L, 20_000L, 30_000L), w3cFullRes.manifest.tracks.map { it.durationMs })
+            assertEquals(0, AudiobookTimeline.resolveTarget(w3cFullRes.manifest, 0L)!!.trackIndex)
+            for (i in 0..2) {
+                assertEquals(i, AudiobookTimeline.resolveChapterTarget(w3cFullRes.manifest, i)!!.trackIndex)
+            }
+
+            // 5. Legacy zero-duration manifest (already imported before probing existed)
+            val legacyManifest = plainRes.manifest.copy(
+                totalDurationMs = 0L,
+                tracks = plainRes.manifest.tracks.map { it.copy(durationMs = 0L) },
+                chapters = plainRes.manifest.chapters.map { it.copy(startMs = 0L, endMs = 0L, globalStartMs = 0L, globalEndMs = 0L) },
+            )
+            // Target 0ms MUST map to track 0, never last track
+            val initialTarget = AudiobookTimeline.resolveTarget(legacyManifest, 0L)!!
+            assertEquals(0, initialTarget.trackIndex)
+            assertEquals(0, initialTarget.chapterIndex)
+            // Chapters 0, 1, 2 MUST resolve to tracks 0, 1, 2 respectively
+            for (i in 0..2) {
+                val chTarget = AudiobookTimeline.resolveChapterTarget(legacyManifest, i)!!
+                assertEquals(i, chTarget.trackIndex)
+                assertEquals(i, chTarget.chapterIndex)
+            }
+            // Bookmark mid-track 2 round-trips trackLocalMs and resolves unambiguously to track 2 @ 1500ms
+            val bm = AudiobookBookmarkLocator(trackIndex = 2, chapterIndex = 2, positionMs = 1_500L, chapterTitle = "Ch 3", trackLocalMs = 1_500L)
+            val parsedBm = AudiobookManifestJson.parseBookmarkLocator(AudiobookManifestJson.serializeBookmarkLocator(bm))!!
+            assertEquals(1_500L, parsedBm.trackLocalMs)
+            val bmTarget = AudiobookTimeline.resolveTrackTarget(legacyManifest, parsedBm.trackIndex, parsedBm.trackLocalMs, parsedBm.chapterIndex)!!
+            assertEquals(2, bmTarget.trackIndex)
+            assertEquals(1_500L, bmTarget.trackLocalMs)
+            assertEquals(2, bmTarget.chapterIndex)
+
+            // Legacy missing-track gap policy preserved even with 0 durations
+            val legacyWithGap = legacyManifest.copy(
+                tracks = legacyManifest.tracks.mapIndexed { idx, t -> if (idx == 1) t.copy(missing = true) else t },
+                chapters = legacyManifest.chapters.mapIndexed { idx, c -> if (idx == 1) c.copy(missingTrack = true) else c },
+            )
+            val gapResolved = AudiobookTimeline.resolveChapterTarget(legacyWithGap, 1)!!
+            assertEquals(2, gapResolved.trackIndex)
+            assertTrue(gapResolved.skippedMissingTrack)
+
+            // Rebuilding legacy manifest from packaged EPUB restores real durations without source ZIP
+            val rebuilt = LocalAudiobookImporter.probeMissingTrackDurations(plainRes.epubFile, legacyManifest)
+            assertTrue("Rebuilt legacy tracks must have probed durations > 0", rebuilt.tracks.all { it.durationMs > 0L })
+            assertTrue(rebuilt.totalDurationMs > 0L)
+            assertEquals(rebuilt.tracks[0].durationMs, rebuilt.chapters[1].globalStartMs)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
         // MPEG1 Layer III 128kbps 44.1kHz -> 16,000 bytes/sec
         val totalBytes = (durationSec * 16_000).coerceAtLeast(417)

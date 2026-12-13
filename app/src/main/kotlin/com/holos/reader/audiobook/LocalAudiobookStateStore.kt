@@ -18,6 +18,11 @@ class LocalAudiobookStateStore(context: Context) {
         val globalPos = prefs.getLong(posKey, 0L).coerceAtLeast(0L)
         val chIdx = prefs.getInt("ch_$bookId", 0).coerceAtLeast(0)
         val trackIdx = prefs.getInt("trk_$bookId", 0).coerceAtLeast(0)
+        val trackLocalMs = if (prefs.contains("trk_pos_$bookId")) {
+            prefs.getLong("trk_pos_$bookId", 0L).coerceAtLeast(0L)
+        } else {
+            -1L
+        }
         val speed = prefs.getFloat("spd_$bookId", 1.0f).coerceIn(MIN_SPEED, MAX_SPEED)
         val updatedAt = prefs.getLong("ts_$bookId", 0L)
         return AudiobookPlaybackState(
@@ -27,6 +32,7 @@ class LocalAudiobookStateStore(context: Context) {
             trackIndex = trackIdx,
             playbackSpeed = speed,
             updatedAtMs = updatedAt,
+            trackLocalMs = trackLocalMs,
         )
     }
 
@@ -37,6 +43,9 @@ class LocalAudiobookStateStore(context: Context) {
             .putInt("trk_${state.bookId}", state.trackIndex.coerceAtLeast(0))
             .putFloat("spd_${state.bookId}", state.playbackSpeed.coerceIn(MIN_SPEED, MAX_SPEED))
             .putLong("ts_${state.bookId}", if (state.updatedAtMs > 0L) state.updatedAtMs else System.currentTimeMillis())
+        if (state.trackLocalMs >= 0L) {
+            editor.putLong("trk_pos_${state.bookId}", state.trackLocalMs)
+        }
         if (syncCommit) editor.commit() else editor.apply()
     }
 
@@ -45,6 +54,7 @@ class LocalAudiobookStateStore(context: Context) {
             .remove("pos_$bookId")
             .remove("ch_$bookId")
             .remove("trk_$bookId")
+            .remove("trk_pos_$bookId")
             .remove("spd_$bookId")
             .remove("ts_$bookId")
             .apply()

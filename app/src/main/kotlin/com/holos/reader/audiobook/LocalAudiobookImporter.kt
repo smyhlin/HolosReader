@@ -6,6 +6,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -477,13 +478,15 @@ object LocalAudiobookImporter {
                             throw AudiobookImportException("Audiobook archive exceeds maximum total audio size.")
                         }
                         playableCount++
+                        val probedDurationMs = (ref.durationMs ?: 0L).takeIf { it > 0L }
+                            ?: probeAudioStreamDurationMs(zip, zipEntry, ext)
                         tracks.add(
                             AudiobookTrack(
                                 index = idx,
                                 zipEntryPath = targetEntryPath,
                                 fileName = ref.url.substringAfterLast('/'),
                                 mediaType = mediaType,
-                                durationMs = ref.durationMs ?: 0L,
+                                durationMs = probedDurationMs,
                                 missing = false,
                                 title = ref.title ?: stripAudioExtension(ref.url.substringAfterLast('/')),
                             ),
@@ -572,13 +575,14 @@ object LocalAudiobookImporter {
                     val ext = name.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
                     val targetEntryPath = String.format(Locale.US, "OEBPS/media/track_%03d.%s", idx, ext)
                     val trackTitle = stripAudioExtension(name.substringAfterLast('/')).ifBlank { "Track ${idx + 1}" }
+                    val probedDurationMs = probeAudioStreamDurationMs(zip, entry, ext)
                     tracks.add(
                         AudiobookTrack(
                             index = idx,
                             zipEntryPath = targetEntryPath,
                             fileName = name.substringAfterLast('/'),
                             mediaType = mimeFromAudioExt(ext),
-                            durationMs = 0L,
+                            durationMs = probedDurationMs,
                             missing = false,
                             title = trackTitle,
                         ),
@@ -622,6 +626,153 @@ object LocalAudiobookImporter {
             writePackagedEpub(outputEpubFile, manifest, trackPayloads, coverBytes, coverMime)
             return PackagedAudiobookResult(outputEpubFile, sourceSha256, manifest)
         }
+    }
+
+    /**
+     * Rebuilds missing track durations for legacy packaged audiobooks already stored in the
+     * library without requiring the original source archive.
+     */
+    fun probeMissingTrackDurations(bookFile: File, manifest: AudiobookManifest): AudiobookManifest {
+        if (!bookFile.isFile || manifest.tracks.none { !it.missing && it.durationMs <= 0L }) {
+            return manifest
+        }
+        return try {
+            ZipFile(bookFile).use { zip ->
+                var changed = false
+                val updatedTracks = manifest.tracks.map { track ->
+                    if (track.missing || track.durationMs > 0L) {
+                        track
+                    } else {
+                        val entry = zip.getEntry(track.zipEntryPath)
+                        val ext = track.zipEntryPath.substringAfterLast('.', "mp3").lowercase(Locale.ROOT)
+                        val probed = if (entry != null && entry.size > 0L) {
+                            probeAudioStreamDurationMs(zip, entry, ext)
+                        } else {
+                            0L
+                        }
+                        if (probed > 0L) {
+                            changed = true
+                            track.copy(durationMs = probed)
+                        } else {
+                            track
+                        }
+                    }
+                }
+                if (!changed) return manifest
+                val starts = AudiobookTimeline.trackGlobalStarts(updatedTracks)
+                val total = updatedTracks.sumOf { it.durationMs.coerceAtLeast(0L) }
+                val updatedChapters = manifest.chapters.map { ch ->
+                    val t = updatedTracks.getOrNull(ch.trackIndex)
+                    val tStart = starts.getOrElse(ch.trackIndex) { 0L }
+                    val endLocal = if (ch.endMs > ch.startMs) ch.endMs else (t?.durationMs ?: ch.startMs)
+                    ch.copy(
+                        endMs = endLocal,
+                        globalStartMs = tStart + ch.startMs,
+                        globalEndMs = tStart + endLocal,
+                    )
+                }
+                manifest.copy(
+                    totalDurationMs = maxOf(manifest.totalDurationMs, total),
+                    tracks = updatedTracks,
+                    chapters = updatedChapters,
+                )
+            }
+        } catch (_: Exception) {
+            manifest
+        }
+    }
+
+    internal fun probeAudioStreamDurationMs(zip: ZipFile, entry: ZipEntry, ext: String): Long {
+        if (entry.size <= 0L) return 0L
+        return try {
+            when (ext.lowercase(Locale.ROOT)) {
+                "mp3" -> zip.getInputStream(entry).use { input ->
+                    Mp3Id3Metadata.estimateDurationFromStream(input, entry.size)
+                }
+                "wav" -> zip.getInputStream(entry).use { input ->
+                    estimateWavDurationMs(input)
+                }
+                else -> 0L
+            }
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun estimateWavDurationMs(input: InputStream): Long {
+        val header = ByteArray(12)
+        if (!readFully(input, header, 0, 12)) return 0L
+        if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+            String(header, 8, 4, Charsets.US_ASCII) != "WAVE"
+        ) {
+            return 0L
+        }
+        var byteRate = 0L
+        var dataSize = -1L
+        val chunkHeader = ByteArray(8)
+        var chunksScanned = 0
+        while (chunksScanned < 64 && readFully(input, chunkHeader, 0, 8)) {
+            chunksScanned++
+            val chunkId = String(chunkHeader, 0, 4, Charsets.US_ASCII)
+            val chunkSize = ((chunkHeader[4].toLong() and 0xFFL)) or
+                ((chunkHeader[5].toLong() and 0xFFL) shl 8) or
+                ((chunkHeader[6].toLong() and 0xFFL) shl 16) or
+                ((chunkHeader[7].toLong() and 0xFFL) shl 24)
+            if (chunkSize < 0L) break
+            when (chunkId) {
+                "fmt " -> {
+                    val toRead = chunkSize.coerceAtMost(64L).toInt()
+                    val fmtBuf = ByteArray(toRead)
+                    if (!readFully(input, fmtBuf, 0, toRead)) return 0L
+                    if (toRead >= 12) {
+                        byteRate = ((fmtBuf[8].toLong() and 0xFFL)) or
+                            ((fmtBuf[9].toLong() and 0xFFL) shl 8) or
+                            ((fmtBuf[10].toLong() and 0xFFL) shl 16) or
+                            ((fmtBuf[11].toLong() and 0xFFL) shl 24)
+                    }
+                    val remaining = chunkSize - toRead + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) return 0L
+                }
+                "data" -> {
+                    dataSize = chunkSize
+                    if (byteRate > 0L) break
+                    val remaining = chunkSize + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) break
+                }
+                else -> {
+                    val remaining = chunkSize + (chunkSize and 1L)
+                    if (remaining > 0L && !skipFully(input, remaining)) break
+                }
+            }
+        }
+        if (byteRate <= 0L || dataSize <= 0L) return 0L
+        return (dataSize * 1000L) / byteRate
+    }
+
+    private fun readFully(input: InputStream, buf: ByteArray, offset: Int, len: Int): Boolean {
+        var done = 0
+        while (done < len) {
+            val n = input.read(buf, offset + done, len - done)
+            if (n <= 0) return false
+            done += n
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, bytes: Long): Boolean {
+        var remaining = bytes
+        val scratch = ByteArray(4096)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (n <= 0) return false
+                remaining -= n
+            }
+        }
+        return true
     }
 
     private sealed class TrackPayload(val entryPath: String) {
