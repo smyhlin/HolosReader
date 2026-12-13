@@ -1200,20 +1200,27 @@ class ReaderSyncCoordinator(
                 val conflict = previous.lastOrNull()
                 val bookId = latest?.bookId ?: requireNotNull(conflict).bookId
                 val localJson = latest?.let(::localEnvelope) ?: requireNotNull(conflict).localJson
-                val fullLocalJson = if (key.first == SyncEntityType.ANNOTATION) {
+                val oversized = if (key.first == SyncEntityType.ANNOTATION) {
                     val intent = SyncWireCodec.parseJsonObject(localJson)
-                    val oversized = if (intent?.get("op") != SyncOp.DELETE.wire) oversizedAnnotationPayload(bookId, key.second, scope) else null
-                    val edition = intent?.get("editionGroupId") as? String
-                    if (oversized != null && edition != null) {
-                        localEnvelope(SyncOp.UPSERT, edition, intent["bookSha256"] as? String, oversized)
-                    } else localJson
+                    if (intent?.get("op") != SyncOp.DELETE.wire) {
+                        findOversizedLocalAnnotation(
+                            syncId = key.second,
+                            scope = scope,
+                            fallbackEditionGroupId = intent?.get("editionGroupId") as? String,
+                            fallbackBookSha256 = intent?.get("bookSha256") as? String,
+                        )
+                    } else null
+                } else null
+                val resolvedBookId = oversized?.bookId ?: bookId
+                val fullLocalJson = if (oversized != null && oversized.editionGroupId.isNotBlank()) {
+                    localEnvelope(SyncOp.UPSERT, oversized.editionGroupId, oversized.bookSha256, oversized.payloadJson)
                 } else localJson
                 for (row in previous) store.markConflictResolved(row.id)
                 persistConflict(
                     SyncConflictRecord(
                         entityType = key.first,
                         syncId = key.second,
-                        bookId = bookId,
+                        bookId = resolvedBookId,
                         localJson = fullLocalJson,
                         remoteJson = remoteJson,
                         remoteDeviceLabel = remote?.deviceLabel.orEmpty(),
@@ -1466,9 +1473,45 @@ class ReaderSyncCoordinator(
             annotation.spineIndex, annotation.blockIndex, annotation.startOffset, annotation.endOffset, locatorJson,
         )
 
-    private fun oversizedAnnotationPayload(bookId: String, syncId: String, scope: String): String? {
-        val current = store.getAnnotationBySyncId(syncId, scope)?.takeIf { it.bookId == bookId } ?: return null
-        return encodeAnnotation(current).takeUnless(SyncWireCodec::isPayloadWithinServerLimit)
+    private data class OversizedLocalAnnotation(
+        val annotation: BookAnnotation,
+        val payloadJson: String,
+        val bookId: String,
+        val bookSha256: String?,
+        val editionGroupId: String,
+    )
+
+    private fun findOversizedLocalAnnotation(
+        syncId: String,
+        scope: String,
+        fallbackBook: SyncBookRef? = null,
+        fallbackEditionGroupId: String? = null,
+        fallbackBookSha256: String? = null,
+    ): OversizedLocalAnnotation? {
+        val current = store.getAnnotationBySyncId(syncId, scope) ?: return null
+        val payload = encodeAnnotation(current).takeUnless(SyncWireCodec::isPayloadWithinServerLimit) ?: return null
+        val locatorSha = current.locator()?.contentSha256
+        val localBook = if (fallbackBook != null && fallbackBook.bookId == current.bookId) {
+            fallbackBook
+        } else {
+            store.findBookById(current.bookId)
+                ?: store.findBookForSync(locatorSha, fallbackEditionGroupId ?: fallbackBook?.editionGroupId.orEmpty())
+                    ?.takeIf { it.bookId == current.bookId }
+        }
+        val bookSha = localBook?.contentSha256
+            ?: locatorSha
+            ?: fallbackBookSha256.takeIf { fallbackBook == null || fallbackBook.bookId == current.bookId }
+        val editionGroup = localBook?.editionGroupId
+            ?: fallbackEditionGroupId
+            ?: fallbackBook?.editionGroupId
+            ?: ""
+        return OversizedLocalAnnotation(
+            annotation = current,
+            payloadJson = payload,
+            bookId = current.bookId,
+            bookSha256 = bookSha,
+            editionGroupId = editionGroup,
+        )
     }
 
     private fun persistConflict(conflict: SyncConflictRecord) {
@@ -1481,13 +1524,18 @@ class ReaderSyncCoordinator(
         }
         val remoteUpdatedAtMs = (remote?.get("clientUpdatedAtMs") as? Number)?.toLong() ?: 0L
         val oversized = if (orig.entityType == SyncEntityType.ANNOTATION && orig.op == SyncOp.UPSERT) {
-            oversizedAnnotationPayload(orig.bookId, orig.syncId, orig.destinationScope)
+            findOversizedLocalAnnotation(
+                syncId = orig.syncId,
+                scope = orig.destinationScope,
+                fallbackEditionGroupId = orig.editionGroupId,
+                fallbackBookSha256 = orig.bookSha256,
+            )
         } else null
         val conflict = SyncConflictRecord(
             entityType = orig.entityType,
             syncId = orig.syncId,
-            bookId = orig.bookId,
-            localJson = if (oversized == null) localEnvelope(orig) else localEnvelope(orig.op, orig.editionGroupId, orig.bookSha256, oversized),
+            bookId = oversized?.bookId ?: orig.bookId,
+            localJson = if (oversized == null) localEnvelope(orig) else localEnvelope(orig.op, oversized.editionGroupId, oversized.bookSha256, oversized.payloadJson),
             remoteJson = res.serverEntityJson ?: "{}",
             remoteDeviceLabel = (remote?.get("deviceLabel") as? String).orEmpty(),
             remoteUpdatedAtMs = remoteUpdatedAtMs,
@@ -1557,14 +1605,19 @@ class ReaderSyncCoordinator(
             return RemoteOutcome.CONFLICT
         }
         if (ev.entityType == SyncEntityType.ANNOTATION) {
-            val oversized = oversizedAnnotationPayload(book.bookId, ev.syncId, scope)
+            val oversized = findOversizedLocalAnnotation(
+                syncId = ev.syncId,
+                scope = scope,
+                fallbackBook = book,
+                fallbackEditionGroupId = ev.editionGroupId,
+            )
             if (oversized != null) {
-                store.setAnnotationOversizedBytes(scope, ev.syncId, oversized.toByteArray(Charsets.UTF_8).size)
+                store.setAnnotationOversizedBytes(scope, ev.syncId, oversized.payloadJson.toByteArray(Charsets.UTF_8).size)
                 persistConflict(SyncConflictRecord(
                     entityType = ev.entityType,
                     syncId = ev.syncId,
-                    bookId = book.bookId,
-                    localJson = localEnvelope(SyncOp.UPSERT, ev.editionGroupId, book.contentSha256, oversized),
+                    bookId = oversized.bookId,
+                    localJson = localEnvelope(SyncOp.UPSERT, oversized.editionGroupId, oversized.bookSha256, oversized.payloadJson),
                     remoteJson = remoteEnvelope(ev), remoteDeviceLabel = ev.deviceLabel,
                     remoteUpdatedAtMs = ev.clientUpdatedAtMs, serverRevision = ev.revision,
                     destinationScope = scope, blocksPush = true,
