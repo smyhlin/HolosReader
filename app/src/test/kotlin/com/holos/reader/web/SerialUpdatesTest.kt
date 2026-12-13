@@ -494,4 +494,142 @@ class SerialUpdatesTest {
         assertFalse(SerialReconciler.extractChapterNumber("Standalone Preface") != null)
         assertEquals(42, SerialReconciler.extractChapterNumber("Chapter 042: Dawn"))
     }
+
+    @Test
+    fun r645GuidPriorityWhenFeedReusesLatestUrlPreservesSavedChapterInBothOrders() {
+        fun entry(url: String, guid: String, title: String, body: String): FeedEntry {
+            val uri = URI(url)
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${uri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            return FeedEntry(
+                key = key,
+                url = uri,
+                title = title,
+                summary = title,
+                body = body,
+                html = true,
+                language = "en",
+                externalId = guid,
+            )
+        }
+
+        val ch1Initial = entry("https://example.org/latest", "1", "Chapter 1", "<p>Body 1</p>")
+        val first = SerialReconciler.reconcile(emptyList(), listOf(ch1Initial), nowMs = 1_000L)
+        assertEquals(1, first.chapters.size)
+        val savedCh1 = first.chapters.single().copy(
+            saved = true,
+            seen = true,
+            savedBookId = "book-A",
+            savedEditionDigest = ch1Initial.editionDigest,
+            savedTitle = "Chapter 1",
+            savedTextSnapshot = "Body 1",
+            status = SerialChapterStatus.SAVED,
+        )
+
+        val ch1Moved = entry("https://example.org/chapter1", "1", "Chapter 1", "<p>Body 1</p>")
+        val ch2Latest = entry("https://example.org/latest", "2", "Chapter 2", "<p>Body 2</p>")
+
+        // Test both feed orderings: [Ch1, Ch2] and [Ch2, Ch1].
+        val orderA = SerialReconciler.reconcile(listOf(savedCh1), listOf(ch1Moved, ch2Latest), nowMs = 2_000L)
+        val orderB = SerialReconciler.reconcile(listOf(savedCh1), listOf(ch2Latest, ch1Moved), nowMs = 2_000L)
+
+        for (res in listOf(orderA, orderB)) {
+            assertEquals(2, res.chapters.size)
+            assertEquals(1, res.summary.newCount)
+            assertEquals(0, res.summary.revisedCount)
+            assertEquals(1, res.summary.preservedDownloadsCount)
+
+            val r1 = res.chapters.single { it.externalId == "1" }
+            val r2 = res.chapters.single { it.externalId == "2" }
+            assertEquals(savedCh1.entryKey, r1.entryKey)
+            assertEquals("book-A", r1.savedBookId)
+            assertTrue(r1.saved)
+            assertEquals(SerialChapterStatus.SAVED, r1.status)
+            assertEquals(URI("https://example.org/chapter1"), r1.canonicalUrl)
+
+            assertTrue(r2.entryKey != r1.entryKey)
+            assertNull(r2.savedBookId)
+            assertFalse(r2.saved)
+            assertEquals(SerialChapterStatus.NEW, r2.status)
+            assertEquals(URI("https://example.org/latest"), r2.canonicalUrl)
+
+            val plan = SerialAcquisitionPlanner.buildPlan(res.chapters)
+            assertEquals(listOf(r2.entryKey), plan.toQueue.map { it.entryKey })
+            assertEquals(listOf(r1.entryKey), plan.alreadySavedSkipped.map { it.entryKey })
+        }
+
+        // Keys must be deterministic across orders and across a second identical refresh.
+        val key2OrderA = orderA.chapters.single { it.externalId == "2" }.entryKey
+        val key2OrderB = orderB.chapters.single { it.externalId == "2" }.entryKey
+        assertEquals(key2OrderA, key2OrderB)
+
+        val secondRefresh = SerialReconciler.reconcile(orderA.chapters, listOf(ch2Latest, ch1Moved), nowMs = 3_000L)
+        assertEquals(2, secondRefresh.chapters.size)
+        assertEquals(0, secondRefresh.summary.newCount)
+        assertEquals(savedCh1.entryKey, secondRefresh.chapters.single { it.externalId == "1" }.entryKey)
+        assertEquals(key2OrderA, secondRefresh.chapters.single { it.externalId == "2" }.entryKey)
+        assertEquals("book-A", secondRefresh.chapters.single { it.externalId == "1" }.savedBookId)
+        assertNull(secondRefresh.chapters.single { it.externalId == "2" }.savedBookId)
+    }
+
+    @Test
+    fun r645PlainUrlMoveDuplicateGuidsAndDuplicateLinksHandledWithoutMerging() {
+        fun entry(url: String, guid: String?, title: String, body: String): FeedEntry {
+            val uri = URI(url)
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("url:${uri.normalize().toASCIIString()}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            return FeedEntry(key, uri, title, title, body, true, "en", externalId = guid)
+        }
+
+        // 1. Plain URL move retains saved binding and key.
+        val init = entry("https://example.org/old", "g-1", "Chapter 1", "<p>Text</p>")
+        val saved = SerialReconciler.reconcile(emptyList(), listOf(init), 1_000L).chapters.single().copy(
+            saved = true, seen = true, savedBookId = "book-1", savedEditionDigest = init.editionDigest,
+            savedTitle = "Chapter 1", status = SerialChapterStatus.SAVED,
+        )
+        val moved = SerialReconciler.reconcile(
+            listOf(saved),
+            listOf(entry("https://example.org/new", "g-1", "Chapter 1", "<p>Text</p>")),
+            2_000L,
+        )
+        assertEquals(1, moved.chapters.size)
+        assertEquals(saved.entryKey, moved.chapters.single().entryKey)
+        assertEquals("book-1", moved.chapters.single().savedBookId)
+        assertEquals(URI("https://example.org/new"), moved.chapters.single().canonicalUrl)
+
+        // 2. Duplicate GUIDs across distinct URLs never merge.
+        val dupA = entry("https://example.org/ch1", "dup-guid", "Chapter 1", "<p>One</p>")
+        val dupB = entry("https://example.org/ch2", "dup-guid", "Chapter 2", "<p>Two</p>")
+        val dupRes1 = SerialReconciler.reconcile(emptyList(), listOf(dupA, dupB), 1_000L)
+        assertEquals(2, dupRes1.chapters.size)
+        val dupRes2 = SerialReconciler.reconcile(dupRes1.chapters, listOf(dupB, dupA), 2_000L)
+        assertEquals(2, dupRes2.chapters.size)
+        assertEquals(dupRes1.chapters.map { it.entryKey }.toSet(), dupRes2.chapters.map { it.entryKey }.toSet())
+
+        // 3. Genuinely duplicate links collapse into one entry.
+        val sameLink1 = entry("https://example.org/same", "g-a", "Chapter 1", "<p>Same</p>")
+        val sameLink2 = entry("https://example.org/same", "g-b", "Chapter 1", "<p>Same</p>")
+        val collapsed = SerialReconciler.reconcile(emptyList(), listOf(sameLink1, sameLink2), 1_000L)
+        assertEquals(1, collapsed.chapters.size)
+        assertEquals(1, collapsed.summary.duplicateUrlsCollapsed)
+
+        // 4. Rolling window: Ch1 (GUID 1, /latest) evicted while Ch2 (GUID 2, /latest) arrives.
+        val rolling1 = entry("https://example.org/latest", "g-1", "Chapter 1", "<p>One</p>")
+        val savedRolling1 = SerialReconciler.reconcile(emptyList(), listOf(rolling1), 1_000L).chapters.single().copy(
+            saved = true, seen = true, savedBookId = "book-R1", savedEditionDigest = rolling1.editionDigest,
+            savedTitle = "Chapter 1", status = SerialChapterStatus.SAVED,
+        )
+        val rolling2 = entry("https://example.org/latest", "g-2", "Chapter 2", "<p>Two</p>")
+        val rollingRes = SerialReconciler.reconcile(listOf(savedRolling1), listOf(rolling2), 2_000L)
+        assertEquals(2, rollingRes.chapters.size)
+        val oldRow = rollingRes.chapters.single { it.externalId == "g-1" }
+        val newRow = rollingRes.chapters.single { it.externalId == "g-2" }
+        assertEquals("book-R1", oldRow.savedBookId)
+        assertEquals(SerialChapterStatus.REMOVED, oldRow.status)
+        assertNull(newRow.savedBookId)
+        assertEquals(SerialChapterStatus.NEW, newRow.status)
+        assertTrue(newRow.entryKey != oldRow.entryKey)
+    }
 }
