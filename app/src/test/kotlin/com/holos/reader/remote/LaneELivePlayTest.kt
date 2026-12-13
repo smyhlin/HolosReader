@@ -864,4 +864,71 @@ class LaneELivePlayTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun r622_meteredDataSaverUpgrades44kSupertonicToOpusCapable48kMixedProfile() {
+        val nativeSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-44k-r1",
+            backend = "ort-cpu",
+            sampleRate = 44100,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = false,
+        )
+        val mixedSupertonic = ReaderVoice(
+            voice = "supertonic-uk",
+            recipe = "supertonic-48k-r1",
+            backend = "ort-cpu",
+            sampleRate = 48000,
+            acceptsPreparedText = true,
+            model = "supertonic",
+            supportsOggOpus = true,
+            opusProfile = ReaderOpusProfile(inputSampleRate = 48000),
+        )
+        val adaptiveCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to nativeSupertonic),
+            offline = mapOf("supertonic-uk" to nativeSupertonic),
+            offlineRecipe = "adaptive-44k",
+        )
+        val mixedCat = ReaderAdaptiveCatalog(
+            live = mapOf("supertonic-uk" to mixedSupertonic),
+            offline = mapOf("supertonic-uk" to mixedSupertonic),
+            offlineRecipe = "mixed-48k",
+        )
+        val caps = ReaderCapabilities(
+            maxTextCodePoints = 2000,
+            live = nativeSupertonic,
+            offline = null,
+            adaptive = adaptiveCat,
+            mixedVoices = mixedCat,
+        )
+        val nativePlan = adaptiveCat.choices()!!.plan(listOf("supertonic-uk", "supertonic-uk", "supertonic-uk"))!!
+        assertEquals(44100, nativePlan.liveRate)
+
+        val upgraded = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.METERED,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertNotNull(upgraded)
+        assertEquals(48000, upgraded!!.liveRate)
+        assertEquals("supertonic-48k-r1", upgraded.liveRecipes.first())
+
+        // Unmetered Wi-Fi keeps native 44.1 kHz plan unchanged.
+        val wifiPlan = com.holos.reader.tts.resolveLiveAdaptivePlanForTransport(
+            capabilities = caps,
+            adaptivePlan = nativePlan,
+            flashSr = null,
+            liveTransportPolicy = LiveTransportPolicy.DATA_SAVER,
+            networkCost = NetworkCost.UNMETERED_WIFI,
+            deviceHasOpusDecoder = true,
+            allowMeteredPcmFallback = false,
+        )
+        assertEquals(nativePlan, wifiPlan)
+    }
 }
