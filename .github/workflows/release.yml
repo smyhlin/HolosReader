@@ -76,7 +76,7 @@ jobs:
 
       - name: Run diagnostic unit tests
         if: steps.version.outputs.needs_build == 'true'
-        run: ./gradlew :app:testDiagnosticUnitTest
+        run: ./gradlew :app:testDiagnosticUnitTest -Pandroid.useAndroidX=true -PenableLiteRt=true
 
       - name: Build signed release APKs (R8 and ABI splits)
         if: steps.version.outputs.needs_build == 'true'
@@ -98,7 +98,7 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset KEYSTORE_BASE64
           [[ -s "$keystore" ]]
-          KEYSTORE_FILE="$keystore" ./gradlew --no-daemon :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
+          KEYSTORE_FILE="$keystore" ./gradlew --no-daemon :app:assembleRelease -PenableAbiSplits=true -PrequireReleaseSigning=true -Pandroid.useAndroidX=true -PenableLiteRt=true
 
       - name: Verify signed APKs and stage a GitHub release draft (never publish)
         if: steps.version.outputs.needs_build == 'true'

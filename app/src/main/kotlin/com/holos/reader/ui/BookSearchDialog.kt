@@ -56,6 +56,7 @@ object BookSearchDialog {
         book: BookRecord,
         sessionProvider: () -> EpubSession?,
         onSelectHit: (BookSearchHit) -> Unit,
+        initialQuery: String = "",
     ) {
         showInternal(
             activity = activity,
@@ -64,6 +65,7 @@ object BookSearchDialog {
             book = book,
             sessionProvider = sessionProvider,
             onSelectHit = onSelectHit,
+            initialQuery = initialQuery,
         )
     }
 
@@ -77,6 +79,7 @@ object BookSearchDialog {
         debounceMs: Long = 220L,
         beforeQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
         afterQueryHook: ((query: String, ignoreAcute: Boolean, append: Boolean) -> Unit)? = null,
+        initialQuery: String = "",
     ): DialogHandle {
         val p = UiTheme.readerPalette(prefs)
         val dp = activity.resources.displayMetrics.density
@@ -120,6 +123,8 @@ object BookSearchDialog {
             setHintTextColor(p.secondaryText)
             setSingleLine(true)
             textSize = 15f
+            background = UiTheme.rounded(p.cardBg, d(12).toFloat(), p.divider, 1)
+            setPadding(d(12), d(10), d(12), d(10))
         }
 
         val acuteBox = CheckBox(activity).apply {
@@ -188,7 +193,7 @@ object BookSearchDialog {
             })
         }
 
-        val dialog = AlertDialog.Builder(activity)
+        val dialog = UiTheme.dialogBuilder(activity, p)
             .setTitle(tr("Пошук у книзі", "Search in book"))
             .setView(container)
             .setNegativeButton(tr("Закрити", "Close"), null)
@@ -394,7 +399,12 @@ object BookSearchDialog {
             }
         }
 
-        dialog.show()
+        if (initialQuery.isNotBlank()) {
+            val trimmed = initialQuery.trim().take(120)
+            input.setText(trimmed)
+            input.setSelection(trimmed.length)
+        }
+        UiTheme.showThemedDialog(dialog, p)
         return DialogHandle(
             dialog = dialog,
             input = input,

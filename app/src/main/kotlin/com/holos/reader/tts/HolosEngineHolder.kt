@@ -2,6 +2,7 @@ package com.holos.reader.tts
 
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.holos.reader.g2p.NeuralAccentor
 import com.holos.reader.g2p.UkrainianStressDict
@@ -41,6 +42,7 @@ object HolosEngineHolder {
     const val EP_XNNPACK = "XNNPACK"
     const val EP_CPU = "CPU"
     const val EP_LITERT = "LiteRT"
+    const val EP_QNN = "QNN"
 
     private val engineLock = Any()
     private val stressLock = Any()
@@ -79,6 +81,12 @@ object HolosEngineHolder {
     @Volatile
     var activeAccelerator: String = "CPU"
         private set
+
+    @Volatile
+    var lastFallbackNotice: String? = null
+        private set
+
+    private const val PROBE_PHONEMES = "ˈbudʲ ˈɫaskɐ, zɐteɫefoˈnui̯te meˈnʲi ˈzau̯trɐ."
 
     @Volatile
     private var stressDict: UkrainianStressDict? = null
@@ -405,23 +413,30 @@ object HolosEngineHolder {
         val wantThreads = prefs.cpuThreads
         val wantAccel = prefs.onnxAccelerator
         val wantModel = modelOverride ?: prefs.selectedTtsModelId
-        val useLiteRt = LiteRtBundle.canSelect(appCtx, prefs, wantModel)
+        val probedReport = if (wantAccel == EP_AUTO) loadValidProbeReport(appCtx, wantModel, wantThreads) else null
+        val bestOnnxEp = probedReport?.entries
+            ?.filter { it.epKey != EP_LITERT && it.status == AccelBackendStatus.SUPPORTED }
+            ?.minByOrNull { it.rtf }
+            ?.epKey
+        val resolvedAccel = if (wantAccel == EP_AUTO && bestOnnxEp != null) bestOnnxEp else wantAccel
+        val useLiteRt = wantAccel == EP_LITERT && LiteRtBundle.canSelect(appCtx, prefs, wantModel)
         val effectiveModel = if (useLiteRt || HolosModelManager.isModelReady(appCtx, wantModel)) wantModel
         else if (modelOverride != null) return null
         else HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: return null
-        val leaseKey = "${effectiveModel.id}|$wantAccel|$wantThreads"
+        val leaseKey = "${effectiveModel.id}|$wantAccel|$resolvedAccel|$wantThreads"
 
         val isAlternate = modelOverride != null && modelOverride != prefs.selectedTtsModelId
         val pool = if (isAlternate) alternateEnginePool else enginePool
         return pool.acquire(leaseKey) {
             if (useLiteRt) {
-                val lite = runCatching {
-                    HolosTtsEngine.Holos(effectiveModel, LiteRtRuntime.open(appCtx))
+                val opened = runCatching {
+                    LiteRtRuntime.openWithDetails(appCtx)
                 }.getOrElse { error ->
                     Log.w(TAG, "LiteRT could not initialize its GPU profile", error)
                     null
                 }
-                if (lite != null) {
+                if (opened != null) {
+                    val lite = HolosTtsEngine.Holos(effectiveModel, opened.runtime)
                     if (!isAlternate) {
                         synchronized(engineLock) {
                             engine = lite
@@ -429,7 +444,8 @@ object HolosEngineHolder {
                             loadedAccelPref = wantAccel
                             loadedRequestedModel = wantModel
                         }
-                        activeAccelerator = "LiteRT (CPU + GPU decoder)"
+                        activeAccelerator = if (wantAccel == EP_AUTO) "${opened.backendLabel} (Auto)" else opened.backendLabel
+                        lastFallbackNotice = null
                     }
                     return@acquire lite
                 }
@@ -439,11 +455,32 @@ object HolosEngineHolder {
                 }
             }
             val bundleDir = HolosModelManager.getBundleDir(appCtx, effectiveModel)
-            val candidates: List<String> = when (wantAccel) {
+            if (resolvedAccel == EP_QNN && QnnRuntime.available) {
+                for (qnnBackend in QnnRuntime.availableBackends(appCtx)) {
+                    val created = traceTts(TtsTraceStage.ENGINE_INIT) {
+                        tryCreateQnnEngine(appCtx, effectiveModel, bundleDir, wantThreads, qnnBackend)
+                    }
+                    if (created != null) {
+                        if (isAlternate) return@acquire created
+                        synchronized(engineLock) {
+                            engine = created
+                            loadedThreads = wantThreads
+                            loadedAccelPref = wantAccel
+                            loadedRequestedModel = wantModel
+                        }
+                        activeAccelerator = if (wantAccel == EP_AUTO) "QNN (${qnnBackend.label}, Auto)" else "QNN (${qnnBackend.label})"
+                        lastFallbackNotice = null
+                        Log.i(TAG, "Loaded $effectiveModel with EP=$activeAccelerator (threads=$wantThreads)")
+                        return@acquire created
+                    }
+                }
+            }
+            val candidates: List<String> = when (resolvedAccel) {
                 EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
                 EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
                 EP_CPU -> listOf(EP_CPU)
-                else -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+                EP_AUTO -> listOf(EP_XNNPACK, EP_CPU)
+                else -> listOf(EP_XNNPACK, EP_CPU)
             }
             for (ep in candidates) {
                 val created = traceTts(TtsTraceStage.ENGINE_INIT) {
@@ -457,14 +494,23 @@ object HolosEngineHolder {
                         loadedAccelPref = wantAccel
                         loadedRequestedModel = wantModel
                     }
+                    val autoSuffix = if (wantAccel == EP_AUTO) " · Auto" else ""
                     activeAccelerator = when {
                         wantAccel == EP_LITERT -> "$ep (LiteRT fallback)"
-                        ep == EP_NNAPI -> "NNAPI"
+                        wantAccel == EP_QNN -> "$ep (QNN fallback)"
+                        ep == EP_NNAPI -> "NNAPI$autoSuffix"
                         ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
-                        ep == EP_XNNPACK -> "XNNPACK (SIMD)"
+                        ep == EP_XNNPACK -> "XNNPACK (SIMD)$autoSuffix"
                         wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"
                         wantAccel == EP_XNNPACK -> "CPU (XNNPACK fallback)"
-                        else -> "CPU ($wantThreads th)"
+                        else -> "CPU ($wantThreads th)$autoSuffix"
+                    }
+                    lastFallbackNotice = when {
+                        wantAccel == EP_LITERT -> "LiteRT → $ep"
+                        wantAccel == EP_QNN -> "QNN → $ep"
+                        wantAccel == EP_NNAPI && ep != EP_NNAPI -> "NNAPI → $ep"
+                        wantAccel == EP_XNNPACK && ep != EP_XNNPACK -> "XNNPACK → $ep"
+                        else -> null
                     }
                     Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, threads=$wantThreads)")
                     return@acquire created
@@ -504,6 +550,383 @@ object HolosEngineHolder {
             Log.w(TAG, "ONNX $modelId EP=$ep failed to initialize; trying fallback", t)
             null
         }
+    }
+
+    internal fun tryCreateQnnEngine(
+        context: Context,
+        modelId: TtsModelId,
+        bundleDir: File,
+        threads: Int,
+        backend: QnnBackend,
+        enableProfiling: Boolean = false,
+    ): HolosTtsEngine? {
+        val options = OrtSession.SessionOptions()
+        return try {
+            options.setIntraOpNumThreads(threads)
+            if (modelId == TtsModelId.SUPERTONIC_3) releaseDynamicCpuMemory(options)
+            options.addConfigEntry("session.intra_op.allow_spinning", "0")
+            QnnRuntime.configureSession(context, options, backend, modelId, enableProfiling)
+            val created: HolosTtsEngine = when (modelId) {
+                TtsModelId.HOLOS_INT8, TtsModelId.HOLOS_FP32 ->
+                    HolosTtsEngine.Holos(modelId, HolosOnnx(bundleDir, streaming = true, options = options, closeOptionsOnClose = true))
+                TtsModelId.SUPERTONIC_3 ->
+                    HolosTtsEngine.Supertonic(SupertonicOnnx(bundleDir, options = options, closeOptionsOnClose = true))
+            }
+            if (created is HolosTtsEngine.Holos && !verifyHolosSpeechProducesAudio(created.runtime)) {
+                runCatching { created.close() }
+                Log.w(TAG, "QNN ${backend.label} produced silent/non-finite PCM; rejecting backend")
+                return null
+            }
+            created
+        } catch (t: Throwable) {
+            try { options.close() } catch (_: Throwable) {}
+            Log.w(TAG, "ONNX $modelId QNN(${backend.label}) failed to initialize; trying fallback", t)
+            null
+        }
+    }
+
+    internal fun probeFingerprint(context: Context, modelId: TtsModelId, threads: Int): String {
+        val liteRtInstalled = LiteRtRuntime.available && LiteRtBundle.isInstalled(context)
+        return "${modelId.id}|${Build.MODEL}|sdk${Build.VERSION.SDK_INT}|th$threads|lrt$liteRtInstalled|qnn${QnnRuntime.available}"
+    }
+
+    internal fun loadValidProbeReport(context: Context, modelId: TtsModelId, threads: Int): AccelProbeReport? {
+        val report = AccelProbeReport.fromJson(ReaderPreferences(context.applicationContext).accelProbeReportJson)
+            ?: return null
+        return report.takeIf { it.fingerprint == probeFingerprint(context, modelId, threads) }
+    }
+
+    internal fun runAccelerationProbe(
+        context: Context,
+        modelId: TtsModelId? = null,
+        onProgress: ((step: Int, total: Int, label: String) -> Unit)? = null,
+    ): AccelProbeReport {
+        val appCtx = context.applicationContext
+        val prefs = ReaderPreferences(appCtx)
+        val threads = prefs.cpuThreads
+        val targetModel = modelId ?: prefs.selectedTtsModelId
+        val effectiveModel = if (HolosModelManager.isModelReady(appCtx, targetModel)) {
+            targetModel
+        } else {
+            HolosModelManager.downloadedModels(appCtx).firstOrNull() ?: targetModel
+        }
+        val onnxReady = HolosModelManager.isModelReady(appCtx, effectiveModel)
+        val bundleDir = HolosModelManager.getBundleDir(appCtx, effectiveModel)
+        val qnnProbe = QnnRuntime.probe(appCtx)
+        val entries = ArrayList<AccelBackendBenchmark>()
+        val totalSteps = 5
+        var cpuRtf: Double? = null
+
+        fun measureHolos(runtime: HolosSpeechRuntime): Pair<Long, Long>? {
+            // 1 warmup pass to settle JIT/caches/shaders, then 2 timed passes
+            var warmupOk = false
+            var allFinite = true
+            runtime.encode(PROBE_PHONEMES, null, null, 1f).stream({ !allFinite }) { samples ->
+                if (!samples.all(Float::isFinite)) {
+                    allFinite = false
+                    return@stream
+                }
+                if (samples.any { kotlin.math.abs(it) > 0.001f }) warmupOk = true
+            }
+            if (!allFinite || !warmupOk) return null
+
+            var totalSynthMs = 0L
+            var lastAudioMs = 0L
+            val runs = 2
+            repeat(runs) {
+                val s0 = System.nanoTime()
+                var sampleCount = 0
+                var hasAudio = false
+                var runFinite = true
+                runtime.encode(PROBE_PHONEMES, null, null, 1f).stream({ !runFinite }) { samples ->
+                    if (!samples.all(Float::isFinite)) {
+                        runFinite = false
+                        return@stream
+                    }
+                    sampleCount += samples.size
+                    if (!hasAudio && samples.any { kotlin.math.abs(it) > 0.001f }) hasAudio = true
+                }
+                val elapsed = (System.nanoTime() - s0) / 1_000_000L
+                if (!runFinite || !hasAudio || sampleCount < 2400) return null
+                totalSynthMs += elapsed
+                lastAudioMs = (sampleCount * 1000L) / runtime.sampleRate
+            }
+            return (totalSynthMs / runs) to lastAudioMs
+        }
+
+        // Step 1: ONNX CPU baseline
+        onProgress?.invoke(1, totalSteps, "CPU ($threads th)")
+        if (onnxReady && effectiveModel != TtsModelId.SUPERTONIC_3) {
+            val t0 = System.nanoTime()
+            val eng = tryCreateEngine(effectiveModel, bundleDir, threads, EP_CPU)
+            val initMs = (System.nanoTime() - t0) / 1_000_000L
+            val measured = (eng as? HolosTtsEngine.Holos)?.use { measureHolos(it.runtime) }
+            if (measured != null) {
+                val entry = AccelerationCapability.classifyMeasuredBackend(
+                    epKey = EP_CPU,
+                    detailLabel = "CPU ($threads th)",
+                    initMs = initMs,
+                    synthMs = measured.first,
+                    audioMs = measured.second,
+                    cpuRtf = null,
+                )
+                cpuRtf = entry.rtf
+                entries += entry
+            } else {
+                entries += AccelBackendBenchmark(
+                    epKey = EP_CPU,
+                    detailLabel = "CPU ($threads th)",
+                    status = AccelBackendStatus.UNSUPPORTED,
+                    initMs = initMs,
+                    reasonUk = "Не вдалося ініціалізувати ONNX CPU.",
+                    reasonEn = "Failed to initialize ONNX CPU.",
+                )
+            }
+        } else {
+            entries += AccelBackendBenchmark(
+                epKey = EP_CPU,
+                detailLabel = "CPU ($threads th)",
+                status = if (onnxReady) AccelBackendStatus.SUPPORTED else AccelBackendStatus.UNSUPPORTED,
+                reasonUk = if (onnxReady) "" else "Спочатку завантажте локальну ONNX модель.",
+                reasonEn = if (onnxReady) "" else "Download a local ONNX model first.",
+            )
+        }
+
+        // Step 2: XNNPACK (NEON SIMD)
+        onProgress?.invoke(2, totalSteps, "XNNPACK (SIMD)")
+        if (onnxReady && effectiveModel != TtsModelId.SUPERTONIC_3) {
+            val t0 = System.nanoTime()
+            val eng = tryCreateEngine(effectiveModel, bundleDir, threads, EP_XNNPACK)
+            val initMs = (System.nanoTime() - t0) / 1_000_000L
+            val measured = (eng as? HolosTtsEngine.Holos)?.use { measureHolos(it.runtime) }
+            entries += if (measured != null) {
+                AccelerationCapability.classifyMeasuredBackend(
+                    epKey = EP_XNNPACK,
+                    detailLabel = "XNNPACK (NEON SIMD)",
+                    initMs = initMs,
+                    synthMs = measured.first,
+                    audioMs = measured.second,
+                    cpuRtf = cpuRtf,
+                )
+            } else {
+                AccelBackendBenchmark(
+                    epKey = EP_XNNPACK,
+                    detailLabel = "XNNPACK (NEON SIMD)",
+                    status = AccelBackendStatus.UNSUPPORTED,
+                    initMs = initMs,
+                    reasonUk = "XNNPACK не підтримується для цієї моделі — фолбек на CPU.",
+                    reasonEn = "XNNPACK is unavailable for this model — falling back to CPU.",
+                )
+            }
+        } else {
+            entries += AccelBackendBenchmark(
+                epKey = EP_XNNPACK,
+                detailLabel = "XNNPACK (NEON SIMD)",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
+                reasonEn = "Requires a local HolosTTS ONNX model.",
+            )
+        }
+
+        // Step 3: NNAPI
+        onProgress?.invoke(3, totalSteps, "NNAPI")
+        if (onnxReady && effectiveModel != TtsModelId.SUPERTONIC_3) {
+            val t0 = System.nanoTime()
+            val eng = tryCreateEngine(effectiveModel, bundleDir, threads, EP_NNAPI)
+            val initMs = (System.nanoTime() - t0) / 1_000_000L
+            val measured = (eng as? HolosTtsEngine.Holos)?.use { measureHolos(it.runtime) }
+            entries += if (measured != null) {
+                AccelerationCapability.classifyMeasuredBackend(
+                    epKey = EP_NNAPI,
+                    detailLabel = "NNAPI",
+                    initMs = initMs,
+                    synthMs = measured.first,
+                    audioMs = measured.second,
+                    cpuRtf = cpuRtf,
+                )
+            } else {
+                AccelBackendBenchmark(
+                    epKey = EP_NNAPI,
+                    detailLabel = "NNAPI",
+                    status = AccelBackendStatus.UNSUPPORTED,
+                    initMs = initMs,
+                    reasonUk = "NNAPI не підтримує граф моделі на цьому пристрої — фолбек на CPU.",
+                    reasonEn = "NNAPI cannot execute this model on this device — falling back to CPU.",
+                )
+            }
+        } else {
+            entries += AccelBackendBenchmark(
+                epKey = EP_NNAPI,
+                detailLabel = "NNAPI",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
+                reasonEn = "Requires a local HolosTTS ONNX model.",
+            )
+        }
+
+        // Step 4: Qualcomm QNN (only hardware-eligible backends, never bogus HTP on pre-888 SoCs)
+        onProgress?.invoke(4, totalSteps, "Qualcomm QNN")
+        if (!QnnRuntime.available) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_QNN,
+                detailLabel = "Qualcomm QNN",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Адаптер Qualcomm QNN не входить у цю збірку.",
+                reasonEn = "Qualcomm QNN runtime is not packaged in this build.",
+            )
+        } else if (!qnnProbe.canSelect) {
+            val uk = when (qnnProbe.state) {
+                AccelAvailabilityState.UNSUPPORTED_DEVICE -> "Не підтримується на ${qnnProbe.socSummary} (потрібен ARM64 Qualcomm Snapdragon)."
+                AccelAvailabilityState.MISSING_PACKAGE -> "Відсутні бібліотеки QNN для цього SoC."
+                else -> "Підтримку QNN на ${qnnProbe.socSummary} не підтверджено."
+            }
+            val en = when (qnnProbe.state) {
+                AccelAvailabilityState.UNSUPPORTED_DEVICE -> "Not supported on ${qnnProbe.socSummary} (requires ARM64 Qualcomm Snapdragon)."
+                AccelAvailabilityState.MISSING_PACKAGE -> "QNN runtime libraries are missing for this SoC."
+                else -> "QNN support on ${qnnProbe.socSummary} is unverified."
+            }
+            entries += AccelBackendBenchmark(
+                epKey = EP_QNN,
+                detailLabel = "Qualcomm QNN",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = uk,
+                reasonEn = en,
+            )
+        } else if (!onnxReady || effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_QNN,
+                detailLabel = "Qualcomm QNN",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
+                reasonEn = "Requires a local HolosTTS ONNX model.",
+            )
+        } else {
+            val qnnCandidates = ArrayList<AccelBackendBenchmark>()
+            val failedBackends = ArrayList<String>()
+            for (backend in qnnProbe.availableBackends) {
+                val t0 = System.nanoTime()
+                val eng = tryCreateQnnEngine(appCtx, effectiveModel, bundleDir, threads, backend)
+                val initMs = (System.nanoTime() - t0) / 1_000_000L
+                val measured = (eng as? HolosTtsEngine.Holos)?.use { measureHolos(it.runtime) }
+                if (measured != null) {
+                    qnnCandidates += AccelerationCapability.classifyMeasuredBackend(
+                        epKey = EP_QNN,
+                        detailLabel = "Qualcomm QNN (${backend.label})",
+                        initMs = initMs,
+                        synthMs = measured.first,
+                        audioMs = measured.second,
+                        cpuRtf = cpuRtf,
+                        qnnBackend = backend,
+                    )
+                } else {
+                    failedBackends += backend.label
+                }
+            }
+            val bestQnn = qnnCandidates
+                .filter { it.status == AccelBackendStatus.SUPPORTED }
+                .minByOrNull { it.rtf }
+                ?: qnnCandidates.minByOrNull { it.rtf }
+            entries += bestQnn ?: AccelBackendBenchmark(
+                epKey = EP_QNN,
+                detailLabel = "Qualcomm QNN",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Жоден бекенд QNN (${failedBackends.joinToString("/")}) не запустився на ${qnnProbe.socSummary} — фолбек на CPU.",
+                reasonEn = "No QNN backend (${failedBackends.joinToString("/")}) initialized on ${qnnProbe.socSummary} — falling back to CPU.",
+            )
+        }
+
+        // Step 5: LiteRT GPU (OpenCL -> OpenGL -> Automatic)
+        onProgress?.invoke(5, totalSteps, "LiteRT GPU")
+        if (!LiteRtRuntime.available) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_LITERT,
+                detailLabel = "LiteRT GPU",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Адаптер LiteRT не входить у цю збірку.",
+                reasonEn = "LiteRT runtime is not packaged in this build.",
+            )
+        } else if (!LiteRtBundle.hasSupportedAbi()) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_LITERT,
+                detailLabel = "LiteRT GPU",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Не підтримується на цьому пристрої (потрібен 64-бітний ARM64).",
+                reasonEn = "Not supported on this device (requires 64-bit ARM64).",
+            )
+        } else if (!LiteRtBundle.isInstalled(appCtx)) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_LITERT,
+                detailLabel = "LiteRT GPU",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Потрібно імпортувати комплект моделі HolosTTS LiteRT (6 файлів).",
+                reasonEn = "Requires importing the 6-file HolosTTS LiteRT model bundle.",
+            )
+        } else if (effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelBackendBenchmark(
+                epKey = EP_LITERT,
+                detailLabel = "LiteRT GPU",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Комплект LiteRT сумісний лише з моделями HolosTTS.",
+                reasonEn = "LiteRT bundle is only compatible with HolosTTS models.",
+            )
+        } else {
+            val t0 = System.nanoTime()
+            val opened = runCatching { LiteRtRuntime.openWithDetails(appCtx) }.getOrNull()
+            val initMs = (System.nanoTime() - t0) / 1_000_000L
+            val measured = opened?.runtime?.use { measureHolos(it) }
+            entries += if (opened != null && measured != null) {
+                AccelerationCapability.classifyMeasuredBackend(
+                    epKey = EP_LITERT,
+                    detailLabel = opened.backendLabel,
+                    initMs = initMs,
+                    synthMs = measured.first,
+                    audioMs = measured.second,
+                    cpuRtf = cpuRtf,
+                    isRealHardwareDelegate = true,
+                )
+            } else {
+                AccelBackendBenchmark(
+                    epKey = EP_LITERT,
+                    detailLabel = "LiteRT GPU",
+                    status = AccelBackendStatus.UNSUPPORTED,
+                    initMs = initMs,
+                    reasonUk = "GPU-делегат LiteRT (OpenCL/OpenGL) не запустився на ${qnnProbe.socSummary} — фолбек на CPU.",
+                    reasonEn = "LiteRT GPU delegate (OpenCL/OpenGL) failed on ${qnnProbe.socSummary} — falling back to CPU.",
+                )
+            }
+        }
+
+        val winner = AccelerationCapability.pickBestBackend(entries)
+            ?: entries.firstOrNull { it.epKey == EP_CPU }
+            ?: AccelBackendBenchmark(EP_CPU, "CPU ($threads th)", AccelBackendStatus.SUPPORTED)
+
+        val report = AccelProbeReport(
+            fingerprint = probeFingerprint(appCtx, effectiveModel, threads),
+            timestampMs = System.currentTimeMillis(),
+            socSummary = qnnProbe.socSummary,
+            recommendedEp = winner.epKey,
+            recommendedLabel = winner.detailLabel,
+            entries = entries,
+        )
+        prefs.accelProbeReportJson = report.toJson()
+        if (prefs.onnxAccelerator == EP_AUTO) {
+            resetEngine()
+        }
+        Log.i(TAG, "PROBE_COMPLETE winner=${report.recommendedEp} (${report.recommendedLabel}) json=${report.toJson()}")
+        return report
+    }
+
+    private fun verifyHolosSpeechProducesAudio(runtime: HolosSpeechRuntime): Boolean {
+        var hasSpeech = false
+        var finite = true
+        runtime.encode("ˈbudʲ ˈɫaskɐ.", null, null, 1f).stream({ !finite }) { samples ->
+            if (!samples.all(Float::isFinite)) {
+                finite = false
+            } else if (!hasSpeech && samples.any { kotlin.math.abs(it) > 0.001f }) {
+                hasSpeech = true
+            }
+        }
+        return finite && hasSpeech
     }
 
     private fun bundledAssetVersionTag(context: Context): String = try {

@@ -1,27 +1,56 @@
 package com.holos.reader.tts
 
 import android.content.Context
+import android.util.Log
+import com.google.ai.edge.litert.CompiledModel
 import com.holos.tts.HolosLiteRt
 
+internal data class OpenedLiteRt(
+    val runtime: HolosSpeechRuntime,
+    val backendLabel: String,
+)
+
 internal object LiteRtRuntime {
+    private const val TAG = "LiteRtRuntime"
     const val available = true
 
-    fun open(context: Context): HolosSpeechRuntime {
-        val runtime = LiteRtSpeechRuntime(HolosLiteRt(context, LiteRtBundle.openVerified(context), fp16 = false))
-        try {
-            // A driver can report success when its decoder returns zeros. Activate only
-            // after a complete steady-state decode produces finite non-silent audio.
-            var hasSpeech = false
-            runtime.encode("ˈbudʲ ˈɫaskɐ.", null, null, 1f).stream({ false }) { samples ->
-                check(samples.all(Float::isFinite))
-                hasSpeech = hasSpeech || samples.any { kotlin.math.abs(it) > 0.001f }
+    private val gpuBackends = listOf(
+        CompiledModel.GpuOptions.Backend.OPENCL to "LiteRT (CPU + OpenCL GPU)",
+        CompiledModel.GpuOptions.Backend.OPENGL to "LiteRT (CPU + OpenGL GPU)",
+        CompiledModel.GpuOptions.Backend.AUTOMATIC to "LiteRT (CPU + Auto GPU)",
+    )
+
+    fun open(context: Context): HolosSpeechRuntime = openWithDetails(context).runtime
+
+    fun openWithDetails(context: Context): OpenedLiteRt {
+        val bundleDir = LiteRtBundle.openVerified(context)
+        var lastError: Throwable? = null
+        for ((backend, label) in gpuBackends) {
+            val runtime = try {
+                LiteRtSpeechRuntime(HolosLiteRt(context, bundleDir, fp16 = false, gpuBackend = backend))
+            } catch (failure: Throwable) {
+                Log.w(TAG, "LiteRT init failed for $label", failure)
+                lastError = failure
+                continue
             }
-            check(hasSpeech) { "LiteRT decoder produced no speech" }
-            return runtime
-        } catch (failure: Throwable) {
-            runCatching { runtime.close() }
-            throw failure
+            try {
+                // A driver can report success when its decoder returns zeros. Activate only
+                // after a complete steady-state decode produces finite non-silent audio.
+                var hasSpeech = false
+                runtime.encode("ˈbudʲ ˈɫaskɐ.", null, null, 1f).stream({ false }) { samples ->
+                    check(samples.all(Float::isFinite))
+                    hasSpeech = hasSpeech || samples.any { kotlin.math.abs(it) > 0.001f }
+                }
+                check(hasSpeech) { "LiteRT decoder produced no speech ($label)" }
+                Log.i(TAG, "Verified LiteRT runtime: $label")
+                return OpenedLiteRt(runtime, label)
+            } catch (failure: Throwable) {
+                Log.w(TAG, "LiteRT smoke verification failed for $label", failure)
+                runCatching { runtime.close() }
+                lastError = failure
+            }
         }
+        throw IllegalStateException("No LiteRT GPU backend produced valid speech", lastError)
     }
 }
 

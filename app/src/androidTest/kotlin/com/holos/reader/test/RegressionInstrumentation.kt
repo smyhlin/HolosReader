@@ -22,6 +22,7 @@ import com.holos.reader.remote.ReaderSyncInstrumentedTests
 import com.holos.reader.remote.RealServerTimingE2eInstrumentedTest
 import com.holos.reader.remote.RemoteLatencyTraceInstrumentedTest
 import com.holos.reader.remote.TimingSidecarSaveAndReopenInstrumentedTest
+import com.holos.reader.tts.AccelMatrixInstrumentedTests
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.MixedLanguageRoutingInstrumentedTests
 import com.holos.reader.audiobook.LocalAudiobookInstrumentedTests
@@ -61,6 +62,11 @@ import java.io.StringWriter
 /** Framework-only runner: reports Android's standard per-test instrumentation status protocol. */
 class RegressionInstrumentation : Instrumentation() {
     private var verifyLiteRt = false
+    private var verifyQnn = false
+    private var verifyAccelMatrix = false
+    private var liteRtBundleDir: String? = null
+    private var liteRtDownload = false
+    private var qnnDownloadModel = false
     private var externalNsd: Pair<String, String>? = null
     private var externalAdaptive: Pair<String, String?>? = null
     private var emotionLab: String? = null
@@ -112,6 +118,11 @@ class RegressionInstrumentation : Instrumentation() {
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         verifyLiteRt = arguments?.getString("verify_litert") == "true"
+        verifyQnn = arguments?.getString("verify_qnn") == "true"
+        verifyAccelMatrix = arguments?.getString("verify_accel_matrix") == "true"
+        liteRtBundleDir = arguments?.getString("litert_bundle_dir")
+        liteRtDownload = arguments?.getString("litert_download") == "true"
+        qnnDownloadModel = arguments?.getString("qnn_download_model") == "true"
         val name = arguments?.getString("externalNsdName")
         val origin = arguments?.getString("externalNsdOrigin")
         if (!name.isNullOrEmpty() && !origin.isNullOrEmpty()) externalNsd = name to origin
@@ -600,20 +611,27 @@ class RegressionInstrumentation : Instrumentation() {
             )
         } else if (verifyLiteRt) {
             listOf(Case("LiteRt", "rendersPinnedHolosBundleWithGpuProfile") {
-                check(targetContext.packageName.endsWith(".litertlab.diagnostic"))
-                check(LiteRtRuntime.available)
-                LiteRtRuntime.open(targetContext).use { runtime ->
-                    check(runtime.sampleRate == 24000)
-                    var samples = 0
-                    var nonzero = false
-                    val utterance = runtime.encode("ˈbudʲ ˈɫaskɐ, zɐteɫefoˈnui̯te meˈnʲi ˈzau̯trɐ.", null, null, 1f)
-                    utterance.stream({ false }) { chunk ->
-                        check(chunk.all(Float::isFinite))
-                        samples += chunk.size
-                        nonzero = nonzero || chunk.any { kotlin.math.abs(it) > 0.001f }
-                    }
-                    check(samples > 2400 && nonzero)
-                }
+                AccelMatrixInstrumentedTests.verifyLiteRt(
+                    targetContext,
+                    bundleDirOverride = liteRtBundleDir,
+                    allowDownload = liteRtDownload,
+                )
+            })
+        } else if (verifyQnn) {
+            listOf(Case("Qnn", "verifiesQualcommQnnCapabilityAndExecution") {
+                AccelMatrixInstrumentedTests.verifyQnn(
+                    targetContext,
+                    allowDownloadModel = qnnDownloadModel,
+                )
+            })
+        } else if (verifyAccelMatrix) {
+            listOf(Case("AccelMatrix", "runsComparativeAccelerationMatrix") {
+                AccelMatrixInstrumentedTests.runComparativeMatrix(
+                    targetContext,
+                    bundleDirOverride = liteRtBundleDir,
+                    allowLiteRtDownload = liteRtDownload,
+                    allowOnnxDownload = qnnDownloadModel,
+                )
             })
         } else if (externalOpdsOrigin != null && externalOpdsDropUrl != null) listOf(Case(OpdsInstrumentedTests::class.java.name, "verifiesNativeServer20OpdsResilienceAndPreservedState") {
             withTemporaryFixtureTrust {

@@ -19,15 +19,38 @@ enum class AnnotationKind(val code: String) {
     }
 }
 
+enum class AnnotationStyle(val code: String, val labelUk: String, val labelEn: String) {
+    HIGHLIGHT("highlight", "Виділення", "Highlight"),
+    UNDERLINE("underline", "Підкреслення", "Underline"),
+    SQUIGGLY("squiggly", "Хвилясте підкреслення", "Wavy underline");
+
+    companion object {
+        fun fromColorSpec(spec: String?): AnnotationStyle {
+            val suffix = spec?.substringAfter('|', "")?.trim().orEmpty()
+            return entries.firstOrNull { it.code.equals(suffix, ignoreCase = true) } ?: HIGHLIGHT
+        }
+
+        fun encode(colorHex: String, style: AnnotationStyle): String {
+            val base = AnnotationColor.fromHex(colorHex).hex
+            return if (style == HIGHLIGHT) base else "$base|${style.code}"
+        }
+    }
+}
+
 enum class AnnotationColor(val hex: String, val fillArgb: Int, val labelUk: String, val labelEn: String) {
     YELLOW("#FDE047", 0x55FDE047, "Жовтий", "Yellow"),
     GREEN("#86EFAC", 0x5586EFAC, "Зелений", "Green"),
     BLUE("#93C5FD", 0x5593C5FD, "Блакитний", "Blue"),
-    PINK("#F9A8D4", 0x55F9A8D4, "Рожевий", "Pink");
+    PINK("#F9A8D4", 0x55F9A8D4, "Рожевий", "Pink"),
+    VIOLET("#C4B5FD", 0x55C4B5FD, "Фіолетовий", "Violet");
+
+    val solidArgb: Int get() = fillArgb or 0xFF000000.toInt()
 
     companion object {
-        fun fromHex(hex: String?): AnnotationColor =
-            entries.firstOrNull { it.hex.equals(hex, ignoreCase = true) } ?: YELLOW
+        fun fromHex(hex: String?): AnnotationColor {
+            val base = hex?.substringBefore('|')?.trim()
+            return entries.firstOrNull { it.hex.equals(base, ignoreCase = true) } ?: YELLOW
+        }
     }
 }
 
@@ -47,6 +70,7 @@ data class BookAnnotation(
     val updatedAtMs: Long = createdAtMs,
 ) {
     fun color(): AnnotationColor = AnnotationColor.fromHex(colorHex)
+    fun style(): AnnotationStyle = AnnotationStyle.fromColorSpec(colorHex)
     fun locator(): PublicationLocator? = PublicationLocator.fromJson(locatorJson)
 }
 
@@ -58,6 +82,162 @@ data class ResolvedChapterAnnotation(
     val relocated: Boolean = false,
     val resolutionReason: String? = null,
 )
+
+/**
+ * Pure text-range helpers for ergonomic highlight/note selection, word/sentence snapping,
+ * and hit-testing without mid-word truncation.
+ */
+object AnnotationSelection {
+    data class TextRange(val start: Int, val end: Int) {
+        val length: Int get() = (end - start).coerceAtLeast(0)
+        fun isNotEmpty(): Boolean = end > start
+    }
+
+    private fun isWordChar(c: Char): Boolean =
+        c.isLetterOrDigit() || c == '\'' || c == '’' || c == 'ʼ' || c == '-'
+
+    /**
+     * Clamps [rawStart, rawEnd) to safe UTF-16 boundaries and trims outer whitespace.
+     */
+    fun normalizeUserRange(text: String, rawStart: Int, rawEnd: Int): TextRange? {
+        if (text.isEmpty()) return null
+        val lo = minOf(rawStart, rawEnd).coerceIn(0, text.length)
+        val hi = maxOf(rawStart, rawEnd).coerceIn(lo, text.length)
+        var s = PublicationLocatorResolver.clampToSafeUtf16Boundary(text, lo, expandForward = false)
+        var e = PublicationLocatorResolver.clampToSafeUtf16Boundary(text, hi, expandForward = true)
+        while (s < e && text[s].isWhitespace()) s++
+        while (e > s && text[e - 1].isWhitespace()) e--
+        return if (e > s) TextRange(s, e) else null
+    }
+
+    /**
+     * Returns the trimmed full paragraph range without arbitrary mid-word truncation.
+     */
+    fun paragraphRange(text: String): TextRange {
+        return normalizeUserRange(text, 0, text.length) ?: TextRange(0, text.length)
+    }
+
+    /**
+     * Finds the word containing [offset] (or nearest word within 2 characters).
+     */
+    fun wordRangeAt(text: String, offset: Int): TextRange? {
+        if (text.isEmpty()) return null
+        val clamped = offset.coerceIn(0, text.length - 1)
+        var anchor = clamped
+        if (!isWordChar(text[anchor])) {
+            val candidates = intArrayOf(clamped - 1, clamped + 1, clamped - 2, clamped + 2)
+            val found = candidates.firstOrNull { it in text.indices && isWordChar(text[it]) } ?: return null
+            anchor = found
+        }
+        var s = anchor
+        var e = anchor + 1
+        while (s > 0 && isWordChar(text[s - 1])) s--
+        while (e < text.length && isWordChar(text[e])) e++
+        // Trim stray leading/trailing hyphens or apostrophes
+        while (s < e && !text[s].isLetterOrDigit()) s++
+        while (e > s && !text[e - 1].isLetterOrDigit()) e--
+        return normalizeUserRange(text, s, e)
+    }
+
+    /**
+     * Finds the sentence containing [offset], respecting ellipses, closing quotes/brackets,
+     * and line breaks. Never cuts mid-word.
+     */
+    fun sentenceRangeAt(text: String, offset: Int): TextRange {
+        if (text.isEmpty()) return TextRange(0, 0)
+        val clamped = offset.coerceIn(0, text.length - 1)
+        val boundaries = ArrayList<TextRange>()
+        var segStart = 0
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            val isNewline = ch == '\n'
+            val isTerminal = ch == '.' || ch == '!' || ch == '?' || ch == '…'
+            if (isNewline) {
+                normalizeUserRange(text, segStart, i)?.let { boundaries.add(it) }
+                segStart = i + 1
+                i++
+                continue
+            }
+            if (isTerminal) {
+                var end = i + 1
+                // Consume consecutive punctuation (?!, ..., !!)
+                while (end < text.length && (text[end] == '.' || text[end] == '!' || text[end] == '?' || text[end] == '…')) {
+                    end++
+                }
+                // Consume closing quotes or brackets immediately following punctuation
+                while (end < text.length && text[end] in charArrayOf('"', '»', '”', '“', ')', ']', '’')) {
+                    end++
+                }
+                val isEllipsis = (ch == '…') || (end - i >= 2 && text[i] == '.' && text[i + 1] == '.')
+                var nextNonWs = end
+                while (nextNonWs < text.length && text[nextNonWs].isWhitespace()) nextNonWs++
+                val ellipsisContinuesLowercase = isEllipsis && nextNonWs < text.length && text[nextNonWs].isLowerCase()
+                val nextIsBoundary = (end >= text.length || text[end].isWhitespace()) && !ellipsisContinuesLowercase
+                if (nextIsBoundary) {
+                    normalizeUserRange(text, segStart, end)?.let { boundaries.add(it) }
+                    segStart = end
+                }
+                i = end
+                continue
+            }
+            i++
+        }
+        if (segStart < text.length) {
+            normalizeUserRange(text, segStart, text.length)?.let { boundaries.add(it) }
+        }
+        if (boundaries.isEmpty()) return paragraphRange(text)
+        // Exact containment first
+        boundaries.firstOrNull { clamped in it.start until it.end }?.let { return it }
+        // Nearest sentence to tap offset
+        return boundaries.minByOrNull { seg ->
+            when {
+                clamped < seg.start -> seg.start - clamped
+                clamped >= seg.end -> clamped - seg.end + 1
+                else -> 0
+            }
+        } ?: paragraphRange(text)
+    }
+
+    /**
+     * Picks a smart initial highlight range: the sentence under [tapOffset] when available,
+     * otherwise the full trimmed paragraph (never chopping mid-word).
+     */
+    fun defaultSelectionRange(text: String, tapOffset: Int?): TextRange {
+        if (text.isEmpty()) return TextRange(0, 0)
+        return if (tapOffset != null) sentenceRangeAt(text, tapOffset) else paragraphRange(text)
+    }
+
+    /**
+     * Hit-tests resolved chapter annotations in a block for a tapped character offset.
+     * Prefers exact containment and narrower (more specific) spans when highlights overlap.
+     */
+    fun findMatchingSpan(
+        spans: List<ResolvedChapterAnnotation>,
+        charOffset: Int,
+        tolerance: Int = 1,
+    ): ResolvedChapterAnnotation? {
+        if (spans.isEmpty() || charOffset < 0) return null
+        val exact = spans.filter { charOffset in it.startOffset until it.endOffset }
+        if (exact.isNotEmpty()) {
+            return exact.minByOrNull { it.endOffset - it.startOffset }
+        }
+        val tol = tolerance.coerceAtLeast(0)
+        val near = spans.filter { charOffset in (it.startOffset - tol)..(it.endOffset - 1 + tol) }
+        return near.minByOrNull { it.endOffset - it.startOffset }
+    }
+
+    /**
+     * Detects whether an existing annotation already covers the exact same [startOffset, endOffset) range.
+     */
+    fun findDuplicateRangeAnnotation(
+        spans: List<ResolvedChapterAnnotation>,
+        startOffset: Int,
+        endOffset: Int,
+    ): BookAnnotation? = spans.firstOrNull {
+        it.startOffset == startOffset && it.endOffset == endOffset
+    }?.annotation
+}
 
 enum class AnnotationResolutionKind {
     EXACT,

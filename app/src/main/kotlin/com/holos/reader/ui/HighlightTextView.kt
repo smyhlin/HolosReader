@@ -11,6 +11,7 @@ import android.graphics.RegionIterator
 import android.text.Layout
 import android.view.View
 import android.widget.TextView
+import com.holos.reader.epub.AnnotationStyle
 
 /**
  * Custom TextView that renders silky-smooth antialiased rounded-pill / soft-underline TTS word
@@ -19,7 +20,13 @@ import android.widget.TextView
  * and Bionic Reading bold-prefix fixation intact.
  */
 class HighlightTextView(context: Context) : TextView(context) {
-    data class AnnotationSpanHighlight(val start: Int, val end: Int, val colorArgb: Int)
+    data class AnnotationSpanHighlight(
+        val start: Int,
+        val end: Int,
+        val colorArgb: Int,
+        val hasNote: Boolean = false,
+        val style: AnnotationStyle = AnnotationStyle.HIGHLIGHT,
+    )
     private var dialogueHighlights: List<AnnotationSpanHighlight> = emptyList()
     private val dialoguePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     fun setDialogueHighlights(items: List<AnnotationSpanHighlight>) {
@@ -29,8 +36,82 @@ class HighlightTextView(context: Context) : TextView(context) {
 
     private var annotationHighlights: List<AnnotationSpanHighlight> = emptyList()
     private val annotationPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val squigglyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val squigglyPath = Path()
     fun setAnnotationHighlights(items: List<AnnotationSpanHighlight>) {
         if (annotationHighlights != items) { annotationHighlights = items; invalidate() }
+    }
+
+    // Direct inline text selection + draggable teardrop handles
+    private var activeSelStart: Int = -1
+    private var activeSelEnd: Int = -1
+    private var activeSelAccent: Int = 0xFF22B8CF.toInt()
+    private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val selHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val selHandleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val startHandleCenter = android.graphics.PointF(-1f, -1f)
+    private val endHandleCenter = android.graphics.PointF(-1f, -1f)
+    private var handlesValid: Boolean = false
+
+    fun setActiveSelection(start: Int, end: Int, accentColor: Int = 0xFF22B8CF.toInt()) {
+        val lo = minOf(start, end)
+        val hi = maxOf(start, end)
+        if (activeSelStart != lo || activeSelEnd != hi || activeSelAccent != accentColor) {
+            activeSelStart = lo
+            activeSelEnd = hi
+            activeSelAccent = accentColor
+            invalidate()
+        }
+    }
+
+    fun clearActiveSelection() {
+        if (activeSelStart != -1 || activeSelEnd != -1) {
+            activeSelStart = -1
+            activeSelEnd = -1
+            handlesValid = false
+            invalidate()
+        }
+    }
+
+    fun hasActiveSelection(): Boolean = activeSelStart >= 0 && activeSelEnd > activeSelStart
+
+    fun activeSelectionRange(): IntRange? =
+        if (activeSelStart >= 0 && activeSelEnd > activeSelStart) activeSelStart until activeSelEnd else null
+
+    /**
+     * Returns -1 if touching the start handle, +1 if touching the end handle, or 0 otherwise.
+     */
+    fun hitTestSelectionHandle(localX: Float, localY: Float): Int {
+        if (!hasActiveSelection() || !handlesValid) return 0
+        val slopSq = (28f * dp) * (28f * dp)
+        val dsx = localX - startHandleCenter.x
+        val dsy = localY - startHandleCenter.y
+        val dStart = dsx * dsx + dsy * dsy
+        val dex = localX - endHandleCenter.x
+        val dey = localY - endHandleCenter.y
+        val dEnd = dex * dex + dey * dey
+        return when {
+            dStart <= slopSq && dEnd <= slopSq -> if (dStart <= dEnd) -1 else 1
+            dStart <= slopSq -> -1
+            dEnd <= slopSq -> 1
+            else -> 0
+        }
+    }
+
+    fun selectionBoundsInView(): RectF? {
+        if (!hasActiveSelection()) return null
+        val rects = computeHighlightRectsForRange(activeSelStart, activeSelEnd)
+        if (rects.isEmpty()) return null
+        val union = RectF(rects[0])
+        for (i in 1 until rects.size) union.union(rects[i])
+        union.bottom += 18f * dp
+        return union
     }
 
     private var highlightParagraph: Boolean = false
@@ -212,17 +293,89 @@ class HighlightTextView(context: Context) : TextView(context) {
             }
         }
         if (annLyt != null && annotationHighlights.isNotEmpty() && annTxtLen > 0) {
+            val solidMask = 0xE6 shl 24
             for (ann in annotationHighlights) {
-                annotationPaint.color = ann.colorArgb
-                for (r in computeHighlightRectsForRange(ann.start, ann.end)) {
-                    rect.set(
-                        r.left.coerceAtLeast(0f),
-                        r.top + dp,
-                        r.right.coerceAtMost(width.toFloat()),
-                        r.bottom - dp,
-                    )
-                    canvas.drawRoundRect(rect, 4f * dp, 4f * dp, annotationPaint)
+                val rects = computeHighlightRectsForRange(ann.start, ann.end)
+                if (rects.isEmpty()) continue
+                val solidColor = solidMask or (ann.colorArgb and 0x00FFFFFF)
+                when (ann.style) {
+                    AnnotationStyle.HIGHLIGHT -> {
+                        annotationPaint.color = ann.colorArgb
+                        for (r in rects) {
+                            rect.set(
+                                r.left.coerceAtLeast(0f),
+                                r.top + dp,
+                                r.right.coerceAtMost(width.toFloat()),
+                                r.bottom - dp,
+                            )
+                            canvas.drawRoundRect(rect, 4f * dp, 4f * dp, annotationPaint)
+                        }
+                        if (ann.hasNote) {
+                            annotationPaint.color = solidColor
+                            val barH = 2.0f * dp
+                            for (r in rects) {
+                                rect.set(
+                                    r.left.coerceAtLeast(0f),
+                                    (r.bottom - barH - dp * 0.5f).coerceAtLeast(r.top),
+                                    r.right.coerceAtMost(width.toFloat()),
+                                    r.bottom - dp * 0.5f,
+                                )
+                                canvas.drawRoundRect(rect, barH / 2f, barH / 2f, annotationPaint)
+                            }
+                        }
+                    }
+                    AnnotationStyle.UNDERLINE -> {
+                        annotationPaint.color = solidColor
+                        val barH = 2.4f * dp
+                        for (r in rects) {
+                            val left = r.left.coerceAtLeast(0f)
+                            val right = r.right.coerceAtMost(width.toFloat())
+                            val yBot = r.bottom - 0.5f * dp
+                            rect.set(left, (yBot - barH).coerceAtLeast(r.top), right, yBot)
+                            canvas.drawRoundRect(rect, barH / 2f, barH / 2f, annotationPaint)
+                        }
+                    }
+                    AnnotationStyle.SQUIGGLY -> {
+                        squigglyPaint.color = solidColor
+                        squigglyPaint.strokeWidth = 1.9f * dp
+                        val amp = 2.0f * dp
+                        val halfWave = 4.2f * dp
+                        for (r in rects) {
+                            val left = r.left.coerceAtLeast(0f)
+                            val right = r.right.coerceAtMost(width.toFloat())
+                            if (right - left < 2f * dp) continue
+                            val baseY = r.bottom - 2.2f * dp
+                            squigglyPath.rewind()
+                            squigglyPath.moveTo(left, baseY)
+                            var x = left
+                            var dir = -1f
+                            while (x < right) {
+                                val nextX = (x + halfWave).coerceAtMost(right)
+                                val midX = (x + nextX) * 0.5f
+                                val ctrlY = baseY + dir * amp
+                                squigglyPath.quadTo(midX, ctrlY, nextX, baseY)
+                                x = nextX
+                                dir = -dir
+                            }
+                            canvas.drawPath(squigglyPath, squigglyPaint)
+                        }
+                    }
                 }
+            }
+        }
+        // Inline active selection fill (handles drawn after super.onDraw so they stay crisp above text)
+        var activeSelRects: List<RectF> = emptyList()
+        if (annLyt != null && hasActiveSelection() && annTxtLen > 0) {
+            activeSelRects = computeHighlightRectsForRange(activeSelStart, activeSelEnd)
+            selFillPaint.color = (0x44 shl 24) or (activeSelAccent and 0x00FFFFFF)
+            for (r in activeSelRects) {
+                rect.set(
+                    r.left.coerceAtLeast(0f),
+                    r.top + dp * 0.5f,
+                    r.right.coerceAtMost(width.toFloat()),
+                    r.bottom - dp * 0.5f,
+                )
+                canvas.drawRoundRect(rect, 4f * dp, 4f * dp, selFillPaint)
             }
         }
         // 2. Smooth antialiased rounded pill or sleek underline behind the currently spoken word
@@ -265,5 +418,31 @@ class HighlightTextView(context: Context) : TextView(context) {
         }
 
         super.onDraw(canvas)
+        if (activeSelRects.isNotEmpty()) {
+            val first = activeSelRects.first()
+            val last = activeSelRects.last()
+            val r = 7.5f * dp
+            val sx = first.left.coerceIn(r, (width - r).coerceAtLeast(r))
+            val sy = (first.bottom + r * 0.35f).coerceAtMost(height - r)
+            val ex = last.right.coerceIn(r, (width - r).coerceAtLeast(r))
+            val ey = (last.bottom + r * 0.35f).coerceAtMost(height - r)
+            startHandleCenter.set(sx, sy)
+            endHandleCenter.set(ex, ey)
+            handlesValid = true
+
+            selHandlePaint.color = activeSelAccent
+            selHandleRingPaint.color = 0x55FFFFFF
+            selHandleRingPaint.strokeWidth = 1.5f * dp
+            // Vertical stem + circle teardrop for start handle
+            canvas.drawRect(first.left.coerceAtLeast(0f), first.top, (first.left + 2f * dp).coerceAtMost(width.toFloat()), first.bottom, selHandlePaint)
+            canvas.drawCircle(sx, sy, r, selHandlePaint)
+            canvas.drawCircle(sx, sy, r, selHandleRingPaint)
+            // Vertical stem + circle teardrop for end handle
+            canvas.drawRect((last.right - 2f * dp).coerceAtLeast(0f), last.top, last.right.coerceAtMost(width.toFloat()), last.bottom, selHandlePaint)
+            canvas.drawCircle(ex, ey, r, selHandlePaint)
+            canvas.drawCircle(ex, ey, r, selHandleRingPaint)
+        } else {
+            handlesValid = false
+        }
     }
 }

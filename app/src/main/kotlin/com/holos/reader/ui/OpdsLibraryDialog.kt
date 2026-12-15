@@ -57,7 +57,13 @@ import com.holos.reader.opds.OpdsTask
 import com.holos.reader.opds.OpdsUnsupportedEntry
 import com.holos.reader.opds.OpdsUnsupportedReason
 import com.holos.reader.opds.computeOpdsAcquisitionKey
+import com.holos.reader.opds.OpdsGroupedItem
+import com.holos.reader.opds.OpdsParsedVolume
+import com.holos.reader.opds.countOpdsGroupedSeries
 import com.holos.reader.opds.filterOpdsFeedPage
+import com.holos.reader.opds.formatOpdsVolumeNumber
+import com.holos.reader.opds.groupOpdsEntries
+import com.holos.reader.opds.parseOpdsVolume
 import com.holos.reader.opds.formatOpdsUpdatedDate
 import com.holos.reader.opds.opdsVisibleListingCount
 import com.holos.reader.opds.requireHttps
@@ -85,6 +91,8 @@ internal data class OpdsRetainedPage(
     var index: Int = 0,
     var offset: Int = 0,
     val isSearch: Boolean = false,
+    val isSeriesView: Boolean = false,
+    var groupSeries: Boolean = true,
 )
 
 /**
@@ -691,17 +699,26 @@ internal class OpdsLibraryDialog(
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(20)
-            setPadding(pad, dp(8), pad, dp(4))
-            addView(TextView(activity).apply {
-                text = tr(
-                    "Вимкніть запам’ятовування та збережіть зміни, щоб видалити збережений пароль.",
-                    "Turn off Remember and save your changes to remove a saved password.",
-                )
-                setTextColor(palette.secondaryText)
-                textSize = 13f
-                setPadding(0, 0, 0, dp(10))
+            setPadding(pad, dp(10), pad, dp(4))
+            if (hasExistingSavedPwd) {
+                addView(TextView(activity).apply {
+                    text = tr(
+                        "Вимкніть запам’ятовування та збережіть зміни, щоб видалити збережений пароль.",
+                        "Turn off Remember and save your changes to remove a saved password.",
+                    )
+                    setTextColor(palette.secondaryText)
+                    textSize = 12.5f
+                    setPadding(0, 0, 0, dp(10))
+                })
+            }
+            listOf(nameInput, urlInput, userInput, passwordInput).forEach { input ->
+                addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                })
+            }
+            addView(rememberCreds, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(2)
             })
-            listOf(nameInput, urlInput, userInput, passwordInput, rememberCreds).forEach { addView(it) }
         }
 
         val titleText = if (editing == null) {
@@ -825,73 +842,92 @@ internal class OpdsLibraryDialog(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
-        val breadcrumb = buildString {
-            activeCatalog?.name?.takeIf { it.isNotBlank() && it != displayTitle }?.let {
-                append(it).append(" · ")
+        val groupedSeriesCount = if (!page.isSeriesView) countOpdsGroupedSeries(feed.entries) else 0
+        fun buildBreadcrumb(): String = buildString {
+            if (page.isSeriesView) {
+                val totalVols = feed.entries.size
+                val inLib = feed.entries.count { findBookInLibrary(client, feed, it) != null }
+                append(tr("$totalVols томів", "$totalVols volumes"))
+                if (inLib > 0) {
+                    append(" · ")
+                    append(tr("$inLib у бібліотеці", "$inLib in library"))
+                }
+                return@buildString
             }
             val count = opdsVisibleListingCount(feed)
-            append(
-                if (feed.total != null && feed.total > count) {
-                    tr("$count із ${feed.total}", "$count of ${feed.total}")
-                } else {
-                    tr("$count поз.", "$count items")
-                },
-            )
+            if (page.groupSeries && groupedSeriesCount > 0) {
+                val groupedTotal = groupOpdsEntries(feed.entries).size + feed.unsupported.size
+                append(tr("$groupedTotal серій/книг · $count томів", "$groupedTotal titles · $count vols"))
+            } else {
+                activeCatalog?.name?.takeIf { it.isNotBlank() && !displayTitle.contains(it, ignoreCase = true) }?.let {
+                    append(it).append(" · ")
+                }
+                append(
+                    if (feed.total != null && feed.total > count) {
+                        tr("$count із ${feed.total}", "$count of ${feed.total}")
+                    } else {
+                        tr("$count поз.", "$count items")
+                    },
+                )
+            }
         }
-        titleColumn.addView(TextView(activity).apply {
-            text = breadcrumb
+        val breadcrumbTv = TextView(activity).apply {
+            text = buildBreadcrumb()
             textSize = 12f
             setTextColor(palette.secondaryText)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        })
+        }
+        titleColumn.addView(breadcrumbTv)
         topBar.addView(titleColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        topBar.addView(iconButton(R.drawable.ic_redo, tr("Оновити", "Refresh")) {
-            coverLoader.clearFailedCache()
-            val refreshTarget = if (!page.isSearch) {
-                resolveHolosRefreshUrl(client.origin, page.url, feed)
-            } else {
-                page.url
-            }
-            val unpinnedRefresh = refreshTarget != page.url
-            val refreshAction: (OpdsClient, OpdsRequest) -> OpdsFeed = if (unpinnedRefresh) {
-                { c, req -> c.feed(refreshTarget, req) }
-            } else {
-                page.reload
-            }
-            loadGeneric(
-                client = client,
-                title = tr("Оновлення каталогу…", "Refreshing catalog…"),
-                action = refreshAction,
-                onBack = { renderFeedScreen(client, page) },
-                recoverExpiredPageFrom = feed,
-                recoverMissingPageFromStart = unpinnedRefresh,
-            ) { refreshedClient, nextFeed ->
-                activeClient = refreshedClient
-                retainedSession.advanceUndatedCoverRefreshToken()
-                val nextUrl = if (page.isSearch) {
-                    nextFeed.self ?: page.url
+        if (!page.isSeriesView) {
+            topBar.addView(compactTopIconButton(R.drawable.ic_redo, tr("Оновити", "Refresh")) {
+                coverLoader.clearFailedCache()
+                val refreshTarget = if (!page.isSearch) {
+                    resolveHolosRefreshUrl(client.origin, page.url, feed)
                 } else {
-                    nextFeed.self ?: nextFeed.sourceUrl ?: refreshTarget
+                    page.url
                 }
-                val nextReload: (OpdsClient, OpdsRequest) -> OpdsFeed = if (page.isSearch) {
+                val unpinnedRefresh = refreshTarget != page.url
+                val refreshAction: (OpdsClient, OpdsRequest) -> OpdsFeed = if (unpinnedRefresh) {
+                    { c, req -> c.feed(refreshTarget, req) }
+                } else {
                     page.reload
-                } else {
-                    { c, req -> c.feed(nextUrl, req) }
                 }
-                val refreshed = page.copy(url = nextUrl, feed = nextFeed, reload = nextReload)
-                if (history.lastOrNull() === page) {
-                    history.removeLast()
-                    history.addLast(refreshed)
+                loadGeneric(
+                    client = client,
+                    title = tr("Оновлення каталогу…", "Refreshing catalog…"),
+                    action = refreshAction,
+                    onBack = { renderFeedScreen(client, page) },
+                    recoverExpiredPageFrom = feed,
+                    recoverMissingPageFromStart = unpinnedRefresh,
+                ) { refreshedClient, nextFeed ->
+                    activeClient = refreshedClient
+                    retainedSession.advanceUndatedCoverRefreshToken()
+                    val nextUrl = if (page.isSearch) {
+                        nextFeed.self ?: page.url
+                    } else {
+                        nextFeed.self ?: nextFeed.sourceUrl ?: refreshTarget
+                    }
+                    val nextReload: (OpdsClient, OpdsRequest) -> OpdsFeed = if (page.isSearch) {
+                        page.reload
+                    } else {
+                        { c, req -> c.feed(nextUrl, req) }
+                    }
+                    val refreshed = page.copy(url = nextUrl, feed = nextFeed, reload = nextReload)
+                    if (history.lastOrNull() === page) {
+                        history.removeLast()
+                        history.addLast(refreshed)
+                    }
+                    renderFeedScreen(refreshedClient, refreshed)
                 }
-                renderFeedScreen(refreshedClient, refreshed)
-            }
-        })
-        topBar.addView(iconButton(R.drawable.ic_menu, tr("Каталоги", "Catalogs")) {
+            })
+        }
+        topBar.addView(compactTopIconButton(R.drawable.ic_menu, tr("Каталоги", "Catalogs")) {
             renderCatalogManagerScreen()
         })
-        topBar.addView(iconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
+        topBar.addView(compactTopIconButton(R.drawable.ic_close, tr("Закрити", "Close")) {
             browserDialog?.dismiss()
         })
         root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -980,9 +1016,91 @@ internal class OpdsLibraryDialog(
         }
         root.addView(searchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // --- Subsections & Facets Chip Strip ---
-        val hasHomeChip = feed.start != null && feed.self != null && feed.start != feed.self
-        val chipStripVisible = hasHomeChip || feed.subsections.isNotEmpty() || feed.facets.isNotEmpty()
+        // --- Entries ListView (created early so chips & series header can interact with it) ---
+        val listView = ListView(activity).apply {
+            divider = ColorDrawable(palette.divider)
+            dividerHeight = dp(1).coerceAtLeast(1)
+            setBackgroundColor(palette.canvasBg)
+            setPadding(0, dp(4), 0, dp(8))
+            clipToPadding = false
+        }
+        val adapter = FeedEntryAdapter(client, page, feed)
+        listView.adapter = adapter
+
+        // --- Series Action Strip (when viewing volumes of a grouped series) ---
+        var refreshSeriesBar: (() -> Unit)? = null
+        if (page.isSeriesView) {
+            val seriesBar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(palette.sheetBg)
+                setPadding(dp(14), dp(4), dp(14), dp(10))
+            }
+            val statusTv = TextView(activity).apply {
+                textSize = 13f
+                setTextColor(palette.secondaryText)
+            }
+            seriesBar.addView(statusTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val dlAllWrap = FrameLayout(activity)
+            seriesBar.addView(dlAllWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            fun updateSeriesBar() {
+                val allBooks = feed.entries.filter { it.epub != null }
+                val remaining = allBooks.filter { entry ->
+                    findBookInLibrary(client, feed, entry) == null &&
+                        acquisitionKey(client, entry)?.let(downloadRequests::containsKey) != true
+                }
+                val inLibCount = allBooks.count { findBookInLibrary(client, feed, it) != null }
+                statusTv.text = when {
+                    remaining.isEmpty() && inLibCount == allBooks.size -> tr("Усі томи у бібліотеці", "All volumes in library")
+                    inLibCount > 0 -> tr("У бібліотеці: $inLibCount із ${allBooks.size}", "In library: $inLibCount of ${allBooks.size}")
+                    else -> tr("Упорядковано за номером тому", "Sorted by volume number")
+                }
+                breadcrumbTv.text = buildBreadcrumb()
+                dlAllWrap.removeAllViews()
+                if (remaining.isNotEmpty()) {
+                    val btnLabel = if (inLibCount > 0) {
+                        tr("Завантажити решту (${remaining.size})", "Download remaining (${remaining.size})")
+                    } else {
+                        tr("Завантажити всі (${remaining.size})", "Download all (${remaining.size})")
+                    }
+                    dlAllWrap.addView(pillButton(
+                        text = btnLabel,
+                        bgColor = palette.accentBlue,
+                        fgColor = Color.WHITE,
+                        horizontalPadDp = 12,
+                        verticalPadDp = 7,
+                    ) {
+                        val startBatch = {
+                            remaining.forEach { entry ->
+                                downloadEntryInline(client, entry, onStateChanged = {
+                                    adapter.notifyDataSetChanged()
+                                    updateSeriesBar()
+                                })
+                            }
+                        }
+                        if (remaining.size > 3) {
+                            dialogBuilder(tr("Завантажити ${remaining.size} томів?", "Download ${remaining.size} volumes?"))
+                                .setMessage(tr("Усі відсутні томи серії «${feed.title}» буде додано до бібліотеки.", "All missing volumes of \"${feed.title}\" will be downloaded to your library."))
+                                .setPositiveButton(tr("Завантажити", "Download")) { _, _ -> startBatch() }
+                                .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                                .showSubDialog()
+                        } else {
+                            startBatch()
+                        }
+                    })
+                }
+            }
+            updateSeriesBar()
+            refreshSeriesBar = ::updateSeriesBar
+            root.addView(seriesBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        // --- Subsections, Facets & Group Series Chip Strip ---
+        val hasHomeChip = !page.isSeriesView && feed.start != null && feed.self != null && feed.start != feed.self
+        val hasUpChip = !page.isSeriesView && feed.up != null && feed.up != feed.self && feed.up != feed.start
+        val hasGroupChip = !page.isSeriesView && groupedSeriesCount > 0
+        val chipStripVisible = hasGroupChip || hasHomeChip || hasUpChip || (!page.isSeriesView && (feed.subsections.isNotEmpty() || feed.facets.isNotEmpty()))
         if (chipStripVisible) {
             val hScroll = HorizontalScrollView(activity).apply {
                 isHorizontalScrollBarEnabled = false
@@ -994,12 +1112,48 @@ internal class OpdsLibraryDialog(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            if (hasGroupChip) {
+                lateinit var groupChip: TextView
+                fun syncGroupChip() {
+                    val active = page.groupSeries
+                    groupChip.text = if (active) {
+                        tr("✓ Групувати серії", "✓ Group series")
+                    } else {
+                        tr("Групувати серії", "Group series")
+                    }
+                    groupChip.setTextColor(if (active) Color.WHITE else palette.primaryText)
+                    groupChip.background = roundedRect(
+                        if (active) palette.accentBlue else palette.cardBg,
+                        16,
+                        if (active) null else palette.divider,
+                    )
+                }
+                groupChip = chipView(
+                    label = if (page.groupSeries) tr("✓ Групувати серії", "✓ Group series") else tr("Групувати серії", "Group series"),
+                    active = page.groupSeries,
+                ) {
+                    page.groupSeries = !page.groupSeries
+                    syncGroupChip()
+                    breadcrumbTv.text = buildBreadcrumb()
+                    adapter.applyFilter(page.filter)
+                    listView.setSelection(0)
+                }
+                chipRow.addView(groupChip, chipLayoutParams())
+            }
             if (hasHomeChip && feed.start != null) {
                 chipRow.addView(chipView(
                     label = tr("Головна", "Home"),
                     active = false,
                 ) {
                     loadFeedIntoBrowser(client, feed.start, pushToHistory = true) { renderFeedScreen(client, page) }
+                }, chipLayoutParams())
+            }
+            if (hasUpChip && feed.up != null) {
+                chipRow.addView(chipView(
+                    label = tr("↑ Вище", "↑ Up"),
+                    active = false,
+                ) {
+                    loadFeedIntoBrowser(client, feed.up, pushToHistory = true) { renderFeedScreen(client, page) }
                 }, chipLayoutParams())
             }
             feed.subsections.forEach { sub ->
@@ -1031,18 +1185,10 @@ internal class OpdsLibraryDialog(
         }
         root.addView(dividerView())
 
-        // --- Entries ListView ---
-        val listView = ListView(activity).apply {
-            divider = ColorDrawable(palette.divider)
-            dividerHeight = dp(1).coerceAtLeast(1)
-            setBackgroundColor(palette.canvasBg)
-            setPadding(0, dp(4), 0, dp(8))
-            clipToPadding = false
+        invalidateVisibleRows = {
+            adapter.notifyDataSetChanged()
+            refreshSeriesBar?.invoke()
         }
-
-        val adapter = FeedEntryAdapter(client, page, feed)
-        listView.adapter = adapter
-        invalidateVisibleRows = { adapter.notifyDataSetChanged() }
         adapter.applyFilter(page.filter)
 
         listView.setSelectionFromTop(page.index, page.offset)
@@ -1134,7 +1280,8 @@ internal class OpdsLibraryDialog(
     // =========================================================================
 
     private sealed interface RowItem {
-        data class Entry(val entry: OpdsEntry) : RowItem
+        data class Entry(val entry: OpdsEntry, val parsed: OpdsParsedVolume? = null) : RowItem
+        data class SeriesGroup(val series: OpdsGroupedItem.Series) : RowItem
         data class Unsupported(val item: OpdsUnsupportedEntry) : RowItem
         data class Empty(val filtered: Boolean) : RowItem
     }
@@ -1153,7 +1300,18 @@ internal class OpdsLibraryDialog(
             val trimmed = query.trim()
             val filtered = filterOpdsFeedPage(feed, trimmed)
             val list = mutableListOf<RowItem>()
-            filtered.entries.forEach { list += RowItem.Entry(it) }
+            if (page.groupSeries && !page.isSeriesView) {
+                groupOpdsEntries(filtered.entries).forEach { grouped ->
+                    when (grouped) {
+                        is OpdsGroupedItem.Series -> list += RowItem.SeriesGroup(grouped)
+                        is OpdsGroupedItem.Single -> list += RowItem.Entry(grouped.entry, grouped.parsed)
+                    }
+                }
+            } else {
+                filtered.entries.forEach { entry ->
+                    list += RowItem.Entry(entry, parseOpdsVolume(entry))
+                }
+            }
             filtered.unsupported.forEach { list += RowItem.Unsupported(it) }
             if (filtered.isEmpty) {
                 list += RowItem.Empty(filtered = trimmed.isNotEmpty())
@@ -1165,22 +1323,182 @@ internal class OpdsLibraryDialog(
         override fun getCount(): Int = rows.size
         override fun getItem(position: Int): RowItem = rows[position]
         override fun getItemId(position: Int): Long = position.toLong()
-        override fun getViewTypeCount(): Int = 3
+        override fun getViewTypeCount(): Int = 4
         override fun getItemViewType(position: Int): Int = when (rows[position]) {
             is RowItem.Entry -> 0
-            is RowItem.Unsupported -> 1
-            is RowItem.Empty -> 2
+            is RowItem.SeriesGroup -> 1
+            is RowItem.Unsupported -> 2
+            is RowItem.Empty -> 3
         }
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             return when (val item = rows[position]) {
-                is RowItem.Entry -> bindEntryRow(item.entry, convertView)
+                is RowItem.Entry -> bindEntryRow(item.entry, item.parsed, convertView)
+                is RowItem.SeriesGroup -> bindSeriesRow(item.series, convertView)
                 is RowItem.Unsupported -> bindUnsupportedRow(item.item, convertView)
                 is RowItem.Empty -> bindEmptyRow(item.filtered)
             }
         }
 
-        private fun bindEntryRow(entry: OpdsEntry, convertView: View?): View {
+        private fun bindSeriesRow(series: OpdsGroupedItem.Series, convertView: View?): View {
+            val holder: EntryHolder
+            val row: LinearLayout
+            if (convertView is LinearLayout && convertView.tag is EntryHolder) {
+                row = convertView
+                holder = convertView.tag as EntryHolder
+            } else {
+                row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    minimumHeight = dp(86)
+                }
+                val coverFrame = FrameLayout(activity).apply {
+                    background = roundedRect(palette.activeCardBg, 7)
+                    clipToOutline = true
+                    outlineProvider = roundedOutlineProvider(dp(7).toFloat())
+                }
+                val coverIv = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                coverFrame.addView(coverIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                row.addView(coverFrame, LinearLayout.LayoutParams(dp(48), dp(70)).apply { marginEnd = dp(12) })
+
+                val center = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val titleTv = TextView(activity).apply {
+                    textSize = 15f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(palette.primaryText)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val authorTv = TextView(activity).apply {
+                    textSize = 12.5f
+                    setTextColor(palette.secondaryText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+                val metaRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, 0)
+                }
+                val summaryTv = TextView(activity).apply {
+                    textSize = 12f
+                    setTextColor(palette.mutedText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                }
+                center.addView(titleTv)
+                center.addView(authorTv)
+                center.addView(metaRow)
+                center.addView(summaryTv)
+                row.addView(center, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
+
+                val actionWrap = FrameLayout(activity)
+                row.addView(actionWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                holder = EntryHolder(coverIv, titleTv, authorTv, metaRow, summaryTv, actionWrap)
+                row.tag = holder
+            }
+
+            coverLoader.loadEntryCover(
+                imageView = holder.coverIv,
+                entry = series.coverEntry,
+                detail = false,
+                client = client,
+                targetWidthPx = dp(48),
+                targetHeightPx = dp(70),
+                undatedRefreshToken = retainedSession.undatedCoverRefreshToken,
+                onBitmap = { iv, bmp ->
+                    iv.clearColorFilter()
+                    iv.setPadding(0, 0, 0, 0)
+                    iv.scaleType = ImageView.ScaleType.CENTER_CROP
+                    iv.setImageBitmap(bmp)
+                },
+                onPlaceholder = { iv ->
+                    val pad = dp(12)
+                    iv.setPadding(pad, pad, pad, pad)
+                    iv.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    iv.setImageResource(R.drawable.ic_book)
+                    iv.setColorFilter(palette.accentBlue)
+                },
+            )
+
+            holder.titleTv.text = series.title.take(200)
+
+            val authorLine = series.authors.joinToString(", ")
+            holder.authorTv.text = authorLine
+            holder.authorTv.visibility = if (authorLine.isBlank()) View.GONE else View.VISIBLE
+
+            holder.metaRow.removeAllViews()
+            val volCount = series.volumes.size
+            holder.metaRow.addView(
+                metaPill(tr("$volCount томів", "$volCount vols"), palette.activeCardBg, palette.accentBlue),
+                pillMargin(),
+            )
+            val inLibCount = series.volumes.count { findBookInLibrary(client, feed, it.entry) != null }
+            if (inLibCount > 0) {
+                holder.metaRow.addView(
+                    metaPill("✓ $inLibCount/$volCount", palette.activeCardBg, palette.accentBlue),
+                    pillMargin(),
+                )
+            }
+            series.coverEntry.language?.takeIf(String::isNotBlank)?.let { lang ->
+                holder.metaRow.addView(metaPill(lang.uppercase(Locale.ROOT).take(6), palette.cardBg, palette.secondaryText), pillMargin())
+            }
+            formatOpdsUpdatedDate(series.latestUpdated)?.let { date ->
+                holder.metaRow.addView(metaPill(date, palette.cardBg, palette.mutedText), pillMargin())
+            }
+            holder.metaRow.visibility = if (holder.metaRow.childCount > 0) View.VISIBLE else View.GONE
+
+            val nums = series.volumes.mapNotNull { it.volumeNumber }
+            val rangeLine = when {
+                nums.size >= 2 -> {
+                    val first = formatOpdsVolumeNumber(nums.first())
+                    val last = formatOpdsVolumeNumber(nums.last())
+                    tr("Том $first – Том $last", "Vol. $first – Vol. $last")
+                }
+                else -> series.volumes.mapNotNull { it.volumeSuffix }.take(3).joinToString(" · ")
+            }
+            holder.summaryTv.text = rangeLine
+            holder.summaryTv.visibility = if (rangeLine.isBlank()) View.GONE else View.VISIBLE
+
+            holder.actionWrap.removeAllViews()
+            holder.actionWrap.addView(ImageView(activity).apply {
+                setImageResource(R.drawable.ic_chevron_right)
+                setColorFilter(palette.secondaryText)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+
+            row.setOnClickListener {
+                val seriesFeed = OpdsFeed(
+                    title = series.title,
+                    entries = series.volumes.map { it.entry },
+                    next = null,
+                    search = null,
+                    self = feed.self,
+                    sourceUrl = feed.sourceUrl,
+                    total = series.volumes.size.toLong(),
+                )
+                val seriesPage = Page(
+                    url = page.url,
+                    feed = seriesFeed,
+                    reload = page.reload,
+                    isSeriesView = true,
+                    groupSeries = false,
+                )
+                history.addLast(seriesPage)
+                while (history.size > 16) history.removeFirst()
+                renderFeedScreen(client, seriesPage)
+            }
+            return row
+        }
+
+        private fun bindEntryRow(entry: OpdsEntry, parsed: OpdsParsedVolume?, convertView: View?): View {
             val holder: EntryHolder
             val row: LinearLayout
             if (convertView is LinearLayout && convertView.tag is EntryHolder) {
@@ -1272,7 +1590,19 @@ internal class OpdsLibraryDialog(
                 },
             )
 
-            holder.titleTv.text = entry.title.take(200)
+            val displayRowTitle = if (page.isSeriesView && parsed != null) {
+                when {
+                    parsed.volumeNumber != null -> tr(
+                        "Том ${formatOpdsVolumeNumber(parsed.volumeNumber)}",
+                        "Volume ${formatOpdsVolumeNumber(parsed.volumeNumber)}",
+                    )
+                    !parsed.volumeSuffix.isNullOrBlank() -> parsed.volumeSuffix
+                    else -> entry.title
+                }
+            } else {
+                entry.title
+            }
+            holder.titleTv.text = displayRowTitle.take(200)
 
             val authorLine = listOfNotNull(
                 entry.authors.joinToString(", ").takeIf(String::isNotBlank),
@@ -1288,6 +1618,9 @@ internal class OpdsLibraryDialog(
                 holder.metaRow.addView(metaPill("EPUB", palette.activeCardBg, palette.accentBlue), pillMargin())
             } else {
                 holder.metaRow.addView(metaPill(tr("Розділ", "Catalog"), palette.activeCardBg, palette.secondaryText), pillMargin())
+                entry.numberOfItems?.let { count ->
+                    holder.metaRow.addView(metaPill(tr("Томів: $count", "$count items"), palette.cardBg, palette.secondaryText), pillMargin())
+                }
             }
             entry.language?.takeIf(String::isNotBlank)?.let { lang ->
                 holder.metaRow.addView(metaPill(lang.uppercase(Locale.ROOT).take(6), palette.cardBg, palette.secondaryText), pillMargin())
@@ -1301,7 +1634,14 @@ internal class OpdsLibraryDialog(
             }
             holder.metaRow.visibility = if (holder.metaRow.childCount > 0) View.VISIBLE else View.GONE
 
-            val previewText = plainSummary(entry.summary) ?: entry.acquisitionTitle
+            val rawSummary = plainSummary(entry.summary)
+            val acqTitle = entry.acquisitionTitle?.takeIf(String::isNotBlank)
+            val previewText = when {
+                page.isSeriesView -> acqTitle ?: parsed?.volumeSuffix ?: rawSummary
+                !rawSummary.isNullOrBlank() && !isSameOpdsFileName(rawSummary, entry.title) -> rawSummary
+                acqTitle != null && !isSameOpdsFileName(acqTitle, entry.title) -> acqTitle
+                else -> null
+            }
             holder.summaryTv.text = previewText.orEmpty().take(160)
             holder.summaryTv.visibility = if (previewText.isNullOrBlank()) View.GONE else View.VISIBLE
 
@@ -1489,9 +1829,11 @@ internal class OpdsLibraryDialog(
             },
         )
 
+        val parsedVol = parseOpdsVolume(entry)
+        val detailTitle = parsedVol?.seriesTitle?.takeIf { entry.series.isNullOrBlank() } ?: entry.title
         val metaCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         metaCol.addView(TextView(activity).apply {
-            text = entry.title.take(200)
+            text = detailTitle.take(200)
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(palette.primaryText)
@@ -1504,11 +1846,23 @@ internal class OpdsLibraryDialog(
                 setPadding(0, dp(4), 0, 0)
             })
         }
-        entry.series?.let { s ->
-            val label = entry.seriesPosition?.let { pos -> "$s #$pos" } ?: s
+        if (!entry.series.isNullOrBlank()) {
+            val label = entry.seriesPosition?.let { pos -> "${entry.series} #$pos" } ?: entry.series
             metaCol.addView(TextView(activity).apply {
                 text = tr("Серія: $label", "Series: $label")
                 textSize = 12.5f
+                setTextColor(palette.accentBlue)
+                setPadding(0, dp(4), 0, 0)
+            })
+        } else if (parsedVol?.volumeNumber != null) {
+            val volText = tr(
+                "Том ${formatOpdsVolumeNumber(parsedVol.volumeNumber)}",
+                "Volume ${formatOpdsVolumeNumber(parsedVol.volumeNumber)}",
+            )
+            metaCol.addView(TextView(activity).apply {
+                text = volText
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
                 setTextColor(palette.accentBlue)
                 setPadding(0, dp(4), 0, 0)
             })
@@ -1549,7 +1903,9 @@ internal class OpdsLibraryDialog(
         }
 
         val summary = plainSummary(entry.summary)
-        if (!summary.isNullOrBlank()) {
+        val acq = entry.acquisitionTitle?.trim()
+        val summaryIsDuplicateFilename = !summary.isNullOrBlank() && !acq.isNullOrBlank() && isSameOpdsFileName(summary, acq)
+        if (!summary.isNullOrBlank() && !summaryIsDuplicateFilename) {
             content.addView(TextView(activity).apply {
                 text = summary.take(8000)
                 textSize = 14f
@@ -2090,11 +2446,32 @@ internal class OpdsLibraryDialog(
         hint = label
         inputType = InputType.TYPE_CLASS_TEXT or variation
         isSingleLine = true
+        textSize = 14.5f
         setTextColor(palette.primaryText)
-        setHintTextColor(palette.secondaryText)
+        setHintTextColor(palette.mutedText)
+        background = roundedRect(palette.cardBg, 10, palette.divider)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
         minHeight = dp(48)
         filters = arrayOf(InputFilter.LengthFilter(4096))
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+
+    private fun compactTopIconButton(resId: Int, desc: String, onClick: () -> Unit): ImageButton =
+        ImageButton(activity).apply {
+            setImageResource(resId)
+            setColorFilter(palette.primaryText)
+            background = null
+            contentDescription = desc
+            minimumWidth = dp(40)
+            minimumHeight = dp(44)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setOnClickListener { onClick() }
+        }
+
+    private fun isSameOpdsFileName(candidate: String, reference: String): Boolean {
+        val a = candidate.trim().removeSuffix(".epub").removeSuffix(".EPUB").lowercase(Locale.ROOT)
+        val b = reference.trim().removeSuffix(".epub").removeSuffix(".EPUB").lowercase(Locale.ROOT)
+        return a.isNotEmpty() && (a == b || b.endsWith(a))
     }
 
     private fun iconButton(resId: Int, desc: String, onClick: () -> Unit): ImageButton =

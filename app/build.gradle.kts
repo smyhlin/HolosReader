@@ -35,6 +35,7 @@ plugins {
 }
 
 val enableLiteRt = providers.gradleProperty("enableLiteRt").orNull == "true"
+val enableQnn = providers.gradleProperty("enableQnn").orNull == "true"
 
 providers.gradleProperty("readerUnitTestMaxHeap").orNull?.let { heap ->
     tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
@@ -50,8 +51,8 @@ android {
         applicationId = "com.holos.reader"
         minSdk = 29
         targetSdk = 35
-        versionCode = 19
-        versionName = "6.1.1"
+        versionCode = 20
+        versionName = "6.2.0"
         testInstrumentationRunner = "com.holos.reader.test.RegressionInstrumentation"
     }
 
@@ -75,7 +76,12 @@ android {
     buildTypes {
         create("diagnostic") {
             initWith(getByName("debug"))
-            applicationIdSuffix = if (enableLiteRt) ".litertlab.diagnostic" else ".diagnostic"
+            applicationIdSuffix = when {
+                enableLiteRt && enableQnn -> ".accellab.diagnostic"
+                enableLiteRt -> ".litertlab.diagnostic"
+                enableQnn -> ".qnnlab.diagnostic"
+                else -> ".diagnostic"
+            }
             versionNameSuffix = "-diagnostic"
             matchingFallbacks += "debug"
         }
@@ -98,16 +104,22 @@ android {
 
     sourceSets {
         getByName("main").java.srcDir(if (enableLiteRt) "src/liteRt/kotlin" else "src/noLiteRt/kotlin")
+        getByName("main").java.srcDir(if (enableQnn) "src/qnn/kotlin" else "src/noQnn/kotlin")
         getByName("debug").java.srcDir("src/noDiagnostics/kotlin")
         getByName("release").java.srcDir("src/noDiagnostics/kotlin")
     }
 
     splits {
         abi {
-            isEnable = project.hasProperty("enableAbiSplits")
+            isEnable = project.hasProperty("enableAbiSplits") || enableQnn
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
+            if (enableQnn) {
+                include("arm64-v8a")
+                isUniversalApk = false
+            } else {
+                include("arm64-v8a", "armeabi-v7a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
 
@@ -121,7 +133,8 @@ android {
         noCompress += listOf("gz", "onnx")
     }
 
-    packaging { jniLibs.useLegacyPackaging = enableLiteRt }
+    // Legacy packaging extracts .so files to nativeLibraryDir, required for LiteRT OpenCL and QNN HTP Skel loading.
+    packaging { jniLibs.useLegacyPackaging = enableLiteRt || enableQnn }
 
     lint {
         abortOnError = true

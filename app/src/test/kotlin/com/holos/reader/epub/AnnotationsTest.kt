@@ -181,4 +181,104 @@ class AnnotationsTest {
         assertEquals(0, rePlaced.startOffset)
         assertEquals(12, rePlaced.endOffset)
     }
+
+    @Test
+    fun longParagraphCaptureNeverChopsMidWordAndSupportsExactPhraseSelection() {
+        val longParagraph = "Першим приголомшливим спостереженням став холод. " +
+            "Крижаний вітер різонув по оголених стегнах та інтимних місцях, немов... немов дуже холодний ніж. " +
+            "Перепрошую, я зараз трохи не в тому стані, щоб вигадувати дотепні метафори."
+        assertTrue("Test paragraph must exceed legacy 200-char cutoff", longParagraph.length > 200)
+
+        val book = BookRecord(
+            id = "book-ux",
+            title = "Novel",
+            author = "Author",
+            fileName = "novel.epub",
+            contentSha256 = "sha-ux",
+            chapterCount = 1,
+        )
+        val spine = listOf(SpineItem(0, "s0", "Text/ch01.xhtml", "application/xhtml+xml"))
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, longParagraph))
+
+        // Full paragraph capture preserves complete text without mid-word truncation
+        val fullTarget = AnnotationsDialog.captureNoteTarget(book, spine, 0, blocks, blocks[0])
+        assertEquals(longParagraph, fullTarget.quote)
+        assertEquals(0, fullTarget.locator.startOffset)
+        assertEquals(longParagraph.length, fullTarget.locator.endOffset)
+
+        // Default selection at a tap in the 2nd sentence picks only that sentence (respecting ellipsis)
+        val tapInSecondSentence = longParagraph.indexOf("вітер")
+        val sentRange = AnnotationSelection.defaultSelectionRange(longParagraph, tapInSecondSentence)
+        assertEquals(
+            "Крижаний вітер різонув по оголених стегнах та інтимних місцях, немов... немов дуже холодний ніж.",
+            longParagraph.substring(sentRange.start, sentRange.end),
+        )
+
+        // Word selection handles Ukrainian apostrophes cleanly
+        val apostropheText = "Там стояли п’ятеро дорослих у білих мантіях."
+        val wordRange = AnnotationSelection.wordRangeAt(apostropheText, apostropheText.indexOf("ятеро"))
+        assertNotNull(wordRange)
+        assertEquals("п’ятеро", apostropheText.substring(wordRange!!.start, wordRange.end))
+
+        // Narrowing CapturedNoteTarget to a custom phrase produces an exact locator
+        val phrase = "вигадувати дотепні метафори"
+        val pStart = longParagraph.indexOf(phrase)
+        val phraseTarget = fullTarget.withRange(pStart, pStart + phrase.length)
+        val phraseAnn = phraseTarget.buildAnnotation(AnnotationColor.GREEN.hex, "Класна репліка")
+        assertEquals(phrase, phraseAnn.quote)
+        assertEquals(pStart, phraseAnn.startOffset)
+        assertEquals(pStart + phrase.length, phraseAnn.endOffset)
+        assertEquals(AnnotationKind.NOTE, phraseAnn.kind)
+        val parsed = PublicationLocator.fromJson(phraseAnn.locatorJson)!!
+        assertEquals(phrase, parsed.quote)
+        assertTrue(parsed.prefixContext.endsWith("щоб "))
+    }
+
+    @Test
+    fun tapHitTestingPrefersNarrowestOverlappingSpanAndDetectsDuplicates() {
+        val broad = BookAnnotation(
+            id = 10L, bookId = "b1", kind = AnnotationKind.HIGHLIGHT, colorHex = AnnotationColor.YELLOW.hex,
+            noteText = "", quote = "Крижаний вітер різонув по стегнах", spineIndex = 0, blockIndex = 0,
+            startOffset = 0, endOffset = 33,
+        )
+        val narrow = BookAnnotation(
+            id = 11L, bookId = "b1", kind = AnnotationKind.NOTE, colorHex = AnnotationColor.PINK.hex,
+            noteText = "Деталь", quote = "вітер різонув", spineIndex = 0, blockIndex = 0,
+            startOffset = 9, endOffset = 22,
+        )
+        val resolved = listOf(
+            ResolvedChapterAnnotation(broad, blockIndex = 0, startOffset = 0, endOffset = 33),
+            ResolvedChapterAnnotation(narrow, blockIndex = 0, startOffset = 9, endOffset = 22),
+        )
+
+        // Tap inside the overlapping narrow span selects the narrowest annotation
+        assertEquals(11L, AnnotationSelection.findMatchingSpan(resolved, charOffset = 15)?.annotation?.id)
+        // Tap outside the narrow span but inside the broad span selects the broad annotation
+        assertEquals(10L, AnnotationSelection.findMatchingSpan(resolved, charOffset = 3)?.annotation?.id)
+        // Tap far outside both spans returns null
+        assertEquals(null, AnnotationSelection.findMatchingSpan(resolved, charOffset = 45))
+
+        // Exact duplicate range detection
+        assertEquals(11L, AnnotationSelection.findDuplicateRangeAnnotation(resolved, 9, 22)?.id)
+        assertEquals(null, AnnotationSelection.findDuplicateRangeAnnotation(resolved, 9, 25))
+    }
+
+    @Test
+    fun annotationStylesEncodeBackwardsCompatiblyInColorSpec() {
+        // Plain highlight stays exact legacy hex
+        assertEquals("#FDE047", AnnotationStyle.encode(AnnotationColor.YELLOW.hex, AnnotationStyle.HIGHLIGHT))
+        assertEquals(AnnotationStyle.HIGHLIGHT, AnnotationStyle.fromColorSpec("#FDE047"))
+        assertEquals(AnnotationColor.YELLOW, AnnotationColor.fromHex("#FDE047"))
+
+        // Underline and squiggly preserve color and parse cleanly
+        val under = AnnotationStyle.encode(AnnotationColor.BLUE.hex, AnnotationStyle.UNDERLINE)
+        assertEquals("#93C5FD|underline", under)
+        assertEquals(AnnotationStyle.UNDERLINE, AnnotationStyle.fromColorSpec(under))
+        assertEquals(AnnotationColor.BLUE, AnnotationColor.fromHex(under))
+
+        val squig = AnnotationStyle.encode(AnnotationColor.VIOLET.hex, AnnotationStyle.SQUIGGLY)
+        assertEquals("#C4B5FD|squiggly", squig)
+        assertEquals(AnnotationStyle.SQUIGGLY, AnnotationStyle.fromColorSpec(squig))
+        assertEquals(AnnotationColor.VIOLET, AnnotationColor.fromHex(squig))
+    }
 }

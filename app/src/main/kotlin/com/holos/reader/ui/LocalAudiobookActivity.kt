@@ -17,6 +17,7 @@ import android.widget.ListView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import com.holos.reader.R
 import com.holos.reader.audiobook.AudiobookBookmarkLocator
 import com.holos.reader.audiobook.AudiobookManifest
 import com.holos.reader.audiobook.AudiobookManifestJson
@@ -61,6 +62,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
     private lateinit var playPauseBtn: TextView
     private lateinit var tools: LocalAudiobookTools
     private var displayedChapter = -1
+    private var lastSpeed = 1.0f
 
     private var userScrubbing = false
     private var chapterAdapter: ArrayAdapter<String>? = null
@@ -207,7 +209,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val backBtn = makeChipButton(palette, tr("← Назад", "← Back")) { finish() }
+        val backBtn = makeChipButton(palette, tr("← Назад", "← Back")) { finish() }.apply { setPadding(dp(14), dp(8), dp(14), dp(8)) }
         topRow.addView(backBtn)
 
         badgeTv = TextView(this).apply {
@@ -384,7 +386,7 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
         val chapterLabels = m.chapters.map { ch ->
             val ts = AudiobookTimeline.formatDurationMs(ch.globalStartMs)
             val missingTag = if (ch.missingTrack) " [missing]" else ""
-            "${ch.index + 1}. ${ch.title}  ($ts)$missingTag"
+            "${formatChapterLabel(ch.index, ch.title)}  ($ts)$missingTag"
         }
         chapterAdapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, chapterLabels) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
@@ -413,9 +415,10 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
     }
 
     private fun renderSnapshot(snap: LocalAudiobookPlaybackController.Snapshot) {
+        lastSpeed = snap.playbackSpeed
         if (displayedChapter != snap.chapterIndex) {
             displayedChapter = snap.chapterIndex
-            chapterTitleTv.text = "${snap.chapterIndex + 1}. ${snap.chapterTitle}"
+            chapterTitleTv.text = formatChapterLabel(snap.chapterIndex, snap.chapterTitle)
             chapterAdapter?.notifyDataSetChanged()
         }
         totalTv.text = AudiobookTimeline.formatDurationMs(snap.totalDurationMs)
@@ -429,36 +432,45 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
         tools.render(snap)
     }
 
+    private fun formatChapterLabel(index: Int, rawTitle: String): String {
+        val trimmed = rawTitle.trim()
+        val num = index + 1
+        return if (trimmed.startsWith("$num.") || trimmed.startsWith("$num ")) trimmed else "$num. $trimmed"
+    }
+
     private fun showSpeedDialog() {
-        val labels = localAudiobookSpeeds.map(::localAudiobookSpeedLabel).toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(tr("Швидкість відтворення", "Playback Speed"))
-            .setItems(labels) { _, which -> controller?.setSpeed(localAudiobookSpeeds[which]) }
-            .show()
+        val curSpeed = lastSpeed
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Швидкість відтворення", "Playback Speed"),
+            localAudiobookSpeeds.map { sp ->
+                IconMenuItem(
+                    iconRes = R.drawable.ic_speed,
+                    title = localAudiobookSpeedLabel(sp),
+                    checked = kotlin.math.abs(curSpeed - sp) < 0.01f,
+                ) { controller?.setSpeed(sp) }
+            },
+            cancelLabel = tr("Скасувати", "Cancel"),
+            singleChoice = true,
+        )
     }
 
     private fun showSleepDialog() {
-        val labels = arrayOf(
-            tr("Вимкнути", "Off"),
-            tr("15 хв", "15 min"),
-            tr("30 хв", "30 min"),
-            tr("45 хв", "45 min"),
-            tr("60 хв", "60 min"),
-            tr("Кінець розділу", "End of chapter"),
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Таймер сну", "Sleep Timer"),
+            listOf(
+                IconMenuItem(R.drawable.ic_timer, tr("Вимкнути", "Off")) { controller?.clearSleepTimer() },
+                IconMenuItem(R.drawable.ic_timer, tr("15 хв", "15 min")) { controller?.setSleepTimerMinutes(15) },
+                IconMenuItem(R.drawable.ic_timer, tr("30 хв", "30 min")) { controller?.setSleepTimerMinutes(30) },
+                IconMenuItem(R.drawable.ic_timer, tr("45 хв", "45 min")) { controller?.setSleepTimerMinutes(45) },
+                IconMenuItem(R.drawable.ic_timer, tr("60 хв", "60 min")) { controller?.setSleepTimerMinutes(60) },
+                IconMenuItem(R.drawable.ic_timer, tr("Кінець розділу", "End of chapter")) { controller?.setSleepEndOfChapter() },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
         )
-        AlertDialog.Builder(this)
-            .setTitle(tr("Таймер сну", "Sleep Timer"))
-            .setItems(labels) { _, which ->
-                when (which) {
-                    0 -> controller?.clearSleepTimer()
-                    1 -> controller?.setSleepTimerMinutes(15)
-                    2 -> controller?.setSleepTimerMinutes(30)
-                    3 -> controller?.setSleepTimerMinutes(45)
-                    4 -> controller?.setSleepTimerMinutes(60)
-                    5 -> controller?.setSleepEndOfChapter()
-                }
-            }
-            .show()
     }
 
     private fun showBookmarksDialog() {
@@ -468,19 +480,22 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             Toast.makeText(this, tr("Закладок ще немає", "No bookmarks yet"), Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = bookmarks.map { it.excerpt }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(tr("Закладки", "Bookmarks"))
-            .setItems(labels) { _, which ->
-                val bm = bookmarks[which]
-                val parsed = AudiobookManifestJson.parseBookmarkLocator(bm.locatorJson)
-                if (parsed != null) {
-                    controller?.seekToBookmark(parsed, autoPlay = false)
-                } else {
-                    controller?.seekToGlobalMs(bm.blockIndex.toLong() * 1000L, autoPlay = false)
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Закладки", "Bookmarks"),
+            bookmarks.map { bm ->
+                IconMenuItem(R.drawable.ic_bookmark, bm.excerpt) {
+                    val parsed = AudiobookManifestJson.parseBookmarkLocator(bm.locatorJson)
+                    if (parsed != null) {
+                        controller?.seekToBookmark(parsed, autoPlay = false)
+                    } else {
+                        controller?.seekToGlobalMs(bm.blockIndex.toLong() * 1000L, autoPlay = false)
+                    }
                 }
-            }
-            .show()
+            },
+            cancelLabel = tr("Закрити", "Close"),
+        )
     }
 
     private fun formatWarnings(warnings: List<String>): String =

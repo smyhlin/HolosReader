@@ -187,13 +187,18 @@ object GlossaryDialog {
             setHintTextColor(p.secondaryText)
             setSingleLine(true)
             minHeight = d(44)
+            background = rounded(p.cardBg, 10, p.divider)
+            setPadding(d(12), d(8), d(12), d(8))
             tag = "glossary_search_input"
         }
         val addBtn = Button(activity).apply {
             text = tr("+ Запис", "+ Entry")
             tag = "glossary_add_btn"
+            setTextColor(p.accentBlue)
+            background = rounded(p.cardBg, 10, p.divider)
+            setPadding(d(12), d(6), d(12), d(6))
             isEnabled = effectiveCutoff.isResolved
-            minHeight = d(48)
+            minHeight = d(44)
         }
         topRow.addView(searchEt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         topRow.addView(addBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = d(6) })
