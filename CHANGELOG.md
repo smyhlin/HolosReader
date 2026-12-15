@@ -1,6 +1,6 @@
 # Changelog
 
-## v6.2.0
+## v6.1.2
 
 ### LiteRT GPU acceleration & TTS probe
 
