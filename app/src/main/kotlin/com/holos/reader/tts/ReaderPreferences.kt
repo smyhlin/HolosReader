@@ -128,10 +128,17 @@ class ReaderPreferences internal constructor(
         get() = readIntSafely("threads", 4).coerceIn(1, 8)
         set(v) = prefs.edit().putInt("threads", v.coerceIn(1, 8)).apply()
 
-    // AUTO, NNAPI, XNNPACK, CPU
+    // AUTO, NNAPI, XNNPACK, CPU, LiteRT, QNN
     var onnxAccelerator: String
         get() = prefs.getString("onnx_accelerator", "AUTO") ?: "AUTO"
         set(v) = prefs.edit().putString("onnx_accelerator", v).apply()
+
+    var accelProbeReportJson: String?
+        get() = prefs.getString("accel_probe_report_v1", null)
+        set(v) {
+            if (v == null) prefs.edit().remove("accel_probe_report_v1").apply()
+            else prefs.edit().putString("accel_probe_report_v1", v).apply()
+        }
 
     // TTS Highlighting (Granularity: WORD / PARAGRAPH / OFF; Style: HIGHLIGHTER / UNDERLINE / TEXT_COLOR)
     var ttsHighlightGranularity: String

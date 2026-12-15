@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -71,11 +72,15 @@ object VocabularyReviewDialog {
         val exportMdBtn = Button(activity).apply {
             text = tr("Експорт MD", "Export MD")
             tag = "vocab_export_md_btn"
+            setTextColor(p.primaryText)
+            background = UiTheme.rounded(p.cardBg, d(10).toFloat(), p.divider, 1)
             setOnClickListener { onExportMarkdown() }
         }
         val exportCsvBtn = Button(activity).apply {
             text = tr("Експорт CSV", "Export CSV")
             tag = "vocab_export_csv_btn"
+            setTextColor(p.primaryText)
+            background = UiTheme.rounded(p.cardBg, d(10).toFloat(), p.divider, 1)
             setOnClickListener { onExportCsv() }
         }
         exportRow.addView(exportMdBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -89,7 +94,7 @@ object VocabularyReviewDialog {
         val scroll = ScrollView(activity).apply { addView(listContainer) }
         root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, d(300)))
 
-        val dialog = AlertDialog.Builder(activity)
+        val dialog = UiTheme.dialogBuilder(activity, p)
             .setTitle(tr("Збережений словник", "Saved Vocabulary"))
             .setView(root)
             .setNegativeButton(tr("Закрити", "Close"), null)
@@ -98,6 +103,7 @@ object VocabularyReviewDialog {
         fun reload() {
             listContainer.removeAllViews()
             val items = db.listVocabularyForBook(book.id)
+            exportRow.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
             if (items.isEmpty()) {
                 listContainer.addView(TextView(activity).apply {
                     text = tr("Ще немає збережених слів для цієї книги.", "No saved vocabulary words for this book yet.")
@@ -195,7 +201,7 @@ object VocabularyReviewDialog {
 
         dialog.setOnDismissListener { onDismissed?.invoke() }
         reload()
-        dialog.show()
+        UiTheme.showThemedDialog(dialog, p)
         return dialog
     }
 }

@@ -59,6 +59,7 @@ data class IconMenuItem(
     val tintIcon: Boolean = true,
     val enabled: Boolean = true,
     val disabledExplanation: String? = null,
+    val onDisabledClick: (() -> Unit)? = null,
     val onClick: () -> Unit,
 )
 
@@ -369,10 +370,12 @@ object UiTheme {
                 minimumHeight = d(48)
                 setPadding(d(8), d(12), d(8), d(12))
                 val out = TypedValue()
-                if (item.enabled && activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
+                val canTapDisabled = !item.enabled && item.onDisabledClick != null
+                if ((item.enabled || canTapDisabled) && activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
                     setBackgroundResource(out.resourceId)
                 }
-                isEnabled = item.enabled
+                alpha = if (item.enabled) 1f else 0.55f
+                isEnabled = item.enabled || canTapDisabled
                 isFocusable = true
                 isScreenReaderFocusable = true
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -381,6 +384,10 @@ object UiTheme {
                     setOnClickListener {
                         dialog.dismiss()
                         item.onClick()
+                    }
+                } else if (canTapDisabled) {
+                    setOnClickListener {
+                        item.onDisabledClick.invoke()
                     }
                 }
                 accessibilityDelegate = object : View.AccessibilityDelegate() {

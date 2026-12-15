@@ -1,0 +1,110 @@
+name: Hardware Acceleration Lab (LiteRT & QNN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_firebase_test_lab:
+        description: "Run instrumentation matrix on Firebase Test Lab physical devices (requires GCP_SA_KEY secret & FIREBASE_PROJECT_ID var)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      ftl_devices:
+        description: "Comma-separated Firebase Test Lab device specs (model=...,version=...)"
+        required: false
+        default: "model=shiba,version=34;model=dm1q,version=34"
+        type: string
+
+jobs:
+  build-accel-matrix:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: LiteRT Diagnostic
+            slug: litert-diagnostic
+            gradle_flags: "-PenableLiteRt=true -Pandroid.useAndroidX=true"
+          - name: QNN Diagnostic (ARM64)
+            slug: qnn-diagnostic-arm64
+            gradle_flags: "-PenableQnn=true"
+          - name: Unified LiteRT + QNN Diagnostic (ARM64)
+            slug: unified-accel-diagnostic-arm64
+            gradle_flags: "-PenableLiteRt=true -PenableQnn=true -Pandroid.useAndroidX=true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run Acceleration Unit Tests
+        run: >-
+          ./gradlew --no-daemon ${{ matrix.gradle_flags }}
+          :app:testDiagnosticUnitTest
+          --tests com.holos.reader.tts.AccelerationCapabilityTest
+
+      - name: Assemble Diagnostic App & Instrumentation APKs
+        run: >-
+          ./gradlew --no-daemon ${{ matrix.gradle_flags }}
+          :app:assembleDiagnostic :app:assembleDiagnosticAndroidTest
+
+      - name: Upload Diagnostic APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: holos-${{ matrix.slug }}
+          path: |
+            app/build/outputs/apk/diagnostic/*.apk
+            app/build/outputs/apk/androidTest/diagnostic/*.apk
+          if-no-files-found: error
+
+  firebase-test-lab:
+    name: Firebase Test Lab (Pixel + Snapdragon Matrix)
+    needs: [build-accel-matrix]
+    runs-on: ubuntu-latest
+    if: ${{ inputs.run_firebase_test_lab == 'true' && vars.FIREBASE_PROJECT_ID != '' }}
+    steps:
+      - name: Download Unified LiteRT + QNN APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: holos-unified-accel-diagnostic-arm64
+          path: ftl-apks
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.FIREBASE_PROJECT_ID }}
+
+      - name: Run Comparative Acceleration Matrix on Physical Cloud Devices
+        run: |
+          APP_APK=$(find ftl-apks -name "*arm64-v8a*.apk" -not -name "*androidTest*" | head -n 1)
+          TEST_APK=$(find ftl-apks -name "*androidTest*.apk" | head -n 1)
+          echo "APP_APK=$APP_APK"
+          echo "TEST_APK=$TEST_APK"
+          DEVICE_ARGS=""
+          IFS=';' read -ra SPECS <<< "${{ inputs.ftl_devices }}"
+          for spec in "${SPECS[@]}"; do
+            DEVICE_ARGS="$DEVICE_ARGS --device $spec,locale=uk,orientation=portrait"
+          done
+          gcloud firebase test android run \
+            --type instrumentation \
+            --app "$APP_APK" \
+            --test "$TEST_APK" \
+            --test-runner-class com.holos.reader.test.RegressionInstrumentation \
+            --environment-variables verify_accel_matrix=true,litert_download=true,qnn_download_model=true \
+            --timeout 15m \
+            $DEVICE_ARGS

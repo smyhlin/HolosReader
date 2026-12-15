@@ -77,6 +77,10 @@ import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.AnnotationExporter
 import com.holos.reader.epub.AnnotationKind
 import com.holos.reader.epub.BookAnnotation
+import com.holos.reader.epub.AnnotationColor
+import com.holos.reader.epub.AnnotationSelection
+import com.holos.reader.epub.AnnotationStyle
+import com.holos.reader.epub.ResolvedChapterAnnotation
 import com.holos.reader.epub.ChapterAnnotationResolver
 import com.holos.reader.epub.ChapterAnnotationState
 import com.holos.reader.epub.LocatorNavigationPlan
@@ -296,6 +300,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private var epubSession: EpubSession? = null
     private var activeSearchHit: Triple<Int, Int, IntRange>? = null
     private val chapterAnnotationsState = ChapterAnnotationState()
+
+    private data class InlineSelectionSession(
+        val book: BookRecord,
+        val spineIndex: Int,
+        val blockPosition: Int,
+        val block: ReaderBlock,
+        val target: AnnotationsDialog.CapturedNoteTarget,
+        var startOffset: Int,
+        var endOffset: Int,
+        var activeStyle: AnnotationStyle,
+        var activeColor: AnnotationColor,
+        var existingAnnotation: BookAnnotation?,
+        var viewRef: HighlightTextView?,
+    )
+
+    private lateinit var readerFrameRoot: FrameLayout
+    private lateinit var selectionToolbar: ReaderSelectionToolbar
+    private var inlineSelection: InlineSelectionSession? = null
+    private var lastHighlightStyle: AnnotationStyle = AnnotationStyle.HIGHLIGHT
+    private var lastHighlightColor: AnnotationColor = AnnotationColor.YELLOW
     private val annotationRefreshGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var lastTapX: Float = -1f
     private var lastTapY: Float = -1f
@@ -878,6 +902,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     @Deprecated("Zero-AndroidX compatibility for API 29-32")
     override fun onBackPressed() {
+        if (inlineSelection != null) {
+            dismissInlineSelection()
+            return
+        }
         if (!handleBackOverlay()) {
             super.onBackPressed()
         }
@@ -1025,6 +1053,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {
+                    if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL && inlineSelection != null) {
+                        dismissInlineSelection()
+                    }
                     if (::chapterPullLayout.isInitialized && chapterPullLayout.visibility != View.VISIBLE) return
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL ||
                         scrollState == AbsListView.OnScrollListener.SCROLL_STATE_FLING
@@ -1556,6 +1587,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 restoreReaderFocusAfterModal()
             },
         )
+        readerFrameRoot = frameRoot
+        selectionToolbar = ReaderSelectionToolbar(this)
+        frameRoot.addView(selectionToolbar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         frameRoot.addView(tocSheet.root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frameRoot)
     }
@@ -1565,6 +1599,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(0x22888888)
             UiTheme.clipRounded(this, d(8).toFloat())
+            contentDescription = tr("Переглянути обкладинку на повний екран", "View book cover full screen")
+            isFocusable = true
+            setOnClickListener { openBookCoverFullscreen() }
             if (coverBitmap != null) setImageBitmap(coverBitmap)
         }
         miniTitleTv = TextView(this).apply {
@@ -1846,6 +1883,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         playbackNotBeforeMs: Long = 0,
         onCommitted: (() -> Unit)? = null,
     ) {
+        dismissInlineSelection()
         val b = book ?: return
         val session = epubSession ?: return
         if (b.chapterCount <= 0) return
@@ -1879,7 +1917,32 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         spineIndex = targetChapter,
                         spineHref = spineItem.href,
                     )
-                    EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
+                    val rawParsed = EpubStreamingParser.parseChapterWithAnchors(z, spineItem)
+                    if (targetChapter == 0 && !rawParsed.missingResource) {
+                        val hasValidImage = rawParsed.blocks.any { blk ->
+                            blk.type == BlockType.IMAGE &&
+                                !blk.imageEntryPath.isNullOrBlank() &&
+                                EpubStreamingParser.extractEntryBytes(z, blk.imageEntryPath) != null
+                        }
+                        val hasSpeakable = rawParsed.blocks.any { it.isSpeakable }
+                        if (!hasValidImage && !hasSpeakable) {
+                            val pkg = epubMeta ?: runCatching {
+                                EpubStreamingParser.parsePackage(z, b.title)
+                            }.getOrNull()?.also { epubMeta = it }
+                            val coverEntry = pkg?.coverEntryPath?.takeIf {
+                                EpubStreamingParser.extractEntryBytes(z, it) != null
+                            }
+                            if (coverEntry != null) {
+                                val fallbackBlocks = EpubStreamingParser.applyEmptyFirstChapterCoverFallback(
+                                    blocks = emptyList(),
+                                    chapterIndex = targetChapter,
+                                    coverEntryPath = coverEntry,
+                                    bookTitle = b.title,
+                                )
+                                rawParsed.copy(blocks = fallbackBlocks)
+                            } else rawParsed
+                        } else rawParsed
+                    } else rawParsed
                 }
                 val next = parsed?.let { db.findNextLinearChapter(b.id, targetChapter, +1) }
                 val previous = parsed?.let { db.findNextLinearChapter(b.id, targetChapter, -1) }
@@ -3105,6 +3168,345 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
+    private fun charOffsetAt(
+        tv: TextView,
+        localX: Float,
+        localY: Float,
+    ): Int? {
+        val layout = tv.layout ?: return null
+        if (localX < 0f || localY < 0f) return null
+        val textX = localX - tv.totalPaddingLeft + tv.scrollX
+        val textY = (localY - tv.totalPaddingTop + tv.scrollY).toInt()
+        if (textY < 0 || textY >= layout.height) return null
+        val line = layout.getLineForVertical(textY)
+        if (textX < layout.getLineLeft(line) - d(10) || textX > layout.getLineRight(line) + d(10)) return null
+        return layout.getOffsetForHorizontal(line, textX.coerceAtLeast(0f))
+    }
+
+    private fun clampedCharOffsetAt(
+        tv: TextView,
+        localX: Float,
+        localY: Float,
+    ): Int? {
+        val layout = tv.layout ?: return null
+        val textLen = tv.text?.length ?: return null
+        if (textLen <= 0) return null
+        val textX = (localX - tv.totalPaddingLeft + tv.scrollX).coerceAtLeast(0f)
+        val textY = (localY - tv.totalPaddingTop + tv.scrollY).toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(textY)
+        return layout.getOffsetForHorizontal(line, textX).coerceIn(0, textLen)
+    }
+
+    private fun dismissInlineSelection() {
+        val prev = inlineSelection
+        inlineSelection = null
+        prev?.viewRef?.clearActiveSelection()
+        if (::selectionToolbar.isInitialized) {
+            selectionToolbar.visibility = View.GONE
+        }
+    }
+
+    private fun repositionInlineSelectionToolbar() {
+        val sess = inlineSelection ?: return
+        val tv = sess.viewRef ?: return
+        if (!::selectionToolbar.isInitialized || !::readerFrameRoot.isInitialized) return
+        val localRect = tv.selectionBoundsInView() ?: return
+        val tvLoc = IntArray(2)
+        val rootLoc = IntArray(2)
+        tv.getLocationOnScreen(tvLoc)
+        readerFrameRoot.getLocationOnScreen(rootLoc)
+        val dx = (tvLoc[0] - rootLoc[0]).toFloat()
+        val dy = (tvLoc[1] - rootLoc[1]).toFloat()
+        val rectInRoot = android.graphics.RectF(
+            localRect.left + dx,
+            localRect.top + dy,
+            localRect.right + dx,
+            localRect.bottom + dy,
+        )
+        selectionToolbar.anchorNear(rectInRoot, readerFrameRoot.width, readerFrameRoot.height)
+    }
+
+    private fun startInlineSelection(
+        tv: HighlightTextView,
+        position: Int,
+        block: ReaderBlock,
+        startOffset: Int,
+        endOffset: Int,
+        existingAnnotation: BookAnnotation? = null,
+    ) {
+        val b = book ?: return
+        val norm = AnnotationSelection.normalizeUserRange(block.text, startOffset, endOffset) ?: return
+        dismissInlineSelection()
+        val capturedSpine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+            SpineItem(i, "s$i", h, "application/xhtml+xml")
+        }
+        val target = AnnotationsDialog.captureNoteTarget(
+            book = b,
+            spine = capturedSpine,
+            spineIndex = chapterIndex,
+            blocks = currentBlocks.toList(),
+            block = block,
+            startOffset = norm.start,
+            endOffset = norm.end,
+        )
+        val style = existingAnnotation?.style() ?: lastHighlightStyle
+        val color = existingAnnotation?.color() ?: lastHighlightColor
+        val sess = InlineSelectionSession(
+            book = b,
+            spineIndex = chapterIndex,
+            blockPosition = position,
+            block = block,
+            target = target,
+            startOffset = norm.start,
+            endOffset = norm.end,
+            activeStyle = style,
+            activeColor = color,
+            existingAnnotation = existingAnnotation,
+            viewRef = tv,
+        )
+        inlineSelection = sess
+        tv.setActiveSelection(sess.startOffset, sess.endOffset)
+
+        val p = UiTheme.readerPalette(prefs)
+        selectionToolbar.bind(
+            palette = p,
+            style = sess.activeStyle,
+            color = sess.activeColor,
+            existingAnnotation = sess.existingAnnotation != null,
+            noteText = sess.existingAnnotation?.noteText.orEmpty(),
+            callbacks = object : ReaderSelectionToolbar.Callbacks {
+                override fun onCopy() {
+                    val s = inlineSelection ?: return
+                    val selected = s.block.text.substring(
+                        s.startOffset.coerceIn(0, s.block.text.length),
+                        s.endOffset.coerceIn(s.startOffset.coerceIn(0, s.block.text.length), s.block.text.length),
+                    )
+                    val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("HolosReader", selected))
+                    Toast.makeText(this@ReaderActivity, tr("Скопійовано", "Copied"), Toast.LENGTH_SHORT).show()
+                    dismissInlineSelection()
+                }
+
+                override fun onNote() {
+                    val s = inlineSelection ?: return
+                    val existing = s.existingAnnotation
+                    if (existing != null) {
+                        dismissInlineSelection()
+                        AnnotationsDialog.editAnnotationWithSync(this@ReaderActivity, db, prefs, s.book, existing) {
+                            refreshChapterAnnotations()
+                            blocksAdapter.notifyDataSetChanged()
+                        }
+                    } else {
+                        val ranged = s.target.withRange(s.startOffset, s.endOffset)
+                        val colorSpec = AnnotationStyle.encode(s.activeColor.hex, s.activeStyle)
+                        dismissInlineSelection()
+                        AnnotationsDialog.showEditor(
+                            activity = this@ReaderActivity,
+                            prefs = prefs,
+                            quote = ranged.quote,
+                            initialColorHex = colorSpec,
+                            initialNote = "",
+                            isEditing = false,
+                            onSave = { finalColorSpec, noteText ->
+                                val created = ranged.buildAnnotation(finalColorSpec, noteText)
+                                val insertedId = db.addAnnotation(created)
+                                if (insertedId > 0L) {
+                                    ReaderSyncController.onAnnotationSaved(
+                                        applicationContext, s.book, created.copy(id = insertedId),
+                                    )
+                                }
+                                refreshChapterAnnotations()
+                                blocksAdapter.notifyDataSetChanged()
+                            },
+                        )
+                    }
+                }
+
+                override fun onDelete() {
+                    val s = inlineSelection ?: return
+                    val existing = s.existingAnnotation ?: return
+                    dismissInlineSelection()
+                    AnnotationsDialog.deleteAnnotationWithSync(this@ReaderActivity, db, prefs, s.book, existing) {
+                        refreshChapterAnnotations()
+                        blocksAdapter.notifyDataSetChanged()
+                    }
+                }
+
+                override fun onSearch() {
+                    val s = inlineSelection ?: return
+                    val selected = s.block.text.substring(
+                        s.startOffset.coerceIn(0, s.block.text.length),
+                        s.endOffset.coerceIn(s.startOffset.coerceIn(0, s.block.text.length), s.block.text.length),
+                    ).trim()
+                    dismissInlineSelection()
+                    BookSearchDialog.show(
+                        activity = this@ReaderActivity,
+                        db = db,
+                        prefs = prefs,
+                        book = s.book,
+                        sessionProvider = { epubSession },
+                        onSelectHit = { hit ->
+                            activeSearchHit = Triple(hit.spineIndex, hit.blockIndex, hit.startOffset until hit.endOffset)
+                            navigateWithHistory(hit.spineIndex, targetBlock = hit.blockIndex, targetExcerpt = hit.locator.quote, offerReturnChip = true)
+                        },
+                        initialQuery = selected,
+                    )
+                }
+
+                override fun onDictionary() {
+                    val s = inlineSelection ?: return
+                    val selected = s.block.text.substring(
+                        s.startOffset.coerceIn(0, s.block.text.length),
+                        s.endOffset.coerceIn(s.startOffset.coerceIn(0, s.block.text.length), s.block.text.length),
+                    ).trim()
+                    val loc = s.target.withRange(s.startOffset, s.endOffset).locator
+                    dismissInlineSelection()
+                    openDictionaryForBlock(
+                        block = s.block,
+                        initialWord = selected,
+                        preCapturedLocator = loc,
+                    )
+                }
+
+                override fun onGlossary() {
+                    val s = inlineSelection ?: return
+                    val st = s.startOffset
+                    val en = s.endOffset
+                    val blk = s.block
+                    dismissInlineSelection()
+                    openGlossaryForSelection(blk, st, en)
+                }
+
+                override fun onPlayFromHere() {
+                    val s = inlineSelection ?: return
+                    val pos = s.blockPosition
+                    dismissInlineSelection()
+                    startPlaybackAt(pos)
+                }
+
+                override fun onMore() {
+                    val s = inlineSelection ?: return
+                    val sent = AnnotationSelection.sentenceRangeAt(s.block.text, s.startOffset)
+                    val para = AnnotationSelection.paragraphRange(s.block.text)
+                    val items = ArrayList<IconMenuItem>()
+                    if (sent.start != s.startOffset || sent.end != s.endOffset) {
+                        items.add(
+                            IconMenuItem(
+                                iconRes = R.drawable.ic_highlight_note,
+                                title = tr("Виділити все речення", "Select full sentence"),
+                                subtitle = tr("Розширити виділення до меж речення", "Expand selection to the full sentence"),
+                            ) {
+                                s.startOffset = sent.start
+                                s.endOffset = sent.end
+                                s.existingAnnotation = null
+                                s.viewRef?.setActiveSelection(sent.start, sent.end)
+                                selectionToolbar.updateState(s.activeStyle, s.activeColor, false, "")
+                                repositionInlineSelectionToolbar()
+                            },
+                        )
+                    }
+                    if (para.start != s.startOffset || para.end != s.endOffset) {
+                        items.add(
+                            IconMenuItem(
+                                iconRes = R.drawable.ic_layout,
+                                title = tr("Виділити весь абзац", "Select whole paragraph"),
+                                subtitle = tr("Розширити виділення на весь абзац", "Expand selection to the entire paragraph"),
+                            ) {
+                                s.startOffset = para.start
+                                s.endOffset = para.end
+                                s.existingAnnotation = null
+                                s.viewRef?.setActiveSelection(para.start, para.end)
+                                selectionToolbar.updateState(s.activeStyle, s.activeColor, false, "")
+                                repositionInlineSelectionToolbar()
+                            },
+                        )
+                    }
+                    items.add(
+                        IconMenuItem(
+                            iconRes = R.drawable.ic_book,
+                            title = tr("Глосарій абзацу (без спойлерів)", "Paragraph glossary (spoiler-free)"),
+                            subtitle = tr("Персонажі й терміни в цьому абзаці", "Characters and terms in this paragraph"),
+                        ) {
+                            val blk = s.block
+                            dismissInlineSelection()
+                            openParagraphGlossary(blk)
+                        },
+                    )
+                    UiTheme.showIconMenuDialog(
+                        activity = this@ReaderActivity,
+                        p = UiTheme.readerPalette(prefs),
+                        title = tr("Ще дії з абзацом", "More paragraph actions"),
+                        items = items,
+                        cancelLabel = tr("Скасувати", "Cancel"),
+                    )
+                }
+
+                override fun onSelectStyle(style: AnnotationStyle) {
+                    val s = inlineSelection ?: return
+                    s.activeStyle = style
+                    lastHighlightStyle = style
+                    applyInlineHighlightStyleOrColor(s)
+                }
+
+                override fun onSelectColor(color: AnnotationColor) {
+                    val s = inlineSelection ?: return
+                    s.activeColor = color
+                    lastHighlightColor = color
+                    applyInlineHighlightStyleOrColor(s)
+                }
+            },
+        )
+        tv.post { repositionInlineSelectionToolbar() }
+    }
+
+    private fun applyInlineHighlightStyleOrColor(s: InlineSelectionSession) {
+        val colorSpec = AnnotationStyle.encode(s.activeColor.hex, s.activeStyle)
+        val existing = s.existingAnnotation
+        if (existing != null) {
+            val updated = AnnotationsDialog.recolorAnnotationWithSync(
+                this@ReaderActivity, db, prefs, s.book, existing, colorSpec,
+            ) {
+                refreshChapterAnnotations()
+                blocksAdapter.notifyDataSetChanged()
+            }
+            if (updated != null) {
+                s.existingAnnotation = updated
+                selectionToolbar.updateState(s.activeStyle, s.activeColor, true, updated.noteText)
+            }
+        } else {
+            val spans = chapterAnnotationsState.spansForBlock(s.book.id, s.spineIndex, s.block.index)
+            val dup = AnnotationSelection.findDuplicateRangeAnnotation(spans, s.startOffset, s.endOffset)
+            if (dup != null) {
+                val updated = AnnotationsDialog.recolorAnnotationWithSync(
+                    this@ReaderActivity, db, prefs, s.book, dup, colorSpec,
+                ) {
+                    refreshChapterAnnotations()
+                    blocksAdapter.notifyDataSetChanged()
+                }
+                if (updated != null) {
+                    s.existingAnnotation = updated
+                    selectionToolbar.updateState(s.activeStyle, s.activeColor, true, updated.noteText)
+                }
+            } else {
+                val ranged = s.target.withRange(s.startOffset, s.endOffset)
+                val created = ranged.buildAnnotation(colorSpec, "")
+                val insertedId = db.addAnnotation(created)
+                if (insertedId > 0L) {
+                    val persisted = created.copy(id = insertedId)
+                    ReaderSyncController.onAnnotationSaved(applicationContext, s.book, persisted)
+                    s.existingAnnotation = persisted
+                    refreshChapterAnnotations()
+                    blocksAdapter.notifyDataSetChanged()
+                    selectionToolbar.updateState(s.activeStyle, s.activeColor, true, "")
+                }
+            }
+        }
+        s.viewRef?.let { tv ->
+            applyBlockHighlightToView(tv, s.blockPosition, UiTheme.readerPalette(prefs))
+            tv.setActiveSelection(s.startOffset, s.endOffset)
+        }
+    }
+
     private fun findTappedLink(
         tv: TextView,
         block: ReaderBlock,
@@ -3112,13 +3514,88 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         localY: Float,
     ): com.holos.reader.epub.InlineLink? {
         if (block.links.isEmpty()) return null
-        val layout = tv.layout ?: return null
-        if (localX < 0f || localY < 0f) return null
-        val x = (localX - tv.totalPaddingLeft + tv.scrollX).coerceAtLeast(0f)
-        val y = (localY - tv.totalPaddingTop + tv.scrollY).toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
-        val line = layout.getLineForVertical(y)
-        val offset = layout.getOffsetForHorizontal(line, x)
+        val offset = charOffsetAt(tv, localX, localY) ?: return null
         return block.links.firstOrNull { offset in (it.start - 2)..(it.end + 2) }
+    }
+
+    private fun findTappedAnnotation(
+        tv: TextView,
+        block: ReaderBlock,
+        localX: Float,
+        localY: Float,
+    ): ResolvedChapterAnnotation? {
+        val b = book ?: return null
+        val spans = chapterAnnotationsState.spansForBlock(b.id, chapterIndex, block.index)
+        if (spans.isEmpty()) return null
+        val offset = charOffsetAt(tv, localX, localY) ?: return null
+        return AnnotationSelection.findMatchingSpan(spans, offset, tolerance = 1)
+    }
+
+    private fun openHighlightCreatorForBlock(
+        block: ReaderBlock,
+        tapOffset: Int?,
+        preCapturedTarget: AnnotationsDialog.CapturedNoteTarget? = null,
+    ) {
+        val b = book ?: return
+        val target = preCapturedTarget ?: run {
+            val capturedSpine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
+                SpineItem(i, "s$i", h, "application/xhtml+xml")
+            }
+            AnnotationsDialog.captureNoteTarget(
+                book = b,
+                spine = capturedSpine,
+                spineIndex = chapterIndex,
+                blocks = currentBlocks.toList(),
+                block = block,
+            )
+        }
+        val existingSpans = chapterAnnotationsState.spansForBlock(target.book.id, target.spineIndex, target.blockIndex)
+        AnnotationsDialog.showSelectionEditor(
+            activity = this@ReaderActivity,
+            prefs = prefs,
+            target = target,
+            tapOffset = tapOffset,
+            onSave = { range, hex, note ->
+                val duplicate = AnnotationSelection.findDuplicateRangeAnnotation(existingSpans, range.start, range.end)
+                if (duplicate != null) {
+                    val baseline = ReaderSyncController.captureAnnotationEditBaseline(applicationContext, db, target.book, duplicate)
+                    ReaderSyncController.saveAnnotationEdit(applicationContext, db, target.book, baseline, hex, note.ifBlank { duplicate.noteText })
+                } else {
+                    val rangedTarget = target.withRange(range.start, range.end)
+                    val created = rangedTarget.buildAnnotation(hex, note)
+                    val insertedId = db.addAnnotation(created)
+                    if (insertedId > 0L) {
+                        ReaderSyncController.onAnnotationSaved(
+                            applicationContext, target.book, created.copy(id = insertedId),
+                        )
+                    }
+                }
+                refreshChapterAnnotations()
+                blocksAdapter.notifyDataSetChanged()
+            },
+        )
+    }
+
+    private fun pickAnnotationInBlock(
+        spans: List<ResolvedChapterAnnotation>,
+        title: String,
+        onPicked: (ResolvedChapterAnnotation) -> Unit,
+    ) {
+        if (spans.size == 1) {
+            onPicked(spans[0])
+            return
+        }
+        val p = UiTheme.readerPalette(prefs)
+        val labels = spans.map { sp ->
+            val q = sp.annotation.quote.let { if (it.length > 48) it.take(45).trimEnd() + "…" else it }
+            if (sp.annotation.noteText.isNotBlank()) "«$q» — ${sp.annotation.noteText.take(36)}" else "«$q»"
+        }.toTypedArray()
+        val dialog = UiTheme.dialogBuilder(this@ReaderActivity, p)
+            .setTitle(title)
+            .setItems(labels) { _, which -> spans.getOrNull(which)?.let(onPicked) }
+            .setNegativeButton(tr("Скасувати", "Cancel"), null)
+            .create()
+        UiTheme.showThemedDialog(dialog, p)
     }
 
     private fun resolveInternalFragmentBlock(href: String): Int? {
@@ -4705,6 +5182,48 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             if (!preview) {
                 var localTapX = -1f
                 var localTapY = -1f
+                var draggingHandle = 0 // -1 = start handle, +1 = end handle, 0 = none
+                var dragAnchorStart = -1
+                var dragAnchorEnd = -1
+                var longPressDragActive = false
+
+                fun updateDraggedRange(sess: InlineSelectionSession, rawX: Float, rawY: Float) {
+                    val off = clampedCharOffsetAt(tv, rawX, rawY) ?: return
+                    val word = AnnotationSelection.wordRangeAt(block.text, off)
+                    val targetPos = if (draggingHandle < 0) (word?.start ?: off) else (word?.end ?: off)
+                    val newStart: Int
+                    val newEnd: Int
+                    if (draggingHandle < 0) {
+                        if (targetPos < dragAnchorEnd) {
+                            newStart = targetPos
+                            newEnd = dragAnchorEnd
+                        } else {
+                            newStart = dragAnchorStart
+                            newEnd = (word?.end ?: off).coerceAtLeast(newStart + 1).coerceAtMost(block.text.length)
+                        }
+                    } else {
+                        if (targetPos > dragAnchorStart) {
+                            newStart = dragAnchorStart
+                            newEnd = targetPos
+                        } else {
+                            newStart = (word?.start ?: off).coerceAtLeast(0)
+                            newEnd = dragAnchorEnd
+                        }
+                    }
+                    val norm = AnnotationSelection.normalizeUserRange(block.text, newStart, newEnd) ?: return
+                    if (norm.start != sess.startOffset || norm.end != sess.endOffset) {
+                        sess.startOffset = norm.start
+                        sess.endOffset = norm.end
+                        // If user resized away from an existing annotation's exact span, treat as new selection range
+                        val ex = sess.existingAnnotation
+                        if (ex != null && (ex.startOffset != norm.start || ex.endOffset != norm.end)) {
+                            sess.existingAnnotation = null
+                            selectionToolbar.updateState(sess.activeStyle, sess.activeColor, false, "")
+                        }
+                        tv.setActiveSelection(norm.start, norm.end)
+                    }
+                }
+
                 tv.setOnTouchListener { _, ev ->
                     when (ev.actionMasked) {
                         android.view.MotionEvent.ACTION_DOWN -> {
@@ -4715,21 +5234,73 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             localTapX = ev.x
                             localTapY = ev.y
                             hasValidTouchTap = true
+                            longPressDragActive = false
+                            val sess = inlineSelection
+                            if (sess != null && sess.block.index == block.index) {
+                                val hit = tv.hitTestSelectionHandle(ev.x, ev.y)
+                                if (hit != 0) {
+                                    draggingHandle = hit
+                                    dragAnchorStart = sess.startOffset
+                                    dragAnchorEnd = sess.endOffset
+                                    tv.parent?.requestDisallowInterceptTouchEvent(true)
+                                    selectionToolbar.visibility = View.INVISIBLE
+                                    return@setOnTouchListener true
+                                }
+                            }
                         }
-                        android.view.MotionEvent.ACTION_CANCEL -> {
-                            hasValidTouchTap = false
-                            localTapX = -1f
-                            localTapY = -1f
+                        android.view.MotionEvent.ACTION_MOVE -> {
+                            val sess = inlineSelection
+                            if (sess != null && sess.block.index == block.index && (draggingHandle != 0 || longPressDragActive)) {
+                                if (longPressDragActive && draggingHandle == 0) {
+                                    draggingHandle = 1
+                                    dragAnchorStart = sess.startOffset
+                                    dragAnchorEnd = sess.endOffset
+                                    selectionToolbar.visibility = View.INVISIBLE
+                                }
+                                updateDraggedRange(sess, ev.x, ev.y)
+                                return@setOnTouchListener true
+                            }
+                        }
+                        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                            if (draggingHandle != 0 || longPressDragActive) {
+                                val wasDragging = draggingHandle != 0
+                                draggingHandle = 0
+                                longPressDragActive = false
+                                tv.parent?.requestDisallowInterceptTouchEvent(false)
+                                repositionInlineSelectionToolbar()
+                                if (wasDragging) return@setOnTouchListener true
+                            }
+                            if (ev.actionMasked == android.view.MotionEvent.ACTION_CANCEL) {
+                                hasValidTouchTap = false
+                                localTapX = -1f
+                                localTapY = -1f
+                            }
                         }
                     }
                     false
                 }
                 tv.setOnClickListener {
+                    if (inlineSelection != null) {
+                        val b = book
+                        val tappedAnn = if (b != null) findTappedAnnotation(tv, block, localTapX, localTapY) else null
+                        if (b != null && tappedAnn != null && tappedAnn.annotation.id != inlineSelection?.existingAnnotation?.id) {
+                            startInlineSelection(tv, position, block, tappedAnn.startOffset, tappedAnn.endOffset, tappedAnn.annotation)
+                        } else {
+                            dismissInlineSelection()
+                        }
+                        return@setOnClickListener
+                    }
                     val tappedLink = findTappedLink(tv, block, localTapX, localTapY)
                     if (tappedLink != null) {
                         handleInlineLinkTap(tappedLink, position)
                     } else {
-                        handleReaderTap()
+                        val b = book
+                        val tappedAnn = if (b != null) findTappedAnnotation(tv, block, localTapX, localTapY) else null
+                        if (b != null && tappedAnn != null) {
+                            startInlineSelection(tv, position, block, tappedAnn.startOffset, tappedAnn.endOffset, tappedAnn.annotation)
+                        } else {
+                            handleReaderTap()
+                        }
                     }
                 }
                 tv.setOnLongClickListener {
@@ -4737,78 +5308,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     if (b == null || block.text.isBlank()) {
                         startPlaybackAt(position)
                     } else {
-                        val capturedSpine = db.getAllSpineHrefs(b.id).mapIndexed { i, h ->
-                            SpineItem(i, "s$i", h, "application/xhtml+xml")
+                        val tapOffset = charOffsetAt(tv, localTapX, localTapY)
+                            ?: clampedCharOffsetAt(tv, localTapX, localTapY)
+                            ?: 0
+                        val existingSpans = chapterAnnotationsState.spansForBlock(b.id, chapterIndex, block.index)
+                        val hitSpan = AnnotationSelection.findMatchingSpan(existingSpans, tapOffset, tolerance = 1)
+                        if (hitSpan != null) {
+                            startInlineSelection(tv, position, block, hitSpan.startOffset, hitSpan.endOffset, hitSpan.annotation)
+                        } else {
+                            val word = AnnotationSelection.wordRangeAt(block.text, tapOffset)
+                                ?: AnnotationSelection.paragraphRange(block.text)
+                            startInlineSelection(tv, position, block, word.start, word.end, existingAnnotation = null)
+                            longPressDragActive = true
+                            tv.parent?.requestDisallowInterceptTouchEvent(true)
                         }
-                        val capturedNoteTarget = AnnotationsDialog.captureNoteTarget(
-                            book = b,
-                            spine = capturedSpine,
-                            spineIndex = chapterIndex,
-                            blocks = currentBlocks.toList(),
-                            block = block,
-                        )
-                        UiTheme.showIconMenuDialog(
-                            activity = this@ReaderActivity,
-                            p = UiTheme.readerPalette(prefs),
-                            title = tr("Дії з абзацом", "Paragraph actions"),
-                            items = listOf(
-                                IconMenuItem(
-                                    iconRes = R.drawable.ic_play,
-                                    title = tr("Слухати з цього абзацу", "Play from here"),
-                                    subtitle = tr("Запустити озвучення з обраного абзацу", "Start narration at this paragraph"),
-                                ) {
-                                    startPlaybackAt(position)
-                                },
-                                IconMenuItem(
-                                    iconRes = R.drawable.ic_translate,
-                                    title = tr("Словник / Переклад", "Dictionary / Translate"),
-                                    subtitle = tr("Значення або переклад слова", "Look up a word or translate"),
-                                ) {
-                                    openDictionaryForBlock(
-                                        block = block,
-                                        initialWord = "",
-                                        preCapturedLocator = capturedNoteTarget.locator,
-                                    )
-                                },
-                                IconMenuItem(
-                                    iconRes = R.drawable.ic_book,
-                                    title = tr("Глосарій (без спойлерів)", "Spoiler-aware glossary"),
-                                    subtitle = tr("Персонажі й терміни до цього розділу", "Characters and terms up to this chapter"),
-                                ) {
-                                    openParagraphGlossary(block)
-                                },
-                                IconMenuItem(
-                                    iconRes = R.drawable.ic_search,
-                                    title = tr("Знайти виділений текст", "Look up selected text"),
-                                    subtitle = tr("Вибрати слово або фразу для глосарія", "Select a word or phrase for the glossary"),
-                                ) {
-                                    showGlossarySelection(block)
-                                },
-                                IconMenuItem(
-                                    iconRes = R.drawable.ic_highlight_note,
-                                    title = tr("Виділити / додати нотатку", "Highlight / add note"),
-                                    subtitle = tr("Зберегти цитату або власну примітку", "Save a highlight or personal note"),
-                                ) {
-                                    AnnotationsDialog.showEditor(
-                                        activity = this@ReaderActivity,
-                                        prefs = prefs,
-                                        quote = capturedNoteTarget.quote,
-                                        onSave = { hex, note ->
-                                            val created = capturedNoteTarget.buildAnnotation(hex, note)
-                                            val insertedId = db.addAnnotation(created)
-                                            if (insertedId > 0L) {
-                                                ReaderSyncController.onAnnotationSaved(
-                                                    applicationContext, capturedNoteTarget.book, created.copy(id = insertedId),
-                                                )
-                                            }
-                                            refreshChapterAnnotations()
-                                            blocksAdapter.notifyDataSetChanged()
-                                        },
-                                    )
-                                },
-                            ),
-                            cancelLabel = tr("Скасувати", "Cancel"),
-                        )
+                        if (prefs.hapticFeedback) {
+                            tv.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        }
                     }
                     true
                 }
@@ -5097,6 +5613,32 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         refreshBookScrubberUi()
     }
 
+    private fun openBookCoverFullscreen() {
+        val b = book ?: return
+        val cachedCover = epubMeta?.coverEntryPath
+        if (!cachedCover.isNullOrBlank()) {
+            showImageZoomDialog(entryPath = cachedCover, altText = b.title, returnAnchorView = miniCoverImg)
+            return
+        }
+        val session = epubSession ?: return
+        bgExecutor.execute {
+            val coverEntry = runCatching {
+                session.borrowZip { z ->
+                    val pkg = epubMeta ?: EpubStreamingParser.parsePackage(z, b.title).also { epubMeta = it }
+                    pkg.coverEntryPath?.takeIf { EpubStreamingParser.extractEntryBytes(z, it) != null }
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || book?.id != b.id) return@runOnUiThread
+                if (!coverEntry.isNullOrBlank()) {
+                    showImageZoomDialog(entryPath = coverEntry, altText = b.title, returnAnchorView = miniCoverImg)
+                } else {
+                    openAudioSheet()
+                }
+            }
+        }
+    }
+
     private fun showBookInfoDialog() {
         val b = book ?: return
         val sizeBytes = db.getBookFile(b).length()
@@ -5171,7 +5713,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 IconMenuItem(R.drawable.ic_touch, tr("Автопрокрутка", "Auto-Scroll"), tr("Плавний скрол тексту", "Smooth continuous scrolling"), checked = autoScrolling) {
                     toggleAutoScroll()
                 },
-                IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Швидке перемикання світлої / темної", "Quick Dark / Light toggle"), checked = darkOn) {
+                IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Активна: ${prefs.effectiveReaderTheme.label}", "Active: ${prefs.effectiveReaderTheme.labelEn}"), checked = darkOn) {
                     setActiveReaderTheme(if (darkOn) ReaderTheme.LIGHT else ReaderTheme.DARK)
                     applyTheme()
                 },
@@ -5899,6 +6441,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         resolved.startOffset,
                         resolved.endOffset,
                         resolved.annotation.color().fillArgb,
+                        hasNote = resolved.annotation.noteText.isNotBlank(),
+                        style = resolved.annotation.style(),
                     ),
                 )
             }
@@ -5908,6 +6452,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
         }
         tv.setAnnotationHighlights(spans)
+        val sel = inlineSelection
+        if (blk != null && sel != null && sel.spineIndex == chapterIndex && sel.block.index == blk.index) {
+            sel.viewRef = tv
+            tv.setActiveSelection(sel.startOffset, sel.endOffset)
+        } else {
+            tv.clearActiveSelection()
+        }
         val gran = prefs.ttsHighlightGranularity
         val isActive = gran != "OFF" && position == activeBlockIndex && activeBlockIndex >= 0
         if (!isActive) {

@@ -43,6 +43,7 @@ class HolosLiteRt @JvmOverloads constructor(
     bundle: File,
     cacheDirectory: File = File(context.cacheDir, "holos_litert"),
     fp16: Boolean = true,
+    gpuBackend: CompiledModel.GpuOptions.Backend = CompiledModel.GpuOptions.Backend.OPENCL,
 ) : AutoCloseable {
 
     /** Receives the audio chunk by chunk, as float samples at [sampleRate]. */
@@ -113,7 +114,7 @@ class HolosLiteRt @JvmOverloads constructor(
         val compiled = ArrayList<CompiledModel>()
         try {
             for (stage in listOf("encoder", "prosody", "decoder")) {
-                compiled += compile(bundle, stage, cacheDirectory, fp16)
+                compiled += compile(bundle, stage, cacheDirectory, fp16, gpuBackend)
             }
         } catch (error: Exception) {
             compiled.forEach { it.close() }
@@ -125,7 +126,13 @@ class HolosLiteRt @JvmOverloads constructor(
         decoder = compiled[2]
     }
 
-    private fun compile(bundle: File, stage: String, cache: File, fp16: Boolean): CompiledModel {
+    private fun compile(
+        bundle: File,
+        stage: String,
+        cache: File,
+        fp16: Boolean,
+        gpuBackend: CompiledModel.GpuOptions.Backend,
+    ): CompiledModel {
         val file = File(bundle, manifest.getJSONObject(stage).getString("file"))
         // Some OpenCL drivers compile the duration graph but produce zero frames.
         // Keep encoder/prosody on CPU and require GPU only for the waveform decoder.
@@ -133,12 +140,12 @@ class HolosLiteRt @JvmOverloads constructor(
         val options = CompiledModel.Options(Accelerator.GPU)
         val precision = if (fp16) CompiledModel.GpuOptions.Precision.FP16 else CompiledModel.GpuOptions.Precision.FP32
         // The signatures (buckets) of a stage share its weights on the GPU. The
-        // cache key changes with the file, so a new bundle is compiled again.
-        val cacheKey = "${file.name}_${file.length()}_${file.lastModified()}_$precision"
+        // cache key changes with the file and backend so OpenCL/OpenGL caches stay isolated.
+        val cacheKey = "${file.name}_${file.length()}_${file.lastModified()}_${precision}_${gpuBackend.name}"
         options.gpuOptions = CompiledModel.GpuOptions(
             true, null, null, precision, null, null,
             cache.absolutePath, cacheKey, true, null,
-            null, null, CompiledModel.GpuOptions.Backend.OPENCL, null, null,
+            null, null, gpuBackend, null, null,
         )
         return CompiledModel.create(file.absolutePath, options, environment)
     }

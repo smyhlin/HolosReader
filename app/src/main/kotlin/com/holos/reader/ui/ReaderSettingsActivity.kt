@@ -30,8 +30,12 @@ import android.widget.Toast
 import com.holos.reader.R
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
+import com.holos.reader.tts.AccelAvailabilityState
+import com.holos.reader.tts.AccelBackendBenchmark
+import com.holos.reader.tts.AccelBackendStatus
 import com.holos.reader.tts.LiteRtBundle
 import com.holos.reader.tts.LiteRtRuntime
+import com.holos.reader.tts.QnnRuntime
 import com.holos.reader.tts.ModelDownloadService
 import com.holos.reader.tts.AddonDownloadState
 import com.holos.reader.tts.DownloadRequestResult
@@ -420,6 +424,7 @@ class ReaderSettingsActivity : Activity() {
             previewTv.letterSpacing = prefs.letterSpacingEm
         }
 
+        host.addView(sectionLabel(tr("Стилі книги", "Book Styles")))
         host.addView(groupedCard(listOf(
             toggleRow(
                 label = tr("Перевизначати шрифт книги", "Override Book Font"),
@@ -444,8 +449,8 @@ class ReaderSettingsActivity : Activity() {
         host.addView(sectionLabel(tr("Розмір і насиченість", "Size & Weight")))
         host.addView(groupedCard(listOf(
             stepperRow(
-                label = tr("Розмір шрифту (sp)", "Font Size (sp)"),
-                valueText = { prefs.fontSizeSp.toInt().toString() },
+                label = tr("Розмір шрифту", "Font Size"),
+                valueText = { "${prefs.fontSizeSp.toInt()} sp" },
                 onMinus = { prefs.fontSizeSp = prefs.fontSizeSp - 1f; refreshPreview() },
                 onPlus = { prefs.fontSizeSp = prefs.fontSizeSp + 1f; refreshPreview() },
             ),
@@ -496,8 +501,8 @@ class ReaderSettingsActivity : Activity() {
         host.addView(sectionLabel(tr("Абзац", "Paragraph")))
         host.addView(groupedCard(listOf(
             stepperRow(
-                label = tr("Відступ між абзацами (dp)", "Paragraph Margin (dp)"),
-                valueText = { prefs.paragraphMarginDp.toString() },
+                label = tr("Відступ між абзацами", "Paragraph Margin"),
+                valueText = { "${prefs.paragraphMarginDp} dp" },
                 onMinus = { prefs.paragraphMarginDp -= 2 },
                 onPlus = { prefs.paragraphMarginDp += 2 },
             ),
@@ -514,8 +519,8 @@ class ReaderSettingsActivity : Activity() {
                 onPlus = { prefs.letterSpacingEm = ((prefs.letterSpacingEm * 100).toInt() + 2) / 100f },
             ),
             stepperRow(
-                label = tr("Червоний рядок (dp)", "First-Line Indent (dp)"),
-                valueText = { prefs.textIndentDp.toString() },
+                label = tr("Червоний рядок", "First-Line Indent"),
+                valueText = { "${prefs.textIndentDp} dp" },
                 onMinus = { prefs.textIndentDp -= 8 },
                 onPlus = { prefs.textIndentDp += 8 },
             ),
@@ -530,8 +535,8 @@ class ReaderSettingsActivity : Activity() {
         host.addView(sectionLabel(tr("Поля та колонтитули", "Margins & Header/Footer")))
         host.addView(groupedCard(listOf(
             stepperRow(
-                label = tr("Бокові поля (dp)", "Side Margins (dp)"),
-                valueText = { prefs.sideMarginDp.toString() },
+                label = tr("Бокові поля", "Side Margins"),
+                valueText = { "${prefs.sideMarginDp} dp" },
                 onMinus = { prefs.sideMarginDp -= 4 },
                 onPlus = { prefs.sideMarginDp += 4 },
             ),
@@ -1427,10 +1432,130 @@ class ReaderSettingsActivity : Activity() {
             ),
         )))
 
-        host.addView(sectionLabel(tr("Затишок", "Comfort")))
+        host.addView(sectionLabel(tr("Читання та жести", "Reading & Gestures")))
+        host.addView(groupedCard(listOf(
+            pickerRow(
+                label = tr("Режим верстки", "Reading layout"),
+                subtitle = tr(
+                    "Прокрутка або сторінкова верстка з адаптивним розворотом на широких екранах",
+                    "Scroll or paginated reflow with adaptive two-page spreads on wide screens",
+                ),
+                currentLabel = {
+                    when (prefs.readerLayoutModeEnum) {
+                        ReaderLayoutMode.SCROLL -> tr("Прокрутка", "Scroll")
+                        ReaderLayoutMode.PAGINATED -> tr("Сторінки (1 стор.)", "Paginated (1 page)")
+                        ReaderLayoutMode.PAGINATED_ADAPTIVE -> tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)")
+                    }
+                },
+                options = listOf(
+                    ReaderLayoutMode.SCROLL.key to tr("Прокрутка", "Scroll"),
+                    ReaderLayoutMode.PAGINATED.key to tr("Сторінки (1 стор.)", "Paginated (1 page)"),
+                    ReaderLayoutMode.PAGINATED_ADAPTIVE.key to tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)"),
+                ),
+                selectedKey = { prefs.readerLayoutMode },
+                onPicked = { prefs.readerLayoutMode = it },
+            ).apply { tag = "settings_picker_layout_mode" },
+            toggleRow(
+                label = tr("Прокрутка зонами натискання", "Tap-zone page scroll"),
+                subtitle = tr("Верхня/нижня зони гортають екран; центр керує панелями", "Top/bottom zones page-scroll; center toggles chrome"),
+                initial = prefs.tapZoneScrollEnabled,
+                onChanged = { prefs.tapZoneScrollEnabled = it },
+            ).apply { tag = "settings_toggle_tap_zone_scroll" },
+            toggleRow(
+                label = tr("Гортання розділів свайпом", "Swipe between chapters"),
+                subtitle = tr(
+                    "Горизонтальний свайп переходить між розділами; краї екрана залишено для системного жесту «Назад»",
+                    "Horizontal swipe moves between chapters; screen edges stay reserved for system Back",
+                ),
+                initial = prefs.chapterSwipeEnabled,
+                onChanged = { prefs.chapterSwipeEnabled = it },
+            ).apply { tag = "settings_toggle_chapter_swipe" },
+            pickerRow(
+                label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
+                subtitle = tr(
+                    "Стиль індикатора при потягуванні вгору або вниз",
+                    "Overscroll indicator style when pulling to next or previous chapter",
+                ),
+                currentLabel = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") {
+                        tr("Кільце прогресу", "Progress Ring & Pop")
+                    } else {
+                        tr("Еластична капсула", "Elastic Capsule & Badge")
+                    }
+                },
+                options = listOf(
+                    "ELASTIC_CAPSULE_BADGE" to tr("Еластична капсула", "Elastic Capsule & Badge"),
+                    "PROGRESS_RING_POP" to tr("Кільце прогресу", "Progress Ring & Pop"),
+                ),
+                selectedKey = {
+                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") "PROGRESS_RING_POP" else "ELASTIC_CAPSULE_BADGE"
+                },
+                itemIcon = {
+                    if (it == "PROGRESS_RING_POP") R.drawable.ic_chapter_pull_ring else R.drawable.ic_chapter_pull_capsule
+                },
+                onPicked = { prefs.chapterPullStyle = it },
+            ),
+            toggleRow(
+                label = tr("Скільки ще читати", "Time left in chapter"),
+                subtitle = tr(
+                    "Оцінка хвилин у нижньому лічильнику",
+                    "A minute estimate in the footer",
+                ),
+                initial = prefs.showChapterTimeLeft,
+                onChanged = { prefs.showChapterTimeLeft = it },
+            ),
+            toggleRow(
+                label = tr("Годинник і заряд у повноекранному режимі", "Fullscreen clock & battery"),
+                subtitle = tr(
+                    "Компактний індикатор часу й батареї внизу, коли системна панель прихована",
+                    "Compact time and battery indicator in the footer while system bars are hidden",
+                ),
+                initial = prefs.fullscreenStatusOverlayEnabled,
+                onChanged = { prefs.fullscreenStatusOverlayEnabled = it },
+            ).apply { tag = "settings_toggle_fullscreen_status" },
+        )))
+
+        host.addView(sectionLabel(tr("E-Ink та анімації", "E-Ink & Motion")))
+        host.addView(groupedCard(listOf(
+            toggleRow(
+                label = tr("Профіль E-Ink (мінімум анімацій)", "E-Ink low-motion profile"),
+                subtitle = tr(
+                    "Високий монохромний контраст, без анімацій і зайвих перемалювань, статичні кнопки сторінок",
+                    "High-contrast monochrome palette, no animations or redundant redraws, static page controls",
+                ),
+                initial = prefs.eInkModeEnabled,
+                onChanged = { prefs.eInkModeEnabled = it },
+            ).apply { tag = "settings_toggle_eink_mode" },
+            toggleRow(
+                label = tr("Статичні кнопки сторінок", "Static page buttons"),
+                subtitle = tr(
+                    "Показувати кнопки «Назад / Далі» для E-Ink та TalkBack без свайпів",
+                    "Show Previous / Next page buttons for E-Ink and TalkBack without gestures",
+                ),
+                initial = prefs.eInkStaticControlsEnabled,
+                onChanged = { prefs.eInkStaticControlsEnabled = it },
+            ).apply { tag = "settings_toggle_eink_static_controls" },
+            toggleRow(
+                label = tr("Інвертувати клавіші гучності", "Invert volume page keys"),
+                subtitle = tr(
+                    "Гучність + гортає вперед, Гучність − назад (коли озвучення не грає)",
+                    "Volume Up turns forward, Volume Down turns back (when audio is not playing)",
+                ),
+                initial = prefs.eInkVolumeKeysInverted,
+                onChanged = { prefs.eInkVolumeKeysInverted = it },
+            ).apply { tag = "settings_toggle_eink_invert_volume" },
+            toggleRow(
+                label = tr("Зменшити анімації", "Reduce motion"),
+                subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
+                initial = prefs.reduceMotionEnabled,
+                onChanged = { prefs.reduceMotionEnabled = it },
+            ),
+        )))
+
+        host.addView(sectionLabel(tr("Затишок та облік", "Comfort & Tracking")))
         val idleTimeoutRow = stepperRow(
-            label = tr("Таймаут неактивності (хв)", "Idle timeout (min)"),
-            valueText = { (prefs.readingInactivityTimeoutSec / 60).toString() },
+            label = tr("Таймаут неактивності", "Idle timeout"),
+            valueText = { "${prefs.readingInactivityTimeoutSec / 60} ${tr("хв", "min")}" },
             onMinus = {
                 if (!prefs.readingTimeTrackingEnabled) return@stepperRow
                 val cur = prefs.readingInactivityTimeoutSec / 60
@@ -1465,84 +1590,6 @@ class ReaderSettingsActivity : Activity() {
                 },
             ),
             idleTimeoutRow,
-            pickerRow(
-                label = tr("Режим верстки", "Reading layout"),
-                subtitle = tr(
-                    "Прокрутка або сторінкова верстка з адаптивним розворотом на широких екранах",
-                    "Scroll or paginated reflow with adaptive two-page spreads on wide screens",
-                ),
-                currentLabel = {
-                    when (prefs.readerLayoutModeEnum) {
-                        ReaderLayoutMode.SCROLL -> tr("Прокрутка", "Scroll")
-                        ReaderLayoutMode.PAGINATED -> tr("Сторінки (1 стор.)", "Paginated (1 page)")
-                        ReaderLayoutMode.PAGINATED_ADAPTIVE -> tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)")
-                    }
-                },
-                options = listOf(
-                    ReaderLayoutMode.SCROLL.key to tr("Прокрутка", "Scroll"),
-                    ReaderLayoutMode.PAGINATED.key to tr("Сторінки (1 стор.)", "Paginated (1 page)"),
-                    ReaderLayoutMode.PAGINATED_ADAPTIVE.key to tr("Розворот (1–2 стор.)", "Adaptive spread (1–2 pages)"),
-                ),
-                selectedKey = { prefs.readerLayoutMode },
-                onPicked = { prefs.readerLayoutMode = it },
-            ).apply { tag = "settings_picker_layout_mode" },
-            toggleRow(
-                label = tr("Профіль E-Ink (мінімум анімацій)", "E-Ink low-motion profile"),
-                subtitle = tr(
-                    "Високий монохромний контраст, без анімацій і зайвих перемалювань, статичні кнопки сторінок",
-                    "High-contrast monochrome palette, no animations or redundant redraws, static page controls",
-                ),
-                initial = prefs.eInkModeEnabled,
-                onChanged = { prefs.eInkModeEnabled = it },
-            ).apply { tag = "settings_toggle_eink_mode" },
-            toggleRow(
-                label = tr("Статичні кнопки сторінок", "Static page buttons"),
-                subtitle = tr(
-                    "Показувати кнопки «Назад / Далі» для E-Ink та TalkBack без свайпів",
-                    "Show Previous / Next page buttons for E-Ink and TalkBack without gestures",
-                ),
-                initial = prefs.eInkStaticControlsEnabled,
-                onChanged = { prefs.eInkStaticControlsEnabled = it },
-            ).apply { tag = "settings_toggle_eink_static_controls" },
-            toggleRow(
-                label = tr("Інвертувати клавіші гучності", "Invert volume page keys"),
-                subtitle = tr(
-                    "Гучність + гортає вперед, Гучність − назад (коли озвучення не грає)",
-                    "Volume Up turns forward, Volume Down turns back (when audio is not playing)",
-                ),
-                initial = prefs.eInkVolumeKeysInverted,
-                onChanged = { prefs.eInkVolumeKeysInverted = it },
-            ).apply { tag = "settings_toggle_eink_invert_volume" },
-            toggleRow(
-                label = tr("Зменшити анімації", "Reduce motion"),
-                subtitle = tr("Також автоматично враховує системне вимкнення анімацій", "Also follows Android's system animator scale setting"),
-                initial = prefs.reduceMotionEnabled,
-                onChanged = { prefs.reduceMotionEnabled = it },
-            ),
-            toggleRow(
-                label = tr("Прокрутка зонами натискання", "Tap-zone page scroll"),
-                subtitle = tr("Верхня/нижня зони гортають екран; центр керує панелями", "Top/bottom zones page-scroll; center toggles chrome"),
-                initial = prefs.tapZoneScrollEnabled,
-                onChanged = { prefs.tapZoneScrollEnabled = it },
-            ).apply { tag = "settings_toggle_tap_zone_scroll" },
-            toggleRow(
-                label = tr("Гортання розділів свайпом", "Swipe between chapters"),
-                subtitle = tr(
-                    "Горизонтальний свайп переходить між розділами; краї екрана залишено для системного жесту «Назад»",
-                    "Horizontal swipe moves between chapters; screen edges stay reserved for system Back",
-                ),
-                initial = prefs.chapterSwipeEnabled,
-                onChanged = { prefs.chapterSwipeEnabled = it },
-            ).apply { tag = "settings_toggle_chapter_swipe" },
-            toggleRow(
-                label = tr("Годинник і заряд у повноекранному режимі", "Fullscreen clock & battery"),
-                subtitle = tr(
-                    "Компактний індикатор часу й батареї внизу, коли системна панель прихована",
-                    "Compact time and battery indicator in the footer while system bars are hidden",
-                ),
-                initial = prefs.fullscreenStatusOverlayEnabled,
-                onChanged = { prefs.fullscreenStatusOverlayEnabled = it },
-            ).apply { tag = "settings_toggle_fullscreen_status" },
             toggleRow(
                 label = tr("Тема читача як у бібліотеці", "Reader follows library theme"),
                 subtitle = tr("Вимкніть, щоб обрати окремий пресет теми для читача", "Turn off to keep an independent theme preset for the reader"),
@@ -1556,40 +1603,6 @@ class ReaderSettingsActivity : Activity() {
                         prefs.readerThemeFollowsLibrary = false
                     }
                 },
-            ),
-            pickerRow(
-                label = tr("Анімація переходу розділів", "Chapter Pull Animation"),
-                subtitle = tr(
-                    "Стиль індикатора при потягуванні вгору або вниз",
-                    "Overscroll indicator style when pulling to next or previous chapter",
-                ),
-                currentLabel = {
-                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") {
-                        tr("Кільце прогресу", "Progress Ring & Pop")
-                    } else {
-                        tr("Еластична капсула", "Elastic Capsule & Badge")
-                    }
-                },
-                options = listOf(
-                    "ELASTIC_CAPSULE_BADGE" to tr("Еластична капсула", "Elastic Capsule & Badge"),
-                    "PROGRESS_RING_POP" to tr("Кільце прогресу", "Progress Ring & Pop"),
-                ),
-                selectedKey = {
-                    if (prefs.chapterPullStyle == "PROGRESS_RING_POP") "PROGRESS_RING_POP" else "ELASTIC_CAPSULE_BADGE"
-                },
-                itemIcon = {
-                    if (it == "PROGRESS_RING_POP") R.drawable.ic_chapter_pull_ring else R.drawable.ic_chapter_pull_capsule
-                },
-                onPicked = { prefs.chapterPullStyle = it },
-            ),
-            toggleRow(
-                label = tr("Скільки ще читати", "Time left in chapter"),
-                subtitle = tr(
-                    "Оцінка хвилин у нижньому лічильнику",
-                    "A minute estimate in the footer",
-                ),
-                initial = prefs.showChapterTimeLeft,
-                onChanged = { prefs.showChapterTimeLeft = it },
             ),
             toggleRow(
                 label = tr("Теплий нічний відтінок", "Warm night tint"),
@@ -1708,6 +1721,67 @@ class ReaderSettingsActivity : Activity() {
         val remoteSettings = ReaderServerSettings(this)
         val remote = remoteSettings.forNarration()
         val activeModelId = prefs.selectedTtsModelId
+        val probedReport = if (remote == null) HolosEngineHolder.loadValidProbeReport(this, activeModelId, prefs.cpuThreads) else null
+        val liteRtReady = remote == null && LiteRtBundle.isInstalled(this)
+        val liteRtActive = liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3 &&
+            prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT
+
+        fun confirmDeleteLiteRt() {
+            val liteRtMb = String.format(Locale.US, "%.1f", LiteRtBundle.totalSizeBytes / (1024.0 * 1024.0))
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Видалити модель LiteRT?", "Delete LiteRT model?"))
+                    .setMessage(tr(
+                        "Локальні файли LiteRT (~$liteRtMb МБ) буде видалено. Їх можна завантажити повторно будь-коли.",
+                        "Local LiteRT files (~$liteRtMb MB) will be deleted. You can re-download them anytime.",
+                    ))
+                    .setNegativeButton(tr("Скасувати", "Cancel"), null)
+                    .setPositiveButton(tr("Видалити", "Delete")) { _, _ ->
+                        LiteRtBundle.deleteInstalled(applicationContext)
+                        if (prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT) {
+                            prefs.onnxAccelerator = HolosEngineHolder.EP_AUTO
+                        }
+                        prefs.accelProbeReportJson = null
+                        HolosEngineHolder.resetEngine()
+                        rebuildFullUi(restoreTabFocus = true)
+                    },
+                prefs.theme,
+            )
+        }
+
+        // When remote narration server is active, show server controls at the top.
+        if (remote != null) {
+            host.addView(sectionLabel(tr("Сервер озвучення", "Narration Server")))
+            host.addView(groupedCard(listOf(
+                actionRow(
+                    label = tr("Сервер озвучення", "Narration server"),
+                    subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
+                    trailing = tr("Налаштувати ›", "Configure ›"),
+                    onClick = {
+                        ReaderServerDialog(this, prefs.theme).show {
+                            if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                        }
+                    },
+                ),
+                pickerRow(
+                    label = tr("Якість потоку сервера", "Server streaming quality"),
+                    subtitle = remoteSettings.liveTransportPolicy().summary(en = AppStrings.isEnglish(this)),
+                    currentLabel = { remoteSettings.liveTransportPolicy().label(en = AppStrings.isEnglish(this)) },
+                    selectedKey = { remoteSettings.liveTransportPolicy().name },
+                    options = listOf(
+                        LiveTransportPolicy.AUTOMATIC.name to LiveTransportPolicy.AUTOMATIC.label(en = AppStrings.isEnglish(this)),
+                        LiveTransportPolicy.DATA_SAVER.name to LiveTransportPolicy.DATA_SAVER.label(en = AppStrings.isEnglish(this)),
+                        LiveTransportPolicy.HIGH_QUALITY.name to LiveTransportPolicy.HIGH_QUALITY.label(en = AppStrings.isEnglish(this)),
+                    ),
+                    onPicked = { key ->
+                        val chosen = LiveTransportPolicy.fromPersisted(key).first
+                        remoteSettings.setLiveTransportPolicy(chosen)
+                        if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                    },
+                ).apply { tag = "settings_picker_streaming_quality" },
+            )))
+        }
+
         if (remote == null) {
             val activeSpec = TtsModelCatalog.byId(activeModelId)
             val modelReady = LiteRtBundle.canSelect(this, prefs, activeModelId) || HolosModelManager.isModelReady(this, activeModelId)
@@ -1717,13 +1791,42 @@ class ReaderSettingsActivity : Activity() {
             modelRows.add(
                 actionRow(
                     label = tr("Активна модель TTS", "Active TTS Model"),
-                    subtitle = "${activeSpec.displayName(en)} · ${activeSpec.qualityBadge}" +
-                        if (modelReady) "" else tr(" (не завантажено)", " (not downloaded)"),
+                    subtitle = if (liteRtActive) {
+                        "HolosTTS GPU (LiteRT) · ★★★★★ 4.9/5"
+                    } else {
+                        "${activeSpec.displayName(en)} · ${activeSpec.qualityBadge}" +
+                            if (modelReady) "" else tr(" (не завантажено)", " (not downloaded)")
+                    },
                     trailing = tr("Змінити ›", "Change ›"),
                     onClick = {
-                        ModelSelectorDialog.show(this, prefs, isFirstLaunch = false) { chosenId ->
+                        ModelSelectorDialog.show(
+                            activity = this,
+                            prefs = prefs,
+                            isFirstLaunch = false,
+                            onLiteRtSelected = {
+                                if (LiteRtBundle.isInstalled(this)) {
+                                    if (prefs.selectedTtsModelId == TtsModelId.SUPERTONIC_3) {
+                                        prefs.selectedTtsModelId = TtsModelId.HOLOS_FP32
+                                    }
+                                    prefs.onnxAccelerator = HolosEngineHolder.EP_LITERT
+                                    HolosEngineHolder.resetEngine()
+                                    Toast.makeText(
+                                        this,
+                                        tr("Обрано HolosTTS GPU (LiteRT)", "Switched to HolosTTS GPU (LiteRT)"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    rebuildFullUi(restoreTabFocus = true)
+                                } else {
+                                    downloadLiteRtBundleDialog(autoActivate = true)
+                                }
+                            },
+                            onLiteRtDelete = { confirmDeleteLiteRt() },
+                        ) { chosenId ->
                             if (HolosModelManager.isModelReady(this, chosenId)) {
                                 prefs.selectedTtsModelId = chosenId
+                                if (prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT) {
+                                    prefs.onnxAccelerator = HolosEngineHolder.EP_AUTO
+                                }
                                 HolosEngineHolder.resetEngine()
                                 val chosenSpec = TtsModelCatalog.byId(chosenId)
                                 Toast.makeText(
@@ -1731,7 +1834,7 @@ class ReaderSettingsActivity : Activity() {
                                     tr("Обрано ${chosenSpec.displayName(false)}", "Switched to ${chosenSpec.displayName(true)}"),
                                     Toast.LENGTH_SHORT,
                                 ).show()
-                                rebuildFullUi()
+                                rebuildFullUi(restoreTabFocus = true)
                             } else {
                                 downloadModelFromSettings(chosenId)
                             }
@@ -1771,48 +1874,11 @@ class ReaderSettingsActivity : Activity() {
             host.addView(groupedCard(modelRows))
         }
 
-        host.addView(groupedCard(listOf(
-            actionRow(
-                label = tr("Сервер озвучення", "Narration server"),
-                subtitle = tr("Перевірити захищене підключення", "Check the secure connection"),
-                trailing = tr("Налаштувати ›", "Configure ›"),
-                onClick = {
-                    ReaderServerDialog(this, prefs.theme).show {
-                        if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
-                    }
-                },
-            ),
-            pickerRow(
-                label = tr("Якість потоку сервера", "Server streaming quality"),
-                subtitle = remoteSettings.liveTransportPolicy().summary(en = AppStrings.isEnglish(this)),
-                currentLabel = { remoteSettings.liveTransportPolicy().label(en = AppStrings.isEnglish(this)) },
-                selectedKey = { remoteSettings.liveTransportPolicy().name },
-                options = listOf(
-                    LiveTransportPolicy.AUTOMATIC.name to LiveTransportPolicy.AUTOMATIC.label(en = AppStrings.isEnglish(this)),
-                    LiveTransportPolicy.DATA_SAVER.name to LiveTransportPolicy.DATA_SAVER.label(en = AppStrings.isEnglish(this)),
-                    LiveTransportPolicy.HIGH_QUALITY.name to LiveTransportPolicy.HIGH_QUALITY.label(en = AppStrings.isEnglish(this)),
-                ),
-                onPicked = { key ->
-                    val chosen = LiveTransportPolicy.fromPersisted(key).first
-                    remoteSettings.setLiveTransportPolicy(chosen)
-                    if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
-                },
-            ).apply { tag = "settings_picker_streaming_quality" },
-        )))
-
-        host.addView(sectionLabel(if (remote == null) tr("Голос та рушій ONNX", "Voice & ONNX Engine")
+        // ── Card 1: Voice & Playback (or Server Narration) ──
+        host.addView(sectionLabel(if (remote == null) tr("Голос і відтворення", "Voice & Playback")
             else tr("Серверне озвучення", "Server Narration")))
-        val liteRtReady = remote == null && LiteRtBundle.isInstalled(this)
-        val canChooseLiteRt = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
-        val accelLabels = mapOf(
-            HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)"),
-            HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI→XNN→CPU)", "Auto (NNAPI→XNN→CPU)"),
-            HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
-            HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)",
-            HolosEngineHolder.EP_CPU to "CPU",
-        )
         val savedVoicePlan = remote?.let(remoteSettings::remoteVoicePlan)
-        host.addView(groupedCard(listOfNotNull(
+        host.addView(groupedCard(listOf(
             if (remote == null) toggleRow(
                 label = tr("Адаптивна озвучка (3 ролі)", "Adaptive Voices (3 Roles)"),
                 subtitle = tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogues (—)"),
@@ -1860,61 +1926,6 @@ class ReaderSettingsActivity : Activity() {
                 onMinus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() - 1) / 20f },
                 onPlus = { prefs.speechSpeed = ((prefs.speechSpeed * 20).toInt() + 1) / 20f },
             ),
-            if (remote == null) pickerRow(
-                label = tr("Прискорення озвучення", "Speech acceleration"),
-                subtitle = tr(
-                    "Активний рушій: ${HolosEngineHolder.activeAccelerator}",
-                    "Active runtime: ${HolosEngineHolder.activeAccelerator}",
-                ),
-                currentLabel = { accelLabels[prefs.onnxAccelerator] ?: "Auto" },
-                selectedKey = { prefs.onnxAccelerator },
-                itemIcon = { R.drawable.ic_speed },
-                unavailableItems = (listOf("Qualcomm QNN") + listOfNotNull("LiteRT".takeUnless { canChooseLiteRt })).map { name ->
-                    IconMenuItem(
-                        iconRes = R.drawable.ic_speed,
-                        title = name,
-                        subtitle = when {
-                            name != "LiteRT" || !LiteRtRuntime.available -> tr("Недоступно в цій збірці", "Not available in this build")
-                            !LiteRtBundle.hasSupportedAbi() -> tr("Потрібен ARM64", "Requires ARM64")
-                            !liteRtReady -> tr("Потрібно імпортувати комплект LiteRT", "Import the LiteRT bundle first")
-                            else -> tr("Потрібно вибрати HolosTTS", "Select a HolosTTS model")
-                        },
-                        checked = false,
-                        enabled = false,
-                        disabledExplanation = tr(
-                            "Підтримку на цьому пристрої ще не перевірено. Потрібні сумісні рушій і модель та підтверджене виконання на пристрої.",
-                            "Device support is not yet verified. Requires a compatible runtime, a compatible model, and confirmed execution on this device.",
-                        ),
-                    ) {}
-                },
-                options = listOf(
-                    HolosEngineHolder.EP_AUTO to tr("Авто (NNAPI → XNNPACK → CPU)", "Auto (NNAPI → XNNPACK → CPU)"),
-                    HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
-                    HolosEngineHolder.EP_XNNPACK to tr("XNNPACK (NEON SIMD)", "XNNPACK (NEON SIMD)"),
-                    HolosEngineHolder.EP_CPU to tr("CPU (стандартний)", "CPU (Standard)"),
-                ) + listOfNotNull((HolosEngineHolder.EP_LITERT to tr("LiteRT (CPU + GPU)", "LiteRT (CPU + GPU)")).takeIf { canChooseLiteRt }),
-                onPicked = {
-                    prefs.onnxAccelerator = it
-                    HolosEngineHolder.resetEngine()
-                    Toast.makeText(
-                        this,
-                        tr("Рушій ONNX перезапуститься при наступному відтворенні", "Speech engine will reload on next playback"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                },
-            ) else null,
-            if (remote == null) stepperRow(
-                label = tr("Потоки CPU (ONNX)", "CPU Threads (ONNX)"),
-                valueText = { prefs.cpuThreads.toString() },
-                onMinus = {
-                    prefs.cpuThreads -= 1
-                    HolosEngineHolder.resetEngine()
-                },
-                onPlus = {
-                    prefs.cpuThreads += 1
-                    HolosEngineHolder.resetEngine()
-                },
-            ) else null,
             actionRow(
                 label = tr("Словник наголосів (stress_user.txt)", "Stress Dictionary (stress_user.txt)"),
                 subtitle = run {
@@ -1932,13 +1943,245 @@ class ReaderSettingsActivity : Activity() {
             ),
         )))
 
-        if (remote == null && LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady) {
-            host.addView(groupedCard(listOf(actionRow(
-                label = tr("Імпортувати комплект LiteRT", "Import LiteRT bundle"),
-                subtitle = tr("Виберіть папку з моделлю HolosTTS LiteRT", "Choose the folder containing the HolosTTS LiteRT bundle"),
-                trailing = tr("Імпортувати ›", "Import ›"),
-                onClick = { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_IMPORT_LITERT) },
-            ))))
+        // ── Card 2: Performance & Acceleration (Local mode only) ──
+        if (remote == null) {
+            host.addView(sectionLabel(tr("Продуктивність і прискорення", "Performance & Acceleration")))
+            val canChooseLiteRtStatic = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && liteRtReady && activeModelId != TtsModelId.SUPERTONIC_3
+            val qnnProbe = QnnRuntime.probe(this)
+            val canChooseQnnStatic = QnnRuntime.canSelect(this, activeModelId)
+            val qnnBackendsLabel = qnnProbe.availableBackends.joinToString("/") { it.label }.orEmpty().ifEmpty { "DSP/GPU" }
+            val bestOnnxEntry = probedReport?.entries
+                ?.filter { it.epKey != HolosEngineHolder.EP_LITERT && it.status == AccelBackendStatus.SUPPORTED }
+                ?.minByOrNull { it.rtf }
+            val fallbackLabel = bestOnnxEntry?.detailLabel ?: probedReport?.recommendedLabel ?: "CPU"
+            fun formatRtfBadge(entry: AccelBackendBenchmark?): String =
+                if (entry != null && entry.rtf > 0.0) String.format(Locale.US, " · %.2f×", entry.rtf) else ""
+            val autoSubtitle = if (bestOnnxEntry != null) {
+                tr(
+                    "Найшвидший ONNX: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                    "Fastest ONNX: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                )
+            } else {
+                tr("Запустіть Probe для тестування", "Run Probe to benchmark")
+            }
+            val autoSummaryLabel = if (bestOnnxEntry != null) {
+                tr(
+                    "Авто → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                    "Auto → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                )
+            } else {
+                tr("Авто (запустіть Probe)", "Auto (run Probe)")
+            }
+            val accelLabels = mapOf(
+                HolosEngineHolder.EP_LITERT to (probedReport?.entryFor(HolosEngineHolder.EP_LITERT)?.detailLabel?.takeIf { it.isNotBlank() } ?: "LiteRT (CPU + GPU)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_LITERT)),
+                HolosEngineHolder.EP_QNN to (probedReport?.entryFor(HolosEngineHolder.EP_QNN)?.detailLabel?.takeIf { it.isNotBlank() } ?: "Qualcomm QNN ($qnnBackendsLabel)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_QNN)),
+                HolosEngineHolder.EP_AUTO to autoSummaryLabel,
+                HolosEngineHolder.EP_NNAPI to tr("NNAPI (керується пристроєм)", "NNAPI (device managed)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_NNAPI)),
+                HolosEngineHolder.EP_XNNPACK to "XNNPACK (SIMD)" + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_XNNPACK)),
+                HolosEngineHolder.EP_CPU to "CPU" + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_CPU)),
+            )
+
+            val enabledItems = mutableListOf<IconMenuItem>()
+            val grayedItems = mutableListOf<IconMenuItem>()
+            val selectedEp = prefs.onnxAccelerator
+
+            fun pickAccel(epKey: String) {
+                prefs.onnxAccelerator = epKey
+                HolosEngineHolder.resetEngine()
+                Toast.makeText(
+                    this,
+                    tr("Рушій перезапуститься при наступному відтворенні", "Speech engine will reload on next playback"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                rebuildFullUi(restoreTabFocus = true)
+            }
+
+            enabledItems += IconMenuItem(
+                iconRes = R.drawable.ic_speed,
+                title = tr("Авто (Рекомендовано)", "Auto (Recommended)"),
+                subtitle = autoSubtitle,
+                checked = (selectedEp == HolosEngineHolder.EP_AUTO),
+            ) { pickAccel(HolosEngineHolder.EP_AUTO) }
+
+            fun addEngineChoice(
+                epKey: String,
+                title: String,
+                enabledSubtitle: String? = null,
+                staticAvailable: Boolean,
+                staticSubtitle: String,
+                staticExplanation: String,
+            ) {
+                val probed = probedReport?.entryFor(epKey)
+                val isProbedDisabled = probed != null && probed.status != AccelBackendStatus.SUPPORTED
+                if (!staticAvailable) {
+                    grayedItems += IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = title,
+                        subtitle = staticSubtitle,
+                        checked = false,
+                        enabled = false,
+                        onDisabledClick = {
+                            showAccelFallbackPopup(
+                                title,
+                                staticExplanation,
+                                fallbackLabel,
+                                activeModelId,
+                                offerLiteRtDownload = (epKey == HolosEngineHolder.EP_LITERT && LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && !liteRtReady),
+                            )
+                        },
+                    ) {}
+                } else if (isProbedDisabled) {
+                    val isFallback = probed.status == AccelBackendStatus.FALLBACK
+                    val sub = if (isFallback) {
+                        tr("Фолбек на CPU${formatRtfBadge(probed)}", "CPU fallback${formatRtfBadge(probed)}")
+                    } else {
+                        tr("Не підтримується на пристрої", "Unsupported on this device")
+                    }
+                    val reason = tr(probed.reasonUk, probed.reasonEn).ifBlank { staticExplanation }
+                    grayedItems += IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = title,
+                        subtitle = sub,
+                        checked = false,
+                        enabled = false,
+                        onDisabledClick = {
+                            showAccelFallbackPopup(title, reason, fallbackLabel, activeModelId)
+                        },
+                    ) {}
+                } else {
+                    enabledItems += IconMenuItem(
+                        iconRes = R.drawable.ic_speed,
+                        title = title + formatRtfBadge(probed),
+                        subtitle = enabledSubtitle,
+                        checked = (selectedEp == epKey),
+                    ) { pickAccel(epKey) }
+                }
+            }
+
+            addEngineChoice(
+                epKey = HolosEngineHolder.EP_LITERT,
+                title = probedReport?.entryFor(HolosEngineHolder.EP_LITERT)?.detailLabel?.takeIf { it.isNotBlank() }
+                    ?: "LiteRT (CPU + GPU)",
+                enabledSubtitle = tr("Використовує модель HolosTTS GPU (LiteRT)", "Uses HolosTTS GPU (LiteRT) model"),
+                staticAvailable = canChooseLiteRtStatic,
+                staticSubtitle = when {
+                    !LiteRtRuntime.available -> tr("Недоступно в цій збірці", "Not available in this build")
+                    !LiteRtBundle.hasSupportedAbi() -> tr("Не підтримується на цьому пристрої", "Not supported on this device")
+                    !liteRtReady -> tr("Потрібно завантажити HolosTTS GPU (LiteRT)", "Download HolosTTS GPU (LiteRT) first")
+                    else -> tr("Сумісно лише з HolosTTS", "Only compatible with HolosTTS")
+                },
+                staticExplanation = when {
+                    !LiteRtRuntime.available -> tr("Адаптер LiteRT не входить у цю збірку.", "The LiteRT runtime is not packaged in this build.")
+                    !LiteRtBundle.hasSupportedAbi() -> tr("Не підтримується на цьому пристрої (потрібен 64-бітний ARM64).", "Not supported on this device (requires 64-bit ARM64).")
+                    !liteRtReady -> tr("Завантажте офіційну модель HolosTTS GPU (LiteRT) із Hugging Face (6 файлів, SHA-256).", "Download the official 6-file HolosTTS GPU (LiteRT) model from Hugging Face (SHA-256 verified).")
+                    else -> tr("Комплект LiteRT сумісний лише з моделями HolosTTS.", "The LiteRT bundle is only compatible with HolosTTS models.")
+                },
+            )
+
+            addEngineChoice(
+                epKey = HolosEngineHolder.EP_QNN,
+                title = probedReport?.entryFor(HolosEngineHolder.EP_QNN)?.detailLabel?.takeIf { it.isNotBlank() }
+                    ?: "Qualcomm QNN ($qnnBackendsLabel)",
+                staticAvailable = canChooseQnnStatic,
+                staticSubtitle = when (qnnProbe.state) {
+                    AccelAvailabilityState.UNAVAILABLE_IN_BUILD -> tr("Недоступно в цій збірці", "Not available in this build")
+                    AccelAvailabilityState.UNSUPPORTED_DEVICE -> tr("Не підтримується на цьому пристрої", "Not supported on this device")
+                    AccelAvailabilityState.UNVERIFIED_SUPPORT -> tr("Підтримку не перевірено", "Support unverified")
+                    AccelAvailabilityState.MISSING_PACKAGE -> tr("Відсутні бібліотеки QNN", "Missing QNN runtime libraries")
+                    AccelAvailabilityState.READY -> tr("Спочатку завантажте модель TTS", "Download a TTS model first")
+                },
+                staticExplanation = when (qnnProbe.state) {
+                    AccelAvailabilityState.UNAVAILABLE_IN_BUILD -> tr("Адаптер Qualcomm QNN не входить у цю збірку.", "The Qualcomm QNN runtime is not packaged in this build.")
+                    AccelAvailabilityState.UNSUPPORTED_DEVICE -> tr("Не підтримується на цьому пристрої (виявлено ${qnnProbe.socSummary}; потрібен ARM64 Qualcomm Snapdragon).", "Not supported on this device (detected ${qnnProbe.socSummary}; requires an ARM64 Qualcomm Snapdragon SoC).")
+                    AccelAvailabilityState.UNVERIFIED_SUPPORT -> tr("Підтримку Qualcomm QNN на цьому пристрої (${qnnProbe.socSummary}) ще не перевірено.", "Qualcomm QNN support on this device (${qnnProbe.socSummary}) is not yet verified.")
+                    AccelAvailabilityState.MISSING_PACKAGE -> tr("Відсутні сумісні бібліотеки QNN для цієї збірки.", "Compatible QNN runtime libraries are missing from this package.")
+                    AccelAvailabilityState.READY -> tr("Завантажте локальну модель ONNX, щоб увімкнути прискорення Qualcomm QNN.", "Download an on-device ONNX model to enable Qualcomm QNN acceleration.")
+                },
+            )
+
+            addEngineChoice(
+                epKey = HolosEngineHolder.EP_NNAPI,
+                title = tr("NNAPI (керується пристроєм)", "NNAPI (device managed)"),
+                staticAvailable = true,
+                staticSubtitle = "",
+                staticExplanation = tr("NNAPI не підтримує прискорення цієї моделі на пристрої.", "NNAPI does not accelerate this model on this device."),
+            )
+
+            addEngineChoice(
+                epKey = HolosEngineHolder.EP_XNNPACK,
+                title = "XNNPACK (NEON SIMD)",
+                staticAvailable = true,
+                staticSubtitle = "",
+                staticExplanation = tr("XNNPACK недоступний для цієї моделі.", "XNNPACK is unavailable for this model."),
+            )
+
+            enabledItems += IconMenuItem(
+                iconRes = R.drawable.ic_speed,
+                title = tr("CPU (стандартний)", "CPU (Standard)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_CPU)),
+                checked = (selectedEp == HolosEngineHolder.EP_CPU),
+            ) { pickAccel(HolosEngineHolder.EP_CPU) }
+
+            host.addView(groupedCard(listOf(
+                actionRow(
+                    label = tr("Прискорення", "Acceleration"),
+                    subtitle = accelLabels[prefs.onnxAccelerator] ?: autoSummaryLabel,
+                    trailing = tr("Змінити ›", "Change ›"),
+                    onClick = {
+                        UiTheme.showIconMenuDialog(
+                            this,
+                            prefs.theme,
+                            tr("Прискорення озвучення", "Speech Acceleration"),
+                            enabledItems + grayedItems.map { it.copy(enabled = false) },
+                            cancelLabel = tr("Скасувати", "Cancel"),
+                            singleChoice = true,
+                        )
+                    },
+                ),
+                actionRow(
+                    label = tr("Тест рушіїв (Probe)", "Benchmark engines (Probe)"),
+                    subtitle = if (probedReport != null) {
+                        val win = probedReport.entryFor(probedReport.recommendedEp)
+                        tr(
+                            "Найкращий: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                            "Best: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                        )
+                    } else {
+                        tr(
+                            "Протестувати всі рушії і вибрати найшвидший",
+                            "Test all backends and find the fastest",
+                        )
+                    },
+                    trailing = tr("Тест ›", "Probe ›"),
+                    onClick = { runAccelerationProbeDialog(activeModelId) },
+                ),
+                stepperRow(
+                    label = tr("Потоки CPU", "CPU Threads"),
+                    valueText = { prefs.cpuThreads.toString() },
+                    onMinus = {
+                        prefs.cpuThreads -= 1
+                        HolosEngineHolder.resetEngine()
+                    },
+                    onPlus = {
+                        prefs.cpuThreads += 1
+                        HolosEngineHolder.resetEngine()
+                    },
+                ),
+            )))
+
+            // Compact Narration Server row below local settings when no server is configured
+            host.addView(sectionLabel(tr("Віддалений сервер", "Remote Server")))
+            host.addView(groupedCard(listOf(
+                actionRow(
+                    label = tr("Сервер озвучення", "Narration server"),
+                    subtitle = tr("Вимкнено · локальний режим", "Off · on-device mode"),
+                    trailing = tr("Налаштувати ›", "Configure ›"),
+                    onClick = {
+                        ReaderServerDialog(this, prefs.theme).show {
+                            if (!isDestroyed && !isFinishing && activeTabIndex == 4) refreshNarrationRows(host)
+                        }
+                    },
+                ),
+            )))
         }
 
         host.addView(sectionLabel(tr("Додаткові ONNX-модулі (Опціонально)", "Optional ONNX Add-ons")))
@@ -3254,4 +3497,205 @@ class ReaderSettingsActivity : Activity() {
             resolveFontAsset(context, prefs.fontFamily, prefs.fontWeight >= 600)
         }
     }
+
+    private fun showAccelFallbackPopup(
+        engineTitle: String,
+        reason: String,
+        fallbackLabel: String,
+        activeModelId: TtsModelId,
+        offerLiteRtDownload: Boolean = false,
+    ) {
+        val message = tr(
+            "$reason\n\nАктивний фолбек: $fallbackLabel.",
+            "$reason\n\nActive fallback: $fallbackLabel.",
+        )
+        val builder = UiTheme.dialogBuilder(this, prefs.theme)
+            .setTitle(tr("$engineTitle — недоступно", "$engineTitle — unavailable"))
+            .setMessage(message)
+            .setPositiveButton(tr("ОК", "OK"), null)
+        if (offerLiteRtDownload) {
+            builder.setNeutralButton(tr("Завантажити LiteRT", "Download LiteRT")) { _, _ ->
+                downloadLiteRtBundleDialog()
+            }
+        } else if (HolosEngineHolder.loadValidProbeReport(this, activeModelId, prefs.cpuThreads) == null) {
+            builder.setNeutralButton(tr("Запустити Probe", "Run Probe")) { _, _ ->
+                runAccelerationProbeDialog(activeModelId)
+            }
+        }
+        UiTheme.showThemedDialog(builder, prefs.theme)
+    }
+
+    private fun downloadLiteRtBundleDialog(autoActivate: Boolean = false) {
+        val p = UiTheme.palette(prefs.theme)
+        val statusView = TextView(this).apply {
+            text = tr("Підключення до Hugging Face…", "Connecting to Hugging Face…")
+            textSize = 14f
+            setTextColor(p.primaryText)
+            val padH = (20 * resources.displayMetrics.density).toInt()
+            val padV = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padV, padH, padV)
+        }
+        val progressDialog = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(tr("Завантаження LiteRT", "Downloading LiteRT"))
+                .setView(statusView)
+                .setCancelable(false),
+            prefs.theme,
+        )
+        val appCtx = applicationContext
+        Thread({
+            val result = runCatching {
+                LiteRtBundle.downloadPinnedBundle(appCtx) { idx, total, name ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            statusView.text = tr(
+                                "Завантаження ($idx/$total): $name…",
+                                "Downloading ($idx/$total): $name…",
+                            )
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                if (progressDialog.isShowing) progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result.isSuccess) {
+                    if (autoActivate) {
+                        if (prefs.selectedTtsModelId == TtsModelId.SUPERTONIC_3) {
+                            prefs.selectedTtsModelId = TtsModelId.HOLOS_FP32
+                        }
+                        prefs.onnxAccelerator = HolosEngineHolder.EP_LITERT
+                    }
+                    prefs.accelProbeReportJson = null
+                    HolosEngineHolder.resetEngine()
+                    Toast.makeText(
+                        this,
+                        if (autoActivate) {
+                            tr("HolosTTS GPU (LiteRT) готово й активовано.", "HolosTTS GPU (LiteRT) ready and activated.")
+                        } else {
+                            tr("Модель LiteRT завантажено й перевірено (SHA-256).", "LiteRT model downloaded and verified (SHA-256).")
+                        },
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    rebuildFullUi(restoreTabFocus = true)
+                } else {
+                    val err = result.exceptionOrNull()?.message ?: ""
+                    UiTheme.showThemedDialog(
+                        UiTheme.dialogBuilder(this, prefs.theme)
+                            .setTitle(tr("Помилка завантаження LiteRT", "LiteRT download failed"))
+                            .setMessage(tr(
+                                "Не вдалося завантажити модель із Hugging Face.\n$err",
+                                "Could not download the model from Hugging Face.\n$err",
+                            ))
+                            .setPositiveButton(tr("ОК", "OK"), null),
+                        prefs.theme,
+                    )
+                }
+            }
+        }, "HolosLiteRtDownload").start()
+    }
+
+    private fun runAccelerationProbeDialog(activeModelId: TtsModelId) {
+        val p = UiTheme.palette(prefs.theme)
+        val statusView = TextView(this).apply {
+            text = tr("Підготовка тестування рушіїв…", "Preparing engine benchmark…")
+            textSize = 14f
+            setTextColor(p.primaryText)
+            val padH = (20 * resources.displayMetrics.density).toInt(); val padV = (16 * resources.displayMetrics.density).toInt(); setPadding(padH, padV, padH, padV)
+        }
+        val progressDialog = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(tr("Перевірка рушіїв (Probe)", "Probing speech engines"))
+                .setView(statusView)
+                .setCancelable(false),
+            prefs.theme,
+        )
+
+        Thread({
+            val report = runCatching {
+                HolosEngineHolder.runAccelerationProbe(this, activeModelId) { step, total, label ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            statusView.text = tr(
+                                "Тестування ($step/$total): $label…",
+                                "Benchmarking ($step/$total): $label…",
+                            )
+                        }
+                    }
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (progressDialog.isShowing) progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (report == null) {
+                    Toast.makeText(
+                        this,
+                        tr("Не вдалося завершити перевірку рушіїв", "Engine probe failed"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@runOnUiThread
+                }
+                val sortedEntries = report.entries.sortedWith(
+                    compareBy<AccelBackendBenchmark>(
+                        {
+                            when (it.status) {
+                                AccelBackendStatus.SUPPORTED -> 0
+                                AccelBackendStatus.FALLBACK -> 1
+                                AccelBackendStatus.UNSUPPORTED -> 2
+                            }
+                        },
+                        { if (it.rtf > 0.0) it.rtf else Double.MAX_VALUE },
+                    )
+                )
+                val lines = sortedEntries.joinToString("\n") { e ->
+                    when (e.status) {
+                        AccelBackendStatus.SUPPORTED -> {
+                            val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
+                            val icon = if (e.epKey == report.recommendedEp) "★" else "✓"
+                            "$icon ${e.detailLabel} — $rtfStr (${e.synthMs} ms)"
+                        }
+                        AccelBackendStatus.FALLBACK -> {
+                            val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
+                            "⚠ ${e.detailLabel} — ${tr("фолбек на CPU", "CPU fallback")} ($rtfStr)"
+                        }
+                        AccelBackendStatus.UNSUPPORTED -> {
+                            "✕ ${e.detailLabel} — ${tr("недоступно", "unavailable")}"
+                        }
+                    }
+                }
+                val summary = buildString {
+                    append(report.socSummary).append("\n\n")
+                    append(lines).append("\n\n")
+                    append(
+                        tr(
+                            "Авто → ${report.recommendedLabel}",
+                            "Auto → ${report.recommendedLabel}",
+                        ),
+                    )
+                }
+                val resultDialog = UiTheme.dialogBuilder(this, prefs.theme)
+                    .setTitle(tr("Результати Probe", "Probe Results"))
+                    .setMessage(summary)
+                    .setPositiveButton(tr("ОК", "OK")) { _, _ -> rebuildFullUi(restoreTabFocus = true) }
+                if (report.recommendedEp == HolosEngineHolder.EP_LITERT && prefs.onnxAccelerator != HolosEngineHolder.EP_LITERT) {
+                    resultDialog.setNeutralButton(tr("Обрати LiteRT GPU", "Use LiteRT GPU")) { _, _ ->
+                        if (prefs.selectedTtsModelId == TtsModelId.SUPERTONIC_3) {
+                            prefs.selectedTtsModelId = TtsModelId.HOLOS_FP32
+                        }
+                        prefs.onnxAccelerator = HolosEngineHolder.EP_LITERT
+                        HolosEngineHolder.resetEngine()
+                        rebuildFullUi(restoreTabFocus = true)
+                    }
+                } else if (report.recommendedEp != HolosEngineHolder.EP_LITERT && prefs.onnxAccelerator != HolosEngineHolder.EP_AUTO) {
+                    resultDialog.setNeutralButton(tr("Обрати «Авто»", "Use Auto")) { _, _ ->
+                        prefs.onnxAccelerator = HolosEngineHolder.EP_AUTO
+                        HolosEngineHolder.resetEngine()
+                        rebuildFullUi(restoreTabFocus = true)
+                    }
+                }
+                UiTheme.showThemedDialog(resultDialog, prefs.theme)
+            }
+        }, "HolosAccelProbe").start()
+    }
+
 }

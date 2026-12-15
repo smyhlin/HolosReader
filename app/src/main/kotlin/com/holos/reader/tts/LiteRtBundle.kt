@@ -8,16 +8,21 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.file.Files
 import java.security.MessageDigest
 
 internal object LiteRtBundle {
     const val REVISION = "holostts-litert-5d40fbaa-gpu-v1"
     const val CACHE_REVISION = "$REVISION-hybrid-fp32"
+    const val PINNED_UPSTREAM_BASE_URL =
+        "https://huggingface.co/patriotyk/HolosTTS/resolve/5d40fbaa99e55ebd3359a161bc86728ffdbd5c5f/litert/"
+    private const val USER_AGENT = "HolosReader/6.1 (Android)"
     private val lock = Any()
 
-    private data class Artifact(val name: String, val bytes: Long, val sha256: String)
-    private val artifacts = listOf(
+    internal data class Artifact(val name: String, val bytes: Long, val sha256: String)
+    internal val artifacts = listOf(
         Artifact("holos_litert.json", 3743, "a54c994fdb1ce87fc263e5045ba6298357b3be25e8aa263321e54e54f321be00"),
         Artifact("embeddings.bin", 741376, "26756d7449233cd64a6bf2177bc9e14581ecdfc951e5a3462061bd515051b87d"),
         Artifact("voices.bin", 27648, "32a5c037e7cad2f39feff117563a1431732ef81d7ec8b2fe89ee75ed55bb4fb7"),
@@ -33,6 +38,12 @@ internal object LiteRtBundle {
     fun hasSupportedAbi(): Boolean = Build.SUPPORTED_64_BIT_ABIS.any { it == "arm64-v8a" }
 
     private fun directory(context: Context) = File(context.noBackupFilesDir, REVISION)
+
+    val totalSizeBytes: Long get() = artifacts.sumOf { it.bytes }
+
+    fun deleteInstalled(context: Context) = synchronized(lock) {
+        directory(context).deleteRecursively()
+    }
 
     fun isInstalled(context: Context): Boolean = directory(context).let { dir ->
         artifacts.all { spec -> File(dir, spec.name).let { it.isFile && it.length() == spec.bytes } }
@@ -61,14 +72,55 @@ internal object LiteRtBundle {
             }
         } ?: throw IOException("Could not read the LiteRT folder")
         if (documents.keys != required) throw IOException("Incomplete LiteRT bundle")
+        stageAndActivate(context) { spec ->
+            resolver.openInputStream(documents.getValue(spec.name)) ?: throw IOException("Missing LiteRT asset ${spec.name}")
+        }
+    }
+
+    /**
+     * Stages and atomically activates the pinned 6-file bundle from a local filesystem directory
+     * (used by ADB / Firebase Test Lab `--other-files` verification).
+     */
+    fun importFromLocalDirectory(context: Context, sourceDir: File) = synchronized(lock) {
+        require(sourceDir.isDirectory) { "LiteRT source directory does not exist: $sourceDir" }
+        for (spec in artifacts) {
+            val file = File(sourceDir, spec.name)
+            if (!file.isFile) throw IOException("Missing LiteRT asset ${spec.name} in $sourceDir")
+        }
+        stageAndActivate(context) { spec -> File(sourceDir, spec.name).inputStream() }
+    }
+
+    /**
+     * Downloads all six pinned upstream LiteRT artifacts into staging, verifies exact byte length
+     * and SHA-256 of every file, and atomically activates the bundle while preserving any prior
+     * working bundle on error or interruption.
+     */
+    fun downloadPinnedBundle(
+        context: Context,
+        baseUrl: String = PINNED_UPSTREAM_BASE_URL,
+        onProgress: (index: Int, total: Int, fileName: String) -> Unit = { _, _, _ -> },
+    ) = synchronized(lock) {
+        val normalizedBase = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
+        var index = 0
+        stageAndActivate(context) { spec ->
+            index += 1
+            onProgress(index, artifacts.size, spec.name)
+            openHttpStream(normalizedBase + spec.name)
+        }
+    }
+
+    private fun stageAndActivate(context: Context, openAsset: (Artifact) -> InputStream) {
         val destination = directory(context)
-        if (destination.exists() && runCatching { openVerified(context) }.isSuccess) return@synchronized
-        val stage = Files.createTempDirectory(destination.parentFile!!.toPath(), ".litert-").toFile()
-        val previous = File(destination.parentFile, "${destination.name}.previous")
+        if (destination.exists() && runCatching { openVerified(context) }.isSuccess) return
+        val parent = destination.parentFile ?: context.noBackupFilesDir
+        parent.mkdirs()
+        val stage = Files.createTempDirectory(parent.toPath(), ".litert-").toFile()
+        val previous = File(parent, "${destination.name}.previous")
         try {
             for (spec in artifacts) {
-                val input = resolver.openInputStream(documents.getValue(spec.name)) ?: throw IOException("Missing LiteRT asset")
-                input.use { from -> File(stage, spec.name).outputStream().use { to -> verify(spec, from, to) } }
+                openAsset(spec).use { from ->
+                    File(stage, spec.name).outputStream().use { to -> verify(spec, from, to) }
+                }
             }
             // Keep the old generation until all bytes of the replacement have been verified.
             if (previous.exists() && !destination.exists()) previous.renameTo(destination)
@@ -84,6 +136,30 @@ internal object LiteRtBundle {
         } finally {
             stage.deleteRecursively()
         }
+    }
+
+    private fun openHttpStream(urlStr: String): InputStream {
+        var current = urlStr
+        repeat(6) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 30_000
+                readTimeout = 120_000
+                setRequestProperty("User-Agent", USER_AGENT)
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location") ?: throw IOException("Redirect without Location for $current")
+                conn.disconnect()
+                current = URL(URL(current), loc).toString()
+            } else if (code in 200..299) {
+                return conn.inputStream
+            } else {
+                conn.disconnect()
+                throw IOException("HTTP $code downloading $current")
+            }
+        }
+        throw IOException("Too many redirects downloading $urlStr")
     }
 
     private fun verify(spec: Artifact, input: InputStream, output: OutputStream? = null) {

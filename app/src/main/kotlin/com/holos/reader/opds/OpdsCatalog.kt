@@ -18,6 +18,7 @@ private const val ATOM = "http://www.w3.org/2005/Atom"
 private const val OPENSEARCH = "http://a9.com/-/spec/opensearch/1.1/"
 private const val OPDS_NS = "http://opds-spec.org/2010/catalog"
 private const val THR_NS = "http://purl.org/syndication/thread/1.0"
+private const val CALIBRE_NS = "http://calibre.kovidgoyal.net/2009/metadata"
 private const val DCTERMS_NS = "http://purl.org/dc/terms/"
 private const val DC_ELEMENTS_NS = "http://purl.org/dc/elements/1.1/"
 private const val ACQUISITION = "http://opds-spec.org/acquisition"
@@ -69,6 +70,7 @@ internal data class OpdsEntry(
     val acquisitionTitle: String? = null,
     val fullCover: URI? = null,
     val epubLength: Long? = null,
+    val numberOfItems: Long? = null,
 ) {
     val allEpubLinks: List<URI> get() = if (epub == null) emptyList() else (listOf(epub) + epubAlternates).distinct()
     val detailCover: URI? get() = fullCover ?: cover
@@ -87,6 +89,7 @@ internal data class OpdsFeed(
     val start: URI? = null,
     val self: URI? = null,
     val sourceUrl: URI? = null,
+    val up: URI? = null,
 )
 
 internal sealed interface OpdsSearch {
@@ -153,12 +156,29 @@ internal object OpdsCatalog {
                 link.href().takeIf { link.rel(THUMBNAIL) && mime(link["type"])?.startsWith("image/") == true }
             }
             val cover = thumbnailImage ?: fullImage
-            val series = entry.children.firstOrNull { it.namespace == DCTERMS_NS && it.name == "isPartOf" }
-                ?.value()?.takeIf(String::isNotBlank)
+            val calibreSeries = entry.children.firstOrNull {
+                (it.namespace == CALIBRE_NS || it.namespace?.contains("calibre", ignoreCase = true) == true) &&
+                    it.name == "series"
+            }?.value()?.takeIf(String::isNotBlank)
+            val calibreSeriesIndex = entry.children.firstOrNull {
+                (it.namespace == CALIBRE_NS || it.namespace?.contains("calibre", ignoreCase = true) == true) &&
+                    it.name == "series_index"
+            }?.value()?.takeIf(String::isNotBlank)
+            val collectionTitle = links.firstOrNull { it.rel("collection") }
+                ?.get("title")?.trim()?.takeIf(String::isNotBlank)
+            val series = calibreSeries
+                ?: entry.children.firstOrNull { it.namespace == DCTERMS_NS && it.name == "isPartOf" }
+                    ?.value()?.takeIf(String::isNotBlank)
                 ?: entry.children.firstOrNull {
                     it.namespace == ATOM && it.name == "category" &&
                         it["scheme"]?.lowercase(Locale.ROOT)?.contains("series") == true
                 }?.let { (it["label"] ?: it["term"])?.trim()?.takeIf(String::isNotBlank) }
+                ?: collectionTitle
+            val navCount = links.firstNotNullOfOrNull { link ->
+                if (mime(link["type"]) in listOf("application/atom+xml", "application/opds+json") && !link.rel("self")) {
+                    link.nsAttr(THR_NS, "count")?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+                } else null
+            }
             val language = entry.children.firstOrNull {
                 (it.namespace == DC_ELEMENTS_NS || it.namespace == DCTERMS_NS) && it.name == "language"
             }?.value()?.takeIf(String::isNotBlank)
@@ -172,6 +192,7 @@ internal object OpdsCatalog {
                 epub = epub,
                 cover = cover,
                 series = series,
+                seriesPosition = calibreSeriesIndex,
                 epubAlternates = directEpubs.drop(1),
                 id = entryId,
                 language = language,
@@ -179,11 +200,13 @@ internal object OpdsCatalog {
                 acquisitionTitle = acquisitionTitle,
                 fullCover = fullImage,
                 epubLength = epubLength,
+                numberOfItems = navCount,
             )
         }
         val rootLinks = root.links()
         val selfLink = rootLinks.firstNotNullOfOrNull { if (it.rel("self")) it.href() else null }
         val startLink = rootLinks.firstNotNullOfOrNull { if (it.rel("start")) it.href() else null }
+        val upLink = rootLinks.firstNotNullOfOrNull { if (it.rel("up")) it.href() else null }
         val facets = rootLinks.mapNotNull { link ->
             if (!link.rel(FACET)) return@mapNotNull null
             val href = link.href() ?: return@mapNotNull null
@@ -228,6 +251,7 @@ internal object OpdsCatalog {
             start = startLink,
             self = selfLink,
             sourceUrl = url,
+            up = upLink,
         )
     }
 
@@ -431,3 +455,193 @@ internal fun formatOpdsUpdatedDate(raw: String?): String? {
     val match = Regex("^(\\d{4}-\\d{2}-\\d{2})").find(trimmed)
     return match?.groupValues?.getOrNull(1)
 }
+
+
+internal data class OpdsParsedVolume(
+    val entry: OpdsEntry,
+    val seriesTitle: String,
+    val seriesKey: String,
+    val volumeNumber: Double?,
+    val volumeSuffix: String?,
+)
+
+internal sealed interface OpdsGroupedItem {
+    data class Single(val entry: OpdsEntry, val parsed: OpdsParsedVolume?) : OpdsGroupedItem
+    data class Series(
+        val seriesKey: String,
+        val title: String,
+        val authors: List<String>,
+        val coverEntry: OpdsEntry,
+        val volumes: List<OpdsParsedVolume>,
+        val latestUpdated: String?,
+    ) : OpdsGroupedItem
+}
+
+private val OPDS_VOL_TOKEN_REGEX = Regex(
+    """(?i)(?:^|[\s_\-.(\[])(?:vol(?:ume)?|v|том|т|book|bk|part|pt|книга|ч|ch(?:apter)?)\.?\s*0*(\d+(?:[.,]\d+)?)(?=$|[\s_\-.)\]])"""
+)
+private val OPDS_HASH_VOL_REGEX = Regex("""#0*(\d+(?:[.,]\d+)?)(?=$|[\s_\-.)\]])""")
+private val OPDS_INLINE_SUFFIX_REGEX = Regex(
+    """(?i)(?:\s*[,:\-–—]\s*|\s+)(?:vol(?:ume)?|том|т\.|book|книга|#)\.?\s*0*(\d+(?:[.,]\d+)?)(?:.*)?$"""
+)
+private val OPDS_TRAILING_NUM_REGEX = Regex(
+    """(?i)(?:^|[\s_\-.])0*(\d+(?:[.,]\d+)?)(?:[\s_\-.]*(?:ua|uk|en|ru|jp|epub|final|v\d+|rev\d+))*$"""
+)
+private val OPDS_DASH_SPLIT_REGEX = Regex("""\s+[—–]\s+""")
+
+internal fun formatOpdsVolumeNumber(num: Double): String {
+    val asLong = num.toLong()
+    return if (num == asLong.toDouble()) {
+        asLong.toString()
+    } else {
+        String.format(Locale.ROOT, "%.2f", num).trimEnd('0').trimEnd('.')
+    }
+}
+
+private fun normalizeOpdsSeriesKey(raw: String): String =
+    raw.lowercase(Locale.ROOT)
+        .replace(Regex("""[\s ]+"""), " ")
+        .trim()
+        .trimEnd(':', '-', '–', '—', ',', '.')
+        .trim()
+
+private fun extractOpdsVolumeNumber(text: String?): Double? {
+    if (text.isNullOrBlank()) return null
+    val cleaned = text.trim().removeSuffix(".epub").removeSuffix(".EPUB")
+    val match = OPDS_VOL_TOKEN_REGEX.find(cleaned)
+        ?: OPDS_HASH_VOL_REGEX.find(cleaned)
+        ?: OPDS_TRAILING_NUM_REGEX.find(cleaned)
+    val raw = match?.groupValues?.getOrNull(1)?.replace(',', '.') ?: return null
+    val parsed = raw.toDoubleOrNull() ?: return null
+    return if (parsed in 0.0..9999.0) parsed else null
+}
+
+private fun cleanOpdsVolumeSuffix(raw: String): String {
+    return raw.trim()
+        .removeSuffix(".epub")
+        .removeSuffix(".EPUB")
+        .replace('_', ' ')
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+}
+
+internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
+    if (entry.epub == null) return null
+
+    // 1. Explicit OPDS series metadata
+    val explicitSeries = entry.series?.trim()?.takeIf { it.isNotBlank() }
+    if (explicitSeries != null) {
+        val key = normalizeOpdsSeriesKey(explicitSeries)
+        if (key.length >= 2) {
+            val volNum = entry.seriesPosition?.replace(',', '.')?.toDoubleOrNull()
+                ?: extractOpdsVolumeNumber(entry.title)
+                ?: extractOpdsVolumeNumber(entry.acquisitionTitle)
+            return OpdsParsedVolume(
+                entry = entry,
+                seriesTitle = explicitSeries,
+                seriesKey = key,
+                volumeNumber = volNum,
+                volumeSuffix = entry.seriesPosition?.takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    val title = entry.title.trim()
+
+    // 2. Em-dash / en-dash split: "<Series Title> — <Volume/File>" (e.g. Ranobe Workspace)
+    val dashMatches = OPDS_DASH_SPLIT_REGEX.findAll(title).toList()
+    if (dashMatches.isNotEmpty()) {
+        val split = dashMatches.last()
+        val left = title.substring(0, split.range.first).trim()
+        val right = title.substring(split.range.last + 1).trim()
+        val volNum = extractOpdsVolumeNumber(right) ?: extractOpdsVolumeNumber(entry.acquisitionTitle)
+        val looksLikeVolOrFile = volNum != null ||
+            right.contains('_') ||
+            right.endsWith(".epub", ignoreCase = true) ||
+            Regex("""(?i)(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)""").containsMatchIn(right)
+        val key = normalizeOpdsSeriesKey(left)
+        if (key.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
+            return OpdsParsedVolume(
+                entry = entry,
+                seriesTitle = left,
+                seriesKey = key,
+                volumeNumber = volNum,
+                volumeSuffix = cleanOpdsVolumeSuffix(right),
+            )
+        }
+    }
+
+    // 3. Inline volume suffix: "<Series Title> Vol. 11" / "<Series Title> Том 3" / "<Series Title> #04"
+    val inlineMatch = OPDS_INLINE_SUFFIX_REGEX.find(title)
+    if (inlineMatch != null) {
+        val left = title.substring(0, inlineMatch.range.first).trim().trimEnd(',', ':', '-', '–', '—').trim()
+        val right = title.substring(inlineMatch.range.first).trim().trimStart(',', ':', '-', '–', '—').trim()
+        val volNum = inlineMatch.groupValues.getOrNull(1)?.replace(',', '.')?.toDoubleOrNull()
+        val key = normalizeOpdsSeriesKey(left)
+        if (key.length >= 2 && volNum != null && volNum in 0.0..9999.0) {
+            return OpdsParsedVolume(
+                entry = entry,
+                seriesTitle = left,
+                seriesKey = key,
+                volumeNumber = volNum,
+                volumeSuffix = cleanOpdsVolumeSuffix(right),
+            )
+        }
+    }
+
+    return null
+}
+
+internal fun groupOpdsEntries(entries: List<OpdsEntry>): List<OpdsGroupedItem> {
+    if (entries.isEmpty()) return emptyList()
+    val parsedByIndex = entries.map(::parseOpdsVolume)
+    val buckets = LinkedHashMap<String, MutableList<OpdsParsedVolume>>()
+    for (parsed in parsedByIndex) {
+        if (parsed != null) {
+            buckets.getOrPut(parsed.seriesKey) { mutableListOf() }.add(parsed)
+        }
+    }
+
+    val emittedSeries = HashSet<String>()
+    val result = ArrayList<OpdsGroupedItem>(entries.size)
+    for (i in entries.indices) {
+        val entry = entries[i]
+        val parsed = parsedByIndex[i]
+        if (parsed == null) {
+            result += OpdsGroupedItem.Single(entry, null)
+            continue
+        }
+        val bucket = buckets[parsed.seriesKey]
+        if (bucket == null || bucket.size < 2) {
+            result += OpdsGroupedItem.Single(entry, parsed)
+            continue
+        }
+        if (!emittedSeries.add(parsed.seriesKey)) continue
+
+        val sortedVolumes = bucket.sortedWith(
+            compareBy<OpdsParsedVolume>(
+                { it.volumeNumber == null },
+                { it.volumeNumber ?: Double.MAX_VALUE },
+                { it.volumeSuffix?.lowercase(Locale.ROOT).orEmpty() },
+                { it.entry.title.lowercase(Locale.ROOT) },
+            )
+        )
+        val coverEntry = sortedVolumes.firstOrNull { it.entry.cover != null }?.entry
+            ?: sortedVolumes.first().entry
+        val authors = sortedVolumes.flatMap { it.entry.authors }.distinct()
+        val latestUpdated = sortedVolumes.mapNotNull { it.entry.updated?.takeIf(String::isNotBlank) }.maxOrNull()
+        val displayTitle = sortedVolumes.first().seriesTitle
+        result += OpdsGroupedItem.Series(
+            seriesKey = parsed.seriesKey,
+            title = displayTitle,
+            authors = authors,
+            coverEntry = coverEntry,
+            volumes = sortedVolumes,
+            latestUpdated = latestUpdated,
+        )
+    }
+    return result
+}
+
+internal fun countOpdsGroupedSeries(entries: List<OpdsEntry>): Int =
+    groupOpdsEntries(entries).count { it is OpdsGroupedItem.Series }

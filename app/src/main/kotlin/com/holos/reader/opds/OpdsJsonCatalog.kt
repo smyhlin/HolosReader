@@ -98,6 +98,7 @@ internal object OpdsJsonCatalog {
             start = links.firstNotNullOfOrNull { if (it.rel("start")) it.href(source) else null },
             sourceUrl = source,
             self = links.firstNotNullOfOrNull { if (it.rel("self")) it.href(source) else null },
+            up = links.firstNotNullOfOrNull { if (it.rel("up")) it.href(source) else null },
         )
     }
 
@@ -105,7 +106,38 @@ internal object OpdsJsonCatalog {
         if (link.mime() !in catalogs || link["templated"] == true) return null
         val href = link.href(source) ?: return null
         val title = localized(link["title"])?.takeIf(String::isNotBlank) ?: return null
-        return OpdsEntry(title, emptyList(), null, href, null, section)
+        val props = link.obj("properties")
+        val numberOfItems = ((props?.get("numberOfItems") ?: link["numberOfItems"]) as? BigDecimal)?.let {
+            try { it.longValueExact().takeIf { c -> c >= 0 } } catch (_: ArithmeticException) { null }
+        }
+        val cover = extractLinkThumbnail(link, props, source)
+        val summary = localized(link["description"])?.takeIf(String::isNotBlank)
+            ?: localized(props?.get("description"))?.takeIf(String::isNotBlank)
+        return OpdsEntry(
+            title = title,
+            authors = emptyList(),
+            summary = summary,
+            catalog = href,
+            epub = null,
+            section = section,
+            cover = cover,
+            fullCover = cover,
+            numberOfItems = numberOfItems,
+        )
+    }
+
+    private fun extractLinkThumbnail(link: Map<*, *>, props: Map<*, *>?, source: URI): URI? {
+        fun parseThumb(raw: Any?): URI? = when (raw) {
+            is String -> resolveHttps(source, raw)
+            is Map<*, *> -> raw.href(source)
+            is List<*> -> raw.firstNotNullOfOrNull { parseThumb(it) }
+            else -> null
+        }
+        return parseThumb(link["thumbnail"])
+            ?: parseThumb(props?.get("thumbnail"))
+            ?: link.objects("images").firstNotNullOfOrNull { img ->
+                if (img.mime()?.startsWith("image/") != false) img.href(source) else null
+            }
     }
 
     private fun publication(

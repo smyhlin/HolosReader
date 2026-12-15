@@ -62,6 +62,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import com.holos.reader.remote.ReaderServerSettings
 import com.holos.reader.tts.HolosEngineHolder
 import com.holos.reader.tts.HolosModelManager
+import com.holos.reader.tts.LiteRtBundle
+import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.ModelDownloadService
 import com.holos.reader.tts.DownloadRequestResult
 import com.holos.reader.tts.TtsModelCatalog
@@ -1323,9 +1325,9 @@ class LibraryActivity : Activity() {
             tr("Додати книгу", "Add Book"),
             listOf(
                 IconMenuItem(
-                    R.drawable.ic_book,
-                    AppStrings.t(this, "З локального файлу (.epub, .fb2, .txt, .md, .html, .rtf)", "From local file (.epub, .fb2, .txt, .md, .html, .rtf)"),
-                    AppStrings.t(this, "Обрати EPUB, FB2, TXT, MD, HTML або RTF на пристрої", "Pick EPUB, FB2, TXT, MD, HTML, or RTF files"),
+                    R.drawable.ic_file_import,
+                    AppStrings.t(this, "З локального файлу", "From local file"),
+                    AppStrings.t(this, "EPUB, FB2, TXT, MD, HTML або RTF на пристрої", "Pick EPUB, FB2, TXT, MD, HTML, or RTF files"),
                 ) {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -1349,7 +1351,7 @@ class LibraryActivity : Activity() {
                     retainedOpdsSession = null
                     opdsDialog = createOpdsDialog().also { it.show() }
                 },
-                IconMenuItem(R.drawable.ic_book, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
+                IconMenuItem(R.drawable.ic_link, tr("З вебпосилання", "From web URL"), tr("Переглянути статтю перед імпортом", "Review an article before importing")) {
                     showWebUrlDialog()
                 },
                 IconMenuItem(R.drawable.ic_bookmark, tr("Підписки на стрічки", "Feed subscriptions"), "RSS · Atom · JSON Feed") {
@@ -1534,63 +1536,119 @@ class LibraryActivity : Activity() {
         }
     }
 
+    private fun sortDisplayLabel(code: String): String = when (code) {
+        "TITLE" -> tr("За назвою", "Title")
+        "AUTHOR" -> tr("За автором", "Author")
+        LibrarySortMode.SERIES -> tr("За серіями", "Series")
+        "PROGRESS" -> tr("За прогресом", "Progress")
+        else -> tr("Останні прочитані", "Recently Read")
+    }
+
+    private fun statusFilterLabel(code: String): String = when (code) {
+        "READING" -> tr("Читаю", "Reading")
+        "UNREAD" -> tr("Непрочитані", "Unread")
+        "FINISHED" -> tr("Прочитані", "Finished")
+        else -> tr("Усі книги", "All books")
+    }
+
+    private fun showSortDialog() {
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Сортування книг", "Sort Books"),
+            listOf(
+                IconMenuItem(R.drawable.ic_timer, tr("Останні прочитані", "Recently Read"), checked = prefs.sortBy == "RECENT") {
+                    prefs.sortBy = "RECENT"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_font, tr("За назвою", "Title"), checked = prefs.sortBy == "TITLE") {
+                    prefs.sortBy = "TITLE"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_book, tr("За автором", "Author"), checked = prefs.sortBy == "AUTHOR") {
+                    prefs.sortBy = "AUTHOR"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_bookmark, tr("За серіями", "Series"), checked = prefs.sortBy == LibrarySortMode.SERIES) {
+                    prefs.sortBy = LibrarySortMode.SERIES; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_stats, tr("За прогресом", "Progress"), checked = prefs.sortBy == "PROGRESS") {
+                    prefs.sortBy = "PROGRESS"; refreshBooks()
+                },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
+            singleChoice = true,
+        )
+    }
+
     private fun showViewOptionsMenu() {
+        val items = buildList {
+            add(IconMenuItem(R.drawable.ic_menu, tr("Список", "List"), checked = !prefs.isGridView) {
+                prefs.isGridView = false; refreshBooks()
+            })
+            add(IconMenuItem(R.drawable.ic_layout, tr("Сітка", "Grid"), tr("Колонок: ${prefs.gridColumns}", "Columns: ${prefs.gridColumns}"), checked = prefs.isGridView) {
+                prefs.isGridView = true; refreshBooks()
+            })
+            if (prefs.isGridView) {
+                add(IconMenuItem(R.drawable.ic_more_horiz, tr("Колонок у сітці: ${prefs.gridColumns}", "Grid columns: ${prefs.gridColumns}"), tr("Перемкнути 2 / 3 / 4", "Switch 2 / 3 / 4")) {
+                    prefs.gridColumns = when (prefs.gridColumns) { 2 -> 3; 3 -> 4; else -> 2 }; refreshBooks()
+                })
+            }
+            add(IconMenuItem(R.drawable.ic_timer, tr("Сортування", "Sort by"), sortDisplayLabel(prefs.sortBy)) {
+                showSortDialog()
+            })
+            add(IconMenuItem(R.drawable.ic_bookmark, tr("Колекції", "Collections"), tr("Фільтрувати або керувати колекціями", "Filter or manage collections")) {
+                showCollectionsDialog()
+            })
+            add(IconMenuItem(R.drawable.ic_layout, tr("Збережені види", "Saved Views"), tr("Швидке перемикання збережених фільтрів", "Switch or save library filter views")) {
+                showSavedViewsDialog()
+            })
+            add(IconMenuItem(R.drawable.ic_label, tr("Фільтр статусу", "Status Filter"), statusFilterLabel(prefs.statusFilter)) {
+                showStatusFilterDialog()
+            })
+        }
         UiTheme.showIconMenuDialog(
             this,
             prefs.theme,
             tr("Вигляд полиці", "Library View"),
-            listOf(
-                IconMenuItem(R.drawable.ic_menu, tr("Список", "List"), checked = !prefs.isGridView) {
-                    prefs.isGridView = false; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_layout, tr("Сітка", "Grid"), tr("Колонок: ${prefs.gridColumns}", "Columns: ${prefs.gridColumns}"), checked = prefs.isGridView) {
-                    prefs.isGridView = true; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_more_horiz, tr("Колонок у сітці: ${prefs.gridColumns}", "Grid columns: ${prefs.gridColumns}"), tr("Перемкнути 2 / 3 / 4", "Switch 2 / 3 / 4")) {
-                    prefs.gridColumns = when (prefs.gridColumns) { 2 -> 3; 3 -> 4; else -> 2 }; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_timer, tr("Сортування: Останні прочитані", "Sort: Recently Read"), checked = prefs.sortBy == "RECENT") {
-                    prefs.sortBy = "RECENT"; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_font, tr("Сортування: За назвою", "Sort: Title"), checked = prefs.sortBy == "TITLE") {
-                    prefs.sortBy = "TITLE"; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_book, tr("Сортування: За автором", "Sort: Author"), checked = prefs.sortBy == "AUTHOR") {
-                    prefs.sortBy = "AUTHOR"; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_bookmark, tr("Сортування: За серіями", "Sort: Series"), checked = prefs.sortBy == LibrarySortMode.SERIES) {
-                    prefs.sortBy = LibrarySortMode.SERIES; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_stats, tr("Сортування: За прогресом", "Sort: Progress"), checked = prefs.sortBy == "PROGRESS") {
-                    prefs.sortBy = "PROGRESS"; refreshBooks()
-                },
-                IconMenuItem(R.drawable.ic_bookmark, tr("Колекції", "Collections"), tr("Фільтрувати або керувати колекціями", "Filter or manage collections")) {
-                    showCollectionsDialog()
-                },
-                IconMenuItem(R.drawable.ic_layout, tr("Збережені види", "Saved Views"), tr("Швидке перемикання збережених фільтрів", "Switch or save library filter views")) {
-                    showSavedViewsDialog()
-                },
-                IconMenuItem(R.drawable.ic_label, tr("Фільтр статусу", "Status Filter"), tr("Усі / Читаю / Непрочитані / Прочитані", "All / Reading / Unread / Finished")) {
-                    showStatusFilterDialog()
-                },
-            ),
+            items,
         )
     }
 
     private fun showStatusFilterDialog() {
-        val labels = arrayOf(tr("Усі книги", "All books"), tr("Читаю", "Reading"), tr("Непрочитані", "Unread"), tr("Прочитані", "Finished"))
-        val codes = arrayOf("ALL", "READING", "UNREAD", "FINISHED")
-        UiTheme.dialogBuilder(this, prefs.theme)
-            .setTitle(tr("Фільтр за статусом", "Filter by Status"))
-            .setItems(labels) { _, which ->
-                prefs.statusFilter = codes[which]
-                refreshBooks()
-            }
-            .showThemed()
+        val cur = prefs.statusFilter
+        UiTheme.showIconMenuDialog(
+            this,
+            prefs.theme,
+            tr("Фільтр за статусом", "Filter by Status"),
+            listOf(
+                IconMenuItem(R.drawable.ic_label, tr("Усі книги", "All books"), checked = cur == "ALL") {
+                    prefs.statusFilter = "ALL"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_book, tr("Читаю", "Reading"), checked = cur == "READING") {
+                    prefs.statusFilter = "READING"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_bookmark, tr("Непрочитані", "Unread"), checked = cur == "UNREAD") {
+                    prefs.statusFilter = "UNREAD"; refreshBooks()
+                },
+                IconMenuItem(R.drawable.ic_check, tr("Прочитані", "Finished"), checked = cur == "FINISHED") {
+                    prefs.statusFilter = "FINISHED"; refreshBooks()
+                },
+            ),
+            cancelLabel = tr("Скасувати", "Cancel"),
+            singleChoice = true,
+        )
     }
 
     private fun showAppMenu() {
         val darkOn = UiTheme.palette(prefs.theme).isDark
+        val en = AppStrings.isEnglish(this)
+        val liteRtActive = LiteRtRuntime.available && LiteRtBundle.isInstalled(this) &&
+            prefs.selectedTtsModelId != TtsModelId.SUPERTONIC_3 &&
+            prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT
+        val activeModelSubtitle = if (liteRtActive) {
+            "HolosTTS GPU (LiteRT) · ★★★★★ 4.9/5"
+        } else {
+            TtsModelCatalog.byId(prefs.selectedTtsModelId).let { "${it.displayName(en)} · ${it.qualityBadge}" }
+        }
+        val themeLabel = if (en) prefs.theme.labelEn else prefs.theme.label
         UiTheme.showIconMenuDialog(
             this,
             prefs.theme,
@@ -1605,7 +1663,7 @@ class LibraryActivity : Activity() {
                 IconMenuItem(R.drawable.ic_font, tr("Словник наголосів", "Stress Dictionary"), tr("Редагувати stress_user.txt", "Edit stress_user.txt")) {
                     startActivity(Intent(this, StressEditorActivity::class.java))
                 },
-                IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Швидке перемикання теми", "Quick dark / light toggle"), checked = darkOn) {
+                IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Активна: $themeLabel", "Active: $themeLabel"), checked = darkOn) {
                     prefs.theme = if (darkOn) ReaderTheme.LIGHT else ReaderTheme.DARK
                     applyTheme()
                     renderBooks()
@@ -1614,9 +1672,9 @@ class LibraryActivity : Activity() {
                     prefs.openLastBookOnStart = !prefs.openLastBookOnStart
                 },
                 IconMenuItem(
-                    R.drawable.ic_download,
+                    R.drawable.ic_headphones,
                     AppStrings.t(this, "Модель TTS", "TTS Model"),
-                    TtsModelCatalog.byId(prefs.selectedTtsModelId).let { "${it.displayName(AppStrings.isEnglish(this))} · ${it.qualityBadge}" },
+                    activeModelSubtitle,
                 ) {
                     openModelSelector(isFirstLaunch = false)
                 },
@@ -2116,9 +2174,33 @@ class LibraryActivity : Activity() {
     }
 
     private fun openModelSelector(isFirstLaunch: Boolean) {
-        ModelSelectorDialog.show(this, prefs, isFirstLaunch = isFirstLaunch) { chosenId ->
+        ModelSelectorDialog.show(
+            activity = this,
+            prefs = prefs,
+            isFirstLaunch = isFirstLaunch,
+            onLiteRtSelected = {
+                if (LiteRtBundle.isInstalled(this)) {
+                    if (prefs.selectedTtsModelId == TtsModelId.SUPERTONIC_3) {
+                        prefs.selectedTtsModelId = TtsModelId.HOLOS_FP32
+                    }
+                    prefs.onnxAccelerator = HolosEngineHolder.EP_LITERT
+                    HolosEngineHolder.resetEngine()
+                    modelBanner.visibility = View.GONE
+                    Toast.makeText(
+                        this,
+                        AppStrings.t(this, "Активна модель: HolosTTS GPU (LiteRT)", "Active model: HolosTTS GPU (LiteRT)"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    downloadLiteRtFromLibrary()
+                }
+            },
+        ) { chosenId ->
             if (HolosModelManager.isModelReady(this, chosenId)) {
                 prefs.selectedTtsModelId = chosenId
+                if (prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT) {
+                    prefs.onnxAccelerator = HolosEngineHolder.EP_AUTO
+                }
                 HolosEngineHolder.resetEngine()
                 modelBanner.visibility = View.GONE
                 val spec = TtsModelCatalog.byId(chosenId)
@@ -2135,10 +2217,70 @@ class LibraryActivity : Activity() {
         }
     }
 
+    private fun downloadLiteRtFromLibrary() {
+        val p = UiTheme.palette(prefs.theme)
+        val statusView = TextView(this).apply {
+            text = AppStrings.t(this@LibraryActivity, "Підключення до Hugging Face…", "Connecting to Hugging Face…")
+            textSize = 14f
+            setTextColor(p.primaryText)
+            val padH = (20 * resources.displayMetrics.density).toInt()
+            val padV = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padV, padH, padV)
+        }
+        val dlg = UiTheme.showThemedDialog(
+            UiTheme.dialogBuilder(this, prefs.theme)
+                .setTitle(AppStrings.t(this, "Завантаження HolosTTS GPU (LiteRT)", "Downloading HolosTTS GPU (LiteRT)"))
+                .setView(statusView)
+                .setCancelable(false),
+            prefs.theme,
+        )
+        val appCtx = applicationContext
+        worker.execute {
+            val res = runCatching {
+                LiteRtBundle.downloadPinnedBundle(appCtx) { idx, total, name ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            statusView.text = AppStrings.t(
+                                this@LibraryActivity,
+                                "Завантаження ($idx/$total): $name…",
+                                "Downloading ($idx/$total): $name…",
+                            )
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                if (dlg.isShowing) dlg.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (res.isSuccess) {
+                    if (prefs.selectedTtsModelId == TtsModelId.SUPERTONIC_3) {
+                        prefs.selectedTtsModelId = TtsModelId.HOLOS_FP32
+                    }
+                    prefs.onnxAccelerator = HolosEngineHolder.EP_LITERT
+                    prefs.accelProbeReportJson = null
+                    prefs.firstLaunchNarrationChoiceHandled = true
+                    HolosEngineHolder.resetEngine()
+                    modelBanner.visibility = View.GONE
+                    Toast.makeText(
+                        this,
+                        AppStrings.t(this, "HolosTTS GPU (LiteRT) готовий до роботи!", "HolosTTS GPU (LiteRT) is ready!"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        AppStrings.t(this, "Помилка завантаження LiteRT: ${res.exceptionOrNull()?.message}", "LiteRT download failed: ${res.exceptionOrNull()?.message}"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
     private fun checkModelStatus() {
         worker.execute {
             try {
-                val ready = HolosModelManager.hasAnyModelReady(this)
+                val ready = HolosModelManager.hasAnyModelReady(this) || (LiteRtRuntime.available && LiteRtBundle.isInstalled(this))
                 runOnUiThread {
                     if (isFinishing || isDestroyed || ModelDownloadService.status?.isModel == true) return@runOnUiThread
                     val server = ReaderServerSettings(this)

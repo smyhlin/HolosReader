@@ -398,6 +398,33 @@ object EpubStreamingParser {
     fun parseChapterBlocks(zip: ZipFile, spineItem: SpineItem): List<ReaderBlock> =
         parseChapterWithAnchors(zip, spineItem).blocks
 
+    /**
+     * When chapter 0 is blank (no embedded image and no speakable text — e.g. an empty
+     * or CSS-only cover wrapper page) and the EPUB package declares a cover image,
+     * synthesize a clickable non-decorative [BlockType.IMAGE] block for that cover.
+     * Chapters that already contain an image or readable text are returned unchanged
+     * so existing block indices (bookmarks, annotations, search hits) never shift.
+     */
+    fun applyEmptyFirstChapterCoverFallback(
+        blocks: List<ReaderBlock>,
+        chapterIndex: Int,
+        coverEntryPath: String?,
+        bookTitle: String,
+    ): List<ReaderBlock> {
+        if (chapterIndex != 0) return blocks
+        val cover = coverEntryPath?.trim()?.takeIf { it.isNotEmpty() } ?: return blocks
+        if (blocks.any { it.type == BlockType.IMAGE } || blocks.any { it.isSpeakable }) return blocks
+        return listOf(
+            ReaderBlock(
+                index = 0,
+                type = BlockType.IMAGE,
+                text = bookTitle.trim(),
+                imageEntryPath = cover,
+                isDecorativeImage = false,
+            ),
+        )
+    }
+
     fun parseChapterWithAnchors(zip: ZipFile, spineItem: SpineItem): ParsedChapter {
         val isSvgSpine = spineItem.mediaType.equals("image/svg+xml", ignoreCase = true) ||
             spineItem.href.endsWith(".svg", ignoreCase = true)
@@ -1139,7 +1166,7 @@ object EpubStreamingParser {
             val selfClose = !isClose && rawTag.endsWith("/")
             val clean = rawTag.removePrefix("/").removeSuffix("/").trim()
             val spIdx = clean.indexOfFirst { it.isWhitespace() }
-            val tagName = (if (spIdx >= 0) clean.substring(0, spIdx) else clean).lowercase()
+            val tagName = (if (spIdx >= 0) clean.substring(0, spIdx) else clean).substringAfter(':').lowercase()
             val attrs = if (spIdx >= 0) clean.substring(spIdx + 1) else ""
 
             if (skipUntilCloseTag != null) {
