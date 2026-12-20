@@ -505,6 +505,27 @@ private fun normalizeOpdsSeriesKey(raw: String): String =
         .trimEnd(':', '-', '–', '—', ',', '.')
         .trim()
 
+private fun normalizeOpdsAuthorKey(authors: List<String>): String =
+    authors.map { normalizeOpdsSeriesKey(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .sorted()
+        .joinToString(",")
+
+private fun scopedOpdsSeriesKey(labelKey: String, authors: List<String>): String {
+    val authorKey = normalizeOpdsAuthorKey(authors)
+    return if (authorKey.isEmpty()) labelKey else "$labelKey|by:$authorKey"
+}
+
+private fun extractOpdsExplicitVolumeMarker(text: String?): Double? {
+    if (text.isNullOrBlank()) return null
+    val cleaned = text.trim().removeSuffix(".epub").removeSuffix(".EPUB")
+    val match = OPDS_VOL_TOKEN_REGEX.find(cleaned) ?: OPDS_HASH_VOL_REGEX.find(cleaned)
+    val raw = match?.groupValues?.getOrNull(1)?.replace(',', '.') ?: return null
+    val parsed = raw.toDoubleOrNull() ?: return null
+    return if (parsed in 0.0..9999.0) parsed else null
+}
+
 private fun extractOpdsVolumeNumber(text: String?): Double? {
     if (text.isNullOrBlank()) return null
     val cleaned = text.trim().removeSuffix(".epub").removeSuffix(".EPUB")
@@ -531,15 +552,16 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
     // 1. Explicit OPDS series metadata
     val explicitSeries = entry.series?.trim()?.takeIf { it.isNotBlank() }
     if (explicitSeries != null) {
-        val key = normalizeOpdsSeriesKey(explicitSeries)
-        if (key.length >= 2) {
+        val labelKey = normalizeOpdsSeriesKey(explicitSeries)
+        if (labelKey.length >= 2) {
+            val scopedKey = scopedOpdsSeriesKey(labelKey, entry.authors)
             val volNum = entry.seriesPosition?.replace(',', '.')?.toDoubleOrNull()
-                ?: extractOpdsVolumeNumber(entry.title)
-                ?: extractOpdsVolumeNumber(entry.acquisitionTitle)
+                ?: extractOpdsExplicitVolumeMarker(entry.title)
+                ?: extractOpdsExplicitVolumeMarker(entry.acquisitionTitle)
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = explicitSeries,
-                seriesKey = key,
+                seriesKey = scopedKey,
                 volumeNumber = volNum,
                 volumeSuffix = entry.seriesPosition?.takeIf { it.isNotBlank() },
             )
@@ -559,12 +581,12 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
             right.contains('_') ||
             right.endsWith(".epub", ignoreCase = true) ||
             Regex("""(?i)\b(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)\b""").containsMatchIn(right)
-        val key = normalizeOpdsSeriesKey(left)
-        if (key.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
+        val labelKey = normalizeOpdsSeriesKey(left)
+        if (labelKey.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = left,
-                seriesKey = key,
+                seriesKey = scopedOpdsSeriesKey(labelKey, entry.authors),
                 volumeNumber = volNum,
                 volumeSuffix = cleanOpdsVolumeSuffix(right),
             )
@@ -577,12 +599,12 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
         val left = title.substring(0, inlineMatch.range.first).trim().trimEnd(',', ':', '-', '–', '—').trim()
         val right = title.substring(inlineMatch.range.first).trim().trimStart(',', ':', '-', '–', '—').trim()
         val volNum = inlineMatch.groupValues.getOrNull(1)?.replace(',', '.')?.toDoubleOrNull()
-        val key = normalizeOpdsSeriesKey(left)
-        if (key.length >= 2 && volNum != null && volNum in 0.0..9999.0) {
+        val labelKey = normalizeOpdsSeriesKey(left)
+        if (labelKey.length >= 2 && volNum != null && volNum in 0.0..9999.0) {
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = left,
-                seriesKey = key,
+                seriesKey = scopedOpdsSeriesKey(labelKey, entry.authors),
                 volumeNumber = volNum,
                 volumeSuffix = cleanOpdsVolumeSuffix(right),
             )
