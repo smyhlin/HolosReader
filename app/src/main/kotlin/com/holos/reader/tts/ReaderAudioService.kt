@@ -647,6 +647,14 @@ class ReaderAudioService : Service() {
          * Releases ownership atomically (controller, callbacks, and notification target together)
          * only when [owner] (and optional [expectedOwnershipGeneration]) still owns the service.
          */
+        fun currentOwnershipGenerationIfOwner(owner: MediaPlaybackController?): Long {
+            if (owner == null) return 0L
+            return synchronized(ownershipLock) {
+                val current = ownershipBinding ?: return@synchronized 0L
+                if (current.controller === owner) current.generation else 0L
+            }
+        }
+
         fun releaseOwnershipIfOwner(
             owner: MediaPlaybackController?,
             expectedOwnershipGeneration: Long? = null,
