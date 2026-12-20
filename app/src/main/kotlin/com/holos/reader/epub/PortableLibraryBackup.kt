@@ -1400,7 +1400,7 @@ object PortableLibraryBackup {
                 bookId = bookId,
                 bookContentSha256 = (m["bookContentSha256"] as? String)?.takeIf { it.isNotBlank() },
                 kind = AnnotationKind.fromCode(m["kind"] as? String),
-                colorHex = AnnotationColor.fromHex(m["colorHex"] as? String).hex,
+                colorHex = (m["colorHex"] as? String).let { spec -> AnnotationStyle.encode(spec.orEmpty(), AnnotationStyle.fromColorSpec(spec)) },
                 noteText = (m["noteText"] as? String).orEmpty(),
                 quote = (m["quote"] as? String).orEmpty(),
                 spineIndex = (m["spineIndex"] as? Number)?.toInt() ?: 0,
